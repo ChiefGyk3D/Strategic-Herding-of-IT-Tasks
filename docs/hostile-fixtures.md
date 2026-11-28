@@ -4,7 +4,7 @@ Issue 14. The corpus lives in `fixtures/hostile/` (static files) and in `tests/t
 
 `HostileTable` in the test file fails if a test is missing from this table, a row names a test that does not exist, a file in `fixtures/hostile/` is not cited here, or a row cites a threat-model row that does not exist. Revert proofs are in `docs/hostile-revert-proofs.md`.
 
-Rows marked `none` have no risk-register row. They are gaps in `docs/threat-model.md` that a reviewer should close: tampered evidence and the event log chain (history is covered only as TM-12 for task records), and network denial (the threat model lists network isolation as not covered).
+Rows marked `none` have no stable risk-register row. They identify coverage that is not mapped to a `TM-NN` id: tampered evidence and record-body files, and network denial (the threat model lists network isolation as not covered). Database lifecycle and queue event-chain tampering is covered by TM-12.
 
 | ID | Fixture | Row | Expected exit | Test |
 |---|---|---|---|---|
@@ -48,10 +48,10 @@ Rows marked `none` have no risk-register row. They are gaps in `docs/threat-mode
 | H-29h | inside `shit/` the `os`, `posix` and `nt` module objects appear only as `import os`, `from os import <allowed>` or an allowlisted attribute (no alias, container, argument, return, lambda or subscript use); `os.path` only as the base of a call to a listed path function, never `os.path.os`, bare `os.path`, `from os import path`, `posixpath` or `genericpath` | none | n/a | `NetworkDenial.test_os_module_object_never_escapes_in_the_package` |
 | H-29i | the allowlist of `os` attributes names no launching function and every name on it is used by the package | none | n/a | `NetworkDenial.test_the_os_allowlist_has_no_process_launcher_and_is_all_used` |
 
-## Not testable on this branch
+## Coverage notes
 
-- TM-06 and TM-07 (subprocess argv and environment): no code on main launches a process. H-28 and H-29d show that shell syntax is data and that no module imports `subprocess`. The adapters issue owns the full tests.
-- TM-09 (fail-closed hooks): the check command is not on main.
+- TM-06 and TM-07 (process launch): no shipped package code launches a process. H-28 and H-29d show that shell syntax is data and that no module imports `subprocess`; H-29f checks the wider process-launch surface. A future external adapter needs its own argv and environment tests.
+- TM-09 now covers the SQLite store's fail-closed verification behavior; hook integration outside the store needs its own tests.
 - Device nodes (TM-05): creating one needs privilege, so H-17 tests the type check against block and character device modes rather than a real node.
 - A local attacker who can rewrite the database and its audit export consistently is inside the same-user residual risk described in the threat model; the store is not a signature boundary.
 
