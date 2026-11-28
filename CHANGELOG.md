@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a configurable shared validator for untrusted model output, with closed schemas and content-free rejection counters.
 - Add a code-built registry and AST guard for paths that send untrusted text to a model.
 - Add a practical local-model guide for Ollama and LM Studio, including measured hardware limits and the current integration status.
 - Design provider-neutral reviewer assignments, two-provider adversarial quorum, optional cyber-program tier detection, and explicit degraded-mode reporting.
