@@ -1,26 +1,27 @@
 # Bounded work
 
-Every configured scan and confined directory listing has a ceiling, and a ceiling that trips fails closed with exit code 7 (`input_limit`). The skipped work is never reported as clean. These bounds apply to record bodies and repository files; queue state is read from SQLite.
+The SQLite store and queue use the following shipped bounds. A violated input or work-size bound returns exit code 7 unless the table states another code.
 
-| Bound | Where | Value | On trip |
-|---|---|---|---|
-| Directory width | privacy scan, `MAX_DIR_ENTRIES` | 5,000 names | that directory is not scanned, exit 7 |
-| Cumulative bytes | privacy scan, `MAX_TOTAL_BYTES` | 256 MiB of file sizes | later files are not read, exit 7 |
-| Scan deadline | privacy scan, `MAX_SECONDS` | 120 s wall clock | the rest of the walk is skipped, exit 7 |
-| File size, file count, depth | privacy scan | 4 MiB, 20,000, 32 | exit 7 (unchanged) |
-| Directory width | store listings (`Project.list_dir`, `publication_pairs`, the `check` task listing), `project.MAX_DIR_ENTRIES` | 10,000 names | exit 7 |
-| Lock hold | `Project.locked(hold=...)`, `project.MAX_HOLD_SECONDS` | 60 s | every confined store operation after the deadline raises exit 7 |
+| Bound | Value | Enforcement |
+|---|---:|---|
+| Record body | 65,536 bytes | Checked before parsing and before body publication. |
+| JSON nesting | 8 levels | Checked during record parsing. |
+| Audit export | 128 MiB | Checked before reading, rendering, or writing. |
+| Audit line | record limit plus 128 bytes | Checked during rendering and verification. |
+| Dependency tasks | 2,000 | Checked before graph changes. |
+| Dependencies per task | 200 | Checked before graph changes. |
+| Graph proof shards per queue entry | 32 | Checked by validator and database trigger. |
+| Apply targets per operation | 32 | Checked before the transaction. |
+| Text fields and apply target text | 500 characters | Checked by validators and schema. |
+| Lease TTL | 86,400 seconds | Checked by validator and schema. |
+| Lease total lifetime | 604,800 seconds | Checked by validator and schema. |
+| Lease renewals | 1,000 | Checked by validator and schema. |
+| SQLite busy wait | 0 through 600,000 ms, default 60,000 ms | Exit code 13 when the writer reservation is not obtained in time. |
+| Confined directory listing | 10,000 entries | `Project.list_dir` stops at the limit. |
+| Confined lock hold | 60 seconds | Later confined project operations under that lock return exit code 7. This lock belongs to other confined-file operations, not SQLite transaction locking. |
 
-## How the listings stay bounded
+Verified by `tests.test_records.Records.test_size_limit_boundary`, `tests.test_records.Records.test_depth_limit`, `tests.test_audit_export.VerifierTests.test_over_the_size_limit_is_exit_7_and_a_long_line_is_refused`, the tests in `tests.test_store_graph.CapTests`, `tests.test_store_queue.ApplyTests.test_apply_targets_refuse_ambiguous_path_syntax`, `tests.test_store.LeaseConsistencyTests.test_total_lifetime_and_renewal_count_are_capped`, and `tests.test_store.TransactionTests.test_second_writer_blocks_then_gets_the_busy_code`.
 
-A listing uses `os.scandir` on the directory descriptor and stops at the first name past the limit, so a hostile wide directory costs the limit plus one entry, not its full size. Hits found before a bound trips are still reported, and the exit code is the highest-priority one (confinement, then input limit, then privacy hit).
+Privacy scanning has separate bounds: 5,000 names per directory, 256 MiB cumulative file sizes, 120 seconds, 4 MiB per file, 20,000 files, and depth 32. A tripped bound is not reported as a clean scan. Verified by `tests.test_privacy.HostileTrees.test_oversize_file_is_input_limit`, `tests.test_privacy.HostileTrees.test_cumulative_bytes_are_bounded`, and `tests.test_privacy.HostileTrees.test_operation_deadline_is_input_limit`.
 
-## The lock deadline
-
-While the store lock is held, each confined operation (`read`, `write_atomic`, listings, and so on) checks a monotonic deadline set when the lock was taken. Past it, the operation raises exit code 7 and the caller leaves the lock. A commit stopped this way is in the same state as a crash between two writes, which queue recovery already proves and repairs (`docs/queue-spec.md`, Q-REC-02). The deadline never extends: leaving the lock clears it.
-
-The deadline is checked only at store operations. A pure in-memory loop that never touches the store is not interrupted; those loops are bounded by the record and task caps in `docs/queue.md`.
-
-## Not covered
-
-A file that grows between its size check and its read is still limited to `MAX_FILE_BYTES` by the read itself and by the scan deadline, but its growth is not added to the cumulative total.
+These limits bound individual inputs and operations, not total database size, total body count, total disk use, SQLite page count, or the cost of every valid history accumulated over time. Those aggregate resource limits are not covered by a test.
