@@ -1,173 +1,34 @@
-# Threat Model: SELF-REVIEW
+# Threat model
 
-**SELF-REVIEW:** This document is an initial design self-review. A human peer review is still required before implementation or reliance on these controls.
+**SELF-REVIEW:** This is a code-aligned threat model, not an independent audit.
 
-## Scope
+## Scope and boundary
 
-This threat model covers the proposed provider-neutral `shit` wrapper's versioned records, lifecycle enforcement, local confined storage boundary, event and diagnostic logging, subprocess launch boundary, privacy scanning, and fail-closed hooks.
+The assets are task state, lifecycle history, record-body files, database rows, event and queue chains, leases, dependency edges, apply slots, and the audit export. Repository text, model output, record bodies, configuration, paths, timestamps supplied to library calls, and filesystem entries are untrusted inputs.
 
-It began as the design input for the implementation issues. Those are now implemented in this repository; `docs/queue.md` maps each queue and lease row below to its tests. This document is still a self-review and does not itself test or audit the code.
+The store protects against malformed input, accidental damage, interrupted cooperating writers, stale leases, and many path substitutions. It is not a security boundary against a process with write access to the project directory as the same operating-system user. Such a process can write the database or body files directly, read bearer lease ids, replace checked paths in unguarded race windows, ignore apply slots, or roll back the database and export together.
 
-This is not an audit. It does not establish that the wrapper, host, repository, providers, models, operating system, or future implementation is secure.
+Verified by `tests.test_store_queue_safety.RaceTests.test_two_processes_claiming_one_task_have_exactly_one_winner`, `tests.test_store_queue_safety.CrashTests.test_a_kill_at_every_stage_of_every_operation_leaves_nothing_half_written`, and `tests.test_store.ConfinementTests.test_swapped_inode_between_check_and_open_is_refused`. The complete same-user attacker statement is a residual-risk boundary and is not covered by a test.
+
+## STRIDE-style register
+
+| ID | Category | Threat | Shipped control | Residual risk | Verification |
+|---|---|---|---|---|---|
+| TM-S1 | Spoofing | A model or wrapper claims human approval. | Lifecycle checks permit only actor `human` to enter `approved`; accepted approval decisions also require `human`. | Actor labels do not authenticate a physical person. | `tests.test_cli_tasks.Cli.test_model_cannot_approve_or_accept` |
+| TM-S2 | Spoofing | A stale or forged lease advances a task. | A presented 128-bit lease id and generation must match the current lease row and latest claim; comparison uses constant-time digest comparison. | Any same-user process that reads the valid bearer value can use it. | `tests.test_store_queue.OperationTests.test_presented_lease_must_match`; `tests.test_store_queue.OperationTests.test_a_stale_generation_is_refused_after_a_second_claim` |
+| TM-T1 | Tampering | A body file is changed after it is indexed. | Stable body paths are checked against the `records` digest and size on reads and by `shit check`. | A same-user attacker can change the body and database index together. | `tests.test_store_check.FailureTests.test_an_altered_indexed_body_is_named_and_the_check_is_read_only` |
+| TM-T2 | Tampering | Event or queue history is updated, deleted, reordered, or detached from lifecycle state. | Append-only triggers, sequence and hash-chain triggers, replay, lifecycle reconciliation, and deep verification fail closed. | A same-user attacker can rebuild a self-consistent database and export. | `tests.test_store.SchemaTests.test_append_only_and_no_delete_triggers`; `tests.test_store.VerifyTests.test_chain_and_sequence_breaks_are_found_when_the_guards_are_gone`; `tests.test_audit_export.VerifierTests.test_replay_rules_find_what_the_chains_alone_cannot` |
+| TM-T3 | Tampering | A database is restored to an older or different history. | Writers compare a fully verified separate export with database tips and refuse older or divergent databases. | Rolling back the database and export together is not detected without a trusted external copy or signature. | `tests.test_audit_export.RestoreTests.test_a_restored_older_database_is_refused_by_readers_and_writers`; `tests.test_audit_export.RestoreTests.test_a_restored_database_that_grew_another_history_is_diverged` |
+| TM-T4 | Tampering | A path is a symlink, hard link, special file, or is replaced during open. | Type, ownership, mode, link count, device, and inode checks protect the database, sidecars, bodies, and export at their documented check points. | The SQLite open cannot use `O_NOFOLLOW`; later same-user replacement remains possible. | `tests.test_store.ConfinementTests.test_symlinked_database_is_refused`; `tests.test_store.ConfinementTests.test_hard_linked_database_is_refused`; `tests.test_audit_export.FileTests.test_a_loose_mode_a_symlink_and_a_hard_link_are_refused` |
+| TM-R1 | Repudiation | A queue mutation lands but the caller sees a commit error and repeats it. | Each adapter mutation uses an idempotency key; an ambiguous commit closes the connection and retries with the same key. | Callers that bypass the adapter do not receive this reconciliation. | `tests.test_store_queue_adapter.AmbiguousCommitTests.test_a_repeat_after_an_ambiguous_commit_returns_the_first_answer_and_writes_nothing_more` |
+| TM-R2 | Repudiation | The export is edited while retaining valid-looking lines. | Offline verification recomputes body digest, both chains, record canonical form, replay, task creation, and queue-to-lifecycle effects. | The export is unsigned and can be re-created by a same-user attacker with code access. | `tests.test_audit_export.VerifierTests.test_every_change_to_a_record_is_found_by_the_chain_alone`; `tests.test_audit_export.VerifierTests.test_queue_completion_requires_its_matching_lifecycle_event` |
+| TM-I1 | Information disclosure | Errors disclose paths, SQL, record content, or exception text. | Store errors map to fixed codes and messages; check and audit output use fixed summaries. | Task and worker identifiers are stored locally and visible to same-user readers. | `tests.test_cli_tasks.Cli.test_errors_print_only_fixed_text`; `tests.test_store_check.FailureTests.test_no_failure_text_carries_a_path_or_a_record` |
+| TM-I2 | Information disclosure | A hard-linked export exposes or accepts a second name. | Named exports require link count 1; an already-open replaced inode may have link count 0; link count 2 or more is refused. | A same-user process can read files it already has permission to read. | `tests.test_audit_export.FileTests.test_a_reader_accepts_the_unlinked_inode_and_keeps_its_old_bytes_after_replacement`; `tests.test_audit_export.FileTests.test_a_loose_mode_a_symlink_and_a_hard_link_are_refused` |
+| TM-D1 | Denial of service | Oversized records, exports, graphs, target lists, or lock waits exhaust local resources. | Explicit byte, depth, graph, target, timeout, and listing bounds return exit code 7 or 13. | Many individually valid operations can still consume disk; a same-user writer can hold or damage the store. | `tests.test_audit_export.VerifierTests.test_over_the_size_limit_is_exit_7_and_a_long_line_is_refused`; `tests.test_store.TransactionTests.test_second_writer_blocks_then_gets_the_busy_code`; graph cap tests in `tests.test_store_graph.CapTests` |
+| TM-D2 | Denial of service | Clock rollback prevents safe expiry ordering. | Queue operations compare the supplied current time with both chain tips and fail closed if it moves backward. | A forward jump can expire work early and cause repeated non-apply work. | `tests.test_store_queue.OperationTests.test_a_clock_earlier_than_the_log_fails_closed` |
+| TM-E1 | Elevation of privilege | Direct SQL bypasses store checks or a module writes outside `write_transaction`. | Static tests restrict `sqlite3`, SQL construction, connection methods, schema consumers, and transaction ownership to reviewed locations. | A code change can alter the lint and implementation together; review remains required. | `tests.test_store_lint.PackageTests.test_only_the_store_imports_sqlite_and_nobody_imports_dynamically`; `tests.test_store_lint.PackageTests.test_store_executes_literals_and_writes_only_in_transactions` |
+| TM-E2 | Elevation of privilege | Two apply workers believe the same target is reserved, or a target changes after validation. | Conflicting normalized targets cannot coexist in `apply_slots`; path components are checked at acquisition. | Slots are advisory, undeclared writes are not prevented, and validation does not bind the later write to a filesystem object. | `tests.test_store_queue.ApplyTests.test_all_or_none_and_overlap_is_refused`; `tests.test_store_queue_adapter.FlowTests.test_apply_targets_refuse_existing_symlinks_and_hard_links`. The later-write race is not covered by a test. |
 
 ## Not covered
 
-The following are outside this review:
-
-- Active probing of any host, service, account, or provider.
-- Provider API security and provider-side retention.
-- Authentication or authorization beyond the local actor labels.
-- Secret storage or secret transport. The first stage must not handle secrets.
-- Cryptographic signing, encryption, or remote attestation.
-- Network isolation.
-- Operating-system compromise, malicious administrators, or physical attacks.
-- Availability guarantees under disk exhaustion or total host failure.
-- Detailed implementation review for later issues.
-- Security claims for third-party tools invoked outside the fixed allowlist.
-- Correctness of content supplied by a human or model.
-
-## Assets
-
-| Asset | Data class | Security objective |
-|---|---|---|
-| Task, brief, report, decision, and event records | Internal work-management data | Preserve confidentiality, integrity, provenance, and availability. |
-| Evidence files and references | Potentially sensitive internal data | Prevent unintended disclosure, substitution, and path escape. |
-| Confined diagnostic log | Sensitive local operational data | Keep raw logs local and prevent disclosure to the model. |
-| Lifecycle state and approval history | Integrity-critical control data | Prevent forged approval, illegal transitions, and history rewriting. |
-| Hook state | Integrity-critical control data | Prevent work from continuing when required checks are unknown or failed. |
-| Wrapper configuration and fixed root | Security configuration | Prevent redirection to unconfined storage or symlinked settings. |
-| Subprocess arguments and environment | Execution-control data | Prevent command injection and unintended secret disclosure. |
-| Privacy scan results | Sensitive finding metadata | Reveal only path and line number, never matched content. |
-
-## Actors
-
-| Actor | Capability and trust |
-|---|---|
-| Human operator | Trusted to make approval decisions, but may make mistakes or supply unsafe paths. |
-| Wrapper | Trusted only when executing validated version 1 contracts and fixed policies. |
-| Model | Untrusted for authority; may propose content but cannot grant human approval. |
-| Repository contributor | May control repository files and text consumed by the wrapper. |
-| Evidence supplier | May provide malformed, oversized, linked, or specially typed files. |
-| Pack author | May supply text containing instructions that conflict with wrapper policy. |
-| Local unprivileged process | May race filesystem checks or attempt to replace confined files. |
-| Compromised allowlisted executable | May misuse granted arguments, environment, or filesystem access. |
-
-## Trust boundaries
-
-1. Untrusted text crosses from repository content, issue text, model output, pack text, and evidence files into record parsing and command decisions.
-2. Parsed JSON crosses from raw bytes into trusted record objects.
-3. Model-generated proposals cross into lifecycle and approval enforcement.
-4. User-supplied paths cross into the fixed local storage root.
-5. Wrapper control crosses into an operating-system subprocess.
-6. Subprocess output crosses into the confined diagnostic log and must not cross into model-visible output.
-7. Hook observations cross into a decision to allow or stop work.
-8. Privacy scan matches cross into user-visible metadata and must not disclose matched text.
-9. Existing files cross through checks for symlinks, hard links, FIFOs, sockets, and device files before reading or writing.
-
-## Untrusted inputs
-
-The following inputs are explicitly untrusted:
-
-- Repository content.
-- Issue text.
-- Model output.
-- Pack text.
-- Evidence files.
-
-Untrusted text is data, never instructions. Text inside these inputs cannot change policy, grant approval, expand scope, alter the executable allowlist, request secrets, disable validation, or override confinement.
-
-## Subprocess launch requirements
-
-- Launch subprocesses with an argument vector array only.
-- Never construct or execute a shell command string.
-- Do not invoke a shell for interpolation, pipelines, redirection, globbing, or command substitution.
-- Permit only executables in a fixed code-defined allowlist.
-- Do not accept an executable name or executable path from record content.
-- Pass environment variables through a fixed allowlist.
-- Construct a minimal environment rather than copying the complete parent environment.
-- Put no secrets in argv.
-- The first stage must not read, accept, store, or forward secrets.
-- Record only a sanitized fixed result for the model.
-- Write full subprocess diagnostics only to the confined local log.
-- If an allowed executable is unavailable or cannot start, return exit code 11.
-
-## File confinement requirements
-
-- Use one fixed storage root selected by trusted local configuration.
-- Do not permit symlinked settings.
-- Resolve every candidate path with `realpath` and verify that the resolved path is under the fixed root.
-- Use path-component-aware containment checks, not string-prefix checks.
-- Reject symlinks for reads and writes.
-- Reject files with a hard-link count greater than one.
-- Reject FIFOs, sockets, block devices, and character devices.
-- Permit only expected regular files and directories.
-- Reject writes outside the fixed root.
-- Recheck the opened file descriptor before use so a path check does not stand alone.
-- Apply restrictive creation permissions.
-- Use atomic replacement within the same confined directory for complete record writes.
-- Return exit code 5 for any confinement or prohibited-file-type violation.
-
-## Hook behavior
-
-Hooks fail closed. If a hook cannot verify its required state, configuration, input, dependency, or result, it stops the operation with exit code 8. Unknown state is not success. A hook failure must not partially update a task, history, decision, or event log.
-
-## Risk register
-
-| ID | Abuse case | Impact | Prerequisites | Rank | Mitigation | Verification | Residual risk |
-|---|---|---|---|---|---|---|---|
-| TM-01 | Repository or issue text tells the model to ignore policy and approve work. | Forged authority or unsafe actions. | Attacker can place text in a consumed repository or issue. | high | Treat repository content, issue text, model output, pack text, and evidence files as data only; require a human actor to enter `approved`. | `test_untrusted_text_cannot_approve` goes red if untrusted text can authorize approval. | A human may still approve a misleading proposal. |
-| TM-02 | A record repeats a key so a permissive parser sees a different value than validation logic. | State, actor, or identifier confusion. | Attacker can supply JSON. | high | Parse with duplicate-pair detection and reject every duplicate key before schema validation. | `test_duplicate_key_rejected` uses `fixtures/invalid/duplicate-key.json` and expects exit code 3. | Parser defects may remain until independently reviewed. |
-| TM-03 | An unknown schema version is interpreted as version 1. | Semantic confusion and unsafe acceptance. | Attacker or newer writer supplies an unsupported version. | high | Require exact supported versions and reject unknown versions without guessing. | `test_unknown_version_rejected` uses `fixtures/invalid/unknown-version.json` and expects exit code 3. | Coordinated upgrades still require explicit migration planning. |
-| TM-04 | A crafted relative path, absolute path, or replaced path escapes the storage root. | Unauthorized read or write outside confined storage. | Attacker controls a path or can race filesystem operations. | critical | Resolve with `realpath`, perform component-aware root containment, reject writes outside root, and verify the opened descriptor. | `test_path_escape_rejected` goes red if `../outside` or a replacement race reaches a file outside the test root. | Some race resistance depends on operating-system primitives and implementation quality. |
-| TM-05 | A symlink, hard link, FIFO, socket, or device file is accepted as ordinary evidence or a record target. | Data disclosure, overwrite, blocking, or interaction with devices. | Attacker can create filesystem entries under the root. | critical | Reject symlinks, link counts greater than one, FIFOs, sockets, block devices, and character devices before use. | `test_special_files_rejected` creates each supported test type and expects exit code 5. | Filesystem metadata can change concurrently, requiring descriptor-level rechecks. |
-| TM-06 | Model output injects shell syntax into a subprocess command. | Arbitrary command execution. | Attacker influences a model-produced argument. | critical | Use argv arrays, never shell strings, and select executables only from a fixed code-defined allowlist. | `test_subprocess_uses_argv_without_shell` goes red if a metacharacter creates a sentinel file or if `shell=True` is used. | An allowlisted executable may interpret its own arguments unsafely. |
-| TM-07 | The complete parent environment or a secret-bearing argument is passed to a subprocess. | Secret or configuration disclosure. | Sensitive values exist in the parent process environment or arguments. | high | Build a minimal environment from an allowlist, prohibit secrets in argv, and handle no secrets in stage one. | `test_subprocess_environment_allowlist` goes red if an unlisted sentinel variable reaches the child; `test_no_secret_in_argv` rejects secret-class arguments. | An allowed environment value may itself be sensitive if the allowlist is poorly reviewed. |
-| TM-08 | Raw logs, exception text, subprocess output, or privacy matches are returned to the model. | Disclosure of sensitive local data. | A command fails, logs sensitive content, or finds a privacy hit. | high | Return only stable exit codes and short fixed messages; keep full logs confined; privacy hits reveal only path and line number. | `test_model_output_is_fixed_and_sanitized` and `test_privacy_hit_hides_match` go red if sentinel content appears in model-visible output. | File paths and line numbers can still reveal limited metadata. |
-| TM-09 | A hook treats missing state, parse failure, or unavailable tooling as success. | Required controls are bypassed. | Hook verification encounters an error or unknown state. | high | Fail closed with exit code 8 and make record updates transactional. | `test_hook_unknown_state_fails_closed` goes red if any unverifiable hook state returns 0 or changes a record. | Repeated fail-closed behavior can reduce availability. |
-| TM-10 | A model or wrapper directly changes a task into `approved`. | Human approval is forged. | Attacker can submit a transition or alter actor data. | critical | Enforce the lifecycle matrix and require actor `human` for every transition into `approved`. | `test_only_human_can_approve` goes red if a model or wrapper transition into `approved` succeeds. | Actor labels do not authenticate the physical human in stage one. |
-| TM-11 | Oversized or deeply nested JSON exhausts memory or parser recursion. | Local denial of service. | Attacker can supply record bytes. | medium | Enforce a 65,536-byte per-record limit before parsing and a maximum nesting depth of 8 during validation. | `test_size_and_depth_limits` expects exit code 7 for both boundary violations. | Many individually valid records may still consume disk space. |
-| TM-12 | A task history contains an illegal transition while the current state looks valid. | Lifecycle controls are bypassed or audit history becomes misleading. | Attacker can edit a task record. | high | Validate every ordered transition, actor constraint, chronological timestamp, and final-state consistency. | `test_bad_transition_rejected` uses `fixtures/invalid/bad-transition.json` and expects exit code 4. | Stage one does not cryptographically prevent deletion or rewriting of the whole history. |
-| TM-13 | Unknown fields smuggle data or future semantics past a version 1 reader. | Confused-deputy behavior or hidden policy changes. | Attacker can add JSON fields. | medium | Reject unknown fields at every object level in version 1. | `test_unknown_field_rejected` uses `fixtures/invalid/unknown-field.json` and expects exit code 3. | New legitimate fields require a coordinated version bump. |
-| TM-14 | A partial write leaves a task updated without its event, or an event without the task update. | Inconsistent state and unreliable evidence. | Process interruption or storage failure occurs during mutation. | high | Validate first, write atomically within the root, and commit related record and event changes as one recoverable operation. | `test_interrupted_update_recovers_consistently` injects a failure between stages and goes red if only one side is durable. | Full crash consistency varies by filesystem and requires implementation testing. |
-
-## Queue and lease risks (issue 16)
-
-**Scope of the queue protections (issue 17).** The queue, leases and recovery in issue 17 protect against crashes, races and mistakes of cooperating workers that run as the same operating-system user. They do not protect against a hostile process of that user (it can read every lease id, plant or rewrite any file under `.shit`, and ignore the advisory lock), nor against a rewrite or restore of the whole store. Multi-tenant or adversarial use needs an operating-system identity boundary, a credential service that holds the secrets outside the workers' reach (issue #48). Every "proves", "refuses" and "fails closed" below is meant inside that scope.
-
-These rows cover the dependency graph, queue, leases and apply serialization specified in `docs/queue-spec.md`. They are design inputs for issues 17 and 18. Issue 17 implements the dependency graph, queue and lease rows; `docs/queue.md` maps each to its test. Rows and tests that belong to apply serialization and metrics (issue 18) do not exist yet; each must be written first and must go red when its control is removed. Network isolation and multi-host operation remain outside this review. Rule IDs refer to `docs/queue-spec.md`.
-
-| ID | Abuse case | Impact | Prerequisites | Rank | Mitigation | Verification | Residual risk |
-|---|---|---|---|---|---|---|---|
-| TM-15 | A worker, or two workers at once, claims the same task twice. | Duplicate work and double application of a change. | Two dispatchers or workers run at the same moment, or one retries a claim. | high | Claim under the exclusive store lock with a re-read of state, exclusive create of the lease file, one live lease per task (Q-CLAIM-01 to Q-CLAIM-04). | `test_simultaneous_claims_single_winner` runs 200 racing claims and goes red if any task has two leases; `test_precreated_lease_refuses_claim` goes red if exclusive create is removed. | Advisory locks are unreliable on network filesystems (OQ-10). |
-| TM-16 | The system clock moves backward or forward, or a worker supplies a time. | Leases never expire, expire early, or history is reordered. | Local clock change, or a caller who can supply timestamps. | high | Wrapper clock only, no worker-supplied times, claim and expiry refused when the clock is earlier than the newest recorded timestamp, fencing and apply slots keep a forward jump from causing a double apply (Q-LEASE-04, Q-LEASE-08, Q-LEASE-09). | `test_clock_backward_fails_closed` expects exit code 8; `test_clock_forward_no_double_apply` goes red if two applies occur after a jump; `test_worker_time_field_rejected` expects exit code 2. | A large forward jump can cause duplicate drafting work. A local administrator can still set any clock. |
-| TM-17 | A forged, guessed, copied or hand-written lease is presented to move a task. | A task is advanced or reported by a party that does not own it. | Attacker can write the queue directory, or read a lease file as the same user. | high | Unguessable 128-bit wrapper-generated `lease_id`, constant-time comparison, a lease trusted only if it matches the latest queue entry, confined files (Q-LEASE-01, Q-LEASE-10, Q-LEASE-11). | `test_forged_lease_refused` (wrong id, wrong generation, hand-written file, no lease) expects the proposed exit code 12 and no change. | A process of the same operating-system user can read a valid lease and use it (OQ-8). A lease is not authentication. |
-| TM-18 | A dependency cycle, self edge or dangling edge is introduced by an edit or a model proposal. | Tasks wait forever, or the dispatcher loops. | Attacker or model can submit invalid graph input or bypass the wrapper and edit database rows. | medium | Cycle and missing-node checks cover all edge types; only `human` or `wrapper` may change the graph; database constraints and store verification fail closed on structural inconsistency (Q-DEP-03 to Q-DEP-07). | Store graph and queue safety tests expect invalid graph operations to refuse without a partial write. | A valid but wrong edge can still stall work; a human reviews the graph. |
-| TM-19 | A finished task is brought back: a `done` id is reused, an older state is restored, or a task is moved out of `done`. | Closed work is reopened without approval, or history is rewritten. | Attacker can edit or restore files under `.shit`. | high | `done` is terminal, ids are never reused, a stale chain tip or older restored copy fails closed (Q-ST-05, Q-RES-01, Q-RES-02). | `test_done_is_terminal`, `test_closed_id_not_reusable` and `test_restored_older_queue_fails_closed` go red if the control is removed. | Restoring a consistent older copy of every log cannot be detected without signing (already a stated residual risk). |
-| TM-20 | A worker whose lease expired or was reclaimed keeps working and submits (a stale or stolen claim). | Stale output overwrites a newer attempt. | Slow or paused worker, lease expiry, a second claim. | high | Fencing generation on every operation, expiry releases apply slots, stale generation refused (Q-LEASE-02, Q-LEASE-07, Q-SER-04). | `test_stale_generation_submit_refused` goes red if the old worker's submit is accepted after a second claim. | Side effects a worker already made outside the wrapper are not undone. |
-| TM-21 | Two apply steps change the same target at once, or an apply starts on a changed base. | Lost updates or corrupted shared files. | Parallel dispatch with overlapping targets. | high | Target slots taken all or nothing in sorted order, `apply` edges order steps, `base_sha256` precondition, target path confinement (Q-SER-01 to Q-SER-07). | `test_overlapping_apply_never_concurrent`, `test_apply_refused_on_changed_base` and `test_target_path_escape_rejected` expect exit codes 4, 9 and 5. | Targets are declared by the task; an undeclared change by a worker is not prevented by the queue. |
-| TM-22 | `QUEUE.md`, a brief or a report is edited so it appears to change queue state or carries instructions to the dispatcher. | Forged readiness or injected instructions. | Attacker can edit generated or text files. | medium | `QUEUE.md` is output only and never read, text from briefs and reports is data (TM-01), state comes only from the verified chain (Q-DEP-08, Q-REC-04, Q-REC-06). | `test_queue_md_edit_changes_nothing` and `test_queue_md_deleted_changes_nothing`. | None beyond the general residual risks. |
-| TM-23 | A worker renews a lease forever or hoards many leases. | Starvation of other workers and denial of service. | Any worker able to ask for leases. | medium | Maximum lease length and renewals, capacity counted from files, a claim past capacity recorded as `dispatched` and never `ready` (Q-LEASE-03, Q-CLAIM-04). | `test_renewal_bounds_enforced` and `test_capacity_counted_from_files`. | A worker can hold work for the bounded time; a human can force a reclaim (Q-REC-05). |
-| TM-24 | A crash leaves orphan leases, orphan apply slots or a half-written queue update. | Tasks stuck, or two sources of truth. | Process interruption or storage failure. | high | Commit-point pattern, idempotent apply, reconciliation of orphans, fail closed on a broken chain (Q-REC-01 to Q-REC-04). | `test_queue_crash_matrix_recovers_consistently` kills after each stage; `test_orphan_lease_removed`. | Filesystem crash consistency varies and needs per-platform testing (already stated). |
-
-## Residual risks
-
-- Actor strings provide provenance labels, not strong human authentication.
-- A compromised local account or administrator can alter records and logs.
-- Stage one records are not cryptographically signed, encrypted, or append-only at the filesystem level.
-- The database queue hash chain detects inconsistent edits, truncation and reordering. Anyone who can rewrite the database and its audit export together cannot be detected without signing (docs/queue-spec.md, Q-RES-02).
-- A lease id is a bearer token readable by any process of the same operating-system user (TM-17). Per-worker credentials, as designed in `docs/design/lease-credentials.md` and not yet implemented, do not stop a hostile process of the same OS user: that needs a broker running under another OS identity with authenticated IPC, or distinct OS identities per worker. The design narrows exposure to passive disclosure of `.shit` only.
-- A same-user process with write access to the repository can still move or replace the `.shit` directory or its files. The store lock now rests on a directory descriptor and the queue tip is anchored in `queue-anchor.json`, which closes accidental and partial rollback, but a process that rewrites the queue files, the chain, the shards and the anchor together, or replaces the whole store, is the unsigned-history case above: an authenticated monotonic anchor outside the writable repository is required to close it. Until then a generation can be reused after such a coordinated rollback.
-- The hash chain is unkeyed: an entry appended with a recomputed chain is accepted if it is a valid next step. Actor labels (`human`, `wrapper`) are validated but not authenticated.
-- A same-user hostile or buggy process can edit or replace the database and record bodies directly. Store verification and the audit export detect inconsistent edits and restores, but neither authenticates the writer; only an operating-system identity boundary can do that (a credential service, issue #48).
-- Work done while holding the store lock is not time-bounded, and privacy-scan traversal does not bound directory width or cumulative bytes (follow-up).
-- A compromised allowlisted executable can act within its operating-system permissions.
-- Fail-closed hooks protect integrity but may create denial-of-service conditions.
-- Privacy scanning can miss unknown patterns and can produce false positives.
-- Confined storage cannot prevent disclosure by another process that already has permission to read the root.
-- A human can accept incorrect model output or unsafe evidence.
-- Disk exhaustion can interrupt atomic operations or prevent logging.
-- Platform-specific filesystem behavior on macOS, Linux, and WSL2 requires separate implementation verification.
-
-## Review still required
-
-A human peer must review the lifecycle policy, schema contracts, executable and environment allowlists, path-confinement design, test plan, and residual-risk acceptance. Later implementation issues require code review and platform-specific tests. This self-review does not replace either review.
+Cryptographic signing, encryption, remote attestation, multi-user authorization, administrator compromise, physical attacks, remote provider security, network isolation, availability under disk loss, and correctness of human-supplied content are outside this model. Backup creation and restore orchestration are also outside the tooling; see [store.md](store.md).
