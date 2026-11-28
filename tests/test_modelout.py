@@ -20,6 +20,15 @@ OBJECT = Schema.object(
 
 
 class JsonReplyTests(unittest.TestCase):
+    def test_schema_fields_are_immutable_and_detached_from_the_input(self):
+        fields = {"status": Schema.string()}
+        schema = Schema.object(fields, required=("status",))
+
+        fields["count"] = Schema.integer()
+        self.assertNotIn("count", schema.fields)
+        with self.assertRaises(TypeError):
+            schema.fields["count"] = Schema.integer()
+
     def test_plain_and_once_fenced_objects_are_accepted(self):
         for text in ('{"status":"ok","count":2}', '```json\n{"status":"ok"}\n```'):
             with self.subTest(text=text):

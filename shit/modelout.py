@@ -11,7 +11,6 @@ import re
 import unicodedata
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
 from typing import Any
 
 _TYPE_NAMES = frozenset(
@@ -65,6 +64,27 @@ _BIDI = (
 )
 
 
+class _Fields(Mapping):
+    """An insertion-ordered, immutable copy of schema fields."""
+
+    __slots__ = ("_items",)
+
+    def __init__(self, values):
+        self._items = tuple(values.items())
+
+    def __getitem__(self, name):
+        for candidate, value in self._items:
+            if candidate == name:
+                return value
+        raise KeyError(name)
+
+    def __iter__(self):
+        return (name for name, _value in self._items)
+
+    def __len__(self):
+        return len(self._items)
+
+
 class ModelOutputRejected(ValueError):
     """A fixed, content-free model-output refusal."""
 
@@ -86,26 +106,53 @@ class ModelOutputRejected(ValueError):
         super().__init__(reason)
 
 
-@dataclass(frozen=True)
 class Schema:
     """A small closed schema for JSON values.
 
     Object schemas reject unknown keys unless ``allow_extra`` is explicit.
     """
 
-    kind: str = "object"
-    fields: Mapping[str, Schema] = field(default_factory=dict)
-    required: frozenset[str] = field(default_factory=frozenset)
-    item: Schema | None = None
-    allow_extra: bool = False
+    __slots__ = ("_allow_extra", "_fields", "_item", "_kind", "_required")
 
-    def __post_init__(self):
-        if self.kind not in _TYPE_NAMES:
+    def __init__(
+        self,
+        kind: str = "object",
+        fields: Mapping[str, Schema] | None = None,
+        required=(),
+        item: Schema | None = None,
+        allow_extra: bool = False,
+    ):
+        normalized_fields = _Fields(dict(fields or {}))
+        normalized_required = frozenset(required)
+        if kind not in _TYPE_NAMES:
             raise ValueError("unknown schema kind")
-        object.__setattr__(self, "fields", dict(self.fields))
-        object.__setattr__(self, "required", frozenset(self.required))
-        if not self.required.issubset(self.fields):
+        if not normalized_required.issubset(normalized_fields):
             raise ValueError("required fields must be declared")
+        self._kind = kind
+        self._fields = normalized_fields
+        self._required = normalized_required
+        self._item = item
+        self._allow_extra = allow_extra
+
+    @property
+    def kind(self):
+        return self._kind
+
+    @property
+    def fields(self):
+        return self._fields
+
+    @property
+    def required(self):
+        return self._required
+
+    @property
+    def item(self):
+        return self._item
+
+    @property
+    def allow_extra(self):
+        return self._allow_extra
 
     @classmethod
     def any(cls):
