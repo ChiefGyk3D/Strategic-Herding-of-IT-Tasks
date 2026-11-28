@@ -20,11 +20,11 @@ For privacy scan findings, output contains only the file path and line number. I
 | 5 | confinement_violation | `confinement violation` | A path escapes its root or encounters a symlink, hard link, FIFO, socket, or device file. |
 | 6 | privacy_hit | `privacy scan hit` | A privacy rule matched; only the file path and line number may be reported. |
 | 7 | input_limit | `input exceeds limit` | A record exceeds the byte-size or nesting-depth limit, or a scan, listing or lock hold exceeds its bound ([bounded-work.md](bounded-work.md)). |
-| 8 | hook_failed_closed | `hook verification failed` | A hook could not verify its required state and failed closed. For the queue this includes an interrupted queue commit that cannot be proven or a broken event log; the operator procedure is in docs/queue-spec.md, Q-REC-02. For the SQLite store it also covers an unsupported SQLite or Python version, a corrupt or unreadable database, a wrong application id or schema version, a schema fingerprint mismatch and an append-only or no-delete trigger firing, an error at COMMIT whose outcome cannot be known, or a store file that exists but is not a complete store (docs/store.md). It also covers the audit export (docs/audit-export.md): a database older than or different from its export, a missing export when a write is attempted, an export that does not verify. |
+| 8 | hook_failed_closed | `hook verification failed` | Verification failed closed. For the SQLite store this includes an unsupported runtime, corrupt or unreadable database, wrong application id or schema version, schema fingerprint mismatch, invariant failure, protected-row trigger, broken chain, or commit whose outcome cannot be known. For the audit export it includes a database older than or divergent from its export, a missing export before a write, or an export that does not verify. |
 | 9 | precondition_missing | `precondition missing` | A required record, file, directory, or prior state was not found. |
 | 10 | human_approval_required | `human approval required` | The operation requires an explicit human approval that is absent. |
 | 11 | tool_unavailable | `subprocess or tool unavailable` | An allowed subprocess or required local tool is unavailable or cannot start. |
-| 12 | lease_refused | `lease refused` | Approved by the owner on 2026-11-27 (docs/queue-spec.md, OQ-1). A queue operation presented a missing, wrong, stale, expired or over-renewed lease. |
+| 12 | lease_refused | `lease refused` | A queue operation presented a missing, wrong, stale, expired, inconsistent, or over-renewed lease. |
 | 13 | store_busy | `store busy` | The SQLite store (docs/store.md) could not take its write lock within the configured wait because another process holds it. Nothing was written (a rollback that itself fails is exit code 8 instead and the connection is closed). The operation is safe to retry. |
 
 ## Per-command exit codes
@@ -86,7 +86,7 @@ For privacy scan findings, output contains only the file path and line number. I
 | `check` | 4 | At least one lifecycle history contains an illegal transition. |
 | `check` | 5 | At least one path or file type violated confinement. |
 | `check` | 7 | At least one record exceeded a size or depth limit, or `on_exceed = "fail"` limits in `config.toml` were exceeded. |
-| `check` | 8 | The queue state does not verify, or a queue pending record is present (the check only reports it, it never recovers). In the SQLite store: an invariant does not hold, or the audit export is missing, damaged, or does not match the database (docs/audit-export.md). |
+| `check` | 8 | The queue or store invariants do not verify, an indexed body is missing or changed, or the audit export is missing, damaged, older than, or divergent from the database. The command reports and does not repair. |
 | `check` | 9 | A requested check target was not found. |
 | `check` | 13 | The SQLite store could not be read within its lock wait (only when nothing worse was found). |
 | `audit` | 0 | The export was written or was current, or the export verified. |

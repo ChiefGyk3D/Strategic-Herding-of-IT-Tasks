@@ -4,7 +4,7 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for people w
 
 ## Status
 
-Private and pre-release. Nothing here is stable, the layout will change, and the text has not been edited for a public audience.
+Public and pre-release. Interfaces may still change; published text and examples must remain provider-neutral and contain no private environment details.
 
 ## Starter set (stage 1)
 
@@ -14,13 +14,13 @@ Local models are optional helpers for text-in, text-out work. See [docs/local-mo
 
 The code-built [untrusted model-path registry](docs/untrusted-model-paths.md) records every package function that can send untrusted text to a model and requires no tools, writes or secrets for each row.
 
-## Queue (stage 3, in progress)
+## SQLite store and queue
 
 SQLite is the only task, record, dependency, queue, and lease backend. The implementation is in `shit/store.py`, `shit/store_tasks.py`, and `shit/store_queue.py`; record bodies remain files by design. The queue rules are in [docs/queue-spec.md](docs/queue-spec.md), with implementation notes in [docs/queue.md](docs/queue.md).
 
 The confined SQLite store, schema, fingerprint, error mapping, and operations are described in [docs/store.md](docs/store.md). Its hash-chained audit export, the offline verifier (`shit audit verify`) and the queue section of `shit check` are described in [docs/audit-export.md](docs/audit-export.md).
 
-Bounded work (directory width, byte budget, scan and lock-hold deadlines) is described in [docs/bounded-work.md](docs/bounded-work.md).
+The [threat model](docs/threat-model.md) states the same-user boundary and residual risks. [Bounded work](docs/bounded-work.md), the [task lifecycle](docs/lifecycle.md), and [exit codes](docs/exit-codes.md) complete the store documentation set.
 
 ## Review threads
 

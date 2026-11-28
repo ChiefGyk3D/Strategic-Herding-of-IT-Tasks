@@ -1,250 +1,61 @@
-# Queue, Dependency, Lease and Parallelism Specification
+# Queue behavior specification
 
-**SELF-REVIEW:** This is an initial design self-review. A human peer review is still required before implementation (issues 17 and 18) or reliance on these rules.
+This is the normative behavior of the shipped queue API. [queue.md](queue.md) describes the module mapping, and [store.md](store.md) describes persistence and transactions.
 
-SQLite transactions, tables, and the audit export provide the persistence and recovery mechanism described in `docs/store.md`. The removed multi-file protocol is not part of this specification.
+## State and graph
 
-This document specifies the dependency graph, queue states, leases, atomic claims, apply serialization, retry and hold rules, crash recovery and parallelism metrics for the `shit` wrapper. It builds on `docs/lifecycle.md`, `docs/schemas.md`, `docs/exit-codes.md` and `docs/threat-model.md`. The queue and leases are implemented in `shit/store.py` and `shit/store_queue.py`; `queue_records.py` remains the pure validator and replay model.
+A task is enqueued once as `ready` when its dependencies are met or `waiting` when they are not. A mutation promotes waiting tasks whose milestones have become true. Dependency types are `draft`, `review`, `decision`, and `apply`. Graph changes require actor `human` or `wrapper`, reject missing tasks, self edges, cycles, duplicate edges, and population limits, and append one `graph_changed` queue entry in the same transaction as the edge rows.
 
-Rule IDs have the form `Q-<AREA>-<NN>`. Each rule is one testable statement. Hostile cases map to threat-model rows `TM-15` through `TM-24` in `docs/threat-model.md`. Words such as "must" are requirements on the implementation.
+Verified by `tests.test_store_queue.OperationTests.test_enqueue_is_waiting_while_an_edge_is_unmet_and_ready_otherwise`, `tests.test_store_graph.AddEdgeTests.test_error_codes_and_that_a_refusal_changes_nothing`, `tests.test_store_graph.AddEdgeTests.test_a_batch_that_closes_a_cycle_among_its_own_edges`, and `tests.test_store_queue_safety.WriteOrderTests.test_a_graph_change_writes_its_edges_and_its_entry_together`.
 
-**Scope of the protection (read first).** The queue, leases and recovery in issue 17 protect against crashes, races and mistakes of cooperating workers that run as the same operating-system user. They do not protect against a hostile process of that user (it can read every lease id, plant or rewrite any file under `.shit`, and ignore the advisory lock), nor against a rewrite or restore of the whole store. Multi-tenant or adversarial use needs an operating-system identity boundary, a credential service that holds the secrets outside the workers' reach (issue #48). Every "proves", "refuses" and "fails closed" below is meant inside that scope.
+The project adapter evaluates milestones from verified record bodies. `draft` needs a successful report; `review` needs the latest review to pass with actor `human`; `decision` needs an effective accepted human decision; `apply` needs the prerequisite's `apply_finished` queue fact.
 
-## Principles
+Verified by `tests.test_store_queue_adapter.RecordRulesTests.test_a_draft_edge_waits_for_a_success_report_and_promotion_follows` and `tests.test_store_queue.ApplyTests.test_an_apply_claim_waits_for_its_apply_prerequisite`.
 
-1. Only genuine input dependencies and conflicting application steps block work. Drafts and reviews never wait on apply-only dependencies.
-2. The queue is stored in the confined SQLite database. No network, daemon, or external clock service is needed or assumed.
-3. The wrapper is the only writer of queue state. A worker, human or machine, asks the wrapper to claim, start, renew, release or finish. Workers never write store rows directly.
-4. Any AI tool, script or human can be a worker. A worker is a label plus capability tags. Nothing in the queue names a model, vendor, account or host.
-5. Unknown or unverifiable queue state fails closed with exit code 8, as `docs/threat-model.md` requires for hooks.
-6. `QUEUE.md` is a generated view. It is never read as input.
+## Claims and leases
 
-## Stored state
+A claim request supplies exactly task id, step, worker label, and worker kind. The wrapper creates a 128-bit lease id, increments the task's generation, changes `ready` to `dispatched`, appends `claimed`, and inserts the lease row in one `BEGIN IMMEDIATE` transaction. Two simultaneous claimers cannot both win.
 
-| SQLite table | Content |
-|---|---|
-| `queue_entries` | Append-only, hash-chained queue entries. |
-| `edges` | Typed dependency edges. |
-| `leases` | One live lease per task. |
-| `apply_slots` | Canonical targets held by apply work. |
-| `tasks`, `task_history`, `events` | Lifecycle state and its audit chain. |
+Verified by `tests.test_store_queue.OperationTests.test_claim_needs_a_ready_task_and_exact_fields`, `tests.test_store_queue_safety.RaceTests.test_two_processes_claiming_one_task_have_exactly_one_winner`, and `tests.test_store_queue_safety.WriteOrderTests.test_a_claim_writes_the_entry_before_the_lease_row`.
 
-The database schema enforces types and relationships; wrapper validators enforce record shape, text, time, graph, and queue-transition rules before writes. `QUEUE.md`, when produced, is a derived view only.
+`start`, `renew`, `release`, `submit`, `fail`, `hold`, `apply_start`, and `apply_finish` require the current lease id and generation. Lease mismatches, stale generations, expired leases, renewal-limit violations, and inconsistent lease rows return exit code 12. Starting changes queue state to `running` and lifecycle state from `open` to `running`. Submitting changes both to review and ends the lease. Release is allowed only before start and returns to `ready`. Fail and hold end the lease and any slots.
 
-### dependency-shard record
+Verified by `tests.test_store_queue.OperationTests.test_presented_lease_must_match`, `tests.test_store_queue.OperationTests.test_a_stale_generation_is_refused_after_a_second_claim`, and `tests.test_store_queue_safety.WriteOrderTests.test_the_task_row_changes_with_the_queue_entry`.
 
-`dependencies.dump_shard` defines canonical bytes for the edges of one dependent task. The database does not write those bytes to a shard file; their digest is stored in each `graph_changed` queue entry as audit evidence. Each dependent has at most 200 needs and at most 2,000 dependent tasks may have edges; a breach is exit code 7. Cycles, self edges, dangling edges, and unauthorized graph changes are refused.
+Expiry is lazy and happens at the start of the next queue mutation. A dispatched task returns to `ready`; a running task becomes `failed` with lifecycle reason `lease expired`. A backward clock relative to either chain tip fails closed with exit code 8. There is no background expiry process.
 
-### queue-entry record
+Verified by `tests.test_store_queue.OperationTests.test_expiry_is_applied_inside_the_next_operation`, `tests.test_store_queue.OperationTests.test_a_dispatched_lease_that_expires_returns_to_ready`, and `tests.test_store_queue.OperationTests.test_a_clock_earlier_than_the_log_fails_closed`.
 
-Common fields as in `docs/schemas.md` (`schema` `queue-entry`, `schema_version`, `id`, `task_id`, `timestamp`, `actor`), plus `kind` (see Q-LOG-01), `state_after` (a queue state), optional `lease_id`, `generation`, `worker`, `worker_kind` (required on `claimed`), `step`, `hold_kind`, `not_before`, `attempt`, `message` (at most 500 characters, fixed or sanitized text), and a chain field computed as for the event log. Fields not allowed for a given `kind` are rejected. `claimed` and `renewed` entries also carry `expires_at` so the chain proves the lease file in full (Q-LEASE-10); this field is part of the record as built. A `graph_changed` entry carries no `state_after` but a `shards` array of `task_id` and `sha256` pairs, sorted by task id, and its `task_id` is the first of them.
+## Apply coordination
 
-### lease record
+Only a running task claimed for step `apply` may start apply. The request contains one through 32 repository-relative targets. Targets reject absolute paths, empty, dot or parent components, `.shit`, backslashes, drive prefixes, control or format characters, and unsafe existing components. Unicode NFC normalization and case folding define the slot key. Equal keys and ancestor or descendant keys overlap.
 
-| Field | Type | Rules |
-|---|---|---|
-| `schema`, `schema_version` | | `lease`, `1` |
-| `task_id` | slug | The leased task. |
-| `step` | string | `draft`, `apply` or `review`. |
-| `worker` | slug | Worker label chosen by the caller, for provenance only. |
-| `worker_kind` | string | `ai`, `script` or `human`. Provenance only; it grants nothing. |
-| `lease_id` | string | 32 lowercase hex digits from the operating system random source, generated by the wrapper. |
-| `generation` | integer | Fencing token. Per task, starts at 1, increases by exactly 1 for every new lease on that task, never reused. |
-| `claimed_at`, `expires_at` | timestamps | Set by the wrapper clock. `expires_at - claimed_at` is at most `lease_max_seconds`. |
-| `renewals` | integer | At most `lease_max_renewals`. |
+All requested `apply_slots` rows are inserted in the operation's transaction or none are. A conflicting slot returns exit code 4. `apply_finish`, release, expiry, fail, and hold remove the task's slots. Slots carry the lease id and generation and cannot be edited into another lease.
 
-### apply-slot record
+Verified by `tests.test_store_queue.ApplyTests.test_all_or_none_and_overlap_is_refused`, `tests.test_store_queue.ApplyTests.test_canonical_and_ancestor_targets_share_one_slot_identity`, `tests.test_store_queue.ApplyTests.test_every_way_a_lease_ends_drops_the_slots_first`, and `tests.test_store.LeaseSlotTests.test_apply_slots_need_an_apply_step_lease_and_cannot_be_edited`.
 
-`schema` `apply-slot`, `schema_version` 1, `target` (repository-relative path, same rules as the evidence `path`), `task_id`, `lease_id`, `generation`, `acquired_at`.
+Apply slots are advisory. They coordinate callers that declare targets and use this API. They do not calculate a base digest, order contenders by task age or priority, retain a descriptor for the later write, or prevent direct filesystem writes. The point-in-time race after validation is not covered by a test as a complete adversarial guarantee.
 
-### Configuration values
+## Retry, reopen, and completion
 
-All are configuration, never hard-coded in logic. Limits are enforced by the loader.
+The queue does not automatically retry failed work. A human reopens review, blocked, or failed work. Reopening lands in `waiting` when a dependency is unmet and `ready` otherwise. At or beyond `max_attempts`, reopening a failed task requires an effective accepted human decision recorded after the last failure. Completion requires the normal close evidence and approval checks inside the queue transaction.
 
-| Key | Meaning | Allowed range | Suggested default |
-|---|---|---|---|
-| `lease_ttl_seconds` | Initial and renewal length of a lease. | 60 to 86,400 | 900 |
-| `lease_max_seconds` | Longest total lease including renewals. | `lease_ttl_seconds` to 604,800 | 14,400 |
-| `lease_max_renewals` | Renewals per lease. | 0 to 1,000 | 100 |
-| `max_attempts` | Work attempts before a human decision is needed (Q-RET-03). | 1 to 20 | 3 |
-| `max_dispatch_failures` | Consecutive dispatch failures before hold (Q-RET-05). | 1 to 20 | 3 |
-| `dispatch_backoff_seconds` | Base delay after a dispatch failure, doubled each time, capped at 3,600. | 1 to 3,600 | 30 |
+Verified by `tests.test_store_queue.OperationTests.test_attempt_limit_needs_a_decision_to_reopen`, `tests.test_store_queue_adapter.RecordRulesTests.test_the_attempt_limit_needs_a_decision_after_the_failure`, and `tests.test_store_queue_adapter.RecordRulesTests.test_complete_proves_the_close_rules_inside_its_transaction`.
 
-## Dependency types
+The schema accepts `dispatch_failed` and `not_before`, but the public queue adapter has no dispatch-failure operation and does not calculate backoff or consecutive-failure holds. Capability tags, resource capacity, apply priority, base digests, and parallelism metrics are not implemented. Verified by inspection of the public functions in `shit/store_queue.py`; not covered by a test that asserts these absences.
 
-A task depends on a prerequisite through a typed edge. The type says which milestone of the prerequisite the dependent needs.
+## Crash and ambiguous-commit behavior
 
-| Type | The dependent needs | Gate it closes | Blocks drafts and reviews of the dependent |
-|---|---|---|---|
-| `draft` | The prerequisite's output, meaning a recorded report with outcome `success`. | The dependent stays `waiting`. | Yes, the dependent cannot start. This is a genuine input dependency. |
-| `review` | A latest review of the prerequisite with verdict `pass`, recorded by a human actor. | The dependent stays `waiting`. | Yes. |
-| `decision` | An accepted decision by a human on the prerequisite task, not superseded. | The dependent stays `waiting`. | Yes. |
-| `apply` | The prerequisite's apply step finished first, because both change the same thing. | Only the dependent's `apply` step. | No. The dependent may draft and be reviewed while the prerequisite is unapplied. |
+Each mutation uses one write transaction. A refused operation rolls back its own work and any lazy maintenance done at its start. A process killed between database statements leaves no partial committed operation. If commit outcome is ambiguous, the adapter retries at most three times with the same idempotency key; a committed first attempt is returned without another write, and an uncommitted first attempt is written once.
 
-Rules:
+Verified by `tests.test_store_queue_safety.OneTransactionTests.test_a_refused_operation_rolls_everything_back_including_maintenance`, `tests.test_store_queue_safety.CrashTests.test_a_kill_at_every_stage_of_every_operation_leaves_nothing_half_written`, and `tests.test_store_queue_adapter.AmbiguousCommitTests.test_a_repeat_after_an_ambiguous_commit_returns_the_first_answer_and_writes_nothing_more`.
 
-- **Q-DEP-01.** A task is `waiting` while any edge of type `draft`, `review` or `decision` is unmet. The task enters `ready` in the same locked operation that satisfies the last unmet edge. Test: build a three-task chain, finish prerequisites in order, assert each dependent becomes `ready` only then.
-- **Q-DEP-02.** An `apply` edge never holds a task in `waiting`. A task whose only unmet edges are `apply` edges is `ready` and may claim `draft` and `review` steps. Test: a task with one unmet `apply` edge is `ready`, can claim step `draft`, and is refused step `apply` (Q-SER-03).
-- **Q-DEP-03.** The graph must be acyclic over all edge types combined. A self edge is a cycle. Adding an edge that closes a cycle is refused with exit code 3 and changes nothing. Test: self edge, two-node cycle, and a long-chain cycle all refused; graph bytes unchanged.
-- **Q-DEP-04.** Cycle and missing-node checks also run on every load. A loaded graph containing a cycle or a dangling edge makes every queue operation return exit code 8 (fail closed) and writes nothing. Test: forge a cycle into the shards with a matching chain entry; claim returns 8.
-- **Q-DEP-05.** An edge naming a task that has no task record is refused on add with exit code 9. Test: add an edge to an unknown id.
-- **Q-DEP-06.** Edge endpoints must be existing task ids, validated as slugs. Duplicate edges (same `task_id`, `needs_id`, `type`) are rejected with exit code 3. Two edges with different types between the same pair are allowed. Test: duplicate rejected; mixed types accepted.
-- **Q-DEP-07.** Edges are added or removed only by the `human` or `wrapper` actor. Removing an edge from a task that already has a live lease is refused with exit code 4. A `model` actor may propose an edge as a decision record but cannot change the graph. Test: model actor add refused with exit code 10.
-- **Q-DEP-08.** Readiness is a pure function of the graph, the task records, the lifecycle states, the recorded reports, reviews and decisions, and the leases. It is recomputed from files at each operation, never cached across operations. Test: delete every derived file including `QUEUE.md`; readiness is unchanged.
-- **Q-DEP-09.** A prerequisite that leaves its satisfied milestone (for example a review verdict superseded by a later non-pass human review, or a task reopened) re-closes the gate. A dependent that is `waiting` or `ready` and holds no lease moves back to `waiting`. A dependent already holding a lease keeps running; its next submit for review is refused with exit code 9 until the gate is satisfied again. Test: supersede a pass review; dependent returns to `waiting`. Accepted limit for this release: there is no queue-log kind for `ready` to `waiting`, so only `waiting` to `ready` is written. The stored state can lag the effective one in that direction; readiness is recomputed from files on every operation (Q-DEP-08), so a claim of such a task is refused and `status` reports `waiting`.
+Store verification detects broken chains and mismatches among queue state, lifecycle state, leases, and slots. It reports and refuses; it does not reconstruct history. The separate audit export can detect a database older than or divergent from its retained export. A coordinated rollback of both remains undetectable without an external trusted copy or signature.
 
-## Queue states
+Verified by `tests.test_store.VerifyTests.test_chain_and_sequence_breaks_are_found_when_the_guards_are_gone` and `tests.test_audit_export.RestoreTests.test_a_restored_older_database_is_refused_by_readers_and_writers`.
 
-The queue state is the latest applicable row in `queue_entries` and must agree with the task's lifecycle state. `shit check` verifies the agreement.
+## Stored queue facts
 
-| Queue state | Meaning | Lifecycle state | Lease |
-|---|---|---|---|
-| `waiting` | At least one blocking edge is unmet. | `open` | none |
-| `ready` | All blocking edges met, no lease, `not_before` not in the future. | `open` | none |
-| `dispatched` | Claimed under a lease; not yet started (for example waiting for execution capacity). | `open` | live |
-| `running` | Work started. | `running` | live |
-| `review` | Work reported; awaiting review, approval or closure. | `review` or `approved` | none |
-| `hold-owner` | Waiting on a human. | `blocked` | none |
-| `hold-ci` | Waiting on an automated check named in `blocking_item`. | `blocked` | none |
-| `failed` | An attempt failed; a human decides what next. | `failed` | none |
-| `done` | Complete. Terminal. | `closed` | none |
+The accepted queue kinds are `enqueued`, `ready`, `claimed`, `started`, `renewed`, `released`, `expired`, `dispatch_failed`, `apply_started`, `apply_finished`, `submitted`, `held`, `failed`, `reopened`, `done`, `orphan_removed`, and `graph_changed`. Each kind has a fixed actor, state, required-column, and forbidden-column contract shared by the pure validator and database schema.
 
-- **Q-ST-01.** Every queued task has exactly one queue state at any time, equal to the `state_after` of its latest state-bearing queue entry. Test: replay of the database queue entries yields one state per task and `check` compares it to the lifecycle mapping above.
-- **Q-ST-02.** `hold-owner` and `hold-ci` both require `blocked_reason` and `blocking_item` on the task, as the lifecycle requires, and a `hold_kind` on the queue entry. Test: a hold entry without those fields is rejected with exit code 3.
-- **Q-ST-03.** Only transitions in the table below are legal. Every other pair, including repeating a state, is refused with exit code 4 without modifying the queue, leases or event log. Test: enumerate all 81 pairs; exactly the listed ones succeed in a suitable fixture.
-- **Q-ST-04.** A queue transition that implies a lifecycle transition performs both in one locked operation using the existing pending-record commit point, with the actor rules of `docs/lifecycle.md`. If the lifecycle transition is illegal, the queue transition is illegal. Test: inject a failure between the two; recovery leaves both or neither.
-- **Q-ST-05.** `done` is terminal and the task id is never reusable (Q-RES-01).
-
-### Allowed queue transitions
-
-| From | To | Trigger | Actor | Lifecycle effect |
-|---|---|---|---|---|
-| waiting | ready | Last blocking edge satisfied (Q-DEP-01). | wrapper | none |
-| ready | waiting | A blocking edge is added or re-closes (Q-DEP-09). | wrapper | none |
-| ready | dispatched | Atomic claim (Q-CLAIM-01). | wrapper on behalf of any worker | none |
-| dispatched | ready | Release, lease expiry, or dispatch failure with backoff (Q-LEASE-05, Q-RET-04). | wrapper | none |
-| dispatched | running | Worker starts the step (Q-LEASE-01). | wrapper | open to running |
-| dispatched | hold-owner, hold-ci | A blocker is identified before start. | human or wrapper | open to blocked |
-| dispatched | failed | Launch failed and the failure is not retryable (Q-RET-05). | wrapper | open to failed |
-| running | review | Worker submits a report. | wrapper | running to review |
-| running | hold-owner, hold-ci | A blocker is identified. | wrapper | running to blocked |
-| running | failed | Worker reports failure, or lease expired (Q-LEASE-06). | wrapper | running to failed |
-| review | ready | Human requests changes. | human | review to open |
-| review | hold-owner, hold-ci | Review finds a blocker. | human or wrapper | review to blocked |
-| review | failed | Review or its verification fails. | human or wrapper | review to failed |
-| review | done | Human approval, then closure under the `close` rules. | human enters approved; human or wrapper closes | review to approved to closed |
-| hold-owner, hold-ci | ready | Blocker resolved (Q-RET-07). | human | blocked to open |
-| hold-owner, hold-ci | running | Wrapper resumes after the blocker is resolved. Accepted limit for this release: not implemented, because a running task needs a live lease and a resume has no claim. A hold leaves only through a human reopen to `ready`. | wrapper | blocked to running |
-| hold-owner, hold-ci | failed | Blocker became a failure. | human or wrapper | blocked to failed |
-| failed | ready | Reopen for another attempt (Q-RET-03). | human only | failed to open |
-
-A task re-entering `ready` from `review`, a hold or `failed` is re-evaluated against Q-DEP-01 in the same operation and lands in `waiting` if an edge is unmet.
-
-## Leases and atomic claims
-
-A worker claims a step of a task for a bounded time. The claim creates a lease. The lease is the only thing that lets a worker move the task forward.
-
-- **Q-CLAIM-01.** A claim is performed under the store's exclusive lock (the same advisory lock the task commands use). Inside the lock the wrapper re-reads the graph, task, queue and leases, verifies the task is `ready` for the requested step, and only then writes. A claim made on stale information finds the task not `ready` and is refused with exit code 4. Test: two processes claim the same task simultaneously over 200 trials; exactly one succeeds each time.
-- **Q-CLAIM-02.** The lease file is created with exclusive create semantics (`O_CREAT|O_EXCL`, no symlink follow, relative to the confined directory descriptor). If the lock were bypassed, a second creator still fails. Test: pre-create the lease file; the claim is refused and the queue is unchanged.
-- **Q-CLAIM-03.** A claim writes, in order and as one recoverable operation: the pending commit record, the lease file, the queue entry (`claimed`), the chain entry, the queue anchor (Q-RES-02), and then removes the pending record. Each apply step is idempotent (Q-REC-01). Test: kill after each step; recovery finishes or rolls forward to a single consistent state.
-- **Q-CLAIM-04.** One task has at most one live lease. One worker label may hold several leases, up to the configured capacity for its resource class; the wrapper counts leases from files, not from worker statements. Test: claiming past capacity leaves the task `ready`, and the pass records the capacity shortfall (issue 18 records such a claim as `dispatched`, never falsely `ready`).
-- **Q-CLAIM-05.** The wrapper generates `lease_id` and `generation`. A claim request supplies only task id, step and worker label and kind. A request that supplies a lease id, generation, time or state is rejected with exit code 2. Test: request with an extra field is refused.
-- **Q-CLAIM-06.** A claim of a step needs the worker's capability tags to include every tag the task requires. Tags are strings from configuration. A worker with no tags can claim a task that requires none. Test: manual worker claims an untagged task; refused for a tagged one.
-- **Q-LEASE-01.** Every later operation by the worker (`start`, `renew`, `release`, `submit`, `fail`, `hold`) must present `lease_id` and `generation`. The wrapper compares both against the lease file with a constant-time comparison. A mismatch, a missing lease or an expired lease is refused with exit code 12 `lease_refused` (approved, OQ-1) and nothing is written. Test: wrong id, wrong generation, expired lease and no lease each refused.
-- **Q-LEASE-02.** `generation` increases by one on every new lease for the task and is also recorded on every queue entry. An operation presenting a generation lower than the task's latest is refused (stale worker). Test: worker A's lease expires, worker B claims (generation 2), worker A submits with generation 1; refused and B's lease intact.
-- **Q-LEASE-03.** Leases expire at `expires_at` by the wrapper's clock. The initial length is `lease_ttl_seconds`. `renew` adds `lease_ttl_seconds`, bounded so total lease length never exceeds `lease_max_seconds` and renewals never exceed `lease_max_renewals`. A renewal past a bound is refused with exit code 12. Test: renew until each bound.
-- **Q-LEASE-04.** Workers never supply times. All timestamps come from the wrapper clock. Test: a request carrying a time field is rejected (Q-CLAIM-05).
-- **Q-LEASE-05.** Expiry is applied lazily, under the lock, at the start of every queue operation (not by a background process). An expired lease on a `dispatched` task is removed and the task returns to `ready` with an `expired` entry. Test: advance a fake clock; the next operation reclaims.
-- **Q-LEASE-06.** An expired lease on a `running` task is removed, an `expired` entry is written, and the task moves to `failed` with actor `wrapper` and reason `lease expired`, because the lifecycle forbids `running` to `open`. A human reopens it (Q-RET-03). Test: expiry of a running lease ends in `failed`, never `ready`.
-- **Q-LEASE-07.** A lease expiry also releases every apply slot held under that lease (Q-SER-05). Test: expire a running apply step; the slot file is gone.
-- **Q-LEASE-08.** Clock safety: the wrapper compares the clock with the newest database queue and event timestamps. If the current clock is earlier, it does no expiry and no claim, and returns exit code 8 until the clock is no earlier. Test: set the fake clock back by one second; claim and expiry both refuse with exit code 8.
-- **Q-LEASE-09.** Early expiry caused by a forward clock jump is safe because fencing (Q-LEASE-02) and apply slots (Q-SER-04) hold regardless of time. It may cause duplicate work but never a double apply. Test: jump the clock forward past the TTL while the worker is alive; the worker's next operation is refused, and a second claim does not produce two applies.
-- **Q-LEASE-10.** A lease file is trusted only if it matches the latest `claimed` or `renewed` queue entry for the task (same `lease_id` and `generation`). A lease file with no matching entry is an orphan and is handled by recovery (Q-REC-03). Test: hand-written lease file does not grant any operation.
-- **Q-LEASE-11.** Lease files and queue files are opened under the confinement rules of `docs/threat-model.md` (realpath containment, no symlink, no extra hard link, regular files only, restrictive mode). Violations return exit code 5.
-
-Honest limit: `lease_id` is a bearer token stored in a file. It stops a worker that does not hold it, a stale worker, and a hand-forged file. It does not stop another process of the same operating-system user that can read the file. See TM-17 residual risk.
-
-## Serialization of apply-only steps
-
-An apply step is the step that changes shared state outside `.shit` (for example a file in the repository that other tasks also change). A task declares the repository-relative `targets` its apply step will change in its brief scope. Draft and review steps never take apply slots.
-
-- **Q-SER-01.** Two apply steps whose target sets overlap never hold slots at the same time. Apply steps with disjoint targets may run in parallel. Test: three tasks, two sharing a target; the sharing pair never overlaps in `apply_started`/`apply_finished` intervals while the third overlaps freely.
-- **Q-SER-02.** A task starting its `apply` step acquires a slot for every target, all or nothing, in one locked operation, in sorted target order. If any slot is held, none is taken and the step is refused with exit code 4 and stays queued. Test: a task needing targets X and Y while X is held takes no slot on Y.
-- **Q-SER-03.** An `apply` edge from D to P keeps D's `apply` step refused until P's `apply_finished` entry exists. It does not affect D's draft or review steps (Q-DEP-02). Test: see the worked example.
-- **Q-SER-04.** Without an `apply` edge, overlapping apply steps are admitted in order of `(task created_at, task id)` among tasks whose apply step is requested. There is no priority field (OQ-9, decided). The slot file carries the holder's `lease_id` and `generation`; releasing or writing under a slot with a mismatching pair is refused with exit code 12. Test: tasks apply in creation order.
-- **Q-SER-05.** A slot is released by `apply_finished`, by `release`, by lease expiry or by a hold or failure. A held or failed task keeps no slot. Test: each path removes the slot.
-- **Q-SER-06.** Before applying, the worker's step must present the sha256 of each target as it read it while drafting (`base_sha256`). If the target's current digest differs at apply start, the apply step is refused with exit code 9 and the task moves to `hold-owner` with a fixed reason, because the draft was made against a changed base. Test: change a target after drafting; apply is refused and the target is untouched.
-- **Q-SER-07.** Target paths are repository-relative lexical keys: no absolute path, empty, `.` or `..` component, `.shit`, control or format character, backslash or drive prefix. Accepted components are normalized to NFC and case-folded for slot identity; equal, ancestor and descendant keys overlap. Existing components are walked without following links from the repository descriptor before a slot is taken; symlinks, non-directories in directory positions, special final entries and multiply linked final files are rejected with exit code 5, while a non-existing tail is allowed. The slot is advisory coordination between cooperating workers and the target is validated only when the slot is taken. It does not retain a filesystem descriptor or bind the later physical write to the object checked then. A same-user process can replace a component after validation and before or during that write; this documented race remains outside the guard. Test: malformed paths, file and directory symlinks, chains, inside and outside link targets, hard links, spelling aliases and ancestor/descendant targets.
-
-### Worked example
-
-Tasks `fix-timeout` (A) and `rename-timeout-key` (B) both change `config/app.toml`. The graph holds one edge: B needs A with type `apply`. A has no edges.
-
-| Step | Event | A | B |
-|---|---|---|---|
-| 1 | Graph loaded. B has only an `apply` edge. | ready | ready (Q-DEP-02) |
-| 2 | Worker 1 claims A step `draft`; worker 2 (a human working by hand) claims B step `draft`. Both run in parallel. | running | running |
-| 3 | Worker 3 asks to claim B step `review` while worker 2's lease on B is live. Refused with exit code 4: one live lease per task (Q-CLAIM-04), whatever the step. B's draft is reviewed after worker 2 submits it (B is in `review`), and that review does not wait on A's apply, because reviews never wait on apply-only edges. | running | running, claim refused |
-| 4 | Worker 2 asks to start B step `apply`. A's `apply_finished` does not exist. | running | refused (Q-SER-03), exit code 4, stays queued |
-| 5 | A starts `apply`: slot for `config/app.toml` acquired (Q-SER-02). | applying | queued |
-| 6 | A records `apply_finished`; slot released. A submits for review. | review | now eligible |
-| 7 | B starts `apply`. Slot acquired. Worker presents `base_sha256`; A's change altered the file, so the digest differs (Q-SER-06). | review | refused, exit code 9, `hold-owner` |
-| 8 | A human reconciles B's draft against A's change and reopens B. B drafts again, applies with the new base. | review | ready, then applies |
-
-If the file was not actually affected (for example the edit touched a different part and the owner confirms), the human records a decision and reopens; the spec does not auto-merge. Without the edge, step 4 would be refused only if both ran apply at the same moment; the edge adds the ordering guarantee.
-
-## Retry and hold rules
-
-- **Q-RET-01.** An attempt is one transition into `running`. The attempt number is carried on queue entries and equals the count of `started` entries for the task. Test: three starts yield attempt 3.
-- **Q-RET-02.** Retry is never automatic. After a worker or lease failure the task is `failed` and stays so until a human acts. The wrapper never performs `failed` to `ready`. Test: no code path moves `failed` to `ready` with actor `wrapper` or `model` (exit code 4).
-- **Q-RET-03.** Reopening a task whose attempt count is at least `max_attempts` requires an accepted human decision on the task made after the last failure; otherwise exit code 10. Test: fourth reopen without a new decision refused.
-- **Q-RET-04.** A dispatch failure (the claim succeeded but the step could not be started, for example a tool is unavailable, exit code 11) is recorded as `dispatch_failed` with its fixed reason. The lease is removed, the task returns to `ready` with `not_before = now + dispatch_backoff_seconds * 2^(n-1)`, capped at 3,600 seconds, where `n` is the number of consecutive dispatch failures. A dispatch failure is not a work attempt. Test: a failed launch records the reason and backoff.
-- **Q-RET-05.** After `max_dispatch_failures` consecutive dispatch failures the task moves to `hold-owner` with a fixed reason. A successful `started` resets the count. Test: third failure holds.
-- **Q-RET-06.** A task whose `not_before` lies in the future is not claimable and is counted as `deferred`, not `ready-not-running` (Q-MET-03). Test: claim before `not_before` refused with exit code 4.
-- **Q-RET-07.** A hold releases the lease and all apply slots. A hold never expires on its own and never unblocks dependents. `hold-ci` leaves only when a check result for the named `blocking_item` is recorded by the wrapper as passing, or a human resolves it. `hold-owner` leaves only by a human. A hold changes kind only by going through `ready` (the lifecycle forbids `blocked` to `blocked`). Test: a dependent of a held task stays `waiting`.
-
-## Crash recovery
-
-- **Q-REC-01.** Every queue mutation and its lifecycle, lease, edge, slot, and audit-chain effects use one SQLite write transaction. A crash before commit leaves none of them; a successful commit contains all of them.
-- **Q-REC-02.** An ambiguous commit is reconciled by reopening the database and looking up the operation idempotency key. A retry with the same key and operation returns the committed result or writes the operation once.
-- **Q-REC-03.** Store verification refuses inconsistent queue, lease, apply-slot, lifecycle, or hash-chain state with exit code 8; it does not repair history.
-- **Q-REC-04.** A task id that has appeared in the database event or queue chains, or in an indexed task body, is never accepted for a new task. A done task cannot transition.
-- **Q-REC-05.** The audit export detects a database that is older than or divergent from the separately retained export. Restoring the database and export together remains outside this unsigned control.
-
-## Event kinds in the queue log
-
-- **Q-LOG-01.** `kind` is one of `enqueued`, `ready`, `claimed`, `started`, `renewed`, `released`, `expired`, `dispatch_failed`, `apply_started`, `apply_finished`, `submitted`, `held`, `failed`, `reopened`, `done`, `orphan_removed`. Any other kind is rejected with exit code 3. `graph_changed` is also accepted: it records a change to the dependency shards (see "dependency-shard record").
-- **Q-LOG-02.** Every lifecycle transition continues to be recorded in the existing event log by the existing mechanism. The queue log adds queue facts only and is the source for metrics.
-
-## Heterogeneous workers
-
-- **Q-HET-01.** The queue stores no model name, vendor, account or host. The only worker facts stored are a slug label, a kind (`ai`, `script`, `human`) and capability tags drawn from configuration. Test: a scan of every queue record schema finds no free-text field for those.
-- **Q-HET-02.** A `human` worker with no AI tool can complete the full path: claim, start, renew, release, report, hold and submit, through plain wrapper commands. No step requires a subprocess adapter, a network call or an AI tool. Test: run a task end to end with only human-kind calls.
-- **Q-HET-03.** Actor labels follow who performed the action: a person at the keyboard is `human`, a subprocess the wrapper started is `wrapper`, an AI-originated proposal is `model`. Worker kind never grants authority; approval still requires actor `human` (TM-10). Test: an `ai` worker kind cannot approve.
-- **Q-HET-04.** Routing from tags to workers is configuration and outside this specification except that the wrapper refuses a claim that does not satisfy Q-CLAIM-06. Local-only or no-local-model operation changes nothing in the queue.
-
-## Parallelism metrics
-
-All metrics are computed by replaying the verified queue chain (Q-REC-04) for a time window `[t0, t1]`. They are never stored counters. A replay of the same log and window always yields the same numbers. Metrics report counts and task ids only, never message text.
-
-- **Q-MET-01.** `running(t)` is the number of tasks whose latest entry at or before `t` has `state_after` equal to `running`. A running interval starts at a `started` entry and ends at the next entry for that task that leaves `running` (`submitted`, `held`, `failed`, `expired`, `released`). An interval still open at `t1` ends at `t1`.
-- **Q-MET-02.** Derived from `running(t)`: `peak_running` is the maximum over the window, and `average_running` is the sum of interval lengths in seconds divided by `t1 - t0`. Test: a fixture with known intervals yields exact values.
-- **Q-MET-03.** `ready-not-running(t)` is the number of tasks in state `ready` at `t` whose `not_before` is not in the future. Tasks in `dispatched` are claimed work waiting for capacity and are reported separately as `dispatched(t)`. Tasks held back by `not_before` are `deferred(t)`. Tasks in `waiting` and holds are never counted. Test: twelve ready tasks, one dispatch pass: twelve attempts, `ready-not-running=0` at the end of the pass.
-- **Q-MET-04.** `dispatch_attempts` is the number of `claimed` entries in the window. `dispatch_failures` is the number of `dispatch_failed` entries plus the number of `expired` entries whose lease never reached `started`. `dispatch_successes` is the number of `claimed` entries followed by `started` under the same `lease_id`. Invariant at any `t1`: `dispatch_attempts = dispatch_successes + dispatch_failures + dispatched(t1) + released-before-start`. Test: the invariant holds on every fixture, including crash fixtures.
-- **Q-MET-05.** Metrics for a window with a missing, broken or reordered chain are not produced; the command returns exit code 8. A metric is never estimated from a partial log.
-- **Q-MET-06.** A metrics report prints fixed field names and integers or decimals only. It contains no task titles, summaries or messages. Test: sentinel text in a title never appears in output (compare TM-08).
-
-## Open questions
-
-Decided items carry the owner's decision date. OQ-10 is still open.
-
-- **OQ-1: lease refusal exit code. DECIDED 2026-11-27.** Exit code 12 with the name `lease_refused`, recorded in `docs/exit-codes.md`.
-- **OQ-2: event-log version. DECIDED 2026-11-27.** Queue facts and events are separate database hash chains; the event record format stays at version 1.
-- **OQ-3: automatic retry. DECIDED in principle 2026-11-27.** A bounded wrapper-only automatic retry is allowed (a small configured limit, then a human decides). It needs a lifecycle amendment; the draft is in `docs/lifecycle.md` ("Proposed amendment", not in force) and awaits review. Until then no automatic retry (Q-RET-02) and an expired running lease ends in `failed` (Q-LEASE-06).
-- **OQ-4: by-hand `running`. DECIDED 2026-11-27.** The wrapper records open to running with actor `wrapper` when the worker asks to start, including a by-hand start. The lifecycle wording stands as built.
-- **OQ-5: graph size. DECIDED 2026-11-27.** Shard per task now; see "dependency-shard record".
-- **OQ-6: apply gate milestone. DECIDED 2026-11-27.** An `apply` edge opens when the prerequisite's `apply_finished` is recorded.
-- **OQ-7: `base_sha256` source. DECIDED 2026-11-27.** The wrapper computes it at claim time of the draft step. The work belongs to issue 18 (apply slots); `docs/queue.md` holds the stub.
-- **OQ-8: lease secrecy. DECIDED 2026-11-27.** Per-worker credentials are wanted. This is a design change larger than a patch: see `docs/design/lease-credentials.md`. Until it is implemented the lease id is a bearer token and TM-17 residual risk stands.
-- **OQ-9: priority. DECIDED 2026-11-27.** No priority field. Apply admission is ordered by `(created_at, id)` only.
-- **OQ-10: shared filesystems.** Locking relies on advisory `flock` on a local filesystem. Behavior on network or synced folders is not specified and is unsupported until tested.
+Verified by `tests.test_store.SemanticHoleTests.test_each_kind_requires_and_forbids_its_own_columns` and `tests.test_store.SemanticHoleTests.test_every_kind_column_rule_comes_from_the_validator`.
