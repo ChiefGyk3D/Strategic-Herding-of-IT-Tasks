@@ -35,6 +35,7 @@ _MAX_LIMIT = 10_000_000
 _MODES = ("warn", "fail")
 _IDLE_MODES = ("off", "warn", "block")
 _IDLE_SOURCES = ("queue", "file")
+_MODEL_REJECT_MODES = ("block", "flag")
 _BACKENDS = (backend_name.SQLITE,)
 
 # Event kinds the yardstick report (shit/yardstick.py) can weight, in docs/schemas.md event order.
@@ -81,6 +82,13 @@ SCHEMA = {
         "ready_file": "ready",
         "message": "text",
     },
+    "model_output": {
+        "max_bytes": "model_bytes",
+        "max_depth": "model_depth",
+        "allow_links": "bool",
+        "allow_markup": "bool",
+        "on_reject": "model_reject_mode",
+    },
 }
 REQUIRED = {
     "": ["schema_version"],
@@ -109,6 +117,13 @@ DEFAULTS = {
         "max_blocks_per_hour": 3,
         "source": "queue",
         "message": "dispatch ready work before ending the turn",
+    },
+    "model_output": {
+        "max_bytes": 65536,
+        "max_depth": 20,
+        "allow_links": False,
+        "allow_markup": False,
+        "on_reject": "block",
     },
 }
 
@@ -169,6 +184,18 @@ def _check_value(kind, value):
     if kind == "blocks":
         if type(value) is not int or not 0 <= value <= 1000:
             raise rejected("idle: max_blocks_per_hour must be an integer from 0 to 1000")
+        return value
+    if kind == "model_bytes":
+        if type(value) is not int or not 1 <= value <= _MAX_LIMIT:
+            raise rejected("model_output: max_bytes must be an integer from 1 to 10000000")
+        return value
+    if kind == "model_depth":
+        if type(value) is not int or not 1 <= value <= 100:
+            raise rejected("model_output: max_depth must be an integer from 1 to 100")
+        return value
+    if kind == "model_reject_mode":
+        if value not in _MODEL_REJECT_MODES:
+            raise rejected("model_output: on_reject must be block or flag")
         return value
     if kind == "backend":
         if value not in _BACKENDS:
