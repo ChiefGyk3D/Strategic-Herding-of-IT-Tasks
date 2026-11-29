@@ -1,6 +1,7 @@
 """Hostile and valid cases for the shared model-output validator."""
 
 import unittest
+from unittest import mock
 
 import _bootstrap  # noqa: F401
 
@@ -111,11 +112,64 @@ class JsonReplyTests(unittest.TestCase):
         with self.assertRaisesRegex(ModelOutputRejected, "max_depth"):
             try:
                 parse_json_reply(
-                    "[[[1]]]", schema=Schema.any(), max_bytes=100, max_depth=3
+                    "[[[1]]]", schema=Schema.array(), max_bytes=100, max_depth=3
                 )
             except ModelOutputRejected as error:
                 self.assertEqual(error.code, 7)
                 raise
+
+    def test_depth_is_bounded_before_the_parser_builds_the_value(self):
+        text = "[" * 200000 + "]" * 200000
+        with mock.patch("shit.modelout.json.loads") as loads:
+            with self.assertRaises(ModelOutputRejected) as caught:
+                parse_json_reply(
+                    text, schema=Schema.array(), max_bytes=1_000_000, max_depth=20
+                )
+        loads.assert_not_called()
+        self.assertEqual(caught.exception.reason, "max_depth")
+        self.assertEqual(caught.exception.code, 7)
+
+    def test_brackets_inside_strings_do_not_count_toward_depth(self):
+        text = '{"a":"[[[[[[[[ \\" [[[["}'
+        self.assertEqual(
+            parse_json_reply(
+                text,
+                schema=Schema.object({"a": Schema.string()}),
+                max_bytes=200,
+                max_depth=2,
+            ),
+            {"a": '[[[[[[[[ " [[[['},
+        )
+
+    def test_a_limit_beyond_the_parser_recursion_still_fails_closed(self):
+        text = "[" * 200000 + "]" * 200000
+        with self.assertRaisesRegex(ModelOutputRejected, "max_depth"):
+            parse_json_reply(
+                text, schema=Schema.array(), max_bytes=1_000_000, max_depth=10_000_000
+            )
+
+    def test_an_unconstrained_top_level_schema_is_refused(self):
+        for text in ("42", '"x"', "[1]", '{"a":1}'):
+            with (
+                self.subTest(text=text),
+                self.assertRaisesRegex(ValueError, "top-level"),
+            ):
+                parse_json_reply(text, schema=Schema.any(), max_bytes=100)
+        # any() stays available for nested positions.
+        self.assertEqual(
+            parse_json_reply('[1,"a"]', schema=Schema.array(), max_bytes=100),
+            [1, "a"],
+        )
+
+    def test_an_unpaired_surrogate_is_a_rejection_not_a_raw_error(self):
+        for text in ("\ud800", '{"status":"\ud800"}'):
+            with (
+                self.subTest(text=text),
+                self.assertRaises(ModelOutputRejected) as caught,
+            ):
+                parse_json_reply(text, schema=OBJECT, max_bytes=200)
+            self.assertEqual(caught.exception.reason, "text_encoding")
+            self.assertEqual(caught.exception.code, 3)
 
     def test_schema_is_closed_and_checks_required_fields_and_types(self):
         cases = (
@@ -186,6 +240,16 @@ class ClosedValueTests(unittest.TestCase):
                 bounded_text(value, 200)
         self.assertEqual(bounded_text("**bold**", 100, allow_markup=True), "**bold**")
 
+    def test_policy_flags_must_be_real_booleans(self):
+        for flag in ("false", "true", 1, 0, None, [], "no"):
+            for name in ("allow_links", "allow_markup"):
+                with (
+                    self.subTest(flag=flag, name=name),
+                    self.assertRaises(ModelOutputRejected) as caught,
+                ):
+                    bounded_text("plain", 20, **{name: flag})
+                self.assertEqual(caught.exception.reason, "policy_type")
+
     def test_shell_constructs_are_rejected_even_when_markup_is_allowed(self):
         shell = (
             "`command`",
@@ -222,6 +286,20 @@ class RejectionCounterTests(unittest.TestCase):
             ModelOutputRejected("raw private text")
         with self.assertRaisesRegex(ValueError, "invalid rejection counts"):
             ModelOutputRejected("link", counts={"raw private text": 1})
+
+    def test_code_is_derived_from_the_reason_and_mismatches_are_refused(self):
+        self.assertEqual(ModelOutputRejected("link").code, 3)
+        self.assertEqual(ModelOutputRejected("max_depth").code, 7)
+        self.assertEqual(ModelOutputRejected("input_too_large").code, 7)
+        self.assertEqual(ModelOutputRejected("max_depth", code=7).code, 7)
+        for reason, code in (("link", 7), ("max_depth", 3), ("schema_type", 7)):
+            with (
+                self.subTest(reason=reason, code=code),
+                self.assertRaisesRegex(ValueError, "invalid rejection code"),
+            ):
+                ModelOutputRejected(reason, code=code)
+        with self.assertRaisesRegex(ValueError, "invalid rejection code"):
+            ModelOutputRejected("link", code=True)
 
     def test_counter_uses_the_rejection_reason(self):
         counter = RejectionCounter()

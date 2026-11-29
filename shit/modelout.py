@@ -30,15 +30,19 @@ _REASONS = frozenset(
         "markup",
         "max_depth",
         "non_finite_number",
+        "policy_type",
         "schema_required",
         "schema_type",
         "schema_unknown_key",
         "shell_construct",
+        "text_encoding",
         "text_too_long",
         "text_type",
         "top_level",
     }
 )
+# Reasons that mean a configured size or depth limit was hit (exit code 7).
+_LIMIT_REASONS = frozenset({"input_too_large", "max_depth"})
 _COUNT_NAMES = frozenset({"bytes", "chars", "depth", "fields", "limit"})
 _FENCE = re.compile(
     r"\A[ \t]*```(?:json)?[ \t]*\r?\n(?P<body>.*)\r?\n```[ \t]*\Z",
@@ -90,7 +94,7 @@ class ModelOutputRejected(ValueError):
     """A fixed, content-free model-output refusal."""
 
     def __init__(
-        self, reason: str, *, counts: Mapping[str, int] | None = None, code: int = 3
+        self, reason: str, *, counts: Mapping[str, int] | None = None, code: int | None = None
     ):
         if reason not in _REASONS:
             raise ValueError("unknown rejection reason")
@@ -99,10 +103,11 @@ class ModelOutputRejected(ValueError):
             or any(type(value) is not int or value < 0 for value in counts.values())
         ):
             raise ValueError("invalid rejection counts")
-        if code not in (3, 7):
+        expected = 7 if reason in _LIMIT_REASONS else 3
+        if code is not None and (type(code) is not int or code != expected):
             raise ValueError("invalid rejection code")
         self.reason = reason
-        self.code = code
+        self.code = expected
         self.counts = dict(counts or {})
         super().__init__(reason)
 
@@ -123,6 +128,8 @@ class Schema:
         item: Schema | None = None,
         allow_extra: bool = False,
     ):
+        if type(allow_extra) is not bool:
+            raise ValueError("allow_extra must be a bool")
         normalized_fields = _Fields(dict(fields or {}))
         normalized_required = frozenset(required)
         if kind not in _TYPE_NAMES:
@@ -157,6 +164,11 @@ class Schema:
 
     @classmethod
     def any(cls):
+        """Accept any value in a nested position.
+
+        A top-level ``any`` is refused by ``parse_json_reply``: a reply boundary
+        must declare its own top-level type.
+        """
         return cls("any")
 
     @classmethod
@@ -251,6 +263,42 @@ def _finite_float(text):
     return value
 
 
+def _limit_depth(depth, limit):
+    return ModelOutputRejected(
+        "max_depth", counts={"depth": depth, "limit": limit}, code=7
+    )
+
+
+def _scan_depth(text, limit):
+    """Bound bracket nesting outside strings before any parser recursion."""
+    depth = 0
+    in_string = False
+    escaped = False
+    for character in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif character == "\\":
+                escaped = True
+            elif character == '"':
+                in_string = False
+        elif character == '"':
+            in_string = True
+        elif character in "[{":
+            depth += 1
+            if depth > limit:
+                raise _limit_depth(depth, limit)
+        elif character in "]}":
+            depth = max(depth - 1, 0)
+
+
+def _encodable(text):
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ModelOutputRejected("text_encoding") from None
+
+
 def _depth(value, limit):
     stack = [(value, 1)]
     deepest = 0
@@ -258,10 +306,12 @@ def _depth(value, limit):
         current, depth = stack.pop()
         deepest = max(deepest, depth)
         if depth > limit:
-            raise ModelOutputRejected(
-                "max_depth", counts={"depth": depth, "limit": limit}, code=7
-            )
-        if isinstance(current, dict):
+            raise _limit_depth(depth, limit)
+        if isinstance(current, str):
+            _encodable(current)
+        elif isinstance(current, dict):
+            for key in current:
+                _encodable(key)
             stack.extend((child, depth + 1) for child in current.values())
         elif isinstance(current, list):
             stack.extend((child, depth + 1) for child in current)
@@ -279,11 +329,14 @@ def parse_json_reply(text, *, schema, max_bytes, max_depth=20):
         or max_depth < 1
     ):
         raise ValueError("limits must be positive integers")
+    _encodable(text)
     size = len(text.encode("utf-8"))
     if size > max_bytes:
         raise ModelOutputRejected("input_too_large", counts={"bytes": size}, code=7)
     if not isinstance(schema, Schema):
         raise TypeError("schema must be a Schema")
+    if schema.kind == "any":
+        raise ValueError("schema must declare a top-level type")
 
     candidates = (text,)
     match = _FENCE.fullmatch(text)
@@ -291,6 +344,7 @@ def parse_json_reply(text, *, schema, max_bytes, max_depth=20):
         candidates += (match.group("body"),)
     value = None
     for candidate in candidates:
+        _scan_depth(candidate, max_depth)
         try:
             value = json.loads(
                 candidate,
@@ -301,6 +355,8 @@ def parse_json_reply(text, *, schema, max_bytes, max_depth=20):
             break
         except ModelOutputRejected:
             raise
+        except RecursionError:
+            raise _limit_depth(max_depth + 1, max_depth) from None
         except (json.JSONDecodeError, UnicodeDecodeError):
             continue
     else:
@@ -324,6 +380,8 @@ def bounded_text(value, max_chars, allow_links=False, allow_markup=False):
     """Accept bounded plain text; reject dangerous constructs without cleaning."""
     if not isinstance(value, str):
         raise ModelOutputRejected("text_type")
+    if type(allow_links) is not bool or type(allow_markup) is not bool:
+        raise ModelOutputRejected("policy_type")
     if type(max_chars) is not int or max_chars < 0:
         raise ValueError("max_chars must be a non-negative integer")
     if len(value) > max_chars:
