@@ -88,6 +88,30 @@ class ConfigValidTests(unittest.TestCase):
         parsed = config.parse(GOOD.replace("scan = true", "scan = false"))
         self.assertIs(parsed["privacy"]["scan"], False)
 
+    def test_model_output_defaults_are_fail_closed(self):
+        self.assertEqual(
+            config.parse(GOOD)["model_output"],
+            {
+                "max_bytes": 65536,
+                "max_depth": 20,
+                "allow_links": False,
+                "allow_markup": False,
+                "on_reject": "block",
+            },
+        )
+
+    def test_model_output_settings_are_configurable(self):
+        parsed = config.parse(
+            GOOD
+            + '\n[model_output]\nmax_bytes = 4096\nmax_depth = 8\n'
+            + 'allow_links = true\nallow_markup = true\non_reject = "flag"\n'
+        )
+        self.assertEqual(parsed["model_output"]["max_bytes"], 4096)
+        self.assertEqual(parsed["model_output"]["max_depth"], 8)
+        self.assertIs(parsed["model_output"]["allow_links"], True)
+        self.assertIs(parsed["model_output"]["allow_markup"], True)
+        self.assertEqual(parsed["model_output"]["on_reject"], "flag")
+
 
 class ConfigRejectionTests(unittest.TestCase):
     def test_unknown_top_level_key_is_rejected(self):
@@ -106,6 +130,28 @@ class ConfigRejectionTests(unittest.TestCase):
             ),
             3,
         )
+
+    def test_unknown_model_output_key_is_rejected(self):
+        self.assertEqual(
+            code_of(config.parse, GOOD + "\n[model_output]\nunknown = true\n"), 3
+        )
+
+    def test_wrong_model_output_types_and_values_are_rejected(self):
+        cases = (
+            'max_bytes = "4096"',
+            "max_depth = true",
+            'allow_links = "false"',
+            'allow_markup = "false"',
+            'on_reject = "allow"',
+            "max_bytes = 0",
+            "max_depth = 0",
+        )
+        for setting in cases:
+            with self.subTest(setting=setting):
+                self.assertEqual(
+                    code_of(config.parse, GOOD + f"\n[model_output]\n{setting}\n"),
+                    3,
+                )
 
     def test_unknown_table_is_rejected(self):
         self.assertEqual(code_of(config.parse, GOOD + "\n[surprise]\nx = 1\n"), 3)

@@ -24,6 +24,10 @@ executing it. It recognizes network and process primitives and call targets with
 The test fails when a scanned module and function lacks a registry row or when a registry row has no scanned
 call site. Fixture tests prove that calls are detected while comments and string literals are ignored.
 
+Any registered row that parses model output must use the shared validator described in
+[`model-output-validation.md`](model-output-validation.md). Its guard must name that boundary and the closed
+schema used by the caller. A path may not parse a reply directly or treat flagged text as usable.
+
 ## Privilege rules
 
 Every registered model call must set `tools`, `write`, and `secrets` to `False`. The guard must be nonempty and

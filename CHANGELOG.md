@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add a configurable shared validator for untrusted model output, with closed schemas and content-free rejection counters.
+- Reject overflowing JSON numbers such as `1e1000000` in the model-output validator, so no non-finite float passes.
+- Harden the model-output validator: bound nesting before parsing, refuse a top-level `Schema.any()`, require boolean `allow_links` and `allow_markup`, derive the rejection exit code from the reason, and reject unpaired surrogates instead of raising.
 - Rewrite the SQLite store, queue, audit export, bounded-work, lifecycle, exit-code, and threat-model documentation to match the shipped database backend.
 - Add a code-built registry and AST guard for paths that send untrusted text to a model.
 - Add a practical local-model guide for Ollama and LM Studio, including measured hardware limits and the current integration status.
