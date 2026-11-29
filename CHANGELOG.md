@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Restrict the operator-named cyber-tier model to security work and its reports. One set, `SECURITY_CLASSES`, lists the allowed classes (security review, adversarial review, findings report, security handoff, remediation advice, the last three new). Config validation refuses the model elsewhere in any case or padding, and the resolver never returns it for another class, including degraded and pace paths, which report it as excluded. See `docs/routing.md`.
 - Add a configurable shared validator for untrusted model output, with closed schemas and content-free rejection counters.
 - Reject overflowing JSON numbers such as `1e1000000` in the model-output validator, so no non-finite float passes.
 - Harden the model-output validator: bound nesting before parsing, refuse a top-level `Schema.any()`, require boolean `allow_links` and `allow_markup`, derive the rejection exit code from the reason, and reject unpaired surrogates instead of raising.

@@ -81,8 +81,9 @@ Every name used by `models`, `fallbacks`, `pace_models`, `local_models`, `cyber_
 must occur in `routing.models`. Lists are ordered. Duplicate names, unknown keys or classes, unlisted names,
 and invalid types are refused.
 
-The ten recognized task classes are `public-voice`, `internal-text`, `implementer-well-specified`,
-`implementer-ambiguous`, `review-non-security`, `adversarial-security-review`, `design-and-judgment`, `lead`,
+The fourteen recognized task classes are `public-voice`, `internal-text`, `implementer-well-specified`,
+`implementer-ambiguous`, `review-non-security`, `security-review`, `adversarial-security-review`,
+`security-findings-report`, `security-handoff`, `security-remediation-advice`, `design-and-judgment`, `lead`,
 `cheap-mechanical`, and `local-text`.
 
 The optional `evidence` value is free text retained with the row. Suggested vocabulary is:
@@ -130,6 +131,26 @@ Pass `local_only=True` for a worker marked local-only. It receives only the conf
 subject to the same ask-first gate. If that list is empty, the explicit result is `local-only`. With no route for a
 known class, the result is `any-model`. Degraded results carry `excluded`, the gated models that the caller must
 not pick without the ask-first approval. An unknown class fails closed with exit code 3.
+
+## Cyber-tier model: security work only
+
+The name in `cyber_model` is the operator's own; SHIT ships no default and works with one provider, another
+provider, or both. The rule follows the purpose of the work, not the verb. The cyber model may be used for security
+work and its reports: `security-review`, `adversarial-security-review`, `security-findings-report`,
+`security-handoff`, and `security-remediation-advice`. Writing that is part of that security work (findings,
+review tables, suggestions, handoffs) is allowed. General work is not: documents, issue or pull request text
+unrelated to a security review, copy, drafts, summaries, design text, and code implementation never receive it.
+
+It is enforced in two places, both reading one set, `shit.routing.SECURITY_CLASSES`:
+
+- `shit.config` refuses the cyber model in `models`, `fallbacks` or `pace_models` of any class outside that set, and
+  in `local_models`. Case and surrounding spaces do not matter. The error names the class only.
+- `shit.routing.resolve` drops the cyber model from every list for a class outside the set, in every path: primary,
+  fallback, pace switch and `local_only`. When nothing else is left, the result is the degraded `any-model` or
+  `local-only`, and `excluded` lists the cyber model with the gated models. It never falls through to it.
+
+A class not in the set, including a class added later, is not allowed by default. Adding a class to the set is a
+code change reviewed as one.
 
 ## Outcome logging
 

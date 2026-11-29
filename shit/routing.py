@@ -10,25 +10,54 @@ TASK_CLASSES = (
     "implementer-well-specified",
     "implementer-ambiguous",
     "review-non-security",
+    "security-review",
     "adversarial-security-review",
+    "security-findings-report",
+    "security-handoff",
+    "security-remediation-advice",
     "design-and-judgment",
     "lead",
     "cheap-mechanical",
     "local-text",
 )
 
+# The one place that names the classes where the operator-named cyber model may be used: security and
+# adversarial review, and the reports, handoffs and remediation advice about that security work. The rule
+# follows the purpose of the work, not the verb. Every other class, and any class added later, is refused.
+SECURITY_CLASSES = frozenset({
+    "security-review",
+    "adversarial-security-review",
+    "security-findings-report",
+    "security-handoff",
+    "security-remediation-advice",
+})
+
 ANY_MODEL = "any-model"
 LOCAL_ONLY = "local-only"
 SENTINELS = (ANY_MODEL, LOCAL_ONLY)
+
+
+def cyber_allowed(task_class):
+    """True only for a class listed in SECURITY_CLASSES; anything else, even unknown, is not allowed."""
+    return isinstance(task_class, str) and task_class in SECURITY_CLASSES
+
+
+def same_model(name, other):
+    """Compare model names the way the gate does: ignoring case and surrounding whitespace."""
+    return (
+        isinstance(name, str)
+        and isinstance(other, str)
+        and name.strip().casefold() == other.strip().casefold()
+    )
 
 
 def _unique(items):
     return list(dict.fromkeys(items))
 
 
-def _degraded(sentinel, gated):
-    """Explicit degraded result: any choice except the gated models, which need approval."""
-    return {"models": [sentinel], "ask_first": [], "excluded": sorted(gated)}
+def _degraded(sentinel, gated, barred):
+    """Explicit degraded result: any choice except the gated and barred models."""
+    return {"models": [sentinel], "ask_first": [], "excluded": sorted(set(gated) | set(barred))}
 
 
 def _result(names, gated):
@@ -60,18 +89,26 @@ def resolve(settings, task_class, *, current_pace=None, local_only=False):
     route = routing.get("tasks", {}).get(task_class)
     local_models = routing.get("local_models", [])
     gated = routing.get("gated_models", {})
-    if local_only:
-        local = _unique(local_models)
-        return _result(local, gated) if local else _degraded(LOCAL_ONLY, gated)
-    if route is None:
-        return _degraded(ANY_MODEL, gated)
+    cyber = routing.get("cyber_model")
+    # Second wall behind the config check: outside the security classes the cyber model is dropped from
+    # every list (any case, any padding) and reported as excluded, so no mode falls through to it.
+    barred = [cyber] if cyber is not None and not cyber_allowed(task_class) else []
 
-    primary = route.get("models", [])
-    fallbacks = route.get("fallbacks", [])
+    def allowed(names):
+        return [name for name in names if not any(same_model(name, b) for b in barred)]
+
+    if local_only:
+        local = _unique(allowed(local_models))
+        return _result(local, gated) if local else _degraded(LOCAL_ONLY, gated, barred)
+    if route is None:
+        return _degraded(ANY_MODEL, gated, barred)
+
+    primary = allowed(route.get("models", []))
+    fallbacks = allowed(route.get("fallbacks", []))
     threshold = routing.get("pace_threshold")
     if threshold is not None and current_pace is not None and current_pace > threshold:
         # No pace list means no pace override: keep the primary, so security pinning holds.
-        ordered = _unique((route.get("pace_models") or primary) + fallbacks)
+        ordered = _unique((allowed(route.get("pace_models") or []) or primary) + fallbacks)
     else:
         ordered = _unique(primary + fallbacks)
-    return _result(ordered, gated) if ordered else _degraded(ANY_MODEL, gated)
+    return _result(ordered, gated) if ordered else _degraded(ANY_MODEL, gated, barred)

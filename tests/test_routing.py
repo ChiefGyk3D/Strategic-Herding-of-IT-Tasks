@@ -96,7 +96,11 @@ class RoutingTests(unittest.TestCase):
     def test_unconfigured_route_degrades_to_any_model(self):
         self.assertEqual(
             routing.resolve(self.settings, "lead"),
-            {"models": ["any-model"], "ask_first": [], "excluded": ["model-b"]},
+            {
+                "models": ["any-model"],
+                "ask_first": [],
+                "excluded": ["cyber-model-x", "model-b"],
+            },
         )
 
     def test_no_models_configured_degrades_to_any_model(self):
@@ -161,7 +165,7 @@ class RoutingTests(unittest.TestCase):
         )
         result = routing.resolve(empty_local, "lead", local_only=True)
         self.assertEqual(result["models"], ["local-only"])
-        self.assertEqual(result["excluded"], ["model-b"])
+        self.assertEqual(result["excluded"], ["cyber-model-x", "model-b"])
 
 
 class RoutingConfigTests(unittest.TestCase):
@@ -261,3 +265,182 @@ class RoutingOutcomeTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.code, 3)
 
+
+
+SECURITY = (
+    "security-review",
+    "adversarial-security-review",
+    "security-findings-report",
+    "security-handoff",
+    "security-remediation-advice",
+)
+NON_SECURITY = tuple(c for c in routing.TASK_CLASSES if c not in SECURITY)
+
+
+def with_task(task_class, models, *, fallbacks="[]", pace="[]", extra_models=""):
+    """Config with one extra route; models is a TOML list literal."""
+    return ROUTING_CONFIG + (
+        f"\n[routing.tasks.{task_class}]\nmodels = {models}\n"
+        f"fallbacks = {fallbacks}\npace_models = {pace}\n"
+    )
+
+
+class CyberTierGateTests(unittest.TestCase):
+    def test_security_classes_are_defined_in_one_place(self):
+        self.assertEqual(set(routing.SECURITY_CLASSES), set(SECURITY))
+        for name in SECURITY:
+            self.assertIn(name, routing.TASK_CLASSES)
+            self.assertTrue(routing.cyber_allowed(name))
+
+    def test_every_other_class_is_not_allowed(self):
+        self.assertTrue(NON_SECURITY)
+        for name in NON_SECURITY:
+            with self.subTest(task_class=name):
+                self.assertFalse(routing.cyber_allowed(name))
+
+    def test_new_or_unknown_class_defaults_to_not_allowed(self):
+        self.assertFalse(routing.cyber_allowed("brand-new-class"))
+        self.assertFalse(routing.cyber_allowed(""))
+        self.assertFalse(routing.cyber_allowed(None))
+        added = routing.TASK_CLASSES + ("brand-new-class",)
+        self.assertNotIn("brand-new-class", routing.SECURITY_CLASSES)
+        self.assertEqual(set(routing.SECURITY_CLASSES) - set(added), set())
+
+    def test_security_report_and_handoff_classes_may_use_cyber_model(self):
+        for name in ("security-findings-report", "security-handoff", "security-review",
+                     "security-remediation-advice"):
+            with self.subTest(task_class=name):
+                settings = config.parse(with_task(name, '["cyber-model-x"]'))
+                self.assertEqual(
+                    routing.resolve(settings, name)["models"], ["cyber-model-x"]
+                )
+
+    def test_every_non_security_class_refuses_cyber_in_every_list(self):
+        for name in NON_SECURITY:
+            for field in ("models", "fallbacks", "pace"):
+                with self.subTest(task_class=name, field=field):
+                    args = {"models": '["model-a"]'}
+                    if field == "models":
+                        args["models"] = '["cyber-model-x"]'
+                    else:
+                        args[field] = '["cyber-model-x"]'
+                    with self.assertRaises(ContractError) as caught:
+                        config.parse(with_task(name, **args))
+                    self.assertEqual(caught.exception.code, 3)
+
+    def test_hostile_spellings_are_refused_naming_only_the_class(self):
+        spellings = ("Cyber-Model-X", "CYBER-MODEL-X", " cyber-model-x", "cyber-model-x ",
+                     "\tcyber-model-x\t")
+        for spelling in spellings:
+            for placement in ("models", "fallbacks", "pace"):
+                with self.subTest(spelling=spelling, placement=placement):
+                    text = ROUTING_CONFIG.replace(
+                        '"cyber-model-x"]\nlocal', f'"cyber-model-x", "{spelling}"]\nlocal'
+                    )
+                    args = {"models": '["model-a"]', placement: f'["{spelling}"]'}
+                    text = text + (
+                        "\n[routing.tasks.public-voice]\n"
+                        f"models = {args['models']}\n"
+                        f"fallbacks = {args.get('fallbacks', '[]')}\n"
+                        f"pace_models = {args.get('pace', '[]')}\n"
+                    )
+                    with self.assertRaises(ContractError) as caught:
+                        config.parse(text)
+                    self.assertEqual(caught.exception.code, 3)
+                    self.assertNotIn("model-x", str(caught.exception).lower())
+
+    def test_nested_and_non_text_entries_are_refused(self):
+        for bad in ('[["cyber-model-x"]]', "[1]", '[["model-a", ["cyber-model-x"]]]'):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ContractError) as caught:
+                    config.parse(with_task("public-voice", bad))
+                self.assertEqual(caught.exception.code, 3)
+
+    def test_error_names_the_class_and_never_the_model(self):
+        with self.assertRaises(ContractError) as caught:
+            config.parse(with_task("public-voice", '["cyber-model-x"]'))
+        text = str(caught.exception)
+        self.assertIn("public-voice", text)
+        self.assertNotIn("cyber-model-x", text)
+
+    def test_cyber_model_is_not_a_local_model(self):
+        with self.assertRaises(ContractError) as caught:
+            config.parse(ROUTING_CONFIG.replace(
+                'local_models = ["local-model"]',
+                'local_models = ["local-model", "cyber-model-x"]',
+            ))
+        self.assertEqual(caught.exception.code, 3)
+
+    def test_non_cyber_security_class_route_is_allowed(self):
+        settings = config.parse(with_task("security-handoff", '["model-a"]'))
+        self.assertEqual(routing.resolve(settings, "security-handoff")["models"], ["model-a"])
+
+    def test_resolver_never_returns_cyber_for_non_security_class(self):
+        # Settings built by hand, bypassing config.parse: the resolver is a second wall.
+        base = config.parse(ROUTING_CONFIG)
+        for name in NON_SECURITY:
+            for local_only in (False, True):
+                for pace in (None, 99):
+                    for variant in ("cyber-model-x", " CYBER-Model-X "):
+                        with self.subTest(task_class=name, local_only=local_only,
+                                          pace=pace, variant=variant):
+                            routing_cfg = dict(base["routing"])
+                            routing_cfg["local_models"] = ["local-model", variant]
+                            routing_cfg["tasks"] = {
+                                name: {"models": [variant, "model-a"],
+                                       "fallbacks": [variant],
+                                       "pace_models": [variant],
+                                       "evidence": None}
+                            }
+                            result = routing.resolve(
+                                {"routing": routing_cfg}, name,
+                                current_pace=pace, local_only=local_only,
+                            )
+                            names = result["models"] + [
+                                s["model"] for s in result["ask_first"]
+                            ]
+                            self.assertFalse(
+                                any(n.strip().casefold() == "cyber-model-x" for n in names)
+                            )
+
+    def test_resolver_degrades_not_cyber_when_only_cyber_was_listed(self):
+        base = config.parse(ROUTING_CONFIG)
+        routing_cfg = dict(base["routing"])
+        routing_cfg["tasks"] = {
+            "public-voice": {"models": ["cyber-model-x"], "fallbacks": [],
+                             "pace_models": ["cyber-model-x"], "evidence": None}
+        }
+        routing_cfg["local_models"] = ["cyber-model-x"]
+        for local_only in (False, True):
+            for pace in (None, 99):
+                result = routing.resolve(
+                    {"routing": routing_cfg}, "public-voice",
+                    current_pace=pace, local_only=local_only,
+                )
+                self.assertIn(result["models"], (["any-model"], ["local-only"]))
+                self.assertIn("cyber-model-x", result["excluded"])
+
+    def test_degraded_modes_report_the_cyber_model_as_excluded(self):
+        for name in NON_SECURITY:
+            with self.subTest(task_class=name):
+                settings = config.parse(ROUTING_CONFIG)
+                for local_only in (False, True):
+                    result = routing.resolve(settings, name, local_only=local_only)
+                    if "excluded" in result:
+                        self.assertIn("cyber-model-x", result["excluded"])
+
+    def test_security_class_may_receive_cyber_model_in_degraded_local_mode(self):
+        settings = config.parse(ROUTING_CONFIG.replace(
+            'local_models = ["local-model"]', "local_models = []"))
+        result = routing.resolve(settings, "security-handoff", local_only=True)
+        self.assertEqual(result["models"], ["local-only"])
+        self.assertNotIn("cyber-model-x", result["excluded"])
+
+    def test_one_provider_config_without_cyber_model_still_works(self):
+        text = ROUTING_CONFIG.replace('cyber_model = "cyber-model-x"\n', "").replace(
+            '[routing.tasks.adversarial-security-review]\nmodels = ["cyber-model-x"]\n', "")
+        settings = config.parse(text)
+        self.assertEqual(
+            routing.resolve(settings, "lead"),
+            {"models": ["any-model"], "ask_first": [], "excluded": ["model-b"]},
+        )
