@@ -51,6 +51,34 @@ scan = true
 # Default: 32768. The window must match the window the local server actually loaded.
 context_tokens = 32768
 
+# Optional task-to-model routing (docs/routing.md). Routing is off when this table is absent: known task
+# classes resolve to "any-model". Names are operator-defined identifiers, not built-in providers or models.
+# [routing]
+# models = ["model-a", "model-b", "local-model", "cyber-model-x"]
+# local_models = ["local-model"]
+# cyber_model = "cyber-model-x"
+# Optional model-to-reason table. These models are returned only as ask-first suggestions, never automatic choices.
+# gated_models = { model-b = "name the project and reason" }
+# Optional non-negative number. When current pace is strictly above it, pace_models replaces the primary list.
+# With no pace_threshold, pace switching is off.
+# pace_threshold = 1.0
+
+# Add only the task routes the team wants to control. Each name must occur in routing.models. The recognized
+# classes are public-voice, internal-text, implementer-well-specified, implementer-ambiguous,
+# review-non-security, adversarial-security-review, design-and-judgment, lead, cheap-mechanical, and local-text.
+# [routing.tasks.implementer-well-specified]
+# models = ["model-a"]
+# fallbacks = ["model-b"]
+# pace_models = ["model-b"]
+# evidence = "none"
+
+# Security routes have no fallback unless the operator explicitly adds one. Name the cyber-tier model supplied
+# by the operator; SHIT does not choose one or silently substitute another model.
+# [routing.tasks.adversarial-security-review]
+# models = ["cyber-model-x"]
+# fallbacks = []
+# pace_models = ["cyber-model-x"]
+
 # Optional size limits checked by `shit check`. Remove the leading "# " from the table header and the
 # keys you want. With no [limits] table nothing is measured. The install owner sets the numbers; measure
 # your own instruction files first and re-measure after changes.

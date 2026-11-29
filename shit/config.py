@@ -12,10 +12,11 @@ is rejected. Errors are fixed strings and never echo the rejected value.
     python3 -c "from shit import config; print(config.read('config.toml'))"
 """
 
+import math
 import re
 import tomllib
 
-from shit import backend_name
+from shit import backend_name, routing
 from shit._text import check_size, check_text, decode, has_placeholder, read_bounded
 from shit.errors import rejected
 
@@ -31,6 +32,7 @@ _LOG = re.compile(r"\.shit/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+){0,3}")
 _CONTEXT_WINDOWS = (32768, 65536)
 _MAX_TEXT = 500
 _MAX_ROLES = 16
+_MAX_MODELS = 64
 _MAX_LIMIT = 10_000_000
 _MODES = ("warn", "fail")
 _IDLE_MODES = ("off", "warn", "block")
@@ -232,6 +234,97 @@ def _check_value(kind, value):
     return value
 
 
+def _check_model_list(value, *, allow_empty=True):
+    if not isinstance(value, list) or len(value) > _MAX_MODELS or (not allow_empty and not value):
+        raise rejected("routing: model list is invalid")
+    clean = []
+    for item in value:
+        _check_str(item)
+        if item in routing.SENTINELS:
+            raise rejected("routing: model name is reserved")
+        clean.append(item)
+    if len(set(clean)) != len(clean):
+        raise rejected("routing: duplicate model name")
+    return clean
+
+
+def _check_routing(value):
+    if not isinstance(value, dict):
+        raise rejected("routing: must be a table")
+    if any(key not in {
+        "models", "local_models", "cyber_model", "gated_models", "pace_threshold", "tasks"
+    } for key in value):
+        raise rejected("unknown key")
+    models = _check_model_list(value.get("models", []))
+    local_models = _check_model_list(value.get("local_models", []))
+    if any(name not in models for name in local_models):
+        raise rejected("routing: local model is not listed")
+    cyber_model = value.get("cyber_model")
+    if cyber_model is not None:
+        _check_str(cyber_model)
+        if cyber_model not in models:
+            raise rejected("routing: cyber model is not listed")
+    gated_models = value.get("gated_models", {})
+    if not isinstance(gated_models, dict) or len(gated_models) > _MAX_MODELS:
+        raise rejected("routing: gated models must be a table")
+    clean_gated = {}
+    for name, reason in gated_models.items():
+        _check_str(name)
+        _check_str(reason)
+        if name not in models:
+            raise rejected("routing: gated model is not listed")
+        clean_gated[name] = reason
+    if cyber_model in clean_gated:
+        raise rejected("routing: cyber model cannot be gated")
+    pace = value.get("pace_threshold")
+    if pace is not None and (
+        type(pace) not in (int, float)
+        or (type(pace) is float and not math.isfinite(pace))
+        or pace < 0
+    ):
+        raise rejected("routing: pace threshold must be a non-negative number")
+    tasks = value.get("tasks", {})
+    if not isinstance(tasks, dict):
+        raise rejected("routing: tasks must be a table")
+    clean_tasks = {}
+    for task_class, route in tasks.items():
+        if task_class not in routing.TASK_CLASSES:
+            raise rejected("routing: unknown task class")
+        if not isinstance(route, dict) or any(
+            key not in {"models", "fallbacks", "pace_models", "evidence"} for key in route
+        ):
+            raise rejected("routing: task route is invalid")
+        primary = _check_model_list(route.get("models", []))
+        fallbacks = _check_model_list(route.get("fallbacks", []))
+        pace_models = _check_model_list(route.get("pace_models", []))
+        if any(name not in models for name in primary + fallbacks + pace_models):
+            raise rejected("routing: task model is not listed")
+        evidence = route.get("evidence")
+        if evidence is not None:
+            _check_str(evidence)
+        if task_class == "adversarial-security-review":
+            if cyber_model is None or primary != [cyber_model]:
+                raise rejected("routing: security route must use the cyber model")
+            if pace_models and pace_models != [cyber_model]:
+                raise rejected("routing: security pace route must use the cyber model")
+        clean_tasks[task_class] = {
+            "models": primary,
+            "fallbacks": fallbacks,
+            "pace_models": pace_models,
+            "evidence": evidence,
+        }
+    if cyber_model is not None and "adversarial-security-review" not in clean_tasks:
+        raise rejected("routing: cyber model needs a security route")
+    return {
+        "models": models,
+        "local_models": local_models,
+        "cyber_model": cyber_model,
+        "gated_models": clean_gated,
+        "pace_threshold": pace,
+        "tasks": clean_tasks,
+    }
+
+
 def parse(text):
     """Validate configuration text and return a dict of tables. Raises ContractError."""
     if not isinstance(text, str):
@@ -247,12 +340,12 @@ def parse(text):
         if name in SCHEMA:
             if not isinstance(value, dict):
                 raise rejected(f"{name}: must be a table")
-        elif name not in SCHEMA[""]:
+        elif name != "routing" and name not in SCHEMA[""]:
             raise rejected("unknown key or table")
     for table, keys in SCHEMA.items():
         section = raw if table == "" else raw.get(table, {})
         for key in section:
-            if table == "" and key in SCHEMA:
+            if table == "" and (key in SCHEMA or key == "routing"):
                 continue
             if key not in keys:
                 raise rejected("unknown key")
@@ -278,6 +371,7 @@ def parse(text):
             out[table] = dict(defaults)
     if out["idle"]["source"] == "file" and "ready_file" not in out["idle"]:
         raise rejected("idle: ready_file is required when source is file")
+    out["routing"] = _check_routing(raw.get("routing", {}))
     return out
 
 

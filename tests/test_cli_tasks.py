@@ -58,6 +58,24 @@ class Cli(unittest.TestCase):
             "human",
         )
 
+    def test_report_records_model_and_gated_use_outcome_fields(self):
+        self.new_task()
+        report = self.ok(
+            "report", "add", "t1", "r1",
+            "--outcome", "success",
+            "--summary", "s",
+            "--model", "model-b",
+            "--gated-project", "example-project",
+            "--gated-reason", "Ambiguous integration work.",
+            "--gated-first-pass-ci-result", "passed",
+            "--gated-findings", "none",
+            "--gated-rework-rounds", "0",
+            "--actor", "wrapper",
+        )
+        self.assertEqual(report["model"], "model-b")
+        self.assertEqual(report["gated_project"], "example-project")
+        self.assertEqual(report["gated_rework_rounds"], 0)
+
     def test_whole_flow_by_hand(self):
         self.new_task()
         self.ok(
