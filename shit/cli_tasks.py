@@ -119,6 +119,12 @@ def _report_args(a):
     a.add_argument("--summary", required=True)
     a.add_argument("--evidence", action="append", default=[])
     a.add_argument("--log-reference")
+    a.add_argument("--model")
+    a.add_argument("--gated-project")
+    a.add_argument("--gated-reason")
+    a.add_argument("--gated-first-pass-ci-result")
+    a.add_argument("--gated-findings")
+    a.add_argument("--gated-rework-rounds", type=int)
 
 
 def _review_args(a):
@@ -270,6 +276,12 @@ def _report_run(ns):
             evidence_ids=ns.evidence,
             actor=ns.actor,
             log_reference=ns.log_reference,
+            model=ns.model,
+            gated_project=ns.gated_project,
+            gated_reason=ns.gated_reason,
+            gated_first_pass_ci_result=ns.gated_first_pass_ci_result,
+            gated_findings=ns.gated_findings,
+            gated_rework_rounds=ns.gated_rework_rounds,
             **_timeout(selected),
         ),
     )

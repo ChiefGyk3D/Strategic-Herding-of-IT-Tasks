@@ -23,7 +23,13 @@ MAX_EVIDENCE_IDS = 200
 _COMMON = {"schema", "schema_version", "id", "task_id", "created_at", "actor"}
 FIELDS = {
     "evidence": (_COMMON | {"description", "path", "sha256", "size"}, set()),
-    "report": (_COMMON | {"outcome", "summary", "evidence_ids"}, {"log_reference"}),
+    "report": (
+        _COMMON | {"outcome", "summary", "evidence_ids"},
+        {
+            "log_reference", "model", "gated_project", "gated_reason",
+            "gated_first_pass_ci_result", "gated_findings", "gated_rework_rounds",
+        },
+    ),
     "review": (_COMMON | {"report_id", "verdict", "summary"}, set()),
     "decision": (_COMMON | {"status", "question", "choice", "rationale"}, {"supersedes_id"}),
 }
@@ -91,6 +97,23 @@ def _report(obj):
             raise ShitError(records.REJECTED)
     if "log_reference" in obj:
         records._slug(obj, "log_reference")
+    if "model" in obj:
+        records._text(obj, "model", 500)
+    gated = {
+        "gated_project", "gated_reason", "gated_first_pass_ci_result",
+        "gated_findings", "gated_rework_rounds",
+    }
+    present = gated & set(obj)
+    if present and (present != gated or "model" not in obj):
+        raise ShitError(records.REJECTED)
+    if present:
+        records._text(obj, "gated_project", 500)
+        records._text(obj, "gated_reason", 2000)
+        records._text(obj, "gated_first_pass_ci_result", 500)
+        records._text(obj, "gated_findings", 4000)
+        rounds = obj.get("gated_rework_rounds")
+        if type(rounds) is not int or rounds < 0:
+            raise ShitError(records.REJECTED)
 
 
 def _review(obj):

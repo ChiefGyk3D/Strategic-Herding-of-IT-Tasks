@@ -331,9 +331,19 @@ def add_evidence(project, *, task_id, evidence_id, path, description, actor, now
     return _add(project, "evidence", record, lambda conn, task, rec: None, busy_timeout_ms)
 
 
-def add_report(project, *, task_id, report_id, outcome, summary, evidence_ids, actor, log_reference=None, now=None,
-               busy_timeout_ms=None):
-    extra = {} if log_reference is None else {"log_reference": log_reference}
+def add_report(project, *, task_id, report_id, outcome, summary, evidence_ids, actor, log_reference=None,
+               model=None, gated_project=None, gated_reason=None, gated_first_pass_ci_result=None,
+               gated_findings=None, gated_rework_rounds=None, now=None, busy_timeout_ms=None):
+    optional = {
+        "log_reference": log_reference,
+        "model": model,
+        "gated_project": gated_project,
+        "gated_reason": gated_reason,
+        "gated_first_pass_ci_result": gated_first_pass_ci_result,
+        "gated_findings": gated_findings,
+        "gated_rework_rounds": gated_rework_rounds,
+    }
+    extra = {key: value for key, value in optional.items() if value is not None}
     record = commands._base("report", report_id, task_id, actor, now, outcome=outcome, summary=summary,
                             evidence_ids=list(evidence_ids), **extra)
 

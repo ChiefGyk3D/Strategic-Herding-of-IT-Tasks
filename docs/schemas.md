@@ -147,6 +147,12 @@ One JSON object per report file.
 | `summary` | string | required | Nonempty, maximum 4,000 characters |
 | `evidence_ids` | array of strings | required | May be empty; each value is a lowercase slug |
 | `log_reference` | string | optional | Lowercase slug naming a confined local log; never raw log content |
+| `model` | string | optional | Operator-defined model name, maximum 500 characters |
+| `gated_project` | string | optional | Project named for a gated-model use, maximum 500 characters; requires the complete gated-use group and `model` |
+| `gated_reason` | string | optional | Reason for a gated-model use, maximum 2,000 characters; requires the complete gated-use group and `model` |
+| `gated_first_pass_ci_result` | string | optional | First-pass CI result, maximum 500 characters; requires the complete gated-use group and `model` |
+| `gated_findings` | string | optional | Review findings summary, maximum 4,000 characters; requires the complete gated-use group and `model` |
+| `gated_rework_rounds` | integer | optional | Non-negative rework-round count; requires the complete gated-use group and `model` |
 
 ### Complete example
 
