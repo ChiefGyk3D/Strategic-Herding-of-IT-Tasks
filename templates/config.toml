@@ -71,6 +71,25 @@ context_tokens = 32768
 # 0 fails at once. A wait that runs out is exit code 13 ("store busy"), safe to retry. Default: 60000.
 # busy_timeout_ms = 60000
 
+# Optional idle policy (docs/idle-policy.md). Remove the leading "# " from the header and the keys you want. Every value
+# is yours to set; the defaults only warn. Nothing polls: `shit idle check` runs when a hook or a person calls it.
+# [idle]
+# "off" does nothing, "warn" prints one line when workers are free and work is ready, "block" also asks the calling
+# tool to hold the end of a turn (only when the caller passes --owner-answered). Default: "warn".
+# mode = "warn"
+# Worker capacity: idle means fewer live workers than this and at least one ready task. Integer 1 to 1000. Default: 6.
+# capacity = 6
+# A block is suppressed while the previous block is newer than this, in seconds, 0 to 86400. Default: 300.
+# min_gap_seconds = 300
+# At most this many blocks in any hour, 0 to 1000 (0 never blocks). Default: 3.
+# max_blocks_per_hour = 3
+# Where ready work comes from: "queue" (the SQLite queue) or "file" (a JSON file under .shit/). Default: "queue".
+# source = "queue"
+# Required when source is "file": a path under .shit/ holding {"ready": ["task-id"], "workers": 0}.
+# ready_file = ".shit/ready.json"
+# The wording after the counts, at most 500 characters, no record text. Default: "dispatch ready work before ending the turn".
+# message = "dispatch ready work before ending the turn"
+
 [yardstick]
 # Optional weights for `python3 -m shit.yardstick`, one per event kind, each an integer from 0 to 1000.
 # The report multiplies each event count by its weight and sums them into "effort points". Points are an
