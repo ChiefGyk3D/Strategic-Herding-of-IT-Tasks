@@ -111,18 +111,25 @@ Call `shit.routing.resolve(settings, task_class)` with settings returned by `shi
 `ask_first`, together with the operator-supplied reason requirement. The caller must obtain the required approval
 outside this resolver.
 
+The resolver is a standalone API: a worker or wrapper calls it to pick a model and records the choice in a
+report. The shipped adapters do not call it and keep taking a model from their caller, so adding `[routing]` to the
+configuration changes nothing until a caller consults it.
+
+The names `any-model` and `local-only` are reserved for the degraded results below and cannot be listed as models.
+
 Without an active pace rule, resolution uses `models` followed by `fallbacks`. Pass `current_pace=<number>` to
 supply the operator's measurement. When `pace_threshold` exists and the value is strictly above it, resolution
-uses `pace_models` followed by `fallbacks`. Equal values do not switch. Omitting the threshold keeps the pace rule
+uses `pace_models` followed by `fallbacks`; a route with no `pace_models` keeps its `models`. Equal values do not switch. Omitting the threshold keeps the pace rule
 off by default.
 
 The adversarial-security route must name exactly the configured `cyber_model` as its primary. It has no implicit
 fallback; a fallback exists only when the operator writes one. Its pace list, when present, may only repeat that
-same cyber model.
+same cyber model. Setting `cyber_model` requires a security route.
 
 Pass `local_only=True` for a worker marked local-only. It receives only the configured `local_models` list,
 subject to the same ask-first gate. If that list is empty, the explicit result is `local-only`. With no route for a
-known class, the result is `any-model`. An unknown class fails closed with exit code 3.
+known class, the result is `any-model`. Degraded results carry `excluded`, the gated models that the caller must
+not pick without the ask-first approval. An unknown class fails closed with exit code 3.
 
 ## Outcome logging
 

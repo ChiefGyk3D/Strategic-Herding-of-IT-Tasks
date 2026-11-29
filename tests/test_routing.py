@@ -7,6 +7,8 @@ import _bootstrap
 from shit import artifacts, config, routing
 from shit.errors import ContractError, ShitError
 
+ROOT = _bootstrap.ROOT
+
 
 ROUTING_CONFIG = """\
 schema_version = 1
@@ -94,18 +96,18 @@ class RoutingTests(unittest.TestCase):
     def test_unconfigured_route_degrades_to_any_model(self):
         self.assertEqual(
             routing.resolve(self.settings, "lead"),
-            {"models": ["any-model"], "ask_first": []},
+            {"models": ["any-model"], "ask_first": [], "excluded": ["model-b"]},
         )
 
     def test_no_models_configured_degrades_to_any_model(self):
         settings = config.parse(ROUTING_CONFIG.split("\n[routing]\n", 1)[0])
         self.assertEqual(
             routing.resolve(settings, "lead"),
-            {"models": ["any-model"], "ask_first": []},
+            {"models": ["any-model"], "ask_first": [], "excluded": []},
         )
         self.assertEqual(
             routing.resolve(settings, "lead", local_only=True),
-            {"models": ["local-only"], "ask_first": []},
+            {"models": ["local-only"], "ask_first": [], "excluded": []},
         )
 
     def test_local_only_filters_route_or_degrades_explicitly(self):
@@ -137,7 +139,52 @@ class RoutingTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 3)
 
 
+    def test_huge_integer_pace_is_compared_without_overflow(self):
+        self.assertEqual(
+            routing.resolve(
+                self.settings, "implementer-well-specified", current_pace=10**1000
+            )["models"],
+            ["model-a"],
+        )
+
+    def test_security_pace_without_pace_list_keeps_cyber_primary(self):
+        self.assertEqual(
+            routing.resolve(
+                self.settings, "adversarial-security-review", current_pace=99
+            ),
+            {"models": ["cyber-model-x"], "ask_first": []},
+        )
+
+    def test_degraded_local_result_has_no_gated_leak(self):
+        empty_local = config.parse(
+            ROUTING_CONFIG.replace('local_models = ["local-model"]', "local_models = []")
+        )
+        result = routing.resolve(empty_local, "lead", local_only=True)
+        self.assertEqual(result["models"], ["local-only"])
+        self.assertEqual(result["excluded"], ["model-b"])
+
+
 class RoutingConfigTests(unittest.TestCase):
+    def test_sentinel_names_are_reserved(self):
+        for name in ("any-model", "local-only"):
+            with self.subTest(name=name):
+                with self.assertRaises(ContractError) as caught:
+                    config.parse(ROUTING_CONFIG.replace(
+                        '"cyber-model-x"]\nlocal', f'"cyber-model-x", "{name}"]\nlocal'
+                    ))
+                self.assertEqual(caught.exception.code, 3)
+
+    def test_cyber_model_requires_security_route(self):
+        with self.assertRaises(ContractError) as caught:
+            config.parse(ROUTING_CONFIG.replace(
+                '[routing.tasks.adversarial-security-review]\nmodels = ["cyber-model-x"]\n', ""
+            ))
+        self.assertEqual(caught.exception.code, 3)
+
+    def test_huge_integer_pace_threshold_is_accepted(self):
+        settings = config.parse(ROUTING_CONFIG.replace("1.0", "1" + "0" * 400, 1))
+        self.assertEqual(settings["routing"]["pace_threshold"], 10**400)
+
     def test_route_names_must_come_from_operator_model_list(self):
         with self.assertRaises(ContractError) as caught:
             config.parse(ROUTING_CONFIG.replace(

@@ -195,6 +195,8 @@ def _check_model_list(value, *, allow_empty=True):
     clean = []
     for item in value:
         _check_str(item)
+        if item in routing.SENTINELS:
+            raise rejected("routing: model name is reserved")
         clean.append(item)
     if len(set(clean)) != len(clean):
         raise rejected("routing: duplicate model name")
@@ -231,7 +233,9 @@ def _check_routing(value):
         raise rejected("routing: cyber model cannot be gated")
     pace = value.get("pace_threshold")
     if pace is not None and (
-        type(pace) not in (int, float) or not math.isfinite(pace) or pace < 0
+        type(pace) not in (int, float)
+        or (type(pace) is float and not math.isfinite(pace))
+        or pace < 0
     ):
         raise rejected("routing: pace threshold must be a non-negative number")
     tasks = value.get("tasks", {})
@@ -264,6 +268,8 @@ def _check_routing(value):
             "pace_models": pace_models,
             "evidence": evidence,
         }
+    if cyber_model is not None and "adversarial-security-review" not in clean_tasks:
+        raise rejected("routing: cyber model needs a security route")
     return {
         "models": models,
         "local_models": local_models,
