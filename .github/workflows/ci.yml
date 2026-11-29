@@ -30,14 +30,14 @@ jobs:
       docs-only: ${{ steps.c.outputs.docs-only }}
     steps:
       - id: c
-        uses: ChiefGyk3D/git-your-ship-together/.github/actions/classify-changes@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+        uses: ChiefGyk3D/git-your-ship-together/.github/actions/classify-changes@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
         with:
           docs-only-patterns: |
             docs/**/*.md
             *.md
 
   security:
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/security.yml@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
     permissions:
       contents: read
       security-events: write
@@ -53,9 +53,10 @@ jobs:
   python:
     needs: classify
     if: needs.classify.outputs.docs-only != 'true'
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/python-ci.yml@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
     permissions:
       contents: read
+      pull-requests: read
       id-token: write   # declared by the shared python-ci workflow; checked statically, unused here
     with:
       python-versions: '["3.11", "3.12", "3.13"]'
@@ -68,7 +69,7 @@ jobs:
   gate:
     if: always()
     needs: [classify, security, python]
-    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@9e0d7b2e7e8530e2b1bb200ecb4fbf6de021881f # v1.38.0
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/ci-gate.yml@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
     permissions: {}
     with:
       needs-json: '{"classify": "${{ needs.classify.result }}", "security": "${{ needs.security.result }}", "python": "${{ needs.python.result }}"}'
