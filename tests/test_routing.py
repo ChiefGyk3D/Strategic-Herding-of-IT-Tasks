@@ -121,12 +121,9 @@ class RoutingTests(unittest.TestCase):
             ),
             {"models": ["local-model"], "ask_first": []},
         )
-        self.assertEqual(
-            routing.resolve(
-                self.settings, "adversarial-security-review", local_only=True
-            ),
-            {"models": ["local-only"], "ask_first": [], "excluded": ["model-b"]},
-        )
+        with self.assertRaises(ContractError) as caught:
+            routing.resolve(self.settings, "adversarial-security-review", local_only=True)
+        self.assertEqual(caught.exception.code, 3)
 
     def test_unknown_task_class_is_refused(self):
         with self.assertRaises(ContractError) as caught:
@@ -376,12 +373,20 @@ class CyberTierGateTests(unittest.TestCase):
             config.parse(with_task("security-handoff", '["model-a"]'))
         self.assertEqual(caught.exception.code, 3)
 
-    def test_security_route_without_cyber_model_configured_is_unconstrained(self):
+    def test_security_route_without_cyber_model_configured_is_refused_at_load(self):
         text = ROUTING_CONFIG.replace('cyber_model = "cyber-model-x"\n', "").replace(
             '[routing.tasks.adversarial-security-review]\nmodels = ["cyber-model-x"]\n', "")
-        text += '\n[routing.tasks.security-handoff]\nmodels = ["model-a"]\n'
-        settings = config.parse(text)
-        self.assertEqual(routing.resolve(settings, "security-handoff")["models"], ["model-a"])
+        for name in SECURITY:
+            with self.subTest(task_class=name):
+                with self.assertRaises(ContractError) as caught:
+                    config.parse(text + f'\n[routing.tasks.{name}]\nmodels = ["model-a"]\n')
+                self.assertEqual(caught.exception.code, 3)
+
+    def test_every_security_row_must_be_exactly_the_cyber_model(self):
+        for name in SECURITY:
+            for models in ('[]', '["cyber-model-x", "model-a"]'):
+                with self.subTest(task_class=name, models=models), self.assertRaises(ContractError):
+                    config.parse(with_task(name, models))
 
     def test_resolver_never_returns_cyber_for_non_security_class(self):
         # Settings built by hand, bypassing config.parse: the resolver is a second wall.
@@ -437,12 +442,18 @@ class CyberTierGateTests(unittest.TestCase):
                     if "excluded" in result:
                         self.assertIn("cyber-model-x", result["excluded"])
 
-    def test_security_class_may_receive_cyber_model_in_degraded_local_mode(self):
-        settings = config.parse(ROUTING_CONFIG.replace(
-            'local_models = ["local-model"]', "local_models = []"))
-        result = routing.resolve(settings, "security-handoff", local_only=True)
-        self.assertEqual(result["models"], ["local-only"])
-        self.assertNotIn("cyber-model-x", result["excluded"])
+    def test_security_class_is_refused_never_degraded(self):
+        settings = config.parse(with_task("security-handoff", '["cyber-model-x"]'))
+        for local_only in (False, True):
+            for name in SECURITY:
+                with self.subTest(task_class=name, local_only=local_only):
+                    if name in settings["routing"]["tasks"] and not local_only:
+                        self.assertEqual(
+                            routing.resolve(settings, name)["models"], ["cyber-model-x"])
+                        continue
+                    with self.assertRaises(ContractError) as caught:
+                        routing.resolve(settings, name, local_only=local_only)
+                    self.assertEqual(caught.exception.code, 3)
 
     def test_one_provider_config_without_cyber_model_still_works(self):
         text = ROUTING_CONFIG.replace('cyber_model = "cyber-model-x"\n', "").replace(
@@ -568,32 +579,48 @@ class ExactCyberCheckTests(unittest.TestCase):
         return {"routing": cfg}
 
     def test_resolver_returns_only_the_exact_id_for_security_classes(self):
-        # Hand-built settings bypass config.parse: the resolver is the second wall on the effective model.
-        spellings = list(lookalikes().values()) + ["model-a"]
-        for task_class in SECURITY:
-            for local_only in (False, True):
-                for pace in (None, 99):
-                    with self.subTest(task_class=task_class, local_only=local_only, pace=pace):
-                        settings = self._hand_settings(
-                            task_class, spellings + [CYBER], spellings, spellings + [CYBER],
-                            spellings + ["local-model"])
-                        result = routing.resolve(settings, task_class, current_pace=pace,
-                                                 local_only=local_only)
-                        returned = result["models"] + [s["model"] for s in result["ask_first"]]
-                        for name in returned:
-                            self.assertIn(name, (CYBER, "any-model", "local-only"))
-                        if not local_only:
-                            self.assertEqual(result["models"], [CYBER])
-
-    def test_resolver_degrades_when_security_row_has_no_exact_id(self):
-        spellings = list(lookalikes().values()) + ["model-a"]
         for task_class in SECURITY:
             for pace in (None, 99):
                 with self.subTest(task_class=task_class, pace=pace):
-                    settings = self._hand_settings(task_class, spellings, spellings, spellings, [])
-                    result = routing.resolve(settings, task_class, current_pace=pace)
-                    self.assertEqual(result["models"], ["any-model"])
-                    self.assertNotIn(CYBER, result["excluded"])
+                    settings = self._hand_settings(
+                        task_class, [CYBER], [CYBER], [CYBER], ["local-model"])
+                    self.assertEqual(
+                        routing.resolve(settings, task_class, current_pace=pace),
+                        {"models": [CYBER], "ask_first": []})
+
+    def test_resolver_refuses_any_security_row_with_another_model(self):
+        # Hand-built settings bypass config.parse: the resolver is the second wall on the effective model.
+        others = list(lookalikes().values()) + ["model-a"]
+        for task_class in SECURITY:
+            for other in others:
+                for slot in ("models", "fallbacks", "pace"):
+                    for pace in (None, 99):
+                        with self.subTest(task_class=task_class, slot=slot, pace=pace):
+                            rows = {"models": [CYBER], "fallbacks": [], "pace": [CYBER]}
+                            rows[slot] = rows[slot] + [other]
+                            settings = self._hand_settings(
+                                task_class, rows["models"], rows["fallbacks"], rows["pace"], [])
+                            with self.assertRaises(ContractError) as caught:
+                                routing.resolve(settings, task_class, current_pace=pace)
+                            self.assertEqual(caught.exception.code, 3)
+
+    def test_resolver_refuses_security_without_exact_id_or_cyber_model(self):
+        others = list(lookalikes().values()) + ["model-a"]
+        for task_class in SECURITY:
+            with self.subTest(task_class=task_class, case="no exact id"):
+                settings = self._hand_settings(task_class, others, others, others, [])
+                with self.assertRaises(ContractError):
+                    routing.resolve(settings, task_class)
+            for cyber in (None, ""):
+                with self.subTest(task_class=task_class, cyber=cyber):
+                    settings = self._hand_settings(task_class, [CYBER], [], [], [])
+                    settings["routing"]["cyber_model"] = cyber
+                    with self.assertRaises(ContractError):
+                        routing.resolve(settings, task_class)
+            with self.subTest(task_class=task_class, case="no route"):
+                settings = self._hand_settings("lead", [CYBER], [], [], [])
+                with self.assertRaises(ContractError):
+                    routing.resolve(settings, task_class)
 
     def test_resolver_drops_folding_lookalikes_for_non_security_classes(self):
         spellings = [lookalikes()[n] for n in FOLDS_TO_CYBER]

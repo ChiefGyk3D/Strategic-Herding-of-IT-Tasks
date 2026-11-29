@@ -112,9 +112,12 @@ Call `shit.routing.resolve(settings, task_class)` with settings returned by `shi
 `ask_first`, together with the operator-supplied reason requirement. The caller must obtain the required approval
 outside this resolver.
 
-The resolver is a standalone API: a worker or wrapper calls it to pick a model and records the choice in a
-report. The shipped adapters do not call it and keep taking a model from their caller, so adding `[routing]` to the
-configuration changes nothing until a caller consults it.
+The launch boundary uses it. `Adapter.prepare(brief, settings=..., task_class=...)` runs `routing.select_model`,
+which calls the resolver. A model the brief names must be the resolver's result: a security class naming any other
+model is refused, and a general class naming the cyber model (in any spelling that folds to it) is refused. A brief
+with no model gets the routed one. Pass `settings` from `shit.config`; when a `cyber_model` is configured a known task
+class is required. With no `cyber_model` and no task class nothing is routed, so one-provider, several-provider and
+no-routing setups keep working and general work is unchanged.
 
 The names `any-model` and `local-only` are reserved for the degraded results below and cannot be listed as models.
 
@@ -123,13 +126,15 @@ supply the operator's measurement. When `pace_threshold` exists and the value is
 uses `pace_models` followed by `fallbacks`; a route with no `pace_models` keeps its `models`. Equal values do not switch. Omitting the threshold keeps the pace rule
 off by default.
 
-The adversarial-security route must name exactly the configured `cyber_model` as its primary. It has no implicit
-fallback; a fallback exists only when the operator writes one. Its pace list, when present, may only repeat that
-same cyber model. Setting `cyber_model` requires a security route.
+Every security class (the five listed below) needs a configured `cyber_model`. Each security row, in `models`,
+`fallbacks` and `pace_models`, may list only that exact id (case-sensitive, nothing folded), with `models` equal to
+it. Setting `cyber_model` requires an `adversarial-security-review` route. For a security class the resolver returns
+only that id; when it cannot (no cyber model, no route, a lookalike or other model in a row, or `local_only=True`)
+it refuses with exit code 3. It never returns `any-model`, `local-only`, or another model for security work.
 
 Pass `local_only=True` for a worker marked local-only. It receives only the configured `local_models` list,
 subject to the same ask-first gate. If that list is empty, the explicit result is `local-only`. With no route for a
-known class, the result is `any-model`. Degraded results carry `excluded`, the gated models that the caller must
+known non-security class, the result is `any-model`. Both degraded results apply to non-security classes only. Degraded results carry `excluded`, the gated models that the caller must
 not pick without the ask-first approval. An unknown class fails closed with exit code 3.
 
 ## Cyber-tier model: security work only

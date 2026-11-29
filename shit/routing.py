@@ -80,6 +80,37 @@ def _result(names, gated):
     return {"models": automatic, "ask_first": suggestions}
 
 
+def _resolve_security(route, cyber, task_class, local_only):
+    """A security class is served by the exact configured cyber model and nothing else. When that is not
+    available (no cyber model, no route, a local-only worker, or the exact id absent from the effective list) the
+    answer is a refusal, never a degraded sentinel and never another model."""
+    if not isinstance(cyber, str) or not cyber or local_only or route is None:
+        raise rejected(f"routing: {task_class}: security work needs the exact cyber model and no degraded mode")
+    # Every list the resolver could draw from, whatever the pace, so load and resolve judge the same rows.
+    names = [n for key in ("models", "fallbacks", "pace_models") for n in route.get(key) or []]
+    if not names or not all(is_cyber_model(n, cyber) for n in names):
+        raise rejected(f"routing: {task_class}: the effective route is not the exact cyber model")
+    return {"models": [cyber], "ask_first": []}
+
+
+def select_model(settings, task_class, model=None, *, current_pace=None):
+    """The single launch-boundary check: run the resolver and return the model a launch may use, or None for
+    'caller's choice'. A model the caller names must be the resolver's result; for a non-security class the
+    sentinel result allows any model except one that folds to the cyber model. Raises on any mismatch."""
+    result = resolve(settings, task_class, current_pace=current_pace)
+    chosen = result["models"]
+    if chosen == [ANY_MODEL]:
+        cyber = settings.get("routing", {}).get("cyber_model")
+        if model is not None and cyber is not None and same_model(model, cyber):
+            raise rejected(f"routing: {task_class}: the cyber model is limited to security work")
+        return model
+    if model is None:
+        return chosen[0]
+    if model not in chosen:
+        raise rejected(f"routing: {task_class}: the requested model is not the routed model")
+    return model
+
+
 def resolve(settings, task_class, *, current_pace=None, local_only=False):
     """Return automatic model choices and gated ask-first suggestions.
 
@@ -100,16 +131,13 @@ def resolve(settings, task_class, *, current_pace=None, local_only=False):
     local_models = routing.get("local_models", [])
     gated = routing.get("gated_models", {})
     cyber = routing.get("cyber_model")
+    if cyber_allowed(task_class):
+        return _resolve_security(route, cyber, task_class, local_only)
     # Second wall behind the config check: outside the security classes the cyber model is dropped from
     # every list (any case, any padding) and reported as excluded, so no mode falls through to it.
-    barred = [cyber] if cyber is not None and not cyber_allowed(task_class) else []
-    # A security class with a configured cyber model may be served by that exact id and nothing else, so what is
-    # returned is the effective model, not whatever the row happens to list.
-    pinned = cyber is not None and cyber_allowed(task_class)
+    barred = [cyber] if cyber is not None else []
 
     def allowed(names):
-        if pinned:
-            return [name for name in names if is_cyber_model(name, cyber)]
         return [name for name in names if not any(same_model(name, b) for b in barred)]
 
     if local_only:

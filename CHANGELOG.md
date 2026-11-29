@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Security classes never fall back: they need a configured cyber model, every security row must be exactly that id, and the resolver refuses instead of returning a degraded result. Adapters route through the resolver at launch (`prepare(settings=, task_class=)`) and refuse a model it did not choose. See `docs/routing.md`.
 - Port exact-match and effective-model checks for the cyber-tier model: the allow check is an exact, case-sensitive comparison with the configured id (folding is deny-side only, now covering punctuation and Unicode compatibility forms); every list of a security row is validated at load and filtered at resolve, so the model returned is the effective one. A security route with a configured cyber model must list that exact id only.
 - Restrict the operator-named cyber-tier model to security work and its reports. One set, `SECURITY_CLASSES`, lists the allowed classes (security review, adversarial review, findings report, security handoff, remediation advice, the last three new). Config validation refuses the model elsewhere in any case or padding, and the resolver never returns it for another class, including degraded and pace paths, which report it as excluded. See `docs/routing.md`.
 - Add a configurable shared validator for untrusted model output, with closed schemas and content-free rejection counters.

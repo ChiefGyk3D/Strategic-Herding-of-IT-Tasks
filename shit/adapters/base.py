@@ -14,7 +14,7 @@ Refusals use the shared exit codes (docs/exit-codes.md) and never echo the rejec
 import re
 from dataclasses import dataclass
 
-from shit import brief, evidence
+from shit import brief, evidence, routing
 from shit._text import check_size, check_text
 from shit.errors import HUMAN_APPROVAL, INPUT_LIMIT, USAGE, ContractError, rejected
 
@@ -123,16 +123,32 @@ class Adapter:
         """Return (argv or None, stdin). The prompt is data: it is never part of a shell string."""
         raise NotImplementedError
 
-    def prepare(self, brief_text, *, config=None, override=False):
-        """Validate the brief and the configuration, and return a Plan. Raises ContractError."""
+    def prepare(self, brief_text, *, config=None, override=False, settings=None, task_class=None):
+        """Validate the brief and the configuration, and return a Plan. Raises ContractError.
+
+        With `settings` (from shit.config) or a `task_class`, the launch goes through the model router: the class
+        must be a known one and any model the brief names must be the router's result (docs/routing.md). With a
+        cyber model configured the class is required. With neither, nothing is routed and nothing changes."""
         if override is not True and override is not False:
             raise _usage("override must be true or false")
         fields = brief.parse(brief_text)
-        settings, overrides = self._settings(config, override)
+        if settings is not None and not isinstance(settings, dict):
+            raise rejected("routing: settings must be a table")
+        settings = {} if settings is None else settings
+        if task_class is None:
+            if settings.get("routing", {}).get("cyber_model") is not None:
+                raise rejected("routing: a known task class is required")
+        elif task_class not in routing.TASK_CLASSES:
+            raise rejected("routing: a known task class is required")
+        else:
+            model = routing.select_model(settings, task_class, fields.get("model"))
+            if model is not None:
+                fields["model"] = model
+        adapter_settings, overrides = self._settings(config, override)
         prompt = _PREAMBLE + brief.render(fields) + _POSTAMBLE
-        argv, stdin = self.command(fields, prompt, settings["extra_args"])
+        argv, stdin = self.command(fields, prompt, adapter_settings["extra_args"])
         return Plan(self.name, prompt, argv, stdin, self.default_permissions, tuple(fields["scope"]), ENV_ALLOW,
-                    settings["timeout"], overrides)
+                    adapter_settings["timeout"], overrides)
 
     def _settings(self, config, override):
         config = {} if config is None else config

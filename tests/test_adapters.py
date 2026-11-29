@@ -369,3 +369,77 @@ class DescribeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RoutedLaunchTests(unittest.TestCase):
+    """The launch boundary runs the model router; a model the caller names must be the router's result."""
+
+    CYBER = "cyber-model-x"
+    TEXT = (
+        'schema_version = 1\n[project]\nname = "example-project"\n[tracker]\nrepository = "example-owner/example-repo"\n'
+        '[review]\ndestination = "reviewer"\n[storage]\nroot = ".shit"\n[log]\nfile = ".shit/events.jsonl"\n'
+        '[local_model]\ncontext_tokens = 32768\n[routing]\nmodels = ["model-a", "cyber-model-x"]\n'
+        'cyber_model = "cyber-model-x"\n[routing.tasks.adversarial-security-review]\nmodels = ["cyber-model-x"]\n'
+        '[routing.tasks.lead]\nmodels = ["model-a"]\n'
+    )
+
+    def setUp(self):
+        from shit import config
+
+        self.settings = config.parse(self.TEXT)
+
+    def prepare(self, name, task_class, model=None, settings=None):
+        fields = dict(GOOD_BRIEF)
+        if model is None:
+            fields.pop("model")
+        else:
+            fields["model"] = model
+        return adapters.get(name).prepare(
+            brief.render(fields), settings=self.settings if settings is None else settings,
+            task_class=task_class)
+
+    def test_security_class_gets_the_cyber_model_for_every_tool(self):
+        for name in ("claude", "codex", "copilot"):
+            for named in (None, self.CYBER):
+                with self.subTest(adapter=name, named=named):
+                    argv = self.prepare(name, "adversarial-security-review", named).argv
+                    self.assertEqual(argv[argv.index("--model") + 1], self.CYBER)
+
+    def test_general_class_naming_the_cyber_model_is_refused(self):
+        for name in ("claude", "codex", "copilot", "prompt"):
+            for spelling in (self.CYBER, "CYBER-MODEL-X", "cybermodelx"):
+                with self.subTest(adapter=name, spelling=spelling):
+                    with self.assertRaises(ContractError) as cm:
+                        self.prepare(name, "lead", spelling)
+                    self.assertEqual(cm.exception.code, 3)
+
+    def test_security_class_naming_another_model_is_refused(self):
+        for name in ("claude", "codex", "copilot", "prompt"):
+            for other in ("model-a", "CYBER-MODEL-X", self.CYBER + " "):
+                with self.subTest(adapter=name, other=other):
+                    with self.assertRaises(ContractError) as cm:
+                        self.prepare(name, "adversarial-security-review", other)
+                    self.assertEqual(cm.exception.code, 3)
+
+    def test_general_class_uses_its_routed_model(self):
+        argv = self.prepare("codex", "lead", "model-a").argv
+        self.assertEqual(argv[argv.index("--model") + 1], "model-a")
+        with self.assertRaises(ContractError):
+            self.prepare("codex", "lead", "model-b")
+
+    def test_unknown_or_missing_class_is_refused_when_cyber_is_configured(self):
+        for bad in (None, "nope", "", ["lead"]):
+            with self.subTest(task_class=bad):
+                with self.assertRaises(ContractError) as cm:
+                    self.prepare("claude", bad)
+                self.assertEqual(cm.exception.code, 3)
+
+    def test_security_class_without_cyber_model_configured_is_refused(self):
+        with self.assertRaises(ContractError):
+            self.prepare("claude", "security-review", None, settings={})
+
+    def test_no_cyber_model_configured_leaves_general_work_unchanged(self):
+        argv = self.prepare("claude", None, "example-model-1", settings={}).argv
+        self.assertEqual(argv[argv.index("--model") + 1], "example-model-1")
+        argv = self.prepare("claude", "lead", "example-model-1", settings={}).argv
+        self.assertEqual(argv[argv.index("--model") + 1], "example-model-1")

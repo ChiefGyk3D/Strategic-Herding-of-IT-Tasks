@@ -315,11 +315,9 @@ def _check_routing(value):
         evidence = route.get("evidence")
         if evidence is not None:
             _check_str(evidence)
-        if task_class == "adversarial-security-review":
-            if cyber_model is None or primary != [cyber_model]:
-                raise rejected("routing: security route must use the cyber model")
-            if pace_models and pace_models != [cyber_model]:
-                raise rejected("routing: security pace route must use the cyber model")
+        # Every security row, not one: the exact cyber model is the only primary, and it must exist.
+        if routing.cyber_allowed(task_class) and (cyber_model is None or primary != [cyber_model]):
+            raise rejected(f"routing: {task_class}: security route must use the cyber model")
         clean_tasks[task_class] = {
             "models": primary,
             "fallbacks": fallbacks,
