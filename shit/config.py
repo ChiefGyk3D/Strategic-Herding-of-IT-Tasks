@@ -35,6 +35,7 @@ _MAX_ROLES = 16
 _MAX_MODELS = 64
 _MAX_LIMIT = 10_000_000
 _MODES = ("warn", "fail")
+_MODEL_REJECT_MODES = ("block", "flag")
 _BACKENDS = (backend_name.SQLITE,)
 
 # Event kinds the yardstick report (shit/yardstick.py) can weight, in docs/schemas.md event order.
@@ -71,6 +72,13 @@ SCHEMA = {
     },
     "yardstick": {name: "weight" for name in WEIGHT_KEYS},
     "store": {"backend": "backend", "busy_timeout_ms": "timeout"},
+    "model_output": {
+        "max_bytes": "model_bytes",
+        "max_depth": "model_depth",
+        "allow_links": "bool",
+        "allow_markup": "bool",
+        "on_reject": "model_reject_mode",
+    },
 }
 REQUIRED = {
     "": ["schema_version"],
@@ -91,6 +99,13 @@ DEFAULTS = {
         "backend": backend_name.SQLITE,
         "busy_timeout_ms": 60000,
     },  # store.py keeps the timeout default equal
+    "model_output": {
+        "max_bytes": 65536,
+        "max_depth": 20,
+        "allow_links": False,
+        "allow_markup": False,
+        "on_reject": "block",
+    },
 }
 
 
@@ -130,6 +145,18 @@ def _check_value(kind, value):
     if kind == "timeout":
         if type(value) is not int or not 0 <= value <= 600000:
             raise rejected("store: busy_timeout_ms must be an integer from 0 to 600000")
+        return value
+    if kind == "model_bytes":
+        if type(value) is not int or not 1 <= value <= _MAX_LIMIT:
+            raise rejected("model_output: max_bytes must be an integer from 1 to 10000000")
+        return value
+    if kind == "model_depth":
+        if type(value) is not int or not 1 <= value <= 100:
+            raise rejected("model_output: max_depth must be an integer from 1 to 100")
+        return value
+    if kind == "model_reject_mode":
+        if value not in _MODEL_REJECT_MODES:
+            raise rejected("model_output: on_reject must be block or flag")
         return value
     if kind == "backend":
         if value not in _BACKENDS:

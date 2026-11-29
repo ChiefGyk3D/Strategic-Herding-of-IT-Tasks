@@ -99,6 +99,19 @@ context_tokens = 32768
 # 0 fails at once. A wait that runs out is exit code 13 ("store busy"), safe to retry. Default: 60000.
 # busy_timeout_ms = 60000
 
+[model_output]
+# Maximum UTF-8 bytes accepted before parsing a model reply. Integer 1 to 10000000. Default: 65536.
+max_bytes = 65536
+# Maximum nesting depth accepted in parsed JSON. Integer 1 to 100. Default: 20.
+max_depth = 20
+# Whether bounded text fields may contain links. Default: false.
+allow_links = false
+# Whether bounded text fields may contain rendering HTML or Markdown. Default: false.
+allow_markup = false
+# Rejection handling: "block" rejects normally; "flag" also counts and logs the reason for review.
+# Both modes reject the text for use. There is no allow-through mode. Default: "block".
+on_reject = "block"
+
 [yardstick]
 # Optional weights for `python3 -m shit.yardstick`, one per event kind, each an integer from 0 to 1000.
 # The report multiplies each event count by its weight and sums them into "effort points". Points are an
