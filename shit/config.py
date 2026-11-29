@@ -33,6 +33,8 @@ _MAX_TEXT = 500
 _MAX_ROLES = 16
 _MAX_LIMIT = 10_000_000
 _MODES = ("warn", "fail")
+_IDLE_MODES = ("off", "warn", "block")
+_IDLE_SOURCES = ("queue", "file")
 _MODEL_REJECT_MODES = ("block", "flag")
 _BACKENDS = (backend_name.SQLITE,)
 
@@ -49,10 +51,11 @@ WEIGHT_KEYS = (
 )
 _MAX_WEIGHT = 1000
 
-# table -> {key: kind}. Kinds: "int1" exact schema version, "text" bounded string, "slug" lowercase slug,
+# table -> {key: kind}. Kinds: "int1" exact schema version, "text" bounded string, "line" bounded single-line string, "slug" lowercase slug,
 # "repo" owner/repo reference, "host" code host name, "log" path under .shit, "root" the fixed storage root, "bool", "window"
 # context size in tokens, "slugs" list of slugs, "weight" integer 0 to 1000, "limit" positive int up to 10 million,
-# "mode" warn or fail, "timeout" milliseconds 0 to 600000 (the store lock wait). The top level has only schema_version.
+# "mode" warn or fail, "idlemode" off, warn or block, "idlesource" queue or file, "capacity" integer 1 to 1000,
+# "gap" seconds 0 to 86400, "blocks" integer 0 to 1000, "ready" path under .shit (the idle policy's ready-work file), "timeout" milliseconds 0 to 600000 (the store lock wait). The top level has only schema_version.
 SCHEMA = {
     "": {"schema_version": "int1"},
     "project": {"name": "slug"},
@@ -70,6 +73,15 @@ SCHEMA = {
     },
     "yardstick": {name: "weight" for name in WEIGHT_KEYS},
     "store": {"backend": "backend", "busy_timeout_ms": "timeout"},
+    "idle": {
+        "mode": "idlemode",
+        "capacity": "capacity",
+        "min_gap_seconds": "gap",
+        "max_blocks_per_hour": "blocks",
+        "source": "idlesource",
+        "ready_file": "ready",
+        "message": "line",
+    },
     "model_output": {
         "max_bytes": "model_bytes",
         "max_depth": "model_depth",
@@ -97,6 +109,15 @@ DEFAULTS = {
         "backend": backend_name.SQLITE,
         "busy_timeout_ms": 60000,
     },  # store.py keeps the timeout default equal
+    # Warn is the safe default: the idle check reports and never blocks until the operator sets "block".
+    "idle": {
+        "mode": "warn",
+        "capacity": 6,
+        "min_gap_seconds": 300,
+        "max_blocks_per_hour": 3,
+        "source": "queue",
+        "message": "dispatch ready work before ending the turn",
+    },
     "model_output": {
         "max_bytes": 65536,
         "max_depth": 20,
@@ -144,6 +165,26 @@ def _check_value(kind, value):
         if type(value) is not int or not 0 <= value <= 600000:
             raise rejected("store: busy_timeout_ms must be an integer from 0 to 600000")
         return value
+    if kind == "idlemode":
+        if value not in _IDLE_MODES:
+            raise rejected("idle: mode must be off, warn or block")
+        return value
+    if kind == "idlesource":
+        if value not in _IDLE_SOURCES:
+            raise rejected("idle: source must be queue or file")
+        return value
+    if kind == "capacity":
+        if type(value) is not int or not 1 <= value <= 1000:
+            raise rejected("idle: capacity must be an integer from 1 to 1000")
+        return value
+    if kind == "gap":
+        if type(value) is not int or not 0 <= value <= 86400:
+            raise rejected("idle: min_gap_seconds must be an integer from 0 to 86400")
+        return value
+    if kind == "blocks":
+        if type(value) is not int or not 0 <= value <= 1000:
+            raise rejected("idle: max_blocks_per_hour must be an integer from 0 to 1000")
+        return value
     if kind == "model_bytes":
         if type(value) is not int or not 1 <= value <= _MAX_LIMIT:
             raise rejected("model_output: max_bytes must be an integer from 1 to 10000000")
@@ -174,6 +215,8 @@ def _check_value(kind, value):
             raise rejected("roles: duplicate name")
         return list(value)
     _check_str(value)
+    if kind == "line" and "\n" in value:
+        raise rejected("value must be a single line")
     if kind == "slug" and not _SLUG.fullmatch(value):
         raise rejected("name must be a lowercase slug")
     if kind == "repo" and not _REPO.fullmatch(value):
@@ -182,6 +225,8 @@ def _check_value(kind, value):
         raise rejected("tracker: host must be a host name")
     if kind == "root" and value != ".shit":
         raise rejected("storage: root must be .shit")
+    if kind == "ready" and (not _LOG.fullmatch(value) or ".." in value.split("/")):
+        raise rejected("idle: ready_file must stay under .shit")
     if kind == "log" and (not _LOG.fullmatch(value) or ".." in value.split("/")):
         raise rejected("log: file must stay under .shit")
     return value
@@ -231,6 +276,8 @@ def parse(text):
     for table, defaults in DEFAULTS.items():
         if table not in out:
             out[table] = dict(defaults)
+    if out["idle"]["source"] == "file" and "ready_file" not in out["idle"]:
+        raise rejected("idle: ready_file is required when source is file")
     return out
 
 
