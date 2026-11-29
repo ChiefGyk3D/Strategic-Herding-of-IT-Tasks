@@ -6,6 +6,7 @@
 - Reject overflowing JSON numbers such as `1e1000000` in the model-output validator, so no non-finite float passes.
 - Harden the model-output validator: bound nesting before parsing, refuse a top-level `Schema.any()`, require boolean `allow_links` and `allow_markup`, derive the rejection exit code from the reason, and reject unpaired surrogates instead of raising.
 - Add the configurable idle policy: `shit ready` lists ready work from the queue or a JSON file, and `shit idle check` warns (default) or blocks while worker capacity is free, with an `[idle]` configuration table, debounce, a per-hour block cap, owner-message protection, fail-open degraded notices, and an optional hook example. See `docs/idle-policy.md`.
+- Design configurable, tool-agnostic session suggestions for compaction and workstream splits, with safe handoff skeletons and content-free outcome measurement.
 - Rewrite the SQLite store, queue, audit export, bounded-work, lifecycle, exit-code, and threat-model documentation to match the shipped database backend.
 - Add a code-built registry and AST guard for paths that send untrusted text to a model.
 - Add a practical local-model guide for Ollama and LM Studio, including measured hardware limits and the current integration status.
