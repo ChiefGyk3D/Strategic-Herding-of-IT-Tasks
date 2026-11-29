@@ -234,11 +234,17 @@ def _check_value(kind, value):
     return value
 
 
-def _check_model_list(value, *, allow_empty=True):
+def _check_model_list(value, *, allow_empty=True, barred=None, pinned=None, task_class=None):
+    """Validate a model list. With `barred` set, a name that folds to it (case, padding,
+    punctuation, Unicode) is refused for the class. With `pinned` set (security rows), only that exact id passes."""
     if not isinstance(value, list) or len(value) > _MAX_MODELS or (not allow_empty and not value):
         raise rejected("routing: model list is invalid")
     clean = []
     for item in value:
+        if barred is not None and routing.same_model(item, barred):
+            raise rejected(f"routing: {task_class}: the cyber model is limited to security work")
+        if pinned is not None and not routing.is_cyber_model(item, pinned):
+            raise rejected(f"routing: {task_class}: a security route must list the exact cyber model only")
         _check_str(item)
         if item in routing.SENTINELS:
             raise rejected("routing: model name is reserved")
@@ -256,14 +262,16 @@ def _check_routing(value):
     } for key in value):
         raise rejected("unknown key")
     models = _check_model_list(value.get("models", []))
-    local_models = _check_model_list(value.get("local_models", []))
-    if any(name not in models for name in local_models):
-        raise rejected("routing: local model is not listed")
     cyber_model = value.get("cyber_model")
     if cyber_model is not None:
         _check_str(cyber_model)
         if cyber_model not in models:
             raise rejected("routing: cyber model is not listed")
+    local_models = _check_model_list(
+        value.get("local_models", []), barred=cyber_model, task_class="local_models"
+    )
+    if any(name not in models for name in local_models):
+        raise rejected("routing: local model is not listed")
     gated_models = value.get("gated_models", {})
     if not isinstance(gated_models, dict) or len(gated_models) > _MAX_MODELS:
         raise rejected("routing: gated models must be a table")
@@ -294,19 +302,22 @@ def _check_routing(value):
             key not in {"models", "fallbacks", "pace_models", "evidence"} for key in route
         ):
             raise rejected("routing: task route is invalid")
-        primary = _check_model_list(route.get("models", []))
-        fallbacks = _check_model_list(route.get("fallbacks", []))
-        pace_models = _check_model_list(route.get("pace_models", []))
+        # Security classes may use the cyber model; every other class (and any class added later) may not.
+        barred = None if routing.cyber_allowed(task_class) else cyber_model
+        # Security rows (every list the resolver can draw from) must be the exact cyber id when one is configured.
+        pinned = cyber_model if routing.cyber_allowed(task_class) else None
+        kw = {"barred": barred, "pinned": pinned, "task_class": task_class}
+        primary = _check_model_list(route.get("models", []), **kw)
+        fallbacks = _check_model_list(route.get("fallbacks", []), **kw)
+        pace_models = _check_model_list(route.get("pace_models", []), **kw)
         if any(name not in models for name in primary + fallbacks + pace_models):
             raise rejected("routing: task model is not listed")
         evidence = route.get("evidence")
         if evidence is not None:
             _check_str(evidence)
-        if task_class == "adversarial-security-review":
-            if cyber_model is None or primary != [cyber_model]:
-                raise rejected("routing: security route must use the cyber model")
-            if pace_models and pace_models != [cyber_model]:
-                raise rejected("routing: security pace route must use the cyber model")
+        # Every security row, not one: the exact cyber model is the only primary, and it must exist.
+        if routing.cyber_allowed(task_class) and (cyber_model is None or primary != [cyber_model]):
+            raise rejected(f"routing: {task_class}: security route must use the cyber model")
         clean_tasks[task_class] = {
             "models": primary,
             "fallbacks": fallbacks,

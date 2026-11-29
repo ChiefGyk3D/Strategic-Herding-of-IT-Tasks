@@ -81,8 +81,9 @@ Every name used by `models`, `fallbacks`, `pace_models`, `local_models`, `cyber_
 must occur in `routing.models`. Lists are ordered. Duplicate names, unknown keys or classes, unlisted names,
 and invalid types are refused.
 
-The ten recognized task classes are `public-voice`, `internal-text`, `implementer-well-specified`,
-`implementer-ambiguous`, `review-non-security`, `adversarial-security-review`, `design-and-judgment`, `lead`,
+The fourteen recognized task classes are `public-voice`, `internal-text`, `implementer-well-specified`,
+`implementer-ambiguous`, `review-non-security`, `security-review`, `adversarial-security-review`,
+`security-findings-report`, `security-handoff`, `security-remediation-advice`, `design-and-judgment`, `lead`,
 `cheap-mechanical`, and `local-text`.
 
 The optional `evidence` value is free text retained with the row. Suggested vocabulary is:
@@ -111,9 +112,12 @@ Call `shit.routing.resolve(settings, task_class)` with settings returned by `shi
 `ask_first`, together with the operator-supplied reason requirement. The caller must obtain the required approval
 outside this resolver.
 
-The resolver is a standalone API: a worker or wrapper calls it to pick a model and records the choice in a
-report. The shipped adapters do not call it and keep taking a model from their caller, so adding `[routing]` to the
-configuration changes nothing until a caller consults it.
+The launch boundary uses it. `Adapter.prepare(brief, settings=..., task_class=...)` runs `routing.select_model`,
+which calls the resolver. A model the brief names must be the resolver's result: a security class naming any other
+model is refused, and a general class naming the cyber model (in any spelling that folds to it) is refused. A brief
+with no model gets the routed one. Pass `settings` from `shit.config`; when a `cyber_model` is configured a known task
+class is required. With no `cyber_model` and no task class nothing is routed, so one-provider, several-provider and
+no-routing setups keep working and general work is unchanged.
 
 The names `any-model` and `local-only` are reserved for the degraded results below and cannot be listed as models.
 
@@ -122,14 +126,36 @@ supply the operator's measurement. When `pace_threshold` exists and the value is
 uses `pace_models` followed by `fallbacks`; a route with no `pace_models` keeps its `models`. Equal values do not switch. Omitting the threshold keeps the pace rule
 off by default.
 
-The adversarial-security route must name exactly the configured `cyber_model` as its primary. It has no implicit
-fallback; a fallback exists only when the operator writes one. Its pace list, when present, may only repeat that
-same cyber model. Setting `cyber_model` requires a security route.
+Every security class (the five listed below) needs a configured `cyber_model`. Each security row, in `models`,
+`fallbacks` and `pace_models`, may list only that exact id (case-sensitive, nothing folded), with `models` equal to
+it. Setting `cyber_model` requires an `adversarial-security-review` route. For a security class the resolver returns
+only that id; when it cannot (no cyber model, no route, a lookalike or other model in a row, or `local_only=True`)
+it refuses with exit code 3. It never returns `any-model`, `local-only`, or another model for security work.
 
 Pass `local_only=True` for a worker marked local-only. It receives only the configured `local_models` list,
 subject to the same ask-first gate. If that list is empty, the explicit result is `local-only`. With no route for a
-known class, the result is `any-model`. Degraded results carry `excluded`, the gated models that the caller must
+known non-security class, the result is `any-model`. Both degraded results apply to non-security classes only. With a `cyber_model` configured, a launch under `any-model` must name its model (the tool's own default is refused). Degraded results carry `excluded`, the gated models that the caller must
 not pick without the ask-first approval. An unknown class fails closed with exit code 3.
+
+## Cyber-tier model: security work only
+
+The name in `cyber_model` is the operator's own; SHIT ships no default and works with one provider, another
+provider, or both. The rule follows the purpose of the work, not the verb. The cyber model may be used for security
+work and its reports: `security-review`, `adversarial-security-review`, `security-findings-report`,
+`security-handoff`, and `security-remediation-advice`. Writing that is part of that security work (findings,
+review tables, suggestions, handoffs) is allowed. General work is not: documents, issue or pull request text
+unrelated to a security review, copy, drafts, summaries, design text, and code implementation never receive it.
+
+It is enforced in two places, both reading one set, `shit.routing.SECURITY_CLASSES`:
+
+- `shit.config` refuses the cyber model in `models`, `fallbacks` or `pace_models` of any class outside that set, and
+  in `local_models`. Case and surrounding spaces do not matter. The error names the class only.
+- `shit.routing.resolve` drops the cyber model from every list for a class outside the set, in every path: primary,
+  fallback, pace switch and `local_only`. When nothing else is left, the result is the degraded `any-model` or
+  `local-only`, and `excluded` lists the cyber model with the gated models. It never falls through to it.
+
+A class not in the set, including a class added later, is not allowed by default. Adding a class to the set is a
+code change reviewed as one.
 
 ## Outcome logging
 

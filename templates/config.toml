@@ -65,7 +65,9 @@ context_tokens = 32768
 
 # Add only the task routes the team wants to control. Each name must occur in routing.models. The recognized
 # classes are public-voice, internal-text, implementer-well-specified, implementer-ambiguous,
-# review-non-security, adversarial-security-review, design-and-judgment, lead, cheap-mechanical, and local-text.
+# review-non-security, security-review, adversarial-security-review, security-findings-report, security-handoff,
+# security-remediation-advice, design-and-judgment, lead, cheap-mechanical, and local-text. The cyber-tier model may
+# appear only in the security-* and adversarial-security-review classes.
 # [routing.tasks.implementer-well-specified]
 # models = ["model-a"]
 # fallbacks = ["model-b"]
