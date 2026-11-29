@@ -31,6 +31,7 @@ from . import (
     check,
     commands,
     file_backend_state,
+    idle,
     store,
 )
 from . import project as project_mod
@@ -107,6 +108,7 @@ def register(subparsers):
 
     check.register(subparsers)
     audit.register(subparsers)
+    idle.register(subparsers)
 
 
 def _evidence_args(a):
