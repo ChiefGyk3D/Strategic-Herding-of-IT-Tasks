@@ -70,6 +70,31 @@ class JsonReplyTests(unittest.TestCase):
             ):
                 parse_json_reply(text, schema=OBJECT, max_bytes=500)
 
+    def test_overflowing_numbers_are_rejected_as_non_finite(self):
+        cases = (
+            '{"status":"ok","count":1e1000000}',
+            '{"status":"ok","count":-1e1000000}',
+            '{"status":"ok","count":1E999}',
+            '{"status":"ok","extra":[1,[2,1e1000000]]}',
+            '{"status":"ok","extra":{"a":{"b":-1e1000000}}}',
+            '```json\n{"status":"ok","count":1e1000000}\n```',
+        )
+        for text in cases:
+            with (
+                self.subTest(text=text),
+                self.assertRaisesRegex(ModelOutputRejected, "non_finite_number"),
+            ):
+                parse_json_reply(text, schema=OBJECT, max_bytes=500)
+
+    def test_ordinary_floats_are_still_parsed(self):
+        schema = Schema.object({"status": Schema.string()}, required=("status",))
+        for text in ('{"status":"ok","x":1.5}', '{"status":"ok","x":[1e300,-2.5e-5]}'):
+            with self.subTest(text=text):
+                try:
+                    parse_json_reply(text, schema=schema, max_bytes=500)
+                except ModelOutputRejected as error:
+                    self.assertNotEqual(error.reason, "non_finite_number")
+
     def test_size_is_checked_before_json_parsing(self):
         text = "{" + "x" * 100
         with self.assertRaises(ModelOutputRejected) as caught:

@@ -7,6 +7,7 @@ the rejected input, and it does not attempt to repair a model reply.
 from __future__ import annotations
 
 import json
+import math
 import re
 import unicodedata
 from collections import Counter
@@ -241,6 +242,15 @@ def _non_finite(_value):
     raise ModelOutputRejected("non_finite_number")
 
 
+def _finite_float(text):
+    # An overflowing literal such as 1e1000000 parses to inf without
+    # touching parse_constant, so check every float result.
+    value = float(text)
+    if not math.isfinite(value):
+        raise ModelOutputRejected("non_finite_number")
+    return value
+
+
 def _depth(value, limit):
     stack = [(value, 1)]
     deepest = 0
@@ -283,7 +293,10 @@ def parse_json_reply(text, *, schema, max_bytes, max_depth=20):
     for candidate in candidates:
         try:
             value = json.loads(
-                candidate, object_pairs_hook=_pairs, parse_constant=_non_finite
+                candidate,
+                object_pairs_hook=_pairs,
+                parse_constant=_non_finite,
+                parse_float=_finite_float,
             )
             break
         except ModelOutputRejected:
