@@ -120,11 +120,13 @@ class JsonReplyTests(unittest.TestCase):
 
     def test_depth_is_bounded_before_the_parser_builds_the_value(self):
         text = "[" * 200000 + "]" * 200000
-        with mock.patch("shit.modelout.json.loads") as loads:
-            with self.assertRaises(ModelOutputRejected) as caught:
-                parse_json_reply(
-                    text, schema=Schema.array(), max_bytes=1_000_000, max_depth=20
-                )
+        with (
+            mock.patch("shit.modelout.json.loads") as loads,
+            self.assertRaises(ModelOutputRejected) as caught,
+        ):
+            parse_json_reply(
+                text, schema=Schema.array(), max_bytes=1_000_000, max_depth=20
+            )
         loads.assert_not_called()
         self.assertEqual(caught.exception.reason, "max_depth")
         self.assertEqual(caught.exception.code, 7)
