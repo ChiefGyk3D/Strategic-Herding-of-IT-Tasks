@@ -96,13 +96,17 @@ def _resolve_security(route, cyber, task_class, local_only):
 def select_model(settings, task_class, model=None, *, current_pace=None):
     """The single launch-boundary check: run the resolver and return the model a launch may use, or None for
     'caller's choice'. A model the caller names must be the resolver's result; for a non-security class the
-    sentinel result allows any model except one that folds to the cyber model. Raises on any mismatch."""
+    sentinel result allows any named model except one that folds to the cyber model, and with a cyber model
+    configured a named model is required (never the tool's default). Raises on any mismatch."""
     result = resolve(settings, task_class, current_pace=current_pace)
     chosen = result["models"]
     if chosen == [ANY_MODEL]:
         cyber = settings.get("routing", {}).get("cyber_model")
-        if model is not None and cyber is not None and same_model(model, cyber):
-            raise rejected(f"routing: {task_class}: the cyber model is limited to security work")
+        if cyber is None:
+            return model
+        # With a cyber model configured the tool's own default could be that model, so the caller must name one.
+        if model is None or same_model(model, cyber):
+            raise rejected(f"routing: {task_class}: name a model; the provider default is not allowed here")
         return model
     if model is None:
         return chosen[0]

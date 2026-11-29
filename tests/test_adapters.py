@@ -443,3 +443,26 @@ class RoutedLaunchTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--model") + 1], "example-model-1")
         argv = self.prepare("claude", "lead", "example-model-1", settings={}).argv
         self.assertEqual(argv[argv.index("--model") + 1], "example-model-1")
+
+    # A general class with no route resolves to the any-model sentinel; the deny check still has to hold.
+
+    def test_sentinel_result_refuses_a_named_cyber_model(self):
+        for name in ("claude", "codex", "copilot", "prompt"):
+            for spelling in (self.CYBER, "CYBER-MODEL-X", " cyber-model-x", "cybermodelx"):
+                with self.subTest(adapter=name, spelling=spelling), self.assertRaises(ContractError) as cm:
+                    self.prepare(name, "public-voice", spelling)
+                self.assertEqual(cm.exception.code, 3)
+
+    def test_sentinel_result_refuses_an_unnamed_model_when_cyber_is_configured(self):
+        for name in ("claude", "codex", "copilot", "prompt"):
+            with self.subTest(adapter=name), self.assertRaises(ContractError) as cm:
+                self.prepare(name, "public-voice", None)
+            self.assertEqual(cm.exception.code, 3)
+
+    def test_sentinel_result_allows_another_named_model(self):
+        argv = self.prepare("codex", "public-voice", "model-b").argv
+        self.assertEqual(argv[argv.index("--model") + 1], "model-b")
+
+    def test_sentinel_result_unchanged_without_a_cyber_model(self):
+        plan = self.prepare("codex", "public-voice", None, settings={})
+        self.assertNotIn("--model", plan.argv)

@@ -134,7 +134,7 @@ it refuses with exit code 3. It never returns `any-model`, `local-only`, or anot
 
 Pass `local_only=True` for a worker marked local-only. It receives only the configured `local_models` list,
 subject to the same ask-first gate. If that list is empty, the explicit result is `local-only`. With no route for a
-known non-security class, the result is `any-model`. Both degraded results apply to non-security classes only. Degraded results carry `excluded`, the gated models that the caller must
+known non-security class, the result is `any-model`. Both degraded results apply to non-security classes only. With a `cyber_model` configured, a launch under `any-model` must name its model (the tool's own default is refused). Degraded results carry `excluded`, the gated models that the caller must
 not pick without the ask-first approval. An unknown class fails closed with exit code 3.
 
 ## Cyber-tier model: security work only
