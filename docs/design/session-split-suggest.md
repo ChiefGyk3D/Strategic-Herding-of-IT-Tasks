@@ -11,6 +11,8 @@ The operator chooses which signals exist, their thresholds, the debounce policy,
 
 This design builds on the authoritative SQLite store described in [store.md](../store.md), the queue and lease semantics in [queue.md](../queue.md), and the existing handoff field set in [`templates/handoff.md`](../../templates/handoff.md). No idle-policy design was present when this note was written, so this design creates no compatibility claim for one.
 
+Parity: the sister project SAFO has a design for the same feature. Port decision: this design ports its three review outcomes (captured declaration, would-have logging, per-session serialization) as configurable behavior. The SAFO-specific operator setup is not ported; here every source, threshold, and wording stays operator-configured. Any later change to either design states its port decision for the other.
+
 ## 2. Goals, non-goals, and constraints
 
 Goals:
@@ -101,7 +103,9 @@ Configuration contains:
 - warning and suggestion wording for each kind;
 - `warn_first`, consecutive-hit count, cooldown, and reset threshold;
 - bounds for observation sets, handoff rows, state, and the measurement log;
-- the session's declared issue set and workstream path sets, supplied explicitly by the wrapper or operator.
+- the session's declared issue set, workstream path sets, and declared task identifiers, supplied explicitly by the wrapper or operator.
+
+The declared sets are captured once per session, at session start, from trusted state (the operator's configuration or the wrapper's own record). The start event supplies only its source, the session identifier, and the working directory; it carries no conversation text, and later checks read the captured sets and never re-derive them from anything the session says or touches. A check for a session with no captured declaration treats drift signals as unknown.
 
 There is no universal numeric threshold: a tool that reports exact capacity and a tool that estimates size do not have equivalent evidence. A shipped example profile may illustrate values, but installation requires the operator to choose or explicitly accept them. Unknown keys, invalid ranges, unsafe wording, duplicate sources, and rules that reference disabled signals are configuration errors. They disable this feature for that check and produce only a bounded safe degraded line; they never block the worker.
 
@@ -128,6 +132,8 @@ ARMED -> CANDIDATE -> WARNED -> SUGGESTED -> COOLDOWN -> ARMED
 - A change from a compact candidate to a split candidate may emit the higher-priority split warning or suggestion once; it does not inherit a compact hit count.
 - Restarted or missing state may cause one extra advisory line, never a blocked command. Corrupt, symlinked, oversized, multiply linked, or broadly writable state is ignored and reported through the safe degraded line.
 
+Checks are serialized per session. Each check takes an exclusive, non-blocking advisory lock on a private lock file next to the session state, then reads state, decides, writes state by atomic replacement, and releases the lock, all within one bounded critical section; the measurement append happens inside it so a duplicate decision cannot be logged. A check that cannot take the lock immediately does not wait and does not emit: it records nothing and returns quietly, because the holder is already deciding for that session. The lock is a kernel advisory lock on an open file descriptor, so a crash or kill releases it with the process and there is no stale-lock cleanup to get wrong; the lock file is never deleted by a check and is only ever the same private regular single-link file as the state. Each state record carries a monotonically increasing revision, and a write verifies the revision it read, so a check that somehow overlaps (a platform without advisory locks) loses the write instead of overwriting a counter, and at worst one extra advisory line appears, as with restart. A lock file that is missing, symlinked, multiply linked, or broadly writable is treated like corrupt state: ignored with the safe degraded line.
+
 Hooks run after a completed turn or at another tool-defined safe point. They must not run inside a store write transaction. Manual and periodic integrations call the same evaluator:
 
 ```text
@@ -138,13 +144,17 @@ The name and arguments are a design target, not a shipped command. A periodic pr
 
 ## 7. Handoff skeleton generator
 
-`SPLIT` offers a generator that reads one consistent, verified store snapshot. It does not mutate the queue or create a claim. The snapshot selects, within configured bounds:
+`SPLIT` offers a generator that reads one consistent, verified store snapshot. It does not mutate the queue or create a claim.
 
-- open tasks relevant to the declared issue and path sets;
-- live leases as the current claims, including task, step, state, and expiry status but excluding credentials;
-- queue entries needed to show ready, waiting, dispatched, running, review, held, failed, and dependency state.
+Selection is by explicit input, never inference. The only matching input is the set of task identifiers the wrapper or operator declares for the workstream being moved (the same declaration that names the session's issue set). The store records lifecycle metadata and record indexes, not an issue or path association, so the generator does not match on task titles, summaries, brief text, issue numbers, or paths. Within configured bounds, for exactly those declared identifiers, it reads:
 
-The generator maps those facts into a reviewable skeleton compatible with `templates/handoff.md`, plus three clearly marked generated sections: `open_tasks`, `current_claims`, and `queue`. Fields the store cannot supply remain placeholders. It includes provenance (`store snapshot time` and a content digest) so the next session can tell when it is stale. It does not guess intent, approval, next owner, test status, or completed work.
+- each declared task and its lifecycle state;
+- live leases on those tasks as the current claims, including task, step, state, and expiry status but excluding credentials;
+- queue entries for those tasks, and entries they depend on or that depend on them (one hop), showing ready, waiting, dispatched, running, review, held, failed, and dependency state.
+
+A declared identifier the store does not know is counted, never echoed, and produces the degraded generator line. With no declared identifiers there is no store-backed selection: the generator emits only the placeholder skeleton and says so. Two adapters given the same declaration and the same snapshot produce the same selection. Path and issue drift decide only whether `SPLIT` is suggested, never which tasks are exported.
+
+The output is a draft, not a valid handoff. The existing handoff reader accepts only its fixed field set, rejects unknown keys, and rejects unfilled placeholders. The generated facts therefore go in three clearly headed fenced blocks (`open_tasks`, `current_claims`, `queue`), which the reader ignores, with no new keys and no change to the reader or the template. At most one bounded line of counts may be offered for the operator to paste into the open items field. Every field the store cannot supply stays a placeholder, so the draft fails the reader until a human fills it. That failure is the intended review gate: it becomes parser-valid only after the operator fills each field, reviews the blocks, and runs the reader. A test pins this: the untouched draft is rejected, and the same draft with every field filled by the test is accepted with the three blocks present. It includes provenance (`store snapshot time` and a content digest) in a block so the next session can tell when it is stale. It does not guess intent, approval, next owner, test status, or completed work.
 
 Store verification, snapshot acquisition, or body verification failure produces no partial handoff. The suggestion still appears, followed only when requested by a separate safe degraded line for the generator. Output goes to standard output or an explicitly selected new file; an existing file is never overwritten. Before use, the operator reviews and sanitizes it under the existing handoff/export rules.
 
@@ -152,16 +162,17 @@ The current command-line interface has no queue command group, as documented in 
 
 ## 8. Measurement and outcome attribution
 
-The append-only bounded log records one row per warning, suggestion, degradation, and outcome:
+The append-only bounded log records one row per warning, suggestion, would-have, degradation, and outcome:
 
 - schema version, random event id, and random session id;
 - UTC timestamp;
-- event kind (`warning`, `suggestion`, `degraded`, or `outcome`);
+- event kind (`warning`, `suggestion`, `would_have`, `degraded`, or `outcome`);
 - suggestion kind (`COMPACT` or `SPLIT`) when applicable;
 - triggered signal names and threshold-version identifiers, but no observed values;
 - integration class (`hook`, `estimate`, `manual`, or `periodic`);
 - debounce state and configuration digest;
-- outcome (`compacted`, `split`, `dismissed`, `expired`, or `unknown`) linked by event id.
+- outcome (`compacted`, `split`, `dismissed`, `expired`, or `unknown`) linked by event id;
+- in observe-only mode (rules evaluated, nothing rendered), a `would_have` event naming the kind and stage that would have been shown, so the measurement period can compare what operators would have seen against what they later choose.
 
 The log never contains prompt/output text, configured wording, raw errors, issue ids or titles, task bodies, worker labels, repository names, paths, branches, handoff contents, tool names, or machine data. A manual acknowledgement records `compacted`, `split`, or `dismissed`; an integration may record action only when it directly observes a successful compact or a new session created from that suggestion's handoff. Otherwise the event expires to `unknown`. Mere silence is not counted as dismissal.
 
@@ -175,7 +186,7 @@ Primary measures are suggestion count by kind, acted-on rate by kind, time/turns
 - A forged huge context value can at most cause advisory output. Source trust is configured, observations are bounded, and the worker still proceeds.
 - A path-set flood, deep path, Unicode ambiguity, parent traversal, or absolute path is refused before comparison. No refused value is echoed.
 - A corrupt store, broken chain, busy snapshot, or excessive result set produces no handoff and no raw database error in worker-visible output.
-- Measurement and debounce files use private, bounded, regular single-link files with atomic replacement where replacement is needed. Same-user hostile processes remain outside this feature's security boundary.
+- Measurement, debounce, and lock files use private, bounded, regular single-link files; atomic replacement protects each single update and the per-session lock in section 6 serializes concurrent checks. Same-user hostile processes remain outside this feature's security boundary.
 - Clock rollback cannot shorten cooldown or fabricate an idle gap. Durations use a monotonic clock within a process; persisted wall-clock anomalies degrade the affected time rule to unknown.
 - The manual check treats observation files as untrusted input and uses no shell evaluation. A periodic prompt is instruction only and grants no permissions.
 
@@ -197,7 +208,8 @@ Adapter and integration tests:
 - exact size hook, estimated size hook, no size source, manual check, and periodic invocation all feed the same evaluator result;
 - unreadable, missing-after-open, changing, slow, malformed, oversized, symlinked, hard-linked, FIFO, socket, and permission-denied size sources fail quiet except for one sanitized degraded line;
 - worker exit code and normal output are unchanged for every evaluator, state, renderer, log, and handoff failure;
-- repeated hooks and concurrent checks emit at most the configured warning/suggestion sequence;
+- repeated hooks and concurrent checks emit at most the configured warning/suggestion sequence, including two simultaneous checks racing one state, a lock holder killed mid-check, and a hostile lock file;
+- observe-only mode renders nothing and logs would-have events; declared sets are captured once and a later check cannot change them;
 - hostile observation sets are bounded before expensive normalization or comparison.
 
 Store and handoff tests:
@@ -206,7 +218,7 @@ Store and handoff tests:
 - expired or inconsistent leases are not presented as current claims;
 - credentials, task bodies, titles, private paths, and unrelated workstreams never enter the skeleton;
 - a verification failure, concurrent mutation, or bound exceedance yields no partial handoff and writes nothing;
-- generated fields conform to the existing handoff reader, placeholders remain for unknown human facts, and an existing destination is never overwritten.
+- the untouched draft is rejected by the existing handoff reader, the filled draft is accepted, selection depends only on declared task identifiers, and an existing destination is never overwritten.
 
 Acceptance tests:
 
