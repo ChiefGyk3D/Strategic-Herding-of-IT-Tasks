@@ -1,6 +1,7 @@
 """Resolve operator-configured model routes without provider-specific policy."""
 
 import math
+import unicodedata
 
 from shit.errors import rejected
 
@@ -42,13 +43,22 @@ def cyber_allowed(task_class):
     return isinstance(task_class, str) and task_class in SECURITY_CLASSES
 
 
+def _fold(name):
+    """Deny-side spelling fold: Unicode compatibility form, case, and everything but letters and digits dropped."""
+    text = unicodedata.normalize("NFKC", name).casefold()
+    return "".join(c for c in text if c.isalnum())
+
+
 def same_model(name, other):
-    """Compare model names the way the gate does: ignoring case and surrounding whitespace."""
-    return (
-        isinstance(name, str)
-        and isinstance(other, str)
-        and name.strip().casefold() == other.strip().casefold()
-    )
+    """DENY side only: true when two names are the same model after loose folding (case, padding, punctuation,
+    Unicode compatibility forms). Never use this to allow the cyber model; use is_cyber_model."""
+    return isinstance(name, str) and isinstance(other, str) and _fold(name) == _fold(other) != ""
+
+
+def is_cyber_model(name, cyber):
+    """ALLOW side: the exact, case-sensitive configured id. Nothing is folded: a spelling that merely folds to the
+    cyber model is a different model."""
+    return isinstance(name, str) and isinstance(cyber, str) and cyber != "" and name == cyber
 
 
 def _unique(items):
@@ -93,8 +103,13 @@ def resolve(settings, task_class, *, current_pace=None, local_only=False):
     # Second wall behind the config check: outside the security classes the cyber model is dropped from
     # every list (any case, any padding) and reported as excluded, so no mode falls through to it.
     barred = [cyber] if cyber is not None and not cyber_allowed(task_class) else []
+    # A security class with a configured cyber model may be served by that exact id and nothing else, so what is
+    # returned is the effective model, not whatever the row happens to list.
+    pinned = cyber is not None and cyber_allowed(task_class)
 
     def allowed(names):
+        if pinned:
+            return [name for name in names if is_cyber_model(name, cyber)]
         return [name for name in names if not any(same_model(name, b) for b in barred)]
 
     if local_only:

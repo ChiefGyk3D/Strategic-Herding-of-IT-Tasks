@@ -234,14 +234,17 @@ def _check_value(kind, value):
     return value
 
 
-def _check_model_list(value, *, allow_empty=True, barred=None, task_class=None):
-    """Validate a model list. With `barred` set, a name equal to it (case, padding) is refused for the class."""
+def _check_model_list(value, *, allow_empty=True, barred=None, pinned=None, task_class=None):
+    """Validate a model list. With `barred` set, a name that folds to it (case, padding,
+    punctuation, Unicode) is refused for the class. With `pinned` set (security rows), only that exact id passes."""
     if not isinstance(value, list) or len(value) > _MAX_MODELS or (not allow_empty and not value):
         raise rejected("routing: model list is invalid")
     clean = []
     for item in value:
         if barred is not None and routing.same_model(item, barred):
             raise rejected(f"routing: {task_class}: the cyber model is limited to security work")
+        if pinned is not None and not routing.is_cyber_model(item, pinned):
+            raise rejected(f"routing: {task_class}: a security route must list the exact cyber model only")
         _check_str(item)
         if item in routing.SENTINELS:
             raise rejected("routing: model name is reserved")
@@ -301,9 +304,12 @@ def _check_routing(value):
             raise rejected("routing: task route is invalid")
         # Security classes may use the cyber model; every other class (and any class added later) may not.
         barred = None if routing.cyber_allowed(task_class) else cyber_model
-        primary = _check_model_list(route.get("models", []), barred=barred, task_class=task_class)
-        fallbacks = _check_model_list(route.get("fallbacks", []), barred=barred, task_class=task_class)
-        pace_models = _check_model_list(route.get("pace_models", []), barred=barred, task_class=task_class)
+        # Security rows (every list the resolver can draw from) must be the exact cyber id when one is configured.
+        pinned = cyber_model if routing.cyber_allowed(task_class) else None
+        kw = {"barred": barred, "pinned": pinned, "task_class": task_class}
+        primary = _check_model_list(route.get("models", []), **kw)
+        fallbacks = _check_model_list(route.get("fallbacks", []), **kw)
+        pace_models = _check_model_list(route.get("pace_models", []), **kw)
         if any(name not in models for name in primary + fallbacks + pace_models):
             raise rejected("routing: task model is not listed")
         evidence = route.get("evidence")
