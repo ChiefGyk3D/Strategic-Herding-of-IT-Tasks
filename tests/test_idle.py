@@ -51,7 +51,7 @@ class ConfigTests(unittest.TestCase):
     def test_each_bad_value_is_refused_with_code_3(self):
         for bad in ('mode = "stop"', "capacity = 0", "capacity = 1001", "capacity = true", "min_gap_seconds = -1",
                     "min_gap_seconds = 86401", "max_blocks_per_hour = 1001", 'source = "command"', 'message = ""',
-                    'message = "<fill in>"', f'message = "{BIDI}"', "message = 5", "extra = 1",
+                    'message = "<fill in>"', 'message = "first\\nsecond"', f'message = "{BIDI}"', "message = 5", "extra = 1",
                     'ready_file = "/tmp/x"', 'ready_file = ".shit/../x"', 'ready_file = "other/x.json"'):
             with self.subTest(bad=bad), self.assertRaises(ContractError) as ctx:
                 parse("\n[idle]\n" + bad + "\n")
@@ -156,7 +156,7 @@ class FileSourceTests(AdapterCase):
 
     def test_each_bad_shape_is_refused(self):
         too_many = json.dumps({"ready": [f"t{n}" for n in range(1001)], "workers": 0})
-        for bad in ("[]", "not json", '{"ready": "a", "workers": 0}', '{"ready": ["A b"], "workers": 0}',
+        for bad in ("[]", "not json", '{"ready": [], "workers": 1e309}', '{"ready": "a", "workers": 0}', '{"ready": ["A b"], "workers": 0}',
                     '{"ready": [], "workers": -1}', '{"ready": [], "workers": true}', '{"ready": [], "workers": 1.5}',
                     '{"ready": ["a", "a"], "workers": 0}', '{"ready": [], "workers": 0, "x": 1}', too_many,
                     '{"ready": [], "workers": 1001}', " " * 70000):
@@ -225,6 +225,14 @@ class CliTests(AdapterCase):
         _, text, _ = self.run_cli("idle", "check", "--hook", mode="block", now=1000)
         self.assertEqual(list(json.loads(text)), ["systemMessage"])
 
+    def test_a_non_finite_number_in_the_state_file_is_refused(self):
+        self.assertFalse(idle._number(float("inf")))
+        for text in ('{"last_block": 1e309}', '{"degraded_at": 1e309}', '{"blocks": [1e309]}'):
+            with self.subTest(text=text):
+                (self.repo / ".shit" / "idle-state.json").write_text(text)
+                with self.assertRaises(ShitError):
+                    idle.load_state(self.proj)
+
     def test_a_failure_fails_open_and_the_notice_comes_once_an_hour(self):
         (self.repo / "config.toml").write_text("not toml [")
         notice = "idle: DEGRADED (the idle rule was not checked)\n"
@@ -250,7 +258,7 @@ class CliTests(AdapterCase):
 class EventDrivenGuardTests(unittest.TestCase):
     """The policy never polls: no timer, thread, sleep, subprocess or network import (negative case included)."""
 
-    BANNED = {"threading", "sched", "subprocess", "socket", "asyncio", "signal", "multiprocessing"}
+    BANNED = frozenset({"threading", "sched", "subprocess", "socket", "asyncio", "signal", "multiprocessing"})
 
     def offences(self, source):
         found = []

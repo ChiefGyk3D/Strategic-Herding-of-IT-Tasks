@@ -22,6 +22,7 @@ is `.shit/idle-state.json` (a hash, times and counts), with the project's confin
 
 import hashlib
 import json
+import math
 import time
 from collections import namedtuple
 from datetime import UTC, datetime
@@ -53,7 +54,7 @@ def state_hash(ids, workers):
 
 
 def _number(value):
-    return type(value) in (int, float)
+    return type(value) in (int, float) and math.isfinite(value)
 
 
 def evaluate(cfg, ids, workers, state, now, owner_answered):

@@ -51,7 +51,7 @@ WEIGHT_KEYS = (
 )
 _MAX_WEIGHT = 1000
 
-# table -> {key: kind}. Kinds: "int1" exact schema version, "text" bounded string, "slug" lowercase slug,
+# table -> {key: kind}. Kinds: "int1" exact schema version, "text" bounded string, "line" bounded single-line string, "slug" lowercase slug,
 # "repo" owner/repo reference, "host" code host name, "log" path under .shit, "root" the fixed storage root, "bool", "window"
 # context size in tokens, "slugs" list of slugs, "weight" integer 0 to 1000, "limit" positive int up to 10 million,
 # "mode" warn or fail, "idlemode" off, warn or block, "idlesource" queue or file, "capacity" integer 1 to 1000,
@@ -80,7 +80,7 @@ SCHEMA = {
         "max_blocks_per_hour": "blocks",
         "source": "idlesource",
         "ready_file": "ready",
-        "message": "text",
+        "message": "line",
     },
     "model_output": {
         "max_bytes": "model_bytes",
@@ -215,6 +215,8 @@ def _check_value(kind, value):
             raise rejected("roles: duplicate name")
         return list(value)
     _check_str(value)
+    if kind == "line" and "\n" in value:
+        raise rejected("value must be a single line")
     if kind == "slug" and not _SLUG.fullmatch(value):
         raise rejected("name must be a lowercase slug")
     if kind == "repo" and not _REPO.fullmatch(value):
