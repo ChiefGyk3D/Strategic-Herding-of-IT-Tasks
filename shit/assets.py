@@ -3,7 +3,7 @@
     shit assets list
     shit assets export GROUP DESTINATION
 
-The files are read through `importlib.resources` from the installed `shit/_data` folder, or from the
+The files are read through package-relative paths from the installed `shit/_data` folder, or from the
 repository root when running from a checkout. Export never overwrites, never follows a link, and
 writes only inside DESTINATION. Exit codes are in docs/exit-codes.md.
 """
@@ -11,7 +11,6 @@ writes only inside DESTINATION. Exit codes are in docs/exit-codes.md.
 import os
 import stat
 import sys
-from importlib import resources
 from pathlib import Path
 
 from . import _cli
@@ -30,14 +29,13 @@ MAX_FILES = 200
 
 def data_root():
     """The folder holding the asset trees: the installed package data, else the checkout root."""
-    packaged = resources.files("shit").joinpath("_data")
-    if packaged.is_dir():
-        return packaged
-    return resources.files("shit").joinpath("..")
+    package = Path(__file__).resolve().parent
+    packaged = package / "_data"
+    return packaged if packaged.is_dir() else package.parent
 
 
 def _walk(node, prefix=""):
-    for child in sorted(node.iterdir(), key=lambda c: c.name):
+    for child in sorted(node.iterdir()):
         rel = f"{prefix}{child.name}"
         if child.is_dir():
             if child.name != "__pycache__":
@@ -53,7 +51,7 @@ def files_of(group):
     for tree in GROUPS[group]:
         node = root
         for part in tree.split("/"):
-            node = node.joinpath(part)
+            node = node / part
         if node.is_dir():
             out.extend(_walk(node, tree + "/"))
     return out
@@ -92,7 +90,8 @@ def export(group, dest):
             return PRECONDITION
         # Refuse before writing anything when a target file already exists.
         for rel, _ in files:
-            if os.path.lexists(Path(dest) / rel):
+            target = Path(dest) / rel
+            if target.is_symlink() or target.exists():
                 return CONFINEMENT
         for rel, res in files:
             _write(dest_fd, rel, res.read_bytes())
