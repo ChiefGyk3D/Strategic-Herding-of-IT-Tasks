@@ -113,7 +113,7 @@ class InitAndDiscovery(Base):
         self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
 
     def test_linked_worktree_with_malformed_backlink_is_refused(self):
-        for i, body in enumerate(("", "\n", "x", f"x\ny\n")):
+        for i, body in enumerate(("", "\n", "x", "x\ny\n")):
             other = self._linked_worktree(f"wb3{i}", "../..\n")
             (self.repo / ".git" / "worktrees" / f"wb3{i}" / "gitdir").write_text(body)
             self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5, repr(body))
