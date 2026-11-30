@@ -54,7 +54,7 @@ Approval is scoped authorization from the human, not an agent vote. Platform res
 
 # Model routing
 
-Routing is a decision policy, not a router. Hooks that enforce it live in your own setup.
+Routing is a decision policy, not a router. Hooks that enforce it live elsewhere (see docs/relationship-to-safo-and-gyst.md).
 
 - **Every dispatch names its model explicitly.** Never `inherit`: an inherited model can silently become the expensive one. In the Claude Code adapter the model comes from the role's tier, pinned to an exact model id in `scripts/lib.py` (`standard` is the current Sonnet, `cheap` is the current Haiku), never a floating alias: an alias moves when a new model ships, which changes cost and behavior silently. Bumping a pin is a CHANGELOG entry. On hosts that do not take a model in the agent file (Copilot, ChatGPT, local runtimes) the human picks and records the model in the brief.
 - **The most capable tier needs the human's recorded OK**, with the reason, before it is used. No role in this repository is assigned to it. A first-choice upgrade is never silent.

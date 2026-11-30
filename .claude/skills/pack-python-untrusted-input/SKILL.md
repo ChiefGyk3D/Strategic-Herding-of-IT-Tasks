@@ -7,7 +7,7 @@ description: "Checklist and measured gotchas for Python code that loads YAML or 
 
 # Pack: Python untrusted-input and API-client hardening
 
-Status: pilot pack, written 2026-10-08 from findings of 2026-10-07; refreshed 2026-10-29 (issue #69) with this repository's own review lessons (issues #43, #47 and the installer state work) and generic lessons from the guard and approval reviews of a companion tool (2026-10). UNVERIFIED items were not reproduced.
+Status: pilot pack, written 2026-10-08 from findings of 2026-10-07; refreshed 2026-10-29 (issue #69) with this repository's own review lessons (issues #43, #47 and the installer state work) and generic lessons from the SAFO guard and approval reviews (2026-10). UNVERIFIED items were not reproduced.
 
 Untrusted means any bytes you did not write: config files, API responses, downloaded catalogs, directory entries. Most defects below were found by a reviewer who ran a hostile input; none were found by the author's tests.
 
@@ -65,14 +65,14 @@ Untrusted means any bytes you did not write: config files, API responses, downlo
 
 ## Checklist: guards, parsers and logs
 
-Measured in the guard and approval reviews of a companion tool (2026-10); one line each, no bypass detail.
+Measured in the SAFO guard and approval reviews (2026-10); one line each, no bypass detail.
 
 1. **A guard and the real parser share one definition.** If a guard decides what a command, path, term or file means with its own scanner, it will disagree with the real parser on some input. Call the same function, or test them against one shared corpus.
 2. **Fail closed on timeout and on anything unscannable.** A scan that ran out of time, depth or input is a refusal with its own reason, never an allow; a marker or override is not honored after it.
 3. **Regex and term shape limits.** Cap length, count and character set of user-supplied terms and patterns, and reject shapes the guard cannot judge. A shape limit keeps a check short; it does not prove the content safe, so say so.
 4. **Append-only logs are tamper-evident, not tamper-proof.** Hash-chain each record, append under a lock with `fsync`, and say plainly that someone who rewrites the whole file and its head can still forge it.
 5. **Test-only seams are not reachable from the CLI.** An injectable clock, path or transport must not be settable by an option or environment variable; keep it in the test module, and test that the CLI refuses it.
-6. **Hand verification inputs to a checker through sealed or immutable descriptors, not by pathname.** A path can be swapped between check and use. Pass a sealed in-memory file (`memfd` with seals) or an already-opened descriptor, and compare what the checker reports it verified against what you looked up. Where sealing is unavailable, refuse rather than fall back to a path. Measured in a companion tool's signature-check module (merged to main, 2026-10): the allowed-signers line and the signature are written to `memfd` files, sealed against change, and reach `ssh-keygen` as `/dev/fd` paths; the output is matched against one exact pattern, its namespace and label are compared with the ones looked up, and the key fingerprint it names is returned for the caller to compare; with no `memfd` support the call is refused.
+6. **Hand verification inputs to a checker through sealed or immutable descriptors, not by pathname.** A path can be swapped between check and use. Pass a sealed in-memory file (`memfd` with seals) or an already-opened descriptor, and compare what the checker reports it verified against what you looked up. Where sealing is unavailable, refuse rather than fall back to a path. Measured in SAFO `src/safo/geminisign.py` (merged to main, 2026-10): the allowed-signers line and the signature are written to `memfd` files, sealed against change, and reach `ssh-keygen` as `/dev/fd` paths; the output is matched against one exact pattern, its namespace and label are compared with the ones looked up, and the key fingerprint it names is returned for the caller to compare; with no `memfd` support the call is refused.
 
 ## How to verify (commands)
 
