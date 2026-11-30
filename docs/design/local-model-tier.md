@@ -8,7 +8,7 @@ Status: DRAFT for owner review. No measurements have been run for this document.
 The local model tier is a self-hosted model that handles text-in, text-out work
 (summaries, triage, drafts, skeletons) before any external model is used. It is a
 built-in differentiator of the portable edition, and it must be used far more than
-SAFO uses its local tier today.
+a typical setup uses its local tier today.
 
 This document covers:
 
@@ -26,7 +26,7 @@ not been measured on the owner's machines.
 Evidence labels used below:
 
 - MEASURED: observed in a run, with the run recorded. None exist for this document yet.
-- SOURCE: taken from the issue text or from SAFO issues 484, 488 and 498 as quoted
+- SOURCE: taken from the issue text or from three companion-tool issues as quoted
   in issue #25. Those issues were not re-read for this draft.
 - INFERRED: a design judgment, not checked against a vendor document.
 
@@ -37,7 +37,7 @@ it is used in a brief or in public text.
 ## 2. Owner requirement and status
 
 - Owner requirement (2026-11-26, issue #25): the local tier is a differentiator and
-  must be used far more than SAFO uses it (SOURCE).
+  must be used far more than a typical setup uses it (SOURCE).
 - Direction: self-hosted Ollama is the likely runtime; the same gemma4 model family,
   run at a smaller context window of 32K or 64K instead of 128K (SOURCE).
 - Status: design only. The hardware class and the measurements depend on owner
@@ -74,7 +74,7 @@ Rules:
   code, the prompts, or the docs.
 - A deployment declares the window it loaded. The tool reads that value and never
   assumes a default size.
-- The reference deployment in SAFO uses a configured 128K (131072) window (SOURCE).
+- The reference deployment uses a configured 128K (131072) window (SOURCE).
   The portable edition's default profile is 32K and 64K is an opt-in profile
   (section 6, DECIDED 2026-11-27). Neither is a recall promise until its matrix row
   is measured.
