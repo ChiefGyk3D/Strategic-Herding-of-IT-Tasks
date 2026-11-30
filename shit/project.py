@@ -51,6 +51,28 @@ def _is_main_git_dir(path):
         return False
 
 
+def _read_commondir(path):
+    """Return the text of a worktree's `commondir`, read once from one descriptor; ShitError(5) on any problem.
+
+    The file is opened without following a link and without blocking, checked with fstat (regular, user-owned,
+    at most 4096 bytes), and read for at most one byte more than the cap. No second pathname lookup follows.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _CLOEXEC | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 4096:
+                raise ShitError(CONFINEMENT)
+            data = os.read(fd, 4097)
+        finally:
+            os.close(fd)
+        if len(data) > 4096:
+            raise ShitError(CONFINEMENT)
+        return data.decode("utf-8")
+    except (OSError, UnicodeDecodeError, MemoryError):
+        raise ShitError(CONFINEMENT) from None
+
+
 def _is_worktree_git_dir(path):
     """True for a linked worktree's git directory: user-owned, with HEAD and a `commondir` naming a real repository."""
     try:
@@ -60,11 +82,7 @@ def _is_worktree_git_dir(path):
             return False
         if not stat.S_ISREG((base / "HEAD").lstat().st_mode):
             return False
-        pointer = base / "commondir"
-        pst = pointer.lstat()
-        if not stat.S_ISREG(pst.st_mode) or pst.st_uid != os.getuid() or pst.st_size > 4096:
-            return False
-        text = pointer.read_text(encoding="utf-8")
+        text = _read_commondir(str(base / "commondir"))
         if not text.endswith("\n") or text.count("\n") != 1:
             return False
         common = Path(text[:-1])
@@ -126,8 +144,38 @@ def _repo_marker(candidate):
     return True
 
 
-def discover_root(start, ceiling=None):
-    """Return the nearest directory at or above `start` that holds a real repository marker.
+def _dir_identity(path):
+    """Open `path` as a directory without following a link and return (st_dev, st_ino)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
+    except OSError:
+        raise ShitError(CONFINEMENT) from None
+    try:
+        st = os.fstat(fd)
+    finally:
+        os.close(fd)
+    return (st.st_dev, st.st_ino)
+
+
+def open_root(root, identity):
+    """Open `root` without following a link and return the descriptor, or ShitError(5) when it is no longer
+    the directory discovery validated (a swap between check and use)."""
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
+    except FileNotFoundError:
+        raise ShitError(PRECONDITION) from None
+    except OSError:
+        raise ShitError(CONFINEMENT) from None
+    st = os.fstat(fd)
+    if identity is not None and (st.st_dev, st.st_ino) != tuple(identity):
+        os.close(fd)
+        raise ShitError(CONFINEMENT)
+    return fd
+
+
+def discover_root_identity(start, ceiling=None):
+    """Return (root, (st_dev, st_ino)): the nearest directory at or above `start` holding a real repository
+    marker, with the identity recorded at discovery so a later open can detect a swap.
 
     The walk never goes above `ceiling` when one is given.
     """
@@ -135,10 +183,15 @@ def discover_root(start, ceiling=None):
     top = Path(os.path.realpath(ceiling)) if ceiling is not None else None
     for candidate in (here, *here.parents):
         if _repo_marker(str(candidate)):
-            return candidate
+            return candidate, _dir_identity(str(candidate))
         if candidate == top:
             break
     raise ShitError(PRECONDITION)
+
+
+def discover_root(start, ceiling=None):
+    """Return the nearest directory at or above `start` that holds a real repository marker."""
+    return discover_root_identity(start, ceiling)[0]
 
 
 def _os_error(exc):

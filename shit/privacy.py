@@ -36,7 +36,7 @@ from .errors import (
     REJECTED,
     ShitError,
 )
-from .project import bounded_names, discover_root
+from .project import bounded_names, discover_root_identity, open_root
 
 ENV_DENY = "SHIT_DENY_FILE"
 MAX_FILE_BYTES = 4 * 1024 * 1024
@@ -354,14 +354,12 @@ class _Walk:
             self.report(shown, line, label)
 
 
-def scan_repo(repo, terms=()):
-    """Scan the working tree. Return (exit code, output lines). No matched text is ever included."""
-    try:
-        root_fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except FileNotFoundError:
-        raise ShitError(PRECONDITION) from None
-    except OSError:
-        raise ShitError(CONFINEMENT) from None
+def scan_repo(repo, terms=(), identity=None):
+    """Scan the working tree. Return (exit code, output lines). No matched text is ever included.
+
+    The root is opened without following a link; with `identity` (from discovery) a different directory is refused.
+    """
+    root_fd = open_root(repo, identity)
     walker = _Walk(terms)
     try:
         walker.walk(root_fd, [], 0)
@@ -385,23 +383,27 @@ def scan_repo(repo, terms=()):
 # -- command ------------------------------------------------------------------------------------
 
 
-def repo_root(option):
+def repo_root_identity(option):
     start = Path(option) if option else Path.cwd()
     if not start.is_dir():
         raise ShitError(PRECONDITION)
     try:
-        return discover_root(start)
+        return discover_root_identity(start)
     except ShitError:
         raise
     except OSError:
         raise ShitError(PRECONDITION) from None
 
 
+def repo_root(option):
+    return repo_root_identity(option)[0]
+
+
 def handler(args):
-    root = repo_root(args.repo)
+    root, identity = repo_root_identity(args.repo)
     path = resolve_deny_path(args.deny_file)
     terms = load_deny(path, root) if path else ()
-    return scan_repo(root, terms)
+    return scan_repo(root, terms, identity)
 
 
 def add_arguments(parser):

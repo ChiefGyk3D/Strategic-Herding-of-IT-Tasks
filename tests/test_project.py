@@ -113,6 +113,100 @@ class InitAndDiscovery(Base):
         (self.repo / ".git" / "worktrees" / "wt3" / "commondir").unlink()
         self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
 
+    def _worktree_with_pointer(self, name, write):
+        """Linked worktree whose `commondir` is made by write(path)."""
+        other = self._linked_worktree(name, "../..\n")
+        pointer = self.repo / ".git" / "worktrees" / name / "commondir"
+        pointer.unlink()
+        write(pointer)
+        return other
+
+    def test_commondir_absolute_path_is_accepted(self):
+        other = self._worktree_with_pointer("wa", lambda p: p.write_text(f"{self.repo / '.git'}\n"))
+        self.assertEqual(discover_root(other, ceiling=self.outside), other)
+
+    def test_commondir_symlink_is_refused(self):
+        real = self.outside / "real-commondir"
+        real.write_text("../..\n")
+        other = self._worktree_with_pointer("ws", lambda p: p.symlink_to(real))
+        self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+
+    def test_commondir_oversized_is_refused(self):
+        other = self._worktree_with_pointer("wo", lambda p: p.write_text("../.." + "/." * 3000 + "\n"))
+        self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+
+    def test_commondir_fifo_is_refused_without_blocking(self):
+        other = self._worktree_with_pointer("wf", lambda p: os.mkfifo(p))
+        self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+
+    def test_commondir_foreign_owned_is_refused(self):
+        other = self._linked_worktree("wx", "../..\n")
+        real_getuid = os.getuid
+        # Only the commondir read sees another uid; the git directory checks keep the real one.
+        orig = project_mod._read_commondir
+
+        def foreign(path):
+            with mock.patch.object(project_mod.os, "getuid", return_value=real_getuid() + 1):
+                return orig(path)
+        with mock.patch.object(project_mod, "_read_commondir", foreign):
+            self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+
+    def test_commondir_malformed_is_refused(self):
+        for i, body in enumerate(("../..", "../..\n\n", "", "\n", "../..\nx\n")):
+            other = self._worktree_with_pointer(f"wm{i}", lambda p, b=body: p.write_text(b))
+            self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5, repr(body))
+
+    def test_commondir_second_lookup_is_not_made(self):
+        other = self._linked_worktree("wr", "../..\n")
+        opened = []
+        real_open = os.open
+
+        def spy(path, *a, **kw):
+            opened.append(str(path))
+            return real_open(path, *a, **kw)
+        with mock.patch.object(project_mod.os, "open", spy):
+            discover_root(other, ceiling=self.outside)
+        self.assertEqual(sum(p.endswith("commondir") for p in opened), 1)
+        flags_seen = []
+        with mock.patch.object(project_mod.os, "open", lambda p, f, *a, **k: (flags_seen.append((str(p), f)), real_open(p, f, *a, **k))[1]):
+            discover_root(other, ceiling=self.outside)
+        flags = [f for p, f in flags_seen if p.endswith("commondir")][0]
+        self.assertTrue(flags & os.O_NOFOLLOW and flags & os.O_NONBLOCK)
+
+    def test_commondir_memory_error_is_confinement(self):
+        other = self._linked_worktree("wk", "../..\n")
+        real_read = os.read
+        reads = []
+
+        def read(fd, n):
+            reads.append(n)
+            if len(reads) == 2:  # the first read is the `.git` pointer, the second is `commondir`
+                raise MemoryError
+            return real_read(fd, n)
+        with mock.patch.object(project_mod.os, "read", read):
+            self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+
+    def test_root_identity_is_returned_and_checked(self):
+        root, ident = project_mod.discover_root_identity(self.repo, ceiling=self.outside)
+        self.assertEqual(root, self.repo)
+        st = os.stat(self.repo)
+        self.assertEqual(ident, (st.st_dev, st.st_ino))
+        fd = project_mod.open_root(root, ident)
+        os.close(fd)
+
+    def test_open_root_refuses_a_swapped_directory(self):
+        root, ident = project_mod.discover_root_identity(self.repo, ceiling=self.outside)
+        moved = self.repo.with_name("moved")
+        os.rename(self.repo, moved)
+        os.symlink(self.outside, self.repo)
+        self.assertEqual(self.code(project_mod.open_root, root, ident), 5)
+
+    def test_open_root_refuses_a_replacement_directory(self):
+        root, ident = project_mod.discover_root_identity(self.repo, ceiling=self.outside)
+        os.rename(self.repo, self.repo.with_name("moved"))
+        self.repo.mkdir()
+        self.assertEqual(self.code(project_mod.open_root, root, ident), 5)
+
     def test_gitdir_pointer_to_non_repository_is_refused(self):
         other = self.outside / "pointer"
         other.mkdir()

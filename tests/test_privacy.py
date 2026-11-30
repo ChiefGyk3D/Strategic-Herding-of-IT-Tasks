@@ -397,6 +397,42 @@ class HostileTrees(Scan):
         (tree / "note.txt").write_text("nothing private here\n", encoding="utf-8")
         self.assertEqual(run_main(privacy.main, ["--repo", str(tree)])[0], 0)
 
+    def test_scan_refuses_a_root_swapped_for_a_symlink_after_discovery(self):
+        (self.outside / "leak.txt").write_text("nothing\n")
+        real_discover = privacy.discover_root_identity
+
+        def discover_then_swap(start, ceiling=None):
+            result = real_discover(start, ceiling)
+            os.rename(self.repo, self.repo.with_name("moved-away"))
+            os.symlink(self.outside, self.repo)
+            return result
+        with mock.patch.object(privacy, "discover_root_identity", discover_then_swap):
+            code = run_main(privacy.main, ["--repo", str(self.repo)])[0]
+        self.assertEqual(code, 5)
+
+    def test_scan_refuses_a_root_replaced_by_another_directory(self):
+        real_discover = privacy.discover_root_identity
+
+        def discover_then_replace(start, ceiling=None):
+            result = real_discover(start, ceiling)
+            os.rename(self.repo, self.repo.with_name("moved-away"))
+            self.repo.mkdir()
+            return result
+        with mock.patch.object(privacy, "discover_root_identity", discover_then_replace):
+            code = run_main(privacy.main, ["--repo", str(self.repo)])[0]
+        self.assertEqual(code, 5)
+
+    def test_scan_repo_does_not_follow_a_symlinked_root(self):
+        link = self.outside / "link"
+        link.symlink_to(self.repo)
+        with self.assertRaises(privacy.ShitError) as cm:
+            privacy.scan_repo(link)
+        self.assertEqual(cm.exception.code, 5)
+
+    def test_plain_directory_without_marker_is_precondition(self):
+        (self.outside / "bare").mkdir()
+        self.assertEqual(run_main(privacy.main, ["--repo", str(self.outside / "bare")])[0], 9)
+
     def test_scan_still_refuses_a_path_that_is_not_a_repository(self):
         (self.outside / "plain").mkdir()
         (self.outside / "plain" / ".git").write_text("gitdir: /nowhere\n")
