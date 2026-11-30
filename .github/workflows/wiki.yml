@@ -1,8 +1,8 @@
 # The GitHub wiki is a generated mirror of docs/: scripts/gen_wiki.py writes the pages and
 # ChiefGyk3D/git-your-ship-together's wiki-publish.yml replaces the wiki's contents with them. The generator is
 # stdlib only, so there is nothing to install. Nothing here changes the `CI green` gates, which are in ci.yml.
-# `publish: false` keeps this a dry run: it generates and uploads the tree and writes nothing to the wiki. Remove
-# that line once the wiki has its first page and the owner has approved publishing.
+# Publishing is on: a push to main replaces the wiki's contents with the generated pages. The wiki has its first
+# page now, and pull requests only generate the tree and never write to the wiki.
 name: Wiki
 
 on:
@@ -28,6 +28,5 @@ jobs:
     permissions:
       contents: write # the publish job only: the reusable workflow's generate job stays read-only
     with:
-      publish: false
       egress-policy: block
       generate-command: python scripts/gen_wiki.py --out "$OUT_DIR" --commit "$SOURCE_SHA"
