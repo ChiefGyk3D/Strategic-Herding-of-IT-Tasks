@@ -2,7 +2,7 @@
 
 `shit threads` and `scripts/threads_run.py` list the open review threads of a pull request and answer them from a file: a reply by REST, a resolve by one GraphQL mutation per thread. They work on any repository and pull request; both are arguments. All traffic goes through the GitHub CLI (`gh`). The `shit` package and the plan contain no token and never read one. The launcher does read your token variables: it passes the pair that matches the trusted host to `gh` (and nothing else of your environment, see below), and never prints or logs their values or the output of `gh`.
 
-This is the configurable port of the SAFO tool `safo-threads` (SAFO issue 587, SAFO commit `b499b33`; SHIT issue 55). Nothing in it is specific to one maintainer.
+This is the configurable port of a thread-handling tool from a companion setup (SHIT issue 55). Nothing in it is specific to one maintainer.
 
 ## Two parts, and why
 
