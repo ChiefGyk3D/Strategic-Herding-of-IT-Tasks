@@ -10,8 +10,8 @@ from pathlib import Path
 from unittest import mock
 
 import _bootstrap  # noqa: F401  (puts the repository root on sys.path)
-from shit import cli, cli_tasks
-from shit import __version__
+
+from shit import __version__, cli, cli_tasks
 
 ROOT = Path(__file__).resolve().parent.parent
 
