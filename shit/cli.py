@@ -16,7 +16,8 @@ from . import __version__, _cli, cli_tasks, privacy, threads, yardstick
 from .errors import OK, USAGE
 
 # command -> (module, whether the module's main() expects the command name as its first argument).
-# The task parser registers its commands itself, so it needs the name; the others add it themselves.
+# The task parser and `threads` take the command name as their first argument; privacy-scan and
+# yardstick add or need none.
 ROUTES = {
     "init": (cli_tasks, True),
     "task": (cli_tasks, True),
@@ -30,7 +31,7 @@ ROUTES = {
     "ready": (cli_tasks, True),
     "idle": (cli_tasks, True),
     "privacy-scan": (privacy, False),
-    "threads": (threads, False),
+    "threads": (threads, True),
     "yardstick": (yardstick, False),
 }
 

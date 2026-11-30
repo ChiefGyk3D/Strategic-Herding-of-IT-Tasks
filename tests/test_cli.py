@@ -48,8 +48,15 @@ class Dispatcher(unittest.TestCase):
                 code, _, _ = run([name, "x", "--y"])
             self.assertEqual(code, 37, name)
             self.assertEqual(m.call_count, 1, name)
-            argv = m.call_args.args[0]
-            self.assertEqual(argv[-2:], ["x", "--y"], name)
+            expected = [name, "x", "--y"] if cli.ROUTES[name][1] else ["x", "--y"]
+            self.assertEqual(m.call_args.args[0], expected, name)
+
+    def test_real_modules_accept_the_forwarded_arguments(self):
+        # No mocks: the plan printer proves the argument shape each real main() expects.
+        code, out, _ = run(["threads", "list", "owner/name", "1"])
+        self.assertEqual(code, 0)
+        self.assertIn("threads-plan", out)
+        self.assertEqual(run(["threads", "list"])[0], 2)
 
     def test_exit_codes_pass_through_unchanged(self):
         for code in (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13):
