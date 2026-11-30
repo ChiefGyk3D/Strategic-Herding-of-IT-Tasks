@@ -15,3 +15,5 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+    with:
+      egress-policy: block   # the default is audit; allowed-endpoints defaults to the GitHub hosts this job reaches
