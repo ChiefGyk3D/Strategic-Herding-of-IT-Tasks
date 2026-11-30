@@ -12,7 +12,7 @@ exit code 2 with the fixed usage message; the rejected text is never echoed. The
 
 import sys
 
-from . import __version__, _cli, cli_tasks, privacy, threads, yardstick
+from . import __version__, _cli, assets, cli_tasks, privacy, threads, yardstick
 from .errors import OK, USAGE
 
 # command -> (module, whether the module's main() expects the command name as its first argument).
@@ -33,6 +33,7 @@ ROUTES = {
     "privacy-scan": (privacy, False),
     "threads": (threads, True),
     "yardstick": (yardstick, False),
+    "assets": (assets, True),
 }
 
 SUMMARY = {
@@ -50,6 +51,7 @@ SUMMARY = {
     "privacy-scan": "scan the working tree for secrets and private terms",
     "threads": "print the request plan for pull request review threads",
     "yardstick": "print measured counts and labeled estimates for the project",
+    "assets": "list or copy the packaged role, pack, prompt and template files",
 }
 
 

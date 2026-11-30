@@ -42,14 +42,17 @@ Without installing, run it from a checkout with `python3 -m shit --help`. Exit c
 
 ### Role and pack files
 
-Copy the files for your assistant from the SHIT checkout into the root of your project. Do not edit them there; change the source and regenerate (see the README).
+The files ship inside the installed package, so no checkout is needed. From the root of your project, copy the set for your assistant (it refuses to overwrite an existing file, so merge by hand if you already have one):
 
-- Claude: copy `.claude/`.
-- Codex: copy `.codex/` and `.agents/`.
-- Copilot: copy `.github/agents/`.
-- Local model: paste the file for a role from `prompts/` (for example `prompts/implementer.md`) at the start of the session.
+- Claude: `shit assets export claude .` (writes `.claude/`).
+- Codex: `shit assets export codex .` (writes `.codex/` and `.agents/`).
+- Copilot: `shit assets export copilot .` (writes `.github/agents/`).
+- Local model: `shit assets export prompts .` (writes `prompts/`), then paste the file for a role (for example `prompts/implementer.md`) at the start of the session.
+- Templates for briefs, decisions and configuration: `shit assets export templates .`.
 
-The root `CLAUDE.md` and `AGENTS.md` in the SHIT checkout are that repository's own rules; do not copy them. If your project already has a `.claude/` or `.codex/` folder, merge the files by hand instead of overwriting.
+`shit assets list` shows what is packaged. Do not edit the copies; change the source and regenerate (see the README).
+
+The root `CLAUDE.md` and `AGENTS.md` in the SHIT checkout are that repository's own rules and are not packaged.
 
 ## Your first brief
 

@@ -1,0 +1,8 @@
+graft .claude
+graft .codex
+graft .agents
+graft .github/agents
+graft prompts
+graft templates
+include manifest.json
+global-exclude __pycache__ *.pyc
