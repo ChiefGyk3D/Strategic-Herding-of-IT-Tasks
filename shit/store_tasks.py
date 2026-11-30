@@ -322,10 +322,18 @@ def _add(project, kind, record, check, busy_timeout_ms):
     return task_mod._guarded(run)
 
 
+def _hash_in_root(project, rel):
+    fd = project.dup_root()
+    try:
+        return commands.hash_file(fd, rel)
+    finally:
+        os.close(fd)
+
+
 def add_evidence(project, *, task_id, evidence_id, path, description, actor, now=None, busy_timeout_ms=None):
     commands._rel_parts(path)
     commands._text(description)
-    digest, size = commands.hash_file(project.repo, path)
+    digest, size = _hash_in_root(project, path)
     record = commands._base("evidence", evidence_id, task_id, actor, now, description=description, path=path,
                             sha256=digest, size=size)
     return _add(project, "evidence", record, lambda conn, task, rec: None, busy_timeout_ms)
@@ -401,7 +409,7 @@ def _check_closable(project, conn, task_id):
         evidence = by_id.get(evidence_id)
         if evidence is None:
             raise ShitError(PRECONDITION)
-        if commands.hash_file(project.repo, evidence["path"]) != (evidence["sha256"], evidence["size"]):
+        if _hash_in_root(project, evidence["path"]) != (evidence["sha256"], evidence["size"]):
             raise ShitError(REJECTED)
     superseded = {d["supersedes_id"] for d in loaded["decision"] if "supersedes_id" in d}
     effective = [d for d in loaded["decision"] if d["id"] not in superseded and d["status"] in ("accepted", "rejected")]

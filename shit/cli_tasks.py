@@ -21,7 +21,6 @@ import argparse
 import json
 import os
 import sys
-from pathlib import Path
 
 from . import (
     artifacts,
@@ -170,7 +169,7 @@ def _init(ns):
     root, identity = _root(ns)
     proj = project_mod.Project.init(root, identity)
     try:
-        configured = backend.resolve(proj.repo)
+        configured = backend.resolve(proj)
         if ns.backend is not None and ns.backend != configured.name:
             raise ShitError(USAGE)
         found = file_backend_state.present(proj)
@@ -188,24 +187,18 @@ def _init(ns):
 
 
 def _with_project(ns, fn):
+    """Open the project once and run `fn(project, backend)`: one root handle serves the whole command."""
     proj = _open(ns)
     try:
-        return fn(proj)
+        return fn(proj, backend.resolve(proj))
     finally:
         proj.close()
 
 
-def _backend(ns):
-    root, identity = _root(ns)
-    os.close(project_mod.open_root(root, identity))  # the root must still be the directory discovery validated
-    return backend.resolve(Path(root))
-
-
 def _task_create(ns):
-    selected = _backend(ns)
     return _with_project(
         ns,
-        lambda p: selected.records.new_task(
+        lambda p, selected: selected.records.new_task(
             p,
             task_id=ns.id,
             title=ns.title,
@@ -218,17 +211,15 @@ def _task_create(ns):
 
 
 def _task_show(ns):
-    selected = _backend(ns)
     return _with_project(
-        ns, lambda p: selected.tasks.get_task(p, ns.id, **_timeout(selected))
+        ns, lambda p, selected: selected.tasks.get_task(p, ns.id, **_timeout(selected))
     )
 
 
 def _task_move(ns):
-    selected = _backend(ns)
     return _with_project(
         ns,
-        lambda p: selected.tasks.transition(
+        lambda p, selected: selected.tasks.transition(
             p,
             ns.id,
             ns.state,
@@ -254,10 +245,9 @@ def _timeout(selected):
 
 
 def _evidence_run(ns):
-    selected = _backend(ns)
     return _with_project(
         ns,
-        lambda p: selected.records.add_evidence(
+        lambda p, selected: selected.records.add_evidence(
             p,
             task_id=ns.task,
             evidence_id=ns.id,
@@ -270,10 +260,9 @@ def _evidence_run(ns):
 
 
 def _report_run(ns):
-    selected = _backend(ns)
     return _with_project(
         ns,
-        lambda p: selected.records.add_report(
+        lambda p, selected: selected.records.add_report(
             p,
             task_id=ns.task,
             report_id=ns.id,
@@ -294,10 +283,9 @@ def _report_run(ns):
 
 
 def _review_run(ns):
-    selected = _backend(ns)
     return _with_project(
         ns,
-        lambda p: selected.records.add_review(
+        lambda p, selected: selected.records.add_review(
             p,
             task_id=ns.task,
             review_id=ns.id,
@@ -311,10 +299,9 @@ def _review_run(ns):
 
 
 def _decision_run(ns):
-    selected = _backend(ns)
     return _with_project(
         ns,
-        lambda p: selected.records.add_decision(
+        lambda p, selected: selected.records.add_decision(
             p,
             task_id=ns.task,
             decision_id=ns.id,
@@ -338,17 +325,15 @@ _ADD_RUN = {
 
 
 def _show(ns):
-    selected = _backend(ns)
     return _with_project(
-        ns, lambda p: selected.records.show(p, ns.kind, ns.id, **_timeout(selected))
+        ns, lambda p, selected: selected.records.show(p, ns.kind, ns.id, **_timeout(selected))
     )
 
 
 def _close(ns):
-    selected = _backend(ns)
     return _with_project(
         ns,
-        lambda p: selected.records.close_task(
+        lambda p, selected: selected.records.close_task(
             p, ns.task, ns.actor, commands._text(ns.reason), **_timeout(selected)
         ),
     )

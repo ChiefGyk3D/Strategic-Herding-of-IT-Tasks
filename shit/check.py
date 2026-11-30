@@ -42,7 +42,7 @@ from .errors import (
     ShitError,
 )
 from .privacy import repo_root_identity
-from .project import Project, bounded_names, open_root
+from .project import Project, bounded_names
 
 MAX_TEXT_BYTES = 16384
 MAX_TASKS = 5000
@@ -265,11 +265,11 @@ def run_check(repo, task=None, identity=None):
     """Return (exit code, lines). `task` is a task id or None for every task."""
     if task is not None and not records.SLUG.fullmatch(task):
         raise ShitError(USAGE)
-    repo_fd = open_root(repo, identity)
+    project = Project.open(repo, identity)
     try:
-        project = Project.open(repo, identity)
+        repo_fd = project.dup_root()  # the same validated handle the project holds
     except BaseException:
-        os.close(repo_fd)
+        project.close()
         raise
     try:
         st = os.fstat(project._fd)

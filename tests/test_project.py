@@ -226,6 +226,7 @@ class InitAndDiscovery(Base):
     def test_symlinked_store_is_rejected(self):
         other = self.outside / "r2"
         other.mkdir()
+        make_git_dir(other / ".git")
         (self.outside / "real-store").mkdir()
         os.symlink(self.outside / "real-store", other / ".shit")
         self.assertEqual(self.code(Project.open, other), 5)

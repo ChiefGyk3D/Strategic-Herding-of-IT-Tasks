@@ -42,10 +42,10 @@ def _rel_parts(rel):
     return parts
 
 
-def hash_file(repo, rel):
+def hash_file(repo_fd, rel):
     parts = _rel_parts(rel)
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.dup(repo_fd)  # a validated root descriptor, never a path
     try:
         for part in parts[:-1]:
             nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)

@@ -144,15 +144,15 @@ def read_source(project, settings, now):
 # -- configuration and the small state file ----------------------------------------------------------------------
 
 
-def load_settings(repo):
+def load_settings(project):
     """Validated configuration, or the defaults when the project has no config.toml. Refusals are exit code 3 or 7."""
-    path = repo / "config.toml"
-    if not path.exists():
-        return {"idle": dict(config.DEFAULTS["idle"]), "store": dict(config.DEFAULTS["store"])}
     try:
-        return config.read(path, repo)
+        found = config.read_in(project)
     except ContractError as exc:
         raise ShitError(exc.code) from None
+    if found is None:
+        return {"idle": dict(config.DEFAULTS["idle"]), "store": dict(config.DEFAULTS["store"])}
+    return found
 
 
 def load_state(project):
@@ -209,13 +209,13 @@ def degraded(project, now):
 
 def _open(ns):
     root, identity = project_mod.discover_root_identity(ns.cwd)
-    return root, project_mod.Project.open(root, identity)
+    return project_mod.Project.open(root, identity)
 
 
 def _ready(ns):
-    root, project = _open(ns)
+    project = _open(ns)
     try:
-        settings = load_settings(root)
+        settings = load_settings(project)
         ids, workers = read_source(project, settings, _clock())
     finally:
         project.close()
@@ -229,8 +229,8 @@ def _idle_check(ns):
     now = _clock()
     project = None
     try:
-        root, project = _open(ns)
-        outcome = check(project, load_settings(root), ns.owner_answered, now)
+        project = _open(ns)
+        outcome = check(project, load_settings(project), ns.owner_answered, now)
         decision, text = outcome.decision, outcome.text
     except (ShitError, ContractError, ValueError, OSError, LookupError, TypeError, RecursionError, MemoryError):
         decision, text = "degraded", degraded(project, now)

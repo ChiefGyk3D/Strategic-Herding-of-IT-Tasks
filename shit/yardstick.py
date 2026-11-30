@@ -14,13 +14,13 @@ import sys
 from collections import Counter
 
 from . import commands, config, store, store_tasks
-from ._text import decode, read_bounded
 from .cli_tasks import _Parser
 from .errors import (
     FAILED_CLOSED,
     INTERNAL,
     MESSAGES,
     OK,
+    PRECONDITION,
     USAGE,
     ContractError,
     ShitError,
@@ -92,12 +92,14 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
     try:
         ns = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
         root, identity = discover_root_identity(cwd or os.getcwd())
-        weights = None
-        if ns.config is not None:  # the file must lie inside the project root
-            data = read_bounded(os.path.join(root, ns.config), config.MAX_BYTES, base=root)
-            weights = config.parse(decode(data))["yardstick"]
         proj = Project.open(root, identity)
         try:
+            weights = None
+            if ns.config is not None:  # the file must lie inside the project root, and is read through its handle
+                found = config.read_in(proj, ns.config)
+                if found is None:
+                    raise ShitError(PRECONDITION)
+                weights = found["yardstick"]
             result = compute(proj, weights)
         finally:
             proj.close()
