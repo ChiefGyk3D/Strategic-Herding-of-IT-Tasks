@@ -96,12 +96,12 @@ def _is_worktree_git_dir(path, dotgit):
         text = _read_admin_file("commondir", afd)
         if not text.endswith("\n") or text.count("\n") != 1 or chr(0) in text:
             return False
-        common = text[:-1]
-        if not os.path.isabs(common):
-            # Resolve against the descriptor's directory, not the pathname that may have been swapped.
-            proc = f"/proc/self/fd/{afd}"
-            common = os.path.join(proc if os.path.isdir(proc) else path, common)
-        return _is_main_git_dir(os.path.realpath(common))
+        # A relative commondir is looked up from the admin descriptor, not from a pathname that may have been swapped.
+        cfd = os.open(text[:-1], os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=afd)
+        try:
+            return _is_git_dir_fd(cfd)
+        finally:
+            os.close(cfd)
     except (OSError, UnicodeDecodeError, RuntimeError, ValueError):
         return False
     finally:
@@ -136,12 +136,8 @@ def _gitdir_pointer(candidate, dirfd):
     return os.path.normpath(target)
 
 
-def _is_main_git_dir_at(dirfd):
-    """True when `.git` below the root descriptor is a real, user-owned git directory (HEAD, objects, refs)."""
-    try:
-        gfd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=dirfd)
-    except OSError:
-        return False
+def _is_git_dir_fd(gfd):
+    """True when the directory descriptor `gfd` is a user-owned git directory (HEAD, objects, refs)."""
     try:
         if os.fstat(gfd).st_uid != os.getuid():
             return False
@@ -151,6 +147,16 @@ def _is_main_git_dir_at(dirfd):
                         for name in ("objects", "refs")))
     except OSError:
         return False
+
+
+def _is_main_git_dir_at(dirfd):
+    """True when `.git` below the root descriptor is a real, user-owned git directory (HEAD, objects, refs)."""
+    try:
+        gfd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=dirfd)
+    except OSError:
+        return False
+    try:
+        return _is_git_dir_fd(gfd)
     finally:
         os.close(gfd)
 
