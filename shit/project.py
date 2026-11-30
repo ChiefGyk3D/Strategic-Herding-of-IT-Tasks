@@ -51,19 +51,15 @@ def _is_main_git_dir(path):
         return False
 
 
-def _read_commondir(path):
-    """Return the text of a worktree's `commondir` (see `_read_admin_file`)."""
-    return _read_admin_file(path)
+def _read_admin_file(name, dirfd):
+    """Return the text of a worktree admin file (`gitdir`, `commondir`), read once from one descriptor; ShitError(5) on any problem.
 
-
-def _read_admin_file(path):
-    """Return the text of a worktree admin file (`commondir`, `gitdir`), read once from one descriptor; ShitError(5) on any problem.
-
-    The file is opened without following a link and without blocking, checked with fstat (regular, user-owned,
-    at most 4096 bytes), and read for at most one byte more than the cap. No second pathname lookup follows.
+    The file is opened relative to the admin directory descriptor `dirfd`, without following a link and without
+    blocking, checked with fstat (regular, user-owned, at most 4096 bytes), and read for at most one byte more
+    than the cap. No second pathname lookup follows.
     """
     try:
-        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _CLOEXEC | os.O_NONBLOCK)
+        fd = os.open(name, os.O_RDONLY | _NOFOLLOW | _CLOEXEC | os.O_NONBLOCK, dir_fd=dirfd)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 4096:
@@ -80,26 +76,36 @@ def _read_admin_file(path):
 
 def _is_worktree_git_dir(path, dotgit):
     """True for a linked worktree's git directory: user-owned, with HEAD, a `commondir` naming a real repository,
-    and a `gitdir` back-pointer naming `dotgit`, the `.git` file that led here."""
+    and a `gitdir` back-pointer naming `dotgit`, the `.git` file that led here.
+
+    The admin directory is opened once; HEAD, `gitdir` and `commondir` are all read through that one descriptor,
+    so every check is about the same directory."""
     try:
-        base = Path(path)
-        st = base.lstat()
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        afd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
+    except (OSError, ValueError):
+        return False
+    try:
+        if os.fstat(afd).st_uid != os.getuid():
             return False
-        if not stat.S_ISREG((base / "HEAD").lstat().st_mode):
+        if not stat.S_ISREG(os.stat("HEAD", dir_fd=afd, follow_symlinks=False).st_mode):
             return False
-        back = _read_admin_file(str(base / "gitdir"))
+        back = _read_admin_file("gitdir", afd)
         if (not back.endswith("\n") or back.count("\n") != 1 or chr(0) in back
                 or os.path.realpath(back[:-1]) != os.path.realpath(dotgit)):
             return False
-        text = _read_commondir(str(base / "commondir"))
+        text = _read_admin_file("commondir", afd)
         if not text.endswith("\n") or text.count("\n") != 1 or chr(0) in text:
             return False
-        common = Path(text[:-1])
-        common = common if common.is_absolute() else base / common
-        return _is_main_git_dir(str(common.resolve()))
+        common = text[:-1]
+        if not os.path.isabs(common):
+            # Resolve against the descriptor's directory, not the pathname that may have been swapped.
+            proc = f"/proc/self/fd/{afd}"
+            common = os.path.join(proc if os.path.isdir(proc) else path, common)
+        return _is_main_git_dir(os.path.realpath(common))
     except (OSError, UnicodeDecodeError, RuntimeError, ValueError):
         return False
+    finally:
+        os.close(afd)
 
 
 def _is_repo_dir(path, dotgit):

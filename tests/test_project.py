@@ -127,6 +127,31 @@ class InitAndDiscovery(Base):
         link.symlink_to(real)
         self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
 
+    def test_admin_directory_swapped_between_reads_is_refused(self):
+        # The admin directory holds a valid backlink but a commondir naming no repository. A decoy with a good
+        # commondir is moved into its place right after the backlink is opened. Reading both files through one
+        # descriptor sees only the original (exit 5); reading each by pathname would mix the two and accept it.
+        other = self._linked_worktree("sw", "/nonexistent-common\n")
+        worktrees = self.repo / ".git" / "worktrees"
+        decoy = worktrees / "sw-decoy"
+        decoy.mkdir()
+        (decoy / "HEAD").write_text("ref: refs/heads/topic\n")
+        (decoy / "commondir").write_text("../..\n")
+        (decoy / "gitdir").write_text(f"{other / '.git'}\n")
+        real_open = os.open
+        swapped = []
+
+        def spy(path, *a, **kw):
+            fd = real_open(path, *a, **kw)
+            if str(path).endswith("gitdir") and not swapped:
+                swapped.append(True)
+                os.rename(worktrees / "sw", worktrees / "sw-orig")
+                os.rename(decoy, worktrees / "sw")
+            return fd
+        with mock.patch.object(project_mod.os, "open", spy):
+            self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+        self.assertTrue(swapped)
+
     def test_linked_worktree_git_file_is_accepted(self):
         other = self._linked_worktree("wt1", "../..\n")
         self.assertEqual(discover_root(other, ceiling=self.outside), other)
@@ -171,12 +196,14 @@ class InitAndDiscovery(Base):
         other = self._linked_worktree("wx", "../..\n")
         real_getuid = os.getuid
         # Only the commondir read sees another uid; the git directory checks keep the real one.
-        orig = project_mod._read_commondir
+        orig = project_mod._read_admin_file
 
-        def foreign(path):
+        def foreign(name, dirfd):
+            if name != "commondir":
+                return orig(name, dirfd)
             with mock.patch.object(project_mod.os, "getuid", return_value=real_getuid() + 1):
-                return orig(path)
-        with mock.patch.object(project_mod, "_read_commondir", foreign):
+                return orig(name, dirfd)
+        with mock.patch.object(project_mod, "_read_admin_file", foreign):
             self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
 
     def test_commondir_malformed_is_refused(self):
