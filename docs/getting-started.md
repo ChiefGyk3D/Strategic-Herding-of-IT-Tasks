@@ -6,19 +6,50 @@ Strategic Herding of IT Tasks, or SHIT, is a small kit for working more clearly 
 
 ## Install in five minutes
 
-There is no installer. Copy the generated files for your assistant into each project where you want to use them.
+There are two parts: the `shit` command, and the role and pack files for your assistant. You need Python 3.11 or later and `git`. The command uses only the Python standard library.
 
-### Claude
+### The `shit` command
 
-Copy the generated Claude files into `[project path]`. Place the main instructions in `[Claude instruction file path]` and any roles or packs in the generated folder structure. Check Claude’s own documentation for the current instruction file location.
+From the Git URL, with `pipx` (keeps it out of your other Python packages):
 
-### Codex
+```text
+pipx install git+https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
+```
 
-Copy the generated Codex files into `[project path]`. Place the main instructions in `[Codex instruction file path]` and keep the generated roles and packs in their provided folders. Check Codex’s own documentation for the current instruction file location.
+With `pip`, preferably inside a virtual environment:
 
-### Local model
+```text
+python3 -m venv ~/shit-venv
+~/shit-venv/bin/pip install git+https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
+```
 
-Copy the generated local-model files into `[project path]`. Put the main instructions in `[local model instruction file path]`, or include them in the model’s initial prompt if it does not support project instruction files. Check your model runner’s documentation for its instruction file location and loading behavior.
+From a checkout (this also lets you edit and re-run it):
+
+```text
+git clone https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
+cd Strategic-Herding-of-IT-Tasks
+pipx install .
+```
+
+Check it:
+
+```text
+shit --version
+shit --help
+```
+
+Without installing, run it from a checkout with `python3 -m shit --help`. Exit codes are in [exit-codes.md](exit-codes.md). To start tracking work in a project, run `shit init` inside that project's Git repository, then `shit check`.
+
+### Role and pack files
+
+Copy the files for your assistant from the SHIT checkout into the root of your project. Do not edit them there; change the source and regenerate (see the README).
+
+- Claude: copy `.claude/`.
+- Codex: copy `.codex/` and `.agents/`.
+- Copilot: copy `.github/agents/`.
+- Local model: paste the file for a role from `prompts/` (for example `prompts/implementer.md`) at the start of the session.
+
+The root `CLAUDE.md` and `AGENTS.md` in the SHIT checkout are that repository's own rules; do not copy them. If your project already has a `.claude/` or `.codex/` folder, merge the files by hand instead of overwriting.
 
 ## Your first brief
 

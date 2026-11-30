@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shit-tasks"
+dynamic = ["version"]
+description = "Strategic Herding of IT Tasks: roles, packs and a confined task store for working with AI assistants."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.urls]
+Source = "https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks"
+
+[project.scripts]
+shit = "shit.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "shit.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["shit*"]
