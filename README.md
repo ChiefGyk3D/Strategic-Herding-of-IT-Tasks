@@ -15,7 +15,7 @@ pipx install git+https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
 shit --help
 ```
 
-`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `init`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `ready`, `idle`, `privacy-scan`, `threads`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work.
+`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `init`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `ready`, `idle`, `privacy-scan`, `threads`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
 
 ## Starter set (stage 1)
 
@@ -45,6 +45,10 @@ The [threat model](docs/threat-model.md) states the same-user boundary and resid
 ## Reviewer providers and tiers
 
 The proposed provider-neutral reviewer policy, optional cyber-program tier, availability probes, adversarial quorum and fail-closed reporting are described in [docs/reviewer-tiers.md](docs/reviewer-tiers.md). This is a design note; it is not implemented.
+
+## Wiki
+
+The GitHub wiki is generated from `docs/` by `scripts/gen_wiki.py` and is never edited by hand. The sidebar comes from `docs/_sidebar.md`; every page must be listed in it. Generate it locally with `python3 scripts/gen_wiki.py --out wiki-out --repo-url URL`. The `Wiki` workflow calls the shared publish workflow from git-your-ship-together and is a dry run until publishing is switched on.
 
 ## Contributing
 

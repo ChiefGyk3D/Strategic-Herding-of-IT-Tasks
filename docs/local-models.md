@@ -27,8 +27,8 @@ Use `systemctl start ollama` or `systemctl enable --now ollama` only if you want
 the service started now or at every boot. The exact effects of these generic
 systemd commands were not separately verified in Ollama's vendor documentation.
 The vendor documents environment overrides with `sudo systemctl edit ollama`
-and logs with `journalctl -e -u ollama`. (Source: [Ollama Linux
-documentation](https://docs.ollama.com/linux), read 2026-11-28.)
+and logs with `journalctl -e -u ollama`. (Source:
+[Ollama Linux documentation](https://docs.ollama.com/linux), read 2026-11-28.)
 
 Do not expose the port to networks you do not trust. The vendor pages read on
 2026-11-28 do not describe authentication for the local server, so put your own

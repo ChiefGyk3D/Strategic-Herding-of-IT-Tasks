@@ -254,12 +254,17 @@ def _check_model_list(value, *, allow_empty=True, barred=None, pinned=None, task
     return clean
 
 
+# Keys the [routing] table and each [routing.tasks.CLASS] table accept (docs/config.md lists exactly these).
+ROUTING_KEYS = frozenset(
+    {"models", "local_models", "cyber_model", "gated_models", "pace_threshold", "tasks"}
+)
+ROUTE_KEYS = frozenset({"models", "fallbacks", "pace_models", "evidence"})
+
+
 def _check_routing(value):
     if not isinstance(value, dict):
         raise rejected("routing: must be a table")
-    if any(key not in {
-        "models", "local_models", "cyber_model", "gated_models", "pace_threshold", "tasks"
-    } for key in value):
+    if any(key not in ROUTING_KEYS for key in value):
         raise rejected("unknown key")
     models = _check_model_list(value.get("models", []))
     cyber_model = value.get("cyber_model")
@@ -298,9 +303,7 @@ def _check_routing(value):
     for task_class, route in tasks.items():
         if task_class not in routing.TASK_CLASSES:
             raise rejected("routing: unknown task class")
-        if not isinstance(route, dict) or any(
-            key not in {"models", "fallbacks", "pace_models", "evidence"} for key in route
-        ):
+        if not isinstance(route, dict) or any(key not in ROUTE_KEYS for key in route):
             raise rejected("routing: task route is invalid")
         # Security classes may use the cyber model; every other class (and any class added later) may not.
         barred = None if routing.cyber_allowed(task_class) else cyber_model

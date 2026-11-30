@@ -1,0 +1,13 @@
+# Strategic Herding of IT Tasks
+
+SHIT is a portable, provider-neutral set of roles, packs and habits for working with AI assistants, with a small `shit` command that records the work and enforces the task lifecycle. These pages are generated from the `docs/` folder of the repository; edit the files there.
+
+## Read in this order
+
+- [Getting started](getting-started.md): install the command and the role files.
+- [Command reference](commands.md): every `shit` command.
+- [Configuration](config.md): every setting, its default and its effect.
+- [FAQ](faq.md): common questions and errors.
+- [Task lifecycle](lifecycle.md): states and the legal moves between them.
+- [Exit codes](exit-codes.md): what each code means.
+- [Threat model](threat-model.md): boundaries and residual risks.

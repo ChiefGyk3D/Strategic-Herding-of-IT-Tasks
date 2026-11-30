@@ -162,4 +162,4 @@ code change reviewed as one.
 SHIT already has report records as its outcome mechanism. A report may include `model`. For a gated-model use it
 may also include the complete group `gated_project`, `gated_reason`, `gated_first_pass_ci_result`,
 `gated_findings`, and non-negative integer `gated_rework_rounds`. The gated group is all-or-none and requires
-`model`; partial gated metadata is refused. The `shit-tasks report add` command exposes matching optional flags.
+`model`; partial gated metadata is refused. The `shit report add` command exposes matching optional flags.
