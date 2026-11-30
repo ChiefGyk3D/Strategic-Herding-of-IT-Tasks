@@ -48,7 +48,7 @@ The proposed provider-neutral reviewer policy, optional cyber-program tier, avai
 
 ## Wiki
 
-The GitHub wiki is generated from `docs/` by `scripts/gen_wiki.py` and is never edited by hand. The sidebar comes from `docs/_sidebar.md`; every page must be listed in it. Generate it locally with `python3 scripts/gen_wiki.py --out wiki-out --repo-url URL`. The `Wiki` workflow calls the shared publish workflow from git-your-ship-together and is a dry run until publishing is switched on.
+The GitHub wiki is generated from `docs/` by `scripts/gen_wiki.py` and is never edited by hand. The sidebar comes from `docs/_sidebar.md`; every page must be listed in it. Generate it locally with `python3 scripts/gen_wiki.py --out wiki-out --repo-url URL`. The `Wiki` workflow calls the shared publish workflow from git-your-ship-together: pushes to `main` publish the generated pages to the wiki, and pull requests only generate and upload the tree.
 
 ## Contributing
 
