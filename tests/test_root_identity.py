@@ -109,7 +109,7 @@ class RootSwap(unittest.TestCase):
 
     def test_check_after_a_swap_never_reads_the_replacement(self):
         with self.hook_after_first_open_root(self.replace_root_with_bad_config):
-            code, out, _ = run_main(check.main, ["--repo", str(self.repo)])
+            code, _out, _ = run_main(check.main, ["--repo", str(self.repo)])
         self.assertEqual(code, 5)  # the path no longer names the handle: root changed during check
 
     def test_audit_export_after_a_swap_never_writes_the_replacement(self):
