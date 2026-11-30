@@ -97,7 +97,35 @@ class InitAndDiscovery(Base):
         other = self.outside / name
         other.mkdir()
         (other / ".git").write_text(f"gitdir: {admin}\n")
+        (admin / "gitdir").write_text(f"{other / '.git'}\n")
         return other
+
+    def test_linked_worktree_without_backlink_is_refused(self):
+        other = self._linked_worktree("wb1", "../..\n")
+        (self.repo / ".git" / "worktrees" / "wb1" / "gitdir").unlink()
+        self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+
+    def test_linked_worktree_with_mismatched_backlink_is_refused(self):
+        other = self._linked_worktree("wb2", "../..\n")
+        elsewhere = self.outside / "elsewhere"
+        elsewhere.mkdir()
+        (self.repo / ".git" / "worktrees" / "wb2" / "gitdir").write_text(f"{elsewhere / '.git'}\n")
+        self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+
+    def test_linked_worktree_with_malformed_backlink_is_refused(self):
+        for i, body in enumerate(("", "\n", "x", f"x\ny\n")):
+            other = self._linked_worktree(f"wb3{i}", "../..\n")
+            (self.repo / ".git" / "worktrees" / f"wb3{i}" / "gitdir").write_text(body)
+            self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5, repr(body))
+
+    def test_linked_worktree_with_symlinked_backlink_is_refused(self):
+        other = self._linked_worktree("wb4", "../..\n")
+        link = self.repo / ".git" / "worktrees" / "wb4" / "gitdir"
+        real = self.outside / "real-gitdir"
+        real.write_text(f"{other / '.git'}\n")
+        link.unlink()
+        link.symlink_to(real)
+        self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
 
     def test_linked_worktree_git_file_is_accepted(self):
         other = self._linked_worktree("wt1", "../..\n")

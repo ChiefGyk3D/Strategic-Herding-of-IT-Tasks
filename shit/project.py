@@ -52,7 +52,12 @@ def _is_main_git_dir(path):
 
 
 def _read_commondir(path):
-    """Return the text of a worktree's `commondir`, read once from one descriptor; ShitError(5) on any problem.
+    """Return the text of a worktree's `commondir` (see `_read_admin_file`)."""
+    return _read_admin_file(path)
+
+
+def _read_admin_file(path):
+    """Return the text of a worktree admin file (`commondir`, `gitdir`), read once from one descriptor; ShitError(5) on any problem.
 
     The file is opened without following a link and without blocking, checked with fstat (regular, user-owned,
     at most 4096 bytes), and read for at most one byte more than the cap. No second pathname lookup follows.
@@ -73,14 +78,19 @@ def _read_commondir(path):
         raise ShitError(CONFINEMENT) from None
 
 
-def _is_worktree_git_dir(path):
-    """True for a linked worktree's git directory: user-owned, with HEAD and a `commondir` naming a real repository."""
+def _is_worktree_git_dir(path, dotgit):
+    """True for a linked worktree's git directory: user-owned, with HEAD, a `commondir` naming a real repository,
+    and a `gitdir` back-pointer naming `dotgit`, the `.git` file that led here."""
     try:
         base = Path(path)
         st = base.lstat()
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
             return False
         if not stat.S_ISREG((base / "HEAD").lstat().st_mode):
+            return False
+        back = _read_admin_file(str(base / "gitdir"))
+        if (not back.endswith("\n") or back.count("\n") != 1 or chr(0) in back
+                or os.path.realpath(back[:-1]) != os.path.realpath(dotgit)):
             return False
         text = _read_commondir(str(base / "commondir"))
         if not text.endswith("\n") or text.count("\n") != 1 or chr(0) in text:
@@ -92,9 +102,9 @@ def _is_worktree_git_dir(path):
         return False
 
 
-def _is_repo_dir(path):
-    """True for a real git directory, or a linked worktree's git directory that points at one."""
-    return _is_main_git_dir(path) or _is_worktree_git_dir(path)
+def _is_repo_dir(path, dotgit):
+    """True for a real git directory, or a linked worktree's git directory that points at one and back at `dotgit`."""
+    return _is_main_git_dir(path) or _is_worktree_git_dir(path, dotgit)
 
 
 def _gitdir_pointer(candidate, dirfd):
@@ -162,7 +172,7 @@ def _repo_marker(candidate, dirfd=None):
         if stat.S_ISDIR(st.st_mode):
             ok = _is_main_git_dir_at(dirfd)
         elif stat.S_ISREG(st.st_mode):
-            ok = _is_repo_dir(_gitdir_pointer(candidate, dirfd))
+            ok = _is_repo_dir(_gitdir_pointer(candidate, dirfd), os.path.join(os.path.realpath(candidate), ".git"))
         else:
             raise ShitError(CONFINEMENT)
         if not ok:

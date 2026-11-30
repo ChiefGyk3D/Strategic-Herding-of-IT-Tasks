@@ -394,6 +394,7 @@ class HostileTrees(Scan):
         tree = self.outside / "wt"
         tree.mkdir()
         (tree / ".git").write_text(f"gitdir: {admin}\n")
+        (admin / "gitdir").write_text(f"{tree / '.git'}\n")
         (tree / "note.txt").write_text("nothing private here\n", encoding="utf-8")
         self.assertEqual(run_main(privacy.main, ["--repo", str(tree)])[0], 0)
 
@@ -441,6 +442,7 @@ class HostileTrees(Scan):
         tree = self.outside / name
         tree.mkdir()
         (tree / ".git").write_text(f"gitdir: {admin}\n")
+        (admin / "gitdir").write_text(f"{tree / '.git'}\n")
         return tree
 
     def test_nul_byte_in_commondir_exits_five_through_the_command(self):
