@@ -170,7 +170,7 @@ class InitAndDiscovery(Base):
         flags_seen = []
         with mock.patch.object(project_mod.os, "open", lambda p, f, *a, **k: (flags_seen.append((str(p), f)), real_open(p, f, *a, **k))[1]):
             discover_root(other, ceiling=self.outside)
-        flags = [f for p, f in flags_seen if p.endswith("commondir")][0]
+        flags = next(f for p, f in flags_seen if p.endswith("commondir"))
         self.assertTrue(flags & os.O_NOFOLLOW and flags & os.O_NONBLOCK)
 
     def test_commondir_memory_error_is_confinement(self):
