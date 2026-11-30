@@ -47,7 +47,7 @@ def _is_main_git_dir(path):
         head = os.lstat(os.path.join(path, "HEAD"))
         return (stat.S_ISREG(head.st_mode)
                 and all(stat.S_ISDIR(os.lstat(os.path.join(path, name)).st_mode) for name in ("objects", "refs")))
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
@@ -83,12 +83,12 @@ def _is_worktree_git_dir(path):
         if not stat.S_ISREG((base / "HEAD").lstat().st_mode):
             return False
         text = _read_commondir(str(base / "commondir"))
-        if not text.endswith("\n") or text.count("\n") != 1:
+        if not text.endswith("\n") or text.count("\n") != 1 or chr(0) in text:
             return False
         common = Path(text[:-1])
         common = common if common.is_absolute() else base / common
         return _is_main_git_dir(str(common.resolve()))
-    except (OSError, UnicodeDecodeError, RuntimeError):
+    except (OSError, UnicodeDecodeError, RuntimeError, ValueError):
         return False
 
 
@@ -112,7 +112,7 @@ def _gitdir_pointer(candidate, dirfd):
             os.close(fd)
     except (OSError, UnicodeDecodeError):
         raise ShitError(CONFINEMENT) from None
-    if len(text) > 4096 or not text.endswith("\n") or text.count("\n") != 1 or not text.startswith("gitdir: "):
+    if chr(0) in text or len(text) > 4096 or not text.endswith("\n") or text.count("\n") != 1 or not text.startswith("gitdir: "):
         raise ShitError(CONFINEMENT)
     target = text[len("gitdir: "):-1]
     if not os.path.isabs(target):
