@@ -1,0 +1,95 @@
+"""The unified `shit` command: one entry point that dispatches to the existing command modules.
+
+    shit [--help | --version]
+    shit COMMAND [ARGUMENTS...]
+
+Each command runs the module that already implements it, with the remaining arguments, and the exit
+code of that module is returned unchanged (see docs/exit-codes.md). An unknown command or option is
+exit code 2 with the fixed usage message; the rejected text is never echoed. The older entry points
+(`python3 -m shit.cli_tasks`, `shit.check`, `shit.audit`, `shit.privacy`, `shit.threads`,
+`shit.yardstick`) keep working.
+"""
+
+import sys
+
+from . import __version__, _cli, cli_tasks, privacy, threads, yardstick
+from .errors import OK, USAGE
+
+# command -> (module, whether the module's main() expects the command name as its first argument).
+# The task parser registers its commands itself, so it needs the name; the others add it themselves.
+ROUTES = {
+    "init": (cli_tasks, True),
+    "task": (cli_tasks, True),
+    "evidence": (cli_tasks, True),
+    "report": (cli_tasks, True),
+    "review": (cli_tasks, True),
+    "decision": (cli_tasks, True),
+    "close": (cli_tasks, True),
+    "check": (cli_tasks, True),
+    "audit": (cli_tasks, True),
+    "ready": (cli_tasks, True),
+    "idle": (cli_tasks, True),
+    "privacy-scan": (privacy, False),
+    "threads": (threads, False),
+    "yardstick": (yardstick, False),
+}
+
+SUMMARY = {
+    "init": "create the .shit store",
+    "task": "create, show or move a task",
+    "evidence": "add or show an evidence record",
+    "report": "add or show a report record",
+    "review": "add or show a review record",
+    "decision": "add or show a decision record",
+    "close": "close an approved task",
+    "check": "verify the records in .shit/ are complete and valid",
+    "audit": "export and verify the hash-chained audit record",
+    "ready": "print the ready task ids",
+    "idle": "the idle policy (idle check)",
+    "privacy-scan": "scan the working tree for secrets and private terms",
+    "threads": "print the request plan for pull request review threads",
+    "yardstick": "print measured counts and labeled estimates for the project",
+}
+
+
+def help_text():
+    width = max(len(name) for name in ROUTES)
+    lines = [
+        "usage: shit [--help] [--version] COMMAND [ARGUMENTS...]",
+        "",
+        "Run 'shit COMMAND --help' for the arguments of one command.",
+        "",
+        "commands:",
+    ]
+    lines += [f"  {name.ljust(width)}  {SUMMARY[name]}" for name in ROUTES]
+    lines += ["", "Exit codes are listed in docs/exit-codes.md."]
+    return "\n".join(lines)
+
+
+def _usage_error():
+    print(f"shit: {_cli.ALL_MESSAGES[USAGE]} (exit {USAGE})", file=sys.stderr)
+    return USAGE
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args:
+        print(help_text())
+        return _usage_error()
+    first = args[0]
+    if first in ("-h", "--help"):
+        print(help_text())
+        return OK
+    if first == "--version":
+        print(f"shit {__version__}")
+        return OK
+    route = ROUTES.get(first)
+    if route is None:
+        return _usage_error()
+    module, wants_name = route
+    rest = args if wants_name else args[1:]
+    return module.main(rest)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
