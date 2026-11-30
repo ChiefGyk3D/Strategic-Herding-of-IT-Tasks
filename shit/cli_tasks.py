@@ -351,7 +351,7 @@ def _close(ns):
 
 
 def build_parser():
-    parser = _Parser(prog="shit-tasks")
+    parser = _Parser(prog="shit")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     register(sub)
     return parser

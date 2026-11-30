@@ -88,6 +88,31 @@ class InitAndDiscovery(Base):
         (other / ".git").write_text(f"gitdir: {self.repo / '.git'}\n")
         self.assertEqual(discover_root(other, ceiling=self.outside), other)
 
+    def _linked_worktree(self, name, commondir):
+        """A linked worktree like `git worktree add` makes: .git file -> <repo>/.git/worktrees/NAME (HEAD, commondir)."""
+        admin = self.repo / ".git" / "worktrees" / name
+        admin.mkdir(parents=True)
+        (admin / "HEAD").write_text("ref: refs/heads/topic\n")
+        (admin / "commondir").write_text(commondir)
+        other = self.outside / name
+        other.mkdir()
+        (other / ".git").write_text(f"gitdir: {admin}\n")
+        return other
+
+    def test_linked_worktree_git_file_is_accepted(self):
+        other = self._linked_worktree("wt1", "../..\n")
+        self.assertEqual(discover_root(other, ceiling=self.outside), other)
+
+    def test_linked_worktree_pointing_at_a_non_repository_is_refused(self):
+        (self.outside / "notrepo").mkdir()
+        other = self._linked_worktree("wt2", f"{self.outside / 'notrepo'}\n")
+        self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+
+    def test_linked_worktree_without_commondir_is_refused(self):
+        other = self._linked_worktree("wt3", "../..\n")
+        (self.repo / ".git" / "worktrees" / "wt3" / "commondir").unlink()
+        self.assertEqual(self.code(discover_root, other, ceiling=self.outside), 5)
+
     def test_gitdir_pointer_to_non_repository_is_refused(self):
         other = self.outside / "pointer"
         other.mkdir()

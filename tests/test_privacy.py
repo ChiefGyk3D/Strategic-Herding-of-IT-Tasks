@@ -386,6 +386,22 @@ class HostileTrees(Scan):
     def test_missing_repo_is_precondition(self):
         self.assertEqual(run_main(privacy.main, ["--repo", str(self.outside / "nope")])[0], 9)
 
+    def test_scan_runs_inside_a_linked_worktree(self):
+        admin = self.repo / ".git" / "worktrees" / "wt"
+        admin.mkdir(parents=True)
+        (admin / "HEAD").write_text("ref: refs/heads/topic\n")
+        (admin / "commondir").write_text("../..\n")
+        tree = self.outside / "wt"
+        tree.mkdir()
+        (tree / ".git").write_text(f"gitdir: {admin}\n")
+        (tree / "note.txt").write_text("nothing private here\n", encoding="utf-8")
+        self.assertEqual(run_main(privacy.main, ["--repo", str(tree)])[0], 0)
+
+    def test_scan_still_refuses_a_path_that_is_not_a_repository(self):
+        (self.outside / "plain").mkdir()
+        (self.outside / "plain" / ".git").write_text("gitdir: /nowhere\n")
+        self.assertEqual(run_main(privacy.main, ["--repo", str(self.outside / "plain")])[0], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -38,7 +38,7 @@ _NOFOLLOW = os.O_NOFOLLOW
 _CLOEXEC = os.O_CLOEXEC
 
 
-def _is_repo_dir(path):
+def _is_main_git_dir(path):
     """True when `path` is a real, user-owned git directory: not a symlink, with HEAD, objects and refs."""
     try:
         st = os.lstat(path)
@@ -49,6 +49,34 @@ def _is_repo_dir(path):
                 and all(stat.S_ISDIR(os.lstat(os.path.join(path, name)).st_mode) for name in ("objects", "refs")))
     except OSError:
         return False
+
+
+def _is_worktree_git_dir(path):
+    """True for a linked worktree's git directory: user-owned, with HEAD and a `commondir` naming a real repository."""
+    try:
+        base = Path(path)
+        st = base.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        if not stat.S_ISREG((base / "HEAD").lstat().st_mode):
+            return False
+        pointer = base / "commondir"
+        pst = pointer.lstat()
+        if not stat.S_ISREG(pst.st_mode) or pst.st_uid != os.getuid() or pst.st_size > 4096:
+            return False
+        text = pointer.read_text(encoding="utf-8")
+        if not text.endswith("\n") or text.count("\n") != 1:
+            return False
+        common = Path(text[:-1])
+        common = common if common.is_absolute() else base / common
+        return _is_main_git_dir(str(common.resolve()))
+    except (OSError, UnicodeDecodeError, RuntimeError):
+        return False
+
+
+def _is_repo_dir(path):
+    """True for a real git directory, or a linked worktree's git directory that points at one."""
+    return _is_main_git_dir(path) or _is_worktree_git_dir(path)
 
 
 def _gitdir_pointer(candidate, git):
