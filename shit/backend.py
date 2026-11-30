@@ -20,14 +20,9 @@ class Backend:
     busy_timeout_ms: int | None
 
 
-def resolve(repo):
-    """Return the database operation modules selected by validated configuration."""
-    path = repo / "config.toml"
-    settings = (
-        config.read(path, repo)
-        if path.exists()
-        else {"store": {"backend": backend_name.SQLITE, "busy_timeout_ms": 60000}}
-    )
+def resolve(project):
+    """Return the database operation modules selected by validated configuration, read through the project's root."""
+    settings = config.read_in(project) or {"store": {"backend": backend_name.SQLITE, "busy_timeout_ms": 60000}}
     store_settings = settings["store"]
     return Backend(
         backend_name.SQLITE,

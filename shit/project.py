@@ -38,7 +38,7 @@ _NOFOLLOW = os.O_NOFOLLOW
 _CLOEXEC = os.O_CLOEXEC
 
 
-def _is_repo_dir(path):
+def _is_main_git_dir(path):
     """True when `path` is a real, user-owned git directory: not a symlink, with HEAD, objects and refs."""
     try:
         st = os.lstat(path)
@@ -47,14 +47,78 @@ def _is_repo_dir(path):
         head = os.lstat(os.path.join(path, "HEAD"))
         return (stat.S_ISREG(head.st_mode)
                 and all(stat.S_ISDIR(os.lstat(os.path.join(path, name)).st_mode) for name in ("objects", "refs")))
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
-def _gitdir_pointer(candidate, git):
-    """Read a `.git` file that must hold exactly one `gitdir: <path>` line naming a regular, user-owned file."""
+def _read_admin_file(name, dirfd):
+    """Return the text of a worktree admin file (`gitdir`, `commondir`), read once from one descriptor; ShitError(5) on any problem.
+
+    The file is opened relative to the admin directory descriptor `dirfd`, without following a link and without
+    blocking, checked with fstat (regular, user-owned, at most 4096 bytes), and read for at most one byte more
+    than the cap. No second pathname lookup follows.
+    """
     try:
-        fd = os.open(git, os.O_RDONLY | _NOFOLLOW | _CLOEXEC)
+        fd = os.open(name, os.O_RDONLY | _NOFOLLOW | _CLOEXEC | os.O_NONBLOCK, dir_fd=dirfd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 4096:
+                raise ShitError(CONFINEMENT)
+            data = os.read(fd, 4097)
+        finally:
+            os.close(fd)
+        if len(data) > 4096:
+            raise ShitError(CONFINEMENT)
+        return data.decode("utf-8")
+    except (OSError, UnicodeDecodeError, MemoryError):
+        raise ShitError(CONFINEMENT) from None
+
+
+def _is_worktree_git_dir(path, dotgit):
+    """True for a linked worktree's git directory: user-owned, with HEAD, a `commondir` naming a real repository,
+    and a `gitdir` back-pointer naming `dotgit`, the `.git` file that led here.
+
+    The admin directory is opened once; HEAD, `gitdir` and `commondir` are all read through that one descriptor,
+    so every check is about the same directory."""
+    try:
+        afd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
+    except (OSError, ValueError):
+        return False
+    try:
+        if os.fstat(afd).st_uid != os.getuid():
+            return False
+        if not stat.S_ISREG(os.stat("HEAD", dir_fd=afd, follow_symlinks=False).st_mode):
+            return False
+        back = _read_admin_file("gitdir", afd)
+        if (not back.endswith("\n") or back.count("\n") != 1 or chr(0) in back
+                or os.path.realpath(back[:-1]) != os.path.realpath(dotgit)):
+            return False
+        text = _read_admin_file("commondir", afd)
+        if not text.endswith("\n") or text.count("\n") != 1 or chr(0) in text:
+            return False
+        # A relative commondir is looked up from the admin descriptor, not from a pathname that may have been swapped.
+        cfd = os.open(text[:-1], os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=afd)
+        try:
+            return _is_git_dir_fd(cfd)
+        finally:
+            os.close(cfd)
+    except (OSError, UnicodeDecodeError, RuntimeError, ValueError):
+        return False
+    finally:
+        os.close(afd)
+
+
+def _is_repo_dir(path, dotgit):
+    """True for a real git directory, or a linked worktree's git directory that points at one and back at `dotgit`."""
+    return _is_main_git_dir(path) or _is_worktree_git_dir(path, dotgit)
+
+
+def _gitdir_pointer(candidate, dirfd):
+    """Read a `.git` file that must hold exactly one `gitdir: <path>` line naming a regular, user-owned file.
+
+    The file is opened relative to the root descriptor `dirfd`, without following a link."""
+    try:
+        fd = os.open(".git", os.O_RDONLY | _NOFOLLOW | _CLOEXEC | os.O_NONBLOCK, dir_fd=dirfd)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 4096:
@@ -64,7 +128,7 @@ def _gitdir_pointer(candidate, git):
             os.close(fd)
     except (OSError, UnicodeDecodeError):
         raise ShitError(CONFINEMENT) from None
-    if not text.endswith("\n") or text.count("\n") != 1 or not text.startswith("gitdir: "):
+    if chr(0) in text or len(text) > 4096 or not text.endswith("\n") or text.count("\n") != 1 or not text.startswith("gitdir: "):
         raise ShitError(CONFINEMENT)
     target = text[len("gitdir: "):-1]
     if not os.path.isabs(target):
@@ -72,45 +136,115 @@ def _gitdir_pointer(candidate, git):
     return os.path.normpath(target)
 
 
-def _repo_marker(candidate):
-    """Return False when `candidate` has no `.git` entry, True for a real repository, else ShitError(5).
-
-    A planted file, empty directory, symlink, foreign-owned entry or a gitdir pointer to a non-repository
-    fails closed instead of being walked past.
-    """
-    git = os.path.join(candidate, ".git")
+def _is_git_dir_fd(gfd):
+    """True when the directory descriptor `gfd` is a user-owned git directory (HEAD, objects, refs)."""
     try:
-        st = os.lstat(git)
-    except FileNotFoundError:
+        if os.fstat(gfd).st_uid != os.getuid():
+            return False
+        head = os.stat("HEAD", dir_fd=gfd, follow_symlinks=False)
+        return (stat.S_ISREG(head.st_mode)
+                and all(stat.S_ISDIR(os.stat(name, dir_fd=gfd, follow_symlinks=False).st_mode)
+                        for name in ("objects", "refs")))
+    except OSError:
         return False
+
+
+def _is_main_git_dir_at(dirfd):
+    """True when `.git` below the root descriptor is a real, user-owned git directory (HEAD, objects, refs)."""
+    try:
+        gfd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=dirfd)
+    except OSError:
+        return False
+    try:
+        return _is_git_dir_fd(gfd)
+    finally:
+        os.close(gfd)
+
+
+def _repo_marker(candidate, dirfd=None):
+    """Return False when the root has no `.git` entry, True for a real repository, else ShitError(5).
+
+    Every lookup of `.git` goes through the root descriptor `dirfd` (opened here from `candidate` when not given),
+    so the answer is about the directory that descriptor names. A planted file, empty directory, symlink,
+    foreign-owned entry or a gitdir pointer to a non-repository fails closed instead of being walked past.
+    The target of a gitdir pointer lies outside the root and is checked by path.
+    """
+    own = dirfd is None
+    if own:
+        dirfd = _open_path(candidate)
+    try:
+        try:
+            st = os.stat(".git", dir_fd=dirfd, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise ShitError(CONFINEMENT) from None
+        if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+            raise ShitError(CONFINEMENT)
+        if stat.S_ISDIR(st.st_mode):
+            ok = _is_main_git_dir_at(dirfd)
+        elif stat.S_ISREG(st.st_mode):
+            ok = _is_repo_dir(_gitdir_pointer(candidate, dirfd), os.path.join(os.path.realpath(candidate), ".git"))
+        else:
+            raise ShitError(CONFINEMENT)
+        if not ok:
+            raise ShitError(CONFINEMENT)
+        return True
+    finally:
+        if own:
+            os.close(dirfd)
+
+
+def _open_path(path):
+    """Open a directory without following a link, as a handle for descriptor-relative lookups.
+
+    O_PATH needs no read permission, so a search-only ancestor still works."""
+    try:
+        return os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
     except OSError:
         raise ShitError(CONFINEMENT) from None
-    if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
-        raise ShitError(CONFINEMENT)
-    if stat.S_ISDIR(st.st_mode):
-        gitdir = git
-    elif stat.S_ISREG(st.st_mode):
-        gitdir = _gitdir_pointer(candidate, git)
-    else:
-        raise ShitError(CONFINEMENT)
-    if not _is_repo_dir(gitdir):
-        raise ShitError(CONFINEMENT)
-    return True
 
 
-def discover_root(start, ceiling=None):
-    """Return the nearest directory at or above `start` that holds a real repository marker.
+def open_root(root, identity):
+    """Open `root` without following a link and return the descriptor, or ShitError(5) when it is no longer
+    the directory discovery validated (a swap between check and use)."""
+    try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
+    except FileNotFoundError:
+        raise ShitError(PRECONDITION) from None
+    except OSError:
+        raise ShitError(CONFINEMENT) from None
+    st = os.fstat(fd)
+    if identity is not None and (st.st_dev, st.st_ino) != tuple(identity):
+        os.close(fd)
+        raise ShitError(CONFINEMENT)
+    return fd
+
+
+def discover_root_identity(start, ceiling=None):
+    """Return (root, (st_dev, st_ino)): the nearest directory at or above `start` holding a real repository
+    marker, with the identity recorded at discovery so a later open can detect a swap.
 
     The walk never goes above `ceiling` when one is given.
     """
     here = Path(os.path.realpath(start))
     top = Path(os.path.realpath(ceiling)) if ceiling is not None else None
     for candidate in (here, *here.parents):
-        if _repo_marker(str(candidate)):
-            return candidate
+        fd = _open_path(str(candidate))  # one descriptor: the identity and the marker are about the same inode
+        try:
+            if _repo_marker(str(candidate), fd):
+                st = os.fstat(fd)
+                return candidate, (st.st_dev, st.st_ino)
+        finally:
+            os.close(fd)
         if candidate == top:
             break
     raise ShitError(PRECONDITION)
+
+
+def discover_root(start, ceiling=None):
+    """Return the nearest directory at or above `start` that holds a real repository marker."""
+    return discover_root_identity(start, ceiling)[0]
 
 
 def _os_error(exc):
@@ -140,8 +274,11 @@ def bounded_names(fd, limit=None):
 
 
 class Project:
-    def __init__(self, repo_path, store_fd):
+    def __init__(self, repo_path, store_fd, root_fd=None):
+        # `_root_fd` is the one validated root handle of the command: opened once (no link followed, identity
+        # compared with discovery's) and used for everything under the root. `repo` is a label, never reopened.
         self.repo = repo_path
+        self._root_fd = root_fd
         self._root = os.path.realpath(os.path.join(repo_path, STORE_NAME))
         self._fd = store_fd
         self._lock_fd = None
@@ -150,13 +287,14 @@ class Project:
     # -- creation and opening -------------------------------------------------
 
     @classmethod
-    def _open_store(cls, repo, create):
+    def _open_store(cls, repo, create, identity=None):
         repo = Path(os.path.realpath(repo))
+        repo_fd = open_root(repo, identity)  # no link followed; with `identity`, a swapped root is exit code 5
         try:
-            repo_fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | _CLOEXEC)
-        except OSError as exc:
-            raise _os_error(exc) from None
-        try:
+            # The marker is checked again on this handle, so `.shit` is never created in a directory
+            # that stopped being a repository after discovery.
+            if not _repo_marker(str(repo), repo_fd):
+                raise ShitError(PRECONDITION)
             if create:
                 try:
                     os.mkdir(STORE_NAME, DIR_MODE, dir_fd=repo_fd)
@@ -168,17 +306,19 @@ class Project:
                 fd = os.open(STORE_NAME, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=repo_fd)
             except OSError as exc:
                 raise _os_error(exc) from None
-        finally:
+        except BaseException:
             os.close(repo_fd)
+            raise
         if not stat.S_ISDIR(os.fstat(fd).st_mode):
             os.close(fd)
+            os.close(repo_fd)
             raise ShitError(CONFINEMENT)
-        return cls(repo, fd)
+        return cls(repo, fd, repo_fd)
 
     @classmethod
-    def init(cls, repo):
+    def init(cls, repo, identity=None):
         """Create `.shit/` and its subdirectories, forcing mode 0700 on each (existing ones too)."""
-        proj = cls._open_store(repo, create=True)
+        proj = cls._open_store(repo, create=True, identity=identity)
         try:
             os.fchmod(proj._fd, stat.S_IRWXU)  # == DIR_MODE (0o700)
             for sub in SUBDIRS:
@@ -206,8 +346,8 @@ class Project:
         return proj
 
     @classmethod
-    def open(cls, repo):
-        return cls._open_store(repo, create=False)
+    def open(cls, repo, identity=None):
+        return cls._open_store(repo, create=False, identity=identity)
 
     def close(self):
         if self._lock_fd is not None:
@@ -216,6 +356,49 @@ class Project:
         if self._fd is not None:
             self._close(self._fd)
             self._fd = None
+        if self._root_fd is not None:
+            self._close(self._root_fd)
+            self._root_fd = None
+
+    def dup_root(self):
+        """A new descriptor for the validated root; the caller closes it."""
+        return os.dup(self._root_fd)
+
+    def root_read(self, rel, limit):
+        """Read a regular, single-link file below the validated root (at most `limit` + 1 bytes), or None if absent.
+
+        Every component is opened from the root handle with O_NOFOLLOW; the final file is checked with fstat."""
+        parts = rel.split("/")
+        if chr(0) in rel or any(part in ("", ".", "..") for part in parts):
+            raise ShitError(CONFINEMENT)
+        fd = os.dup(self._root_fd)
+        try:
+            for part in parts[:-1]:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+            leaf = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW | _CLOEXEC, dir_fd=fd)
+        except FileNotFoundError:
+            return None
+        except OSError:
+            raise ShitError(CONFINEMENT) from None
+        finally:
+            os.close(fd)
+        try:
+            st = os.fstat(leaf)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+                raise ShitError(CONFINEMENT)
+            data = b""
+            while len(data) <= limit:
+                more = os.read(leaf, limit + 1 - len(data))
+                if not more:
+                    break
+                data += more
+            return data
+        except (OSError, MemoryError):
+            raise ShitError(CONFINEMENT) from None
+        finally:
+            os.close(leaf)
 
     @staticmethod
     def _close(fd):
@@ -265,10 +448,7 @@ class Project:
         Existing directory positions must be real directories. An existing final file must be regular and have one
         link. A missing component ends the walk: every later component is necessarily a non-existing tail.
         """
-        try:
-            fd = os.open(self.repo, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
-        except OSError as exc:
-            raise _os_error(exc) from None
+        fd = os.dup(self._root_fd)
         try:
             for index, part in enumerate(parts):
                 self.check_deadline()

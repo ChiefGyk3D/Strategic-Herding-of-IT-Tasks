@@ -141,10 +141,16 @@ def export(group, dest):
     return OK
 
 
+USAGE_TEXT = "usage: shit assets list | shit assets export {" + ",".join(GROUPS) + "} DESTINATION"
+
+
 def main(argv):
     args = list(argv)
     if args[:1] == ["assets"]:
         args = args[1:]
+    if args in (["--help"], ["-h"]):
+        print(USAGE_TEXT)
+        return OK
     if args == ["list"]:
         for group in GROUPS:
             print(f"{group}: {len(files_of(group))} files")
@@ -154,5 +160,5 @@ def main(argv):
         if code != OK:
             print(f"shit: {_cli.ALL_MESSAGES[code]} (exit {code})", file=sys.stderr)
         return code
-    print("usage: shit assets list | shit assets export {" + ",".join(GROUPS) + "} DESTINATION", file=sys.stderr)
+    print(USAGE_TEXT, file=sys.stderr)
     return USAGE

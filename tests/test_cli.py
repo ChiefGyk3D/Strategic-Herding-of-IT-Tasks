@@ -28,6 +28,26 @@ def run(argv):
     return code, out.getvalue(), err.getvalue()
 
 
+class HelpText(unittest.TestCase):
+    def test_task_help_names_the_shit_program(self):
+        code, out, _ = run(["task", "--help"])
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("usage: shit task "), out[:60])
+        self.assertNotIn("shit-tasks", out)
+
+    def test_assets_help_exits_zero_with_usage_on_stdout(self):
+        for flag in ("--help", "-h"):
+            code, out, err = run(["assets", flag])
+            self.assertEqual(code, 0, flag)
+            self.assertIn("usage: shit assets", out)
+            self.assertEqual(err, "")
+
+    def test_assets_bad_arguments_still_exit_two(self):
+        code, _, err = run(["assets", "bogus"])
+        self.assertEqual(code, 2)
+        self.assertIn("usage: shit assets", err)
+
+
 class Dispatcher(unittest.TestCase):
     def test_every_documented_subcommand_is_routed(self):
         self.assertGreaterEqual(len(DOCUMENTED), 14)

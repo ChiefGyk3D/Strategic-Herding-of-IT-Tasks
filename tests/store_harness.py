@@ -471,8 +471,11 @@ sys.path.insert(0, spec["root"])
 from shit import store
 from shit.errors import ShitError
 from shit.project import Project
+sys.path.insert(0, spec["tests"])
+from _bootstrap import make_git_dir
 repo = Path(spec["directory"]) / "repo"
 repo.mkdir(parents=True)
+make_git_dir(repo / ".git")  # the root must be a real repository, as Arena makes it
 project = Project.init(repo)
 store.init_store(project)
 finding = ""
@@ -542,7 +545,8 @@ def run_model_in_process(root, seeds, length):
 
 def barrier_detect(root, mutation, directory):
     """Causal checks for the two concurrency mutations, with the competing write/lock under explicit barriers."""
-    spec = {"root": str(root), "name": mutation.name, "directory": str(Path(directory) / (mutation.name + "-barrier"))}
+    spec = {"root": str(root), "name": mutation.name, "directory": str(Path(directory) / (mutation.name + "-barrier")),
+            "tests": str(Path(__file__).resolve().parent)}
     proc = subprocess.run([sys.executable, "-I", "-c", BARRIER_CHILD, json.dumps(spec)], capture_output=True,
                           timeout=30, check=False)
     if proc.returncode != 0:

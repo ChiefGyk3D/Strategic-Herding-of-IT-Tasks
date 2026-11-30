@@ -394,6 +394,14 @@ def check_host(value):
     return _check_value("host", value)
 
 
+def read_in(project, name="config.toml"):
+    """Validated settings from a file below the project's validated root, or None when the file is absent.
+
+    The file is read from the root handle (no link followed), never by a path built from the root."""
+    data = project.root_read(name, MAX_BYTES)
+    return None if data is None else parse(decode(data))
+
+
 def read(path, base=None):
     """Read at most MAX_BYTES + 1 bytes from a regular file (no symlink, no FIFO) and validate it."""
     data = read_bounded(path, MAX_BYTES, base)

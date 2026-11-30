@@ -386,6 +386,124 @@ class HostileTrees(Scan):
     def test_missing_repo_is_precondition(self):
         self.assertEqual(run_main(privacy.main, ["--repo", str(self.outside / "nope")])[0], 9)
 
+    def test_scan_runs_inside_a_linked_worktree(self):
+        admin = self.repo / ".git" / "worktrees" / "wt"
+        admin.mkdir(parents=True)
+        (admin / "HEAD").write_text("ref: refs/heads/topic\n")
+        (admin / "commondir").write_text("../..\n")
+        tree = self.outside / "wt"
+        tree.mkdir()
+        (tree / ".git").write_text(f"gitdir: {admin}\n")
+        (admin / "gitdir").write_text(f"{tree / '.git'}\n")
+        (tree / "note.txt").write_text("nothing private here\n", encoding="utf-8")
+        self.assertEqual(run_main(privacy.main, ["--repo", str(tree)])[0], 0)
+
+    def test_scan_refuses_a_root_swapped_for_a_symlink_after_discovery(self):
+        (self.outside / "leak.txt").write_text("nothing\n")
+        real_discover = privacy.discover_root_identity
+
+        def discover_then_swap(start, ceiling=None):
+            result = real_discover(start, ceiling)
+            os.rename(self.repo, self.repo.with_name("moved-away"))
+            os.symlink(self.outside, self.repo)
+            return result
+        with mock.patch.object(privacy, "discover_root_identity", discover_then_swap):
+            code = run_main(privacy.main, ["--repo", str(self.repo)])[0]
+        self.assertEqual(code, 5)
+
+    def test_scan_refuses_a_root_replaced_by_another_directory(self):
+        real_discover = privacy.discover_root_identity
+
+        def discover_then_replace(start, ceiling=None):
+            result = real_discover(start, ceiling)
+            os.rename(self.repo, self.repo.with_name("moved-away"))
+            self.repo.mkdir()
+            return result
+        with mock.patch.object(privacy, "discover_root_identity", discover_then_replace):
+            code = run_main(privacy.main, ["--repo", str(self.repo)])[0]
+        self.assertEqual(code, 5)
+
+    def test_scan_repo_does_not_follow_a_symlinked_root(self):
+        link = self.outside / "link"
+        link.symlink_to(self.repo)
+        with self.assertRaises(privacy.ShitError) as cm:
+            privacy.scan_repo(link)
+        self.assertEqual(cm.exception.code, 5)
+
+    def test_plain_directory_without_marker_is_precondition(self):
+        (self.outside / "bare").mkdir()
+        self.assertEqual(run_main(privacy.main, ["--repo", str(self.outside / "bare")])[0], 9)
+
+    def _worktree_pointer(self, name, commondir_bytes):
+        admin = self.repo / ".git" / "worktrees" / name
+        admin.mkdir(parents=True)
+        (admin / "HEAD").write_text("ref: refs/heads/topic\n")
+        (admin / "commondir").write_bytes(commondir_bytes)
+        tree = self.outside / name
+        tree.mkdir()
+        (tree / ".git").write_text(f"gitdir: {admin}\n")
+        (admin / "gitdir").write_text(f"{tree / '.git'}\n")
+        return tree
+
+    def test_nul_byte_in_commondir_exits_five_through_the_command(self):
+        tree = self._worktree_pointer("nul", bytes([0]) + b"\n")
+        self.assertEqual(run_main(privacy.main, ["--repo", str(tree)])[0], 5)
+
+    def test_nul_byte_inside_a_commondir_path_exits_five_through_the_command(self):
+        tree = self._worktree_pointer("nul2", b"../" + bytes([0]) + b"x\n")
+        self.assertEqual(run_main(privacy.main, ["--repo", str(tree)])[0], 5)
+
+    def test_nul_byte_in_the_git_pointer_exits_five_through_the_command(self):
+        plain = self.outside / "nulgit"
+        plain.mkdir()
+        (plain / ".git").write_bytes(b"gitdir: x" + bytes([0]) + b"y\n")
+        self.assertEqual(run_main(privacy.main, ["--repo", str(plain)])[0], 5)
+
+    def _scan_with_commondir_changed_after_the_check(self, name, change):
+        """Run the command; `change(pointer)` runs once, right after the check and before the read."""
+        tree = self._worktree_pointer(name, b"../..\n")
+        pointer = self.repo / ".git" / "worktrees" / name / "commondir"
+        done = []
+
+        def swap():
+            if not done:
+                done.append(1)
+                change(pointer)
+        real_open = os.open
+        orig_lstat = type(self.repo).lstat
+
+        def open_hook(path, *a, **kw):
+            if str(path).endswith("commondir"):
+                swap()
+            return real_open(path, *a, **kw)
+
+        def lstat_hook(p, *a, **kw):
+            result = orig_lstat(p, *a, **kw)
+            if str(p).endswith("commondir"):
+                swap()
+            return result
+        with mock.patch("shit.project.os.open", open_hook), mock.patch.object(type(self.repo), "lstat", lstat_hook):
+            return run_main(privacy.main, ["--repo", str(tree)])[0]
+
+    def test_commondir_swapped_for_a_symlink_after_the_check_is_refused(self):
+        target = self.outside / "valid-commondir"
+        target.write_text("../..\n")
+
+        def change(pointer):
+            pointer.unlink()
+            os.symlink(target, pointer)
+        self.assertEqual(self._scan_with_commondir_changed_after_the_check("swap", change), 5)
+
+    def test_commondir_grown_after_the_check_is_refused(self):
+        def change(pointer):
+            pointer.write_text("../.." + "/" * 6000 + "\n")
+        self.assertEqual(self._scan_with_commondir_changed_after_the_check("grow", change), 5)
+
+    def test_scan_still_refuses_a_path_that_is_not_a_repository(self):
+        (self.outside / "plain").mkdir()
+        (self.outside / "plain" / ".git").write_text("gitdir: /nowhere\n")
+        self.assertEqual(run_main(privacy.main, ["--repo", str(self.outside / "plain")])[0], 5)
+
 
 if __name__ == "__main__":
     unittest.main()
