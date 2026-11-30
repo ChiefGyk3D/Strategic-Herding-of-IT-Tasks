@@ -1,0 +1,45 @@
+**Start**
+
+- [Home](home.md)
+- [Getting started](getting-started.md)
+- [FAQ](faq.md)
+
+**Commands**
+
+- [Command reference](commands.md)
+- [init](init.md)
+- [task](task.md)
+- [Records](records.md)
+- [close](close.md)
+- [privacy-scan](privacy-scan.md)
+- [assets](assets.md)
+- [Audit export](audit-export.md)
+- [Idle policy](idle-policy.md)
+- [Review threads](threads.md)
+- [Yardstick](yardstick.md)
+- [Configuration](config.md)
+- [Exit codes](exit-codes.md)
+
+**Store and queue**
+
+- [Store](store.md)
+- [Task lifecycle](lifecycle.md)
+- [Schemas](schemas.md)
+- [Queue](queue.md)
+- [Queue specification](queue-spec.md)
+- [Bounded work](bounded-work.md)
+
+**Models and routing**
+
+- [Local models](local-models.md)
+- [Routing](routing.md)
+- [Adapters](adapters.md)
+- [Reviewer tiers](reviewer-tiers.md)
+- [Model-output validation](model-output-validation.md)
+- [Untrusted model paths](untrusted-model-paths.md)
+
+**Security**
+
+- [Threat model](threat-model.md)
+- [Hostile fixtures](hostile-fixtures.md)
+- [Hostile revert proofs](hostile-revert-proofs.md)

@@ -1,0 +1,33 @@
+# The GitHub wiki is a generated mirror of docs/: scripts/gen_wiki.py writes the pages and
+# ChiefGyk3D/git-your-ship-together's wiki-publish.yml replaces the wiki's contents with them. The generator is
+# stdlib only, so there is nothing to install. Nothing here changes the `CI green` gates, which are in ci.yml.
+# `publish: false` keeps this a dry run: it generates and uploads the tree and writes nothing to the wiki. Remove
+# that line once the wiki has its first page and the owner has approved publishing.
+name: Wiki
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - "scripts/gen_wiki.py"
+      - ".github/workflows/wiki.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "scripts/gen_wiki.py"
+      - ".github/workflows/wiki.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wiki:
+    uses: ChiefGyk3D/git-your-ship-together/.github/workflows/wiki-publish.yml@5c1a813d8ad21adf845d221c59d17ce9406d5e53 # v1.41.0
+    permissions:
+      contents: write # the publish job only: the reusable workflow's generate job stays read-only
+    with:
+      publish: false
+      egress-policy: block
+      generate-command: python scripts/gen_wiki.py --out "$OUT_DIR" --commit "$SOURCE_SHA"

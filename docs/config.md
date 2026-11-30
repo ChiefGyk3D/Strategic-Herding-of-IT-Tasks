@@ -1,0 +1,139 @@
+# Configuration
+
+Settings live in `config.toml` at the project root. The file is optional for the task and record commands: without it every default below applies. The template is `templates/config.toml` (`shit assets export templates .`).
+
+The whole file is checked on every command that reads settings, by `shit/config.py`. An unknown key or table, a wrong type, a duplicate key, a value that is out of range or a placeholder such as `<owner/repo>` left unfilled is refused with exit 3. A file over 8192 bytes is refused with exit 7 before it is parsed. Error messages are fixed strings and never repeat the rejected value. Exit codes are in [exit-codes.md](exit-codes.md).
+
+"Used by" says which part of this edition reads the value today. Where it says "validated only", the key is checked and kept for future use and no command changes behavior because of it yet.
+
+## Top level
+
+| Key | Default | Effect |
+|---|---|---|
+| `schema_version` | none, required | Must be the integer `1`. Any other value is refused. |
+
+## `[project]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `name` | none, required | Lowercase slug naming the project. Validated only. |
+
+## `[tracker]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `repository` | none, required | Issue tracker reference as `owner/repo`. Validated only. |
+| `host` | the GitHub CLI's default host | Optional host name of a self-hosted code host (no scheme, port or path). Used by `shit threads --config`, see [threads.md](threads.md). |
+
+## `[roles]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `names` | `implementer`, `reviewer`, `researcher`, `planner` | Role names a brief may use: lowercase slugs, no duplicates, 1 to 16. Counted against `listed_roles_max` by `shit check`. |
+
+## `[review]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `destination` | none, required | Plain text, at most 500 characters: who reviews and where the report goes. Validated only. |
+
+## `[storage]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `root` | none, required | Must be exactly `.shit`, so state can never be redirected outside the project. |
+
+## `[log]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `file` | none, required (template: `.shit/events.jsonl`) | Log file path. Must stay under `.shit/` and contain no `..`. Validated only. |
+
+## `[privacy]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `scan` | `true` | `true` or `false`. Fails closed: absent means on. Validated only; `shit privacy-scan` always scans when you run it, see [privacy-scan.md](privacy-scan.md). |
+
+## `[local_model]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `context_tokens` | none, required | `32768` or `65536`. Must match the window the local server actually loaded. Validated only. See [local-models.md](local-models.md). |
+
+## `[limits]`
+
+Optional. With no `[limits]` table nothing is measured.
+
+| Key | Default | Effect |
+|---|---|---|
+| `instruction_max_bytes` | not set | Largest size in bytes of each instruction file at the project root, 1 to 10000000. Checked by `shit check`. |
+| `listed_roles_max` | not set | Largest number of names in `[roles] names`, 1 to 10000000. Checked by `shit check`. |
+| `on_exceed` | `warn` | `warn` prints a warning and exits 0; `fail` exits 7. |
+
+## `[store]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `backend` | `sqlite` | The only accepted value. The removed `files` value is refused. See [store.md](store.md). |
+| `busy_timeout_ms` | `60000` | How long a write waits for the store lock, 0 to 600000 milliseconds. 0 fails at once. A wait that runs out is exit 13 (`store busy`), safe to retry. Used by every task, record, queue and idle command. |
+
+## `[model_output]`
+
+Limits for the shared validator of model replies ([model-output-validation.md](model-output-validation.md)). Validated only, because this edition has no model-output caller yet.
+
+| Key | Default | Effect |
+|---|---|---|
+| `max_bytes` | `65536` | UTF-8 bytes accepted before parsing, 1 to 10000000. |
+| `max_depth` | `20` | Nesting depth accepted in parsed JSON, 1 to 100. |
+| `allow_links` | `false` | Whether text fields may contain links. |
+| `allow_markup` | `false` | Whether text fields may contain HTML or Markdown that renders. |
+| `on_reject` | `block` | `block` or `flag`. Both reject the text; `flag` also counts and logs the reason. There is no allow-through mode. |
+
+## `[idle]`
+
+Used by `shit ready` and `shit idle check`; see [idle-policy.md](idle-policy.md). Nothing polls: the check runs when a hook or a person calls it.
+
+| Key | Default | Effect |
+|---|---|---|
+| `mode` | `warn` | `off` does nothing, `warn` prints one line when workers are free and work is ready, `block` also asks the caller to hold the end of a turn (only when the caller passes `--owner-answered`). |
+| `capacity` | `6` | Worker capacity, 1 to 1000. Idle means fewer live workers than this and at least one ready task. |
+| `min_gap_seconds` | `300` | A block is suppressed while the previous block is newer than this, 0 to 86400. |
+| `max_blocks_per_hour` | `3` | At most this many blocks in any hour, 0 to 1000. 0 never blocks. |
+| `source` | `queue` | Where ready work comes from: `queue` (the SQLite queue) or `file`. |
+| `ready_file` | none | Required when `source` is `file`. A path under `.shit/` holding `{"ready": ["task-id"], "workers": 0}`. |
+| `message` | `dispatch ready work before ending the turn` | Wording after the counts, one line, at most 500 characters, no record text. |
+
+## `[yardstick]`
+
+Weights for `shit yardstick --config config.toml` ([yardstick.md](yardstick.md)). The report multiplies each event count by its weight and sums them into effort points. Points are an estimate that you tune, not a measurement. Each key is an integer from 0 to 1000 and defaults to `1`.
+
+| Key | Event counted |
+|---|---|
+| `task_created` | tasks created |
+| `state_transition` | task moves |
+| `brief_recorded` | briefs recorded |
+| `report_recorded` | reports recorded |
+| `decision_recorded` | decisions recorded |
+| `evidence_recorded` | evidence recorded |
+| `review_recorded` | reviews recorded |
+| `command_failed` | commands that failed |
+
+## `[routing]`
+
+Optional task-to-model routing; routing is off when the table is absent. Names are identifiers you define, not built-in providers. The resolver is a library used by adapters and is described in [routing.md](routing.md).
+
+| Key | Default | Effect |
+|---|---|---|
+| `models` | `[]` | Every model name used elsewhere in the table must be listed here. |
+| `local_models` | `[]` | Models that run locally. Each must be in `models`. |
+| `cyber_model` | none | The operator-named model for security work. Must be in `models`, cannot be gated, and a security route must use exactly this id. It is refused for every non-security task class. |
+| `gated_models` | `{}` | Table of model name to reason. These are returned only as ask-first suggestions, never automatic choices. |
+| `pace_threshold` | none | Non-negative number. When current pace is strictly above it, `pace_models` replaces the primary list. With none, pace switching is off. |
+| `tasks` | `{}` | One sub-table per task class, `[routing.tasks.CLASS]`, with `models`, `fallbacks`, `pace_models` and `evidence`. |
+
+## Environment variable
+
+| Variable | Effect |
+|---|---|
+| `SHIT_DENY_FILE` | Path of the private deny list for `shit privacy-scan`, used when `--deny-file` is not given. See [privacy-scan.md](privacy-scan.md). No other setting is read from the environment. |
