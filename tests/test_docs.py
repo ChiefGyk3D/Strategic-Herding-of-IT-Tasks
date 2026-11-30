@@ -50,14 +50,32 @@ def missing_config_keys(page, schema):
     return gaps
 
 
-def broken_links(page_name, text):
-    """Relative links in a docs page that point at nothing."""
+def routing_doc_keys(page):
+    """The key names in the first column of the two tables under the `[routing]` heading, as two sets."""
+    section = page.split("## `[routing]`", 1)[1].split("\n## ", 1)[0]
+    top, _, route = section.partition("### ")
+    cell = re.compile(r"^\| `([a-z_]+)` \|", re.MULTILINE)
+    return set(cell.findall(top)), set(cell.findall(route))
+
+
+def routing_key_gaps(page, routing_keys, route_keys):
+    """Keys documented but not accepted, or accepted but not documented, for both routing tables."""
+    top, route = routing_doc_keys(page)
+    return {
+        "routing": (sorted(set(routing_keys) - top), sorted(top - set(routing_keys))),
+        "route": (sorted(set(route_keys) - route), sorted(route - set(route_keys))),
+    }
+
+
+def broken_links(page_path, text):
+    """Relative links in a docs page (any folder under docs/) that point at nothing."""
     bad = []
+    here = DOCS / page_path
     for target in _LINK.findall(text):
         if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|//", target):
             continue
-        if not (DOCS / target).resolve().exists():
-            bad.append(f"{page_name}: {target}")
+        if not (here.parent / target).resolve().exists():
+            bad.append(f"{page_path}: {target}")
     return bad
 
 
@@ -95,16 +113,18 @@ class Coverage(unittest.TestCase):
     def test_config_page_documents_every_setting(self):
         page = (DOCS / "config.md").read_text(encoding="utf-8")
         self.assertEqual(missing_config_keys(page, config.SCHEMA), [])
-        for key in ("models", "local_models", "cyber_model", "gated_models", "pace_threshold", "tasks"):
-            self.assertIn(f"`{key}`", page, key)
+        gaps = routing_key_gaps(page, config.ROUTING_KEYS, config.ROUTE_KEYS)
+        self.assertEqual(gaps, {"routing": ([], []), "route": ([], [])})
+        self.assertGreaterEqual(len(config.ROUTING_KEYS), 6)
         self.assertIn("SHIT_DENY_FILE", page)
 
     def test_every_docs_page_links_only_to_files_that_exist(self):
-        pages = sorted(DOCS.glob("*.md"))
+        pages = sorted(DOCS.rglob("*.md"))
         self.assertGreater(len(pages), 10)
+        self.assertTrue(any(p.parent != DOCS for p in pages), "no page below docs/ was collected")
         bad = []
         for page in pages:
-            bad += broken_links(page.name, page.read_text(encoding="utf-8"))
+            bad += broken_links(page.relative_to(DOCS).as_posix(), page.read_text(encoding="utf-8"))
         self.assertEqual(bad, [])
 
     def test_faq_exists_and_is_linked_from_the_reference(self):
@@ -137,7 +157,16 @@ class Negative(unittest.TestCase):
 
     def test_link_check_bites(self):
         self.assertEqual(broken_links("x.md", "[a](no-such-page.md)"), ["x.md: no-such-page.md"])
-        self.assertEqual(broken_links("x.md", "[a](https://example.org/z.md) [b](faq.md)"), [] if (DOCS / "faq.md").exists() else ["x.md: faq.md"])
+        self.assertEqual(broken_links("x.md", "[a](https://example.org/z.md) [b](faq.md)"), [])
+        # a link written for the docs folder is broken from a page one level down
+        self.assertEqual(broken_links("design/x.md", "[b](faq.md)"), ["design/x.md: faq.md"])
+        self.assertEqual(broken_links("design/x.md", "[b](../faq.md)"), [])
+
+    def test_routing_key_check_bites(self):
+        page = "## `[routing]`\n| `models` | x |\n| `extra` | y |\n### route\n| `fallbacks` | z |\n"
+        gaps = routing_key_gaps(page, ["models", "tasks"], ["fallbacks", "evidence"])
+        self.assertEqual(gaps["routing"], (["tasks"], ["extra"]))
+        self.assertEqual(gaps["route"], (["evidence"], []))
 
 
 if __name__ == "__main__":

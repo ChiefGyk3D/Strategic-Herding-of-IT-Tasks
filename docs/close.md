@@ -36,6 +36,7 @@ Besides the `approved` state, `shit close` checks the records of the task:
 
 - at least one report with outcome `success` exists;
 - the latest review is a `pass` recorded with `--actor human`, and it reviews a successful report;
-- every evidence file named by that report still exists and still has the recorded SHA-256 and size.
+- every evidence file named by that report still exists and still has the recorded SHA-256 and size;
+- the latest effective [decision](records.md) is `accepted` and was recorded with `--actor human`. A decision is effective when no later decision names it in `--supersedes` and its status is `accepted` or `rejected`; `proposed` decisions are ignored.
 
-Missing records exit 9 (`precondition missing`). Evidence that changed after it was recorded exits 3 (`record rejected`). The full transition table is in [lifecycle.md](lifecycle.md).
+Missing records exit 9 (`precondition missing`). Evidence that changed after it was recorded exits 3 (`record rejected`). No effective decision, a latest one that is `rejected`, or one not recorded by a human exits 10 (`human approval required`). The decision is checked last, after the report, review and evidence checks. The full transition table is in [lifecycle.md](lifecycle.md).

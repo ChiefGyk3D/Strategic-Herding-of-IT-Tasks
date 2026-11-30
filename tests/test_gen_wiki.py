@@ -191,6 +191,26 @@ class Refusals(Fixture):
         (self.repo / "wiki-out" / "Extra.md").write_text("x\n")
         self.fails("not written by gen_wiki")
 
+    def test_a_deleted_generated_page_is_refused_without_a_crash(self):
+        self.run_gen()
+        (self.repo / "wiki-out" / "Guide.md").unlink()
+        self.fails("missing since gen_wiki wrote it")
+        self.assertTrue((self.repo / "wiki-out" / "Home.md").is_file())
+
+    def test_a_page_vanishing_during_the_run_is_not_a_crash(self):
+        self.run_gen()
+        real = gw._check_target
+
+        def vanish(out, root):
+            owned = real(out, root)
+            (self.repo / "wiki-out" / "Guide.md").unlink()
+            return owned
+
+        gw._check_target = vanish
+        self.addCleanup(setattr, gw, "_check_target", real)
+        self.run_gen()
+        self.assertEqual(sorted(self.read_out()), ["Guide.md", "Home.md", "_Sidebar.md"])
+
     def test_a_rerun_replaces_only_what_it_owns(self):
         self.run_gen()
         self.write("guide.md", "# Guide\n\nnew\n")
@@ -201,6 +221,55 @@ class Refusals(Fixture):
         self.write("home.md", "# Home\n")
         self.run_gen()
         self.assertEqual(sorted(self.read_out()), ["Home.md", "_Sidebar.md"])
+
+
+class Confinement(Fixture):
+    """--docs, --sidebar and --home may never reach outside the docs folder (items of PR 130)."""
+
+    def fails(self, fragment, **kw):
+        with self.assertRaises(gw.WikiError) as caught:
+            self.run_gen(**kw)
+        self.assertIn(fragment, str(caught.exception))
+
+    def test_sidebar_with_a_parent_reference(self):
+        (self.repo / "outside.md").write_text("- [Home](home.md)\n- [Guide](guide.md)\n")
+        self.fails("plain file name", sidebar="../outside.md")
+
+    def test_sidebar_with_a_subfolder(self):
+        self.fails("plain file name", sidebar="design/plan.md")
+
+    def test_sidebar_absolute(self):
+        self.fails("plain file name", sidebar=str(self.docs / "_sidebar.md"))
+
+    def test_sidebar_that_is_a_symbolic_link(self):
+        (self.repo / "real.md").write_text(SIDEBAR)
+        (self.docs / "_sidebar.md").unlink()
+        os.symlink(self.repo / "real.md", self.docs / "_sidebar.md")
+        self.fails("_sidebar.md", sidebar="_sidebar.md")
+
+    def test_home_with_a_parent_reference_or_path(self):
+        self.fails("plain file name", home="../home.md")
+        self.fails("plain file name", home="design/plan.md")
+
+    def test_docs_absolute(self):
+        self.fails("relative", docs=self.docs)
+
+    def test_docs_with_a_parent_reference(self):
+        self.fails("..", docs=Path("docs/../docs"))
+
+    def test_docs_that_is_a_symbolic_link(self):
+        os.symlink(self.docs, self.repo / "docs-link")
+        self.fails("symbolic link", docs=Path("docs-link"))
+
+    def test_docs_below_a_symbolic_link(self):
+        elsewhere = self.repo / "real"
+        elsewhere.mkdir()
+        os.symlink(elsewhere, self.repo / "via")
+        os.symlink(self.docs, elsewhere / "d")
+        self.fails("symbolic link", docs=Path("via/d"))
+
+    def test_a_plain_relative_docs_folder_still_works(self):
+        self.assertEqual(self.run_gen(docs=Path("docs")), ["Guide.md", "Home.md", "_Sidebar.md"])
 
 
 class Command(Fixture):

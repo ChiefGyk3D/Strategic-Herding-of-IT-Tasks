@@ -235,9 +235,31 @@ def check_sidebar(text: str, pages: dict[str, str], docs_rel: str, sidebar_name:
         raise WikiError(f"{where} does not list {', '.join(missing)}; add each page to the sidebar")
 
 
+def _plain_name(value: str, option: str) -> str:
+    """A file name inside the docs folder: no directory part, no `..`, not absolute."""
+    if not _PAGE_FILE.match(value) and not re.fullmatch(r"_[A-Za-z0-9._-]*\.md", value):
+        raise WikiError(f"--{option} must be a plain file name ending in .md inside the docs folder")
+    return value
+
+
+def confined_docs(root: Path, docs: Path | None) -> Path:
+    """The docs folder as a path under `root`: relative, no `..`, and no symbolic link on the way."""
+    docs = docs if docs is not None else Path("docs")
+    if docs.is_absolute():
+        raise WikiError("--docs must be a path relative to the repository")
+    if ".." in docs.parts or not docs.parts:
+        raise WikiError("--docs must not contain '..' and must name a folder")
+    current = root
+    for part in docs.parts:
+        current = current / part
+        if current.is_symlink():
+            raise WikiError(f"--docs passes through a symbolic link ({part}); refusing to read through it")
+    return current
+
+
 def render(
     root: Path,
-    docs: Path,
+    docs: Path | None,
     commit: str | None,
     repo_url: str | None,
     sidebar: str = "_sidebar.md",
@@ -247,6 +269,8 @@ def render(
     if commit is not None and not _SHA.match(commit):
         raise WikiError("--commit must be the full 40 hex character commit id")
     root = root.resolve()
+    docs = confined_docs(root, docs)
+    sidebar, home = _plain_name(sidebar, "sidebar"), _plain_name(home, "home")
     try:
         docs_rel = docs.resolve().relative_to(root).as_posix()
     except ValueError as err:
@@ -337,6 +361,9 @@ def _check_target(out: Path, root: Path) -> dict[str, str]:
     stray = [e for e in entries if e not in owned or not (resolved / e).is_file() or (resolved / e).is_symlink()]
     if stray:
         raise WikiError(f"--out {out} holds files not written by gen_wiki ({', '.join(stray)}); refusing")
+    gone = [n for n in owned if n not in entries]
+    if gone:
+        raise WikiError(f"--out {out}: {', '.join(sorted(gone))} missing since gen_wiki wrote it; refusing")
     changed = [n for n in entries if _digest((resolved / n).read_bytes()) != owned[n]]
     if changed:
         raise WikiError(f"--out {out}: {', '.join(changed)} changed since gen_wiki wrote it; refusing")
@@ -354,12 +381,12 @@ def generate(
 ) -> list[str]:
     """Write the wiki tree into `out` and return the page file names."""
     root = root.resolve()
-    pages = render(root, docs or root / "docs", commit, repo_url, sidebar, home)
+    pages = render(root, docs, commit, repo_url, sidebar, home)
     owned = _check_target(out, root)
     resolved = out.resolve()
     resolved.mkdir(parents=True, exist_ok=True)
     for old in owned:
-        (resolved / old).unlink()
+        (resolved / old).unlink(missing_ok=True)
     data = {name: text.encode("utf-8") for name, text in pages.items()}
     for name, raw in data.items():
         _write(resolved / name, raw)

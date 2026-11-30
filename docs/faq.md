@@ -18,11 +18,11 @@ You are not inside a Git repository. Run `git init` first, or change into the pr
 
 ## Why can't I move a task to `approved` as the wrapper or the model?
 
-Only a human may approve, and only the wrapper enters `running`. The rules are in [lifecycle.md](lifecycle.md). A move the table does not allow exits 4 and changes nothing.
+Only a human may approve, and only the wrapper enters `running`. The rules are in [lifecycle.md](lifecycle.md). A transition the table does not permit exits 4 and changes nothing.
 
-## `shit close` fails with exit 9 or exit 3.
+## `shit close` fails with exit 9, 3 or 10.
 
-Exit 9 means a required record is missing: a successful report, or a latest review that is a `pass` recorded by a human. Exit 3 means an evidence file changed after it was recorded. Details are in [close.md](close.md).
+Exit 9 means a required record is missing: a successful report, or a latest review that is a `pass` recorded by a human. Exit 3 means an evidence file changed after it was recorded. Exit 10 means the latest effective [decision](records.md) is not an `accepted` one recorded by a human. Details are in [close.md](close.md).
 
 ## Can I reopen a closed task?
 
