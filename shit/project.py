@@ -145,9 +145,11 @@ def _repo_marker(candidate):
 
 
 def _dir_identity(path):
-    """Open `path` as a directory without following a link and return (st_dev, st_ino)."""
+    """Open `path` as a directory without following a link and return (st_dev, st_ino).
+
+    O_PATH is enough to identify a directory and needs no read permission, so a search-only ancestor still works."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
+        fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
     except OSError:
         raise ShitError(CONFINEMENT) from None
     try:
@@ -182,8 +184,11 @@ def discover_root_identity(start, ceiling=None):
     here = Path(os.path.realpath(start))
     top = Path(os.path.realpath(ceiling)) if ceiling is not None else None
     for candidate in (here, *here.parents):
+        ident = _dir_identity(str(candidate))  # recorded first; the marker check and a second read must agree
         if _repo_marker(str(candidate)):
-            return candidate, _dir_identity(str(candidate))
+            if _dir_identity(str(candidate)) != ident:
+                raise ShitError(CONFINEMENT)
+            return candidate, ident
         if candidate == top:
             break
     raise ShitError(PRECONDITION)
@@ -231,12 +236,9 @@ class Project:
     # -- creation and opening -------------------------------------------------
 
     @classmethod
-    def _open_store(cls, repo, create):
+    def _open_store(cls, repo, create, identity=None):
         repo = Path(os.path.realpath(repo))
-        try:
-            repo_fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY | _CLOEXEC)
-        except OSError as exc:
-            raise _os_error(exc) from None
+        repo_fd = open_root(repo, identity)  # no link followed; with `identity`, a swapped root is exit code 5
         try:
             if create:
                 try:
@@ -257,9 +259,9 @@ class Project:
         return cls(repo, fd)
 
     @classmethod
-    def init(cls, repo):
+    def init(cls, repo, identity=None):
         """Create `.shit/` and its subdirectories, forcing mode 0700 on each (existing ones too)."""
-        proj = cls._open_store(repo, create=True)
+        proj = cls._open_store(repo, create=True, identity=identity)
         try:
             os.fchmod(proj._fd, stat.S_IRWXU)  # == DIR_MODE (0o700)
             for sub in SUBDIRS:
@@ -287,8 +289,8 @@ class Project:
         return proj
 
     @classmethod
-    def open(cls, repo):
-        return cls._open_store(repo, create=False)
+    def open(cls, repo, identity=None):
+        return cls._open_store(repo, create=False, identity=identity)
 
     def close(self):
         if self._lock_fd is not None:

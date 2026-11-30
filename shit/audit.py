@@ -15,7 +15,7 @@ or the database does not verify (a restore is among the causes), 9 missing expor
 
 from . import _cli, audit_export, store
 from .errors import FAILED_CLOSED, OK, PRECONDITION, ShitError
-from .privacy import repo_root
+from .privacy import repo_root_identity
 from .project import Project
 
 _STATES = {
@@ -33,8 +33,8 @@ def tips_lines(verified):
             f"tip queue {verified.queue.seq} {verified.queue.hash}"]
 
 
-def export_command(repo, accept=False):
-    project = Project.open(repo)
+def export_command(repo, accept=False, identity=None):
+    project = Project.open(repo, identity)
     try:
         conn = store.connect(project)
         try:
@@ -48,11 +48,11 @@ def export_command(repo, accept=False):
     return OK, [f"{head} (events {verified.events.seq}, queue {verified.queue.seq})", *tips_lines(verified)]
 
 
-def verify_command(repo, file=None, database=False):
+def verify_command(repo, file=None, database=False, identity=None):
     project = None
     try:
         if file is None or database:
-            project = Project.open(repo)
+            project = Project.open(repo, identity)
         if file is None:
             data = audit_export.read_export(project)
             if data is None:
@@ -80,13 +80,15 @@ def verify_command(repo, file=None, database=False):
 
 
 def _export(args):
-    return export_command(repo_root(args.repo), args.accept_database)
+    root, identity = repo_root_identity(args.repo)
+    return export_command(root, args.accept_database, identity)
 
 
 def _verify(args):
     if args.file is not None and not args.database:
         return verify_command(None, args.file, False)  # offline: no repository needed
-    return verify_command(repo_root(args.repo), args.file, args.database)
+    root, identity = repo_root_identity(args.repo)
+    return verify_command(root, args.file, args.database, identity)
 
 
 def register(subparsers):

@@ -152,11 +152,12 @@ _ADD_ARGS = {
 
 
 def _root(ns):
-    return project_mod.discover_root(ns.cwd)
+    return project_mod.discover_root_identity(ns.cwd)
 
 
 def _open(ns):
-    return project_mod.Project.open(_root(ns))
+    root, identity = _root(ns)
+    return project_mod.Project.open(root, identity)
 
 
 def _init(ns):
@@ -166,7 +167,8 @@ def _init(ns):
         raise error
     if ns.backend not in (None, backend_name.SQLITE):
         raise ShitError(USAGE)
-    proj = project_mod.Project.init(_root(ns))
+    root, identity = _root(ns)
+    proj = project_mod.Project.init(root, identity)
     try:
         configured = backend.resolve(proj.repo)
         if ns.backend is not None and ns.backend != configured.name:
@@ -194,7 +196,9 @@ def _with_project(ns, fn):
 
 
 def _backend(ns):
-    return backend.resolve(Path(_root(ns)))
+    root, identity = _root(ns)
+    os.close(project_mod.open_root(root, identity))  # the root must still be the directory discovery validated
+    return backend.resolve(Path(root))
 
 
 def _task_create(ns):

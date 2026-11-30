@@ -208,8 +208,8 @@ def degraded(project, now):
 
 
 def _open(ns):
-    root = project_mod.discover_root(ns.cwd)
-    return root, project_mod.Project.open(root)
+    root, identity = project_mod.discover_root_identity(ns.cwd)
+    return root, project_mod.Project.open(root, identity)
 
 
 def _ready(ns):

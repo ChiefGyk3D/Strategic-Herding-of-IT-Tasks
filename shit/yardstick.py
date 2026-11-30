@@ -25,7 +25,7 @@ from .errors import (
     ContractError,
     ShitError,
 )
-from .project import Project, discover_root
+from .project import Project, discover_root_identity
 
 MAX_ROWS = 100
 DEFAULT_WEIGHTS = {name: 1 for name in config.WEIGHT_KEYS}
@@ -91,12 +91,12 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
     err = stderr or sys.stderr
     try:
         ns = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
-        root = discover_root(cwd or os.getcwd())
+        root, identity = discover_root_identity(cwd or os.getcwd())
         weights = None
         if ns.config is not None:  # the file must lie inside the project root
             data = read_bounded(os.path.join(root, ns.config), config.MAX_BYTES, base=root)
             weights = config.parse(decode(data))["yardstick"]
-        proj = Project.open(root)
+        proj = Project.open(root, identity)
         try:
             result = compute(proj, weights)
         finally:

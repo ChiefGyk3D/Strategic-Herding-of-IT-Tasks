@@ -395,10 +395,6 @@ def repo_root_identity(option):
         raise ShitError(PRECONDITION) from None
 
 
-def repo_root(option):
-    return repo_root_identity(option)[0]
-
-
 def handler(args):
     root, identity = repo_root_identity(args.repo)
     path = resolve_deny_path(args.deny_file)
