@@ -11,7 +11,7 @@ The operator chooses which signals exist, their thresholds, the debounce policy,
 
 This design builds on the authoritative SQLite store described in [store.md](../store.md), the queue and lease semantics in [queue.md](../queue.md), and the existing handoff field set in [`templates/handoff.md`](../../templates/handoff.md). No idle-policy design was present when this note was written, so this design creates no compatibility claim for one.
 
-Parity: the sister project SAFO has a design for the same feature. Port decision: this design ports its three review outcomes (captured declaration, would-have logging, per-session serialization) as configurable behavior. The SAFO-specific operator setup is not ported; here every source, threshold, and wording stays operator-configured. Any later change to either design states its port decision for the other.
+Parity: a companion tool has a design for the same feature. Port decision: this design ports its three review outcomes (captured declaration, would-have logging, per-session serialization) as configurable behavior. The operator-specific setup is not ported; here every source, threshold, and wording stays operator-configured. Any later change to either design states its port decision for the other.
 
 ## 2. Goals, non-goals, and constraints
 
