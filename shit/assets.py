@@ -9,6 +9,7 @@ writes only inside DESTINATION. Exit codes are in docs/exit-codes.md.
 """
 
 import os
+import secrets
 import stat
 import sys
 from pathlib import Path
@@ -25,42 +26,69 @@ GROUPS = {
     "templates": ("templates",),
 }
 MAX_FILES = 200
+MAX_FILE_BYTES = 1_000_000
 
 
 def data_root():
     """The folder holding the asset trees: the installed package data, else the checkout root."""
     package = Path(__file__).resolve().parent
     packaged = package / "_data"
-    return packaged if packaged.is_dir() else package.parent
+    return packaged if _is_real_dir(packaged) else package.parent
 
 
 def _walk(node, prefix=""):
+    """Yield (relative path, path) for regular files under `node`. Links, FIFOs, sockets and devices are
+    skipped: nothing is followed, so nothing outside the root is reached and nothing can block."""
     for child in sorted(node.iterdir()):
+        mode = os.lstat(child).st_mode
         rel = f"{prefix}{child.name}"
-        if child.is_dir():
+        if stat.S_ISDIR(mode):
             if child.name != "__pycache__":
                 yield from _walk(child, rel + "/")
-        else:
+        elif stat.S_ISREG(mode):
             yield rel, child
 
 
+def _is_real_dir(path):
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
 def files_of(group):
-    """Return [(relative path, resource)] for one group; empty when the assets are not there."""
-    root = data_root()
+    """Return [(relative path, path)] for one group; empty when the assets are not there."""
+    node0 = data_root()
     out = []
     for tree in GROUPS[group]:
-        node = root
+        node = node0
         for part in tree.split("/"):
             node = node / part
-        if node.is_dir():
+        if _is_real_dir(node):
             out.extend(_walk(node, tree + "/"))
     return out
 
 
+def _read(path):
+    """Read one regular file without following a link or blocking on a FIFO; anything else is an OSError."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError("not a regular file")
+        data = fh.read(MAX_FILE_BYTES + 1)
+    if len(data) > MAX_FILE_BYTES:
+        raise OSError("file too large")
+    return data
+
+
 def _write(dest_fd, rel, data):
+    """Create `rel` under `dest_fd` without replacing anything: write a temporary file next to it, sync it,
+    then hard-link it into place (the link fails if the name exists). The temporary file is always removed."""
     parts = rel.split("/")
     flags_dir = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = os.dup(dest_fd)
+    tmp = f".shit-tmp-{secrets.token_hex(12)}"
+    made = False
     try:
         for part in parts[:-1]:
             try:
@@ -70,10 +98,19 @@ def _write(dest_fd, rel, data):
             nxt = os.open(part, flags_dir, dir_fd=fd)
             os.close(fd)
             fd = nxt
-        out = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=fd)
+        made = True
         with os.fdopen(out, "wb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.link(tmp, parts[-1], src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
     finally:
+        if made:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except OSError:
+                pass
         os.close(fd)
 
 
@@ -94,7 +131,7 @@ def export(group, dest):
             if target.is_symlink() or target.exists():
                 return CONFINEMENT
         for rel, res in files:
-            _write(dest_fd, rel, res.read_bytes())
+            _write(dest_fd, rel, _read(res))
     except OSError:
         return CONFINEMENT
     finally:
