@@ -2,6 +2,7 @@
 
 - [Home](home.md)
 - [Getting started](getting-started.md)
+- [Install](install.md)
 - [FAQ](faq.md)
 
 **Commands**
