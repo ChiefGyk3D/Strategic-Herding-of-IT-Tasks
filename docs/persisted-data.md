@@ -11,7 +11,8 @@ The store is local project state under `.shit/`. Add it to `.gitignore` if it mu
 | `lock` | Project lock file. |
 | `tasks/`, `evidence/`, `reports/`, `reviews/`, `decisions/` | Canonical JSON bodies, named by record ID. |
 | `audit-export.txt` | Deterministic export of the database event and queue hash chains. |
-| `config.toml` | Optional user-supplied configuration; see [config.md](config.md). |
+
+Optional user-supplied `config.toml` lives at the project root, outside `.shit/`; `shit init` does not create it. See [config.md](config.md).
 
 The database reserves `brief` and `handoff` record kinds, but the current record adapter does not publish those bodies. Legacy file-protocol state is refused by init; `events.jsonl` and `events.chain` belong to that older protocol, not the current SQLite store. See [store.md](store.md) for backup and integrity limits.
 
