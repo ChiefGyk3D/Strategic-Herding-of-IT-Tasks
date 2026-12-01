@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Add a runnable human-first sample task and a persisted-data reference (#149).
+- Add a managed-computer installation and removal guide, and remove exit codes for the nonexistent doctor command.
 
 - CLI polish (#131): `shit task --help` names the program `shit`, not `shit-tasks`; `shit assets --help` prints the usage and exits 0 (bad arguments still exit 2); `shit privacy-scan --repo .` works inside a linked git worktree, whose `.git` file points at a worktree directory with a `commondir` naming a real repository. An invalid or unsafe `.git` marker still exits 5, and a path with no repository marker exits 9. The scan opens the repository root once without following a link and refuses a root that changed after discovery (exit 5); the worktree `commondir` is read once from one descriptor with a size cap.
 - Document every command from real output: new pages for `init`, `task`, the records (`evidence`, `report`, `review`, `decision`), `close`, `privacy-scan` and `assets`, a command reference that lists every route, a configuration page covering every setting the code reads (default, range and effect), an FAQ and a wiki home page. `tests/test_docs.py` fails when a route lacks a README or reference entry, when a document names a command that does not exist, when a config key is undocumented or when a docs link is broken. Docs that still named `shit-tasks` now say `shit`.
