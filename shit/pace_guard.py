@@ -51,7 +51,7 @@ def read_pace(proj, cfg):
         path = cfg.get("pace_file")
         if not path:
             return None
-        body = idle._load_json(proj.read(path[len(".shit/") :], 1024, owner=True))
+        body = idle._load_json(proj.read(path[len(".shit/") :], 1024))
         if not isinstance(body, dict) or set(body) != {
             "used_percent",
             "elapsed_percent",
