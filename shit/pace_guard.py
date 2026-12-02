@@ -2,10 +2,6 @@
 
 import json
 import math
-import os
-import selectors
-import shlex
-import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -51,42 +47,32 @@ def log_decision(proj, path, mode, task_class, warned):
 
 
 def read_pace(proj, cfg):
-    if "pace_file" in cfg:
-        data = proj.read(cfg["pace_file"][len(".shit/") :], 128)
-    elif "pace_command" in cfg:
-        proc = subprocess.Popen(
-            shlex.split(cfg["pace_command"]),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={"PATH": "/usr/bin:/bin"},
+    try:
+        path = cfg.get("pace_file")
+        if not path:
+            return None
+        body = idle._load_json(proj.read(path[len(".shit/") :], 1024, owner=True))
+        if not isinstance(body, dict) or set(body) != {
+            "used_percent",
+            "elapsed_percent",
+            "updated_at",
+        }:
+            return None
+        used, elapsed, updated = (
+            body[k] for k in ("used_percent", "elapsed_percent", "updated_at")
         )
-        try:
-            data = b""
-            deadline = time.monotonic() + 5
-            with selectors.DefaultSelector() as selector:
-                selector.register(proc.stdout, selectors.EVENT_READ)
-                while len(data) <= 128:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        return None
-                    chunk = os.read(proc.stdout.fileno(), 129 - len(data))
-                    if not chunk:
-                        break
-                    data += chunk
-            if len(data) > 128 or proc.wait(
-                timeout=max(0.001, deadline - time.monotonic())
-            ):
-                return None
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            proc.wait()
-            proc.stdout.close()
-    else:
+        if any(
+            type(n) not in (int, float) or not math.isfinite(n)
+            for n in (used, elapsed, updated)
+        ):
+            return None
+        age = time.time() - updated
+        if used < 0 or elapsed <= 0 or age < 0 or age > cfg["max_age_seconds"]:
+            return None
+        pace = used / elapsed
+        return pace if math.isfinite(pace) else None
+    except Exception:  # noqa: BLE001 - unavailable input means unknown pace
         return None
-    number = float(data.decode("ascii").strip())
-    return number if math.isfinite(number) and number >= 0 else None
 
 
 def main(argv=None):

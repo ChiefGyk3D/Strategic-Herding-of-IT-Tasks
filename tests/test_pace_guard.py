@@ -59,3 +59,54 @@ def test_symlinked_state_directory_refused(tmp_path):
         assert not (tmp_path / "log").exists()
     finally:
         p.close()
+
+
+def test_file_inputs(tmp_path, monkeypatch):
+    import subprocess
+
+    from shit import project
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    p = project.Project.init(str(tmp_path))
+    cfg = pace_guard.defaults()
+    cfg["pace_file"] = ".shit/pace.json"
+    path = tmp_path / ".shit" / "pace.json"
+    monkeypatch.setattr(pace_guard.time, "time", lambda: 10000)
+    try:
+
+        def check_unknown():
+            assert pace_guard.decision(
+                cfg, pace_guard.read_pace(p, cfg), "internal-text"
+            ) == ("unknown", False)
+
+        check_unknown()
+        for content in (
+            '{"used_percent": 1, "elapsed_percent": 1, "updated_at": 8199}',
+            "x" * 1025,
+            "{bad",
+            '{"used_percent": 1, "used_percent": 2, "elapsed_percent": 1, "updated_at": 10000}',
+            '{"used_percent": NaN, "elapsed_percent": 1, "updated_at": 10000}',
+        ):
+            path.write_text(content)
+            check_unknown()
+        path.unlink()
+        path.symlink_to(tmp_path / "elsewhere")
+        check_unknown()
+        path.unlink()
+        for value, mode in (
+            (0.5, "normal"),
+            (1, "shift"),
+            (2, "lean"),
+            (3, "hard"),
+            (4, "lockdown"),
+        ):
+            path.write_text(
+                json.dumps(
+                    {"used_percent": value, "elapsed_percent": 1, "updated_at": 10000}
+                )
+            )
+            assert pace_guard.decision(
+                cfg, pace_guard.read_pace(p, cfg), "internal-text"
+            ) == (mode, mode != "normal")
+    finally:
+        p.close()

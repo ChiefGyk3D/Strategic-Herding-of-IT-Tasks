@@ -93,7 +93,7 @@ SCHEMA = {
         "shiftable_classes": "slugs",
         "log_path": "log",
         "pace_file": "ready",
-        "pace_command": "line",
+        "max_age_seconds": "pace_age",
     },
     "model_output": {
         "max_bytes": "model_bytes",
@@ -133,6 +133,7 @@ DEFAULTS = {
     },
     "pace_guard": {
         "enabled": False,
+        "max_age_seconds": 1800,
         "shift_threshold": 1.0,
         "lean_threshold": 2.0,
         "hard_threshold": 3.0,
@@ -179,6 +180,12 @@ def _check_value(kind, value):
     if kind == "window":
         if type(value) is not int or value not in _CONTEXT_WINDOWS:
             raise rejected("context_tokens: must be 32768 or 65536")
+        return value
+    if kind == "pace_age":
+        if type(value) is not int or not 0 <= value <= 10000000:
+            raise rejected(
+                "pace_guard: max_age_seconds must be an integer from 0 to 10000000"
+            )
         return value
     if kind == "pace":
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
@@ -436,8 +443,6 @@ def parse(text):
     thresholds = [pace[k + "_threshold"] for k in ("shift", "lean", "hard", "lockdown")]
     if thresholds != sorted(thresholds) or len(set(thresholds)) != 4:
         raise rejected("pace_guard: thresholds must increase")
-    if "pace_file" in pace and "pace_command" in pace:
-        raise rejected("pace_guard: choose one pace source")
     out["routing"] = _check_routing(raw.get("routing", {}))
     return out
 
