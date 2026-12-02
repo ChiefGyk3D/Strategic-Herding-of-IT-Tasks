@@ -9,21 +9,29 @@ body:
     attributes:
       label: SHIT version
       description: "Run shit --version."
+    validations:
+      required: true
   - type: textarea
     id: os
     attributes:
       label: Operating system
       description: "Include the version."
+    validations:
+      required: true
   - type: textarea
     id: python
     attributes:
       label: Python version
       description: "Run python3 --version."
+    validations:
+      required: true
   - type: textarea
     id: install
     attributes:
       label: Install method
       description: "For example, pipx or virtual environment."
+    validations:
+      required: true
   - type: textarea
     id: step
     attributes:
@@ -36,6 +44,8 @@ body:
     attributes:
       label: Expected behavior
       description: "What did you expect?"
+    validations:
+      required: true
   - type: textarea
     id: actual
     attributes:
@@ -47,4 +57,4 @@ body:
     id: exit_code
     attributes:
       label: Exit code
-      description: "Include the command and exit code if available."
+      description: "Include the command and exit code if the command printed one."
