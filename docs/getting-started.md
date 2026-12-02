@@ -4,6 +4,8 @@
 
 Strategic Herding of IT Tasks, or SHIT, is a small kit for working more clearly and safely with Claude, Codex, Copilot, or a local model. It provides roles, which are working modes such as implementer or reviewer, and packs, which are short topic-specific reference documents the assistant can load. This is a pilot, so its expected benefits are predictions that should be tested and measured rather than treated as proven results.
 
+For a structured coworker pilot, use the [team testing guide](team-testing.md).
+
 ## Install in five minutes
 
 There are two parts: the `shit` command, and the role and pack files for your assistant. Follow the [installation guide](install.md) for prerequisites, installation, updates and removal without administrator rights.

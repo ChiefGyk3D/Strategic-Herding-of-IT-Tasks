@@ -6,6 +6,7 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 
 - [How it works](how-it-works.md): follow a task from creation through review and closure.
 - [Getting started](getting-started.md): install the command and the role files.
+- [Team testing](team-testing.md): run a small coworker pilot and report feedback.
 - [Command reference](commands.md): every `shit` command.
 - [Configuration](config.md): every setting, its default and its effect.
 - [FAQ](faq.md): common questions and errors.

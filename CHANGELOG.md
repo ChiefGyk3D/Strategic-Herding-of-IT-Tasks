@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a coworker testing guide and structured feedback and bug forms (#146).
+
 - Add an OWASP Threat Dragon model with five readable diagrams (each with its own components and attached risks), a guide to reading it, and a layout test that fails on crowded, overlapping or duplicated diagrams (#152).
 - Add a coworker guide to the task lifecycle, queue, review, recovery, and model routing.
 
