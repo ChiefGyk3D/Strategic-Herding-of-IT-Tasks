@@ -15,7 +15,7 @@ pipx install git+https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
 shit --help
 ```
 
-`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `init`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `ready`, `idle`, `privacy-scan`, `threads`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
+`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `init`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `ready`, `idle`, `pace-guard`, `privacy-scan`, `threads`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
 
 ## Starter set (stage 1)
 
@@ -57,3 +57,5 @@ Open an issue describing the change before sending a pull request, and link that
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+The optional [pace guard](docs/pace-guard.md) advises on dispatch pace.

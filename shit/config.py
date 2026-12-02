@@ -84,6 +84,17 @@ SCHEMA = {
         "ready_file": "ready",
         "message": "line",
     },
+    "pace_guard": {
+        "enabled": "bool",
+        "shift_threshold": "pace",
+        "lean_threshold": "pace",
+        "hard_threshold": "pace",
+        "lockdown_threshold": "pace",
+        "shiftable_classes": "slugs",
+        "log_path": "log",
+        "pace_file": "ready",
+        "pace_command": "line",
+    },
     "model_output": {
         "max_bytes": "model_bytes",
         "max_depth": "model_depth",
@@ -120,6 +131,20 @@ DEFAULTS = {
         "source": "queue",
         "message": "dispatch ready work before ending the turn",
     },
+    "pace_guard": {
+        "enabled": False,
+        "shift_threshold": 1.0,
+        "lean_threshold": 2.0,
+        "hard_threshold": 3.0,
+        "lockdown_threshold": 4.0,
+        "shiftable_classes": [
+            "implementer-well-specified",
+            "implementer-ambiguous",
+            "internal-text",
+            "review-non-security",
+        ],
+        "log_path": ".shit/pace-guard.jsonl",
+    },
     "model_output": {
         "max_bytes": 65536,
         "max_depth": 20,
@@ -155,6 +180,10 @@ def _check_value(kind, value):
         if type(value) is not int or value not in _CONTEXT_WINDOWS:
             raise rejected("context_tokens: must be 32768 or 65536")
         return value
+    if kind == "pace":
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise rejected("pace_guard: threshold must be a non-negative finite number")
+        return value
     if kind == "weight":
         if type(value) is not int or not 0 <= value <= _MAX_WEIGHT:
             raise rejected("yardstick: weight must be an integer from 0 to 1000")
@@ -185,11 +214,15 @@ def _check_value(kind, value):
         return value
     if kind == "blocks":
         if type(value) is not int or not 0 <= value <= 1000:
-            raise rejected("idle: max_blocks_per_hour must be an integer from 0 to 1000")
+            raise rejected(
+                "idle: max_blocks_per_hour must be an integer from 0 to 1000"
+            )
         return value
     if kind == "model_bytes":
         if type(value) is not int or not 1 <= value <= _MAX_LIMIT:
-            raise rejected("model_output: max_bytes must be an integer from 1 to 10000000")
+            raise rejected(
+                "model_output: max_bytes must be an integer from 1 to 10000000"
+            )
         return value
     if kind == "model_depth":
         if type(value) is not int or not 1 <= value <= 100:
@@ -234,17 +267,27 @@ def _check_value(kind, value):
     return value
 
 
-def _check_model_list(value, *, allow_empty=True, barred=None, pinned=None, task_class=None):
+def _check_model_list(
+    value, *, allow_empty=True, barred=None, pinned=None, task_class=None
+):
     """Validate a model list. With `barred` set, a name that folds to it (case, padding,
     punctuation, Unicode) is refused for the class. With `pinned` set (security rows), only that exact id passes."""
-    if not isinstance(value, list) or len(value) > _MAX_MODELS or (not allow_empty and not value):
+    if (
+        not isinstance(value, list)
+        or len(value) > _MAX_MODELS
+        or (not allow_empty and not value)
+    ):
         raise rejected("routing: model list is invalid")
     clean = []
     for item in value:
         if barred is not None and routing.same_model(item, barred):
-            raise rejected(f"routing: {task_class}: the cyber model is limited to security work")
+            raise rejected(
+                f"routing: {task_class}: the cyber model is limited to security work"
+            )
         if pinned is not None and not routing.is_cyber_model(item, pinned):
-            raise rejected(f"routing: {task_class}: a security route must list the exact cyber model only")
+            raise rejected(
+                f"routing: {task_class}: a security route must list the exact cyber model only"
+            )
         _check_str(item)
         if item in routing.SENTINELS:
             raise rejected("routing: model name is reserved")
@@ -319,8 +362,12 @@ def _check_routing(value):
         if evidence is not None:
             _check_str(evidence)
         # Every security row, not one: the exact cyber model is the only primary, and it must exist.
-        if routing.cyber_allowed(task_class) and (cyber_model is None or primary != [cyber_model]):
-            raise rejected(f"routing: {task_class}: security route must use the cyber model")
+        if routing.cyber_allowed(task_class) and (
+            cyber_model is None or primary != [cyber_model]
+        ):
+            raise rejected(
+                f"routing: {task_class}: security route must use the cyber model"
+            )
         clean_tasks[task_class] = {
             "models": primary,
             "fallbacks": fallbacks,
@@ -385,6 +432,12 @@ def parse(text):
             out[table] = dict(defaults)
     if out["idle"]["source"] == "file" and "ready_file" not in out["idle"]:
         raise rejected("idle: ready_file is required when source is file")
+    pace = out["pace_guard"]
+    thresholds = [pace[k + "_threshold"] for k in ("shift", "lean", "hard", "lockdown")]
+    if thresholds != sorted(thresholds) or len(set(thresholds)) != 4:
+        raise rejected("pace_guard: thresholds must increase")
+    if "pace_file" in pace and "pace_command" in pace:
+        raise rejected("pace_guard: choose one pace source")
     out["routing"] = _check_routing(raw.get("routing", {}))
     return out
 
