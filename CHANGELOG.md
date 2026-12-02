@@ -3,6 +3,8 @@
 ## Unreleased
 
 - Add an OWASP Threat Dragon model with five readable diagrams (each with its own components and attached risks), a guide to reading it, and a layout test that fails on crowded, overlapping or duplicated diagrams (#152).
+- Add a coworker guide to the task lifecycle, queue, review, recovery, and model routing.
+
 - Add a runnable human-first sample task and a persisted-data reference (#149).
 - Add a managed-computer installation and removal guide, and remove exit codes for the nonexistent doctor command.
 
