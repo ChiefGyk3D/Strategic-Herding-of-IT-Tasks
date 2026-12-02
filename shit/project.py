@@ -574,7 +574,7 @@ class Project:
         finally:
             self._close(dirfd)
 
-    def append(self, rel, data, limit=None):
+    def append(self, rel, data, limit=None, owner_only=False):
         """Append `data` to a regular single-link file, creating it with mode 0600.
 
         With `limit`, an append that would make the file longer than `limit` is refused before any byte is written."""
@@ -590,6 +590,8 @@ class Project:
             try:
                 after = os.fstat(fd)
                 self._check_regular(after)
+                if owner_only and after.st_mode & 0o077:
+                    raise ShitError(CONFINEMENT)
                 if limit is not None and after.st_size + len(data) > limit:
                     raise ShitError(INPUT_LIMIT)
                 view = memoryview(data)

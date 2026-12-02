@@ -146,3 +146,20 @@ Optional task-to-model routing; routing is off when the table is absent. Names a
 | Variable | Effect |
 |---|---|
 | `SHIT_DENY_FILE` | Path of the private deny list for `shit privacy-scan`, used when `--deny-file` is not given. See [privacy-scan.md](privacy-scan.md). No other setting is read from the environment. |
+
+## `[pace_guard]`
+
+Optional advisory hook; see [pace-guard.md](pace-guard.md).
+
+| Key | Default | Effect |
+|---|---|---|
+| `enabled` | `false` | Enable decisions. |
+| `shift_threshold` | `1.0` | Minimum pace for shift. |
+| `lean_threshold` | `2.0` | Minimum pace for lean. |
+| `hard_threshold` | `3.0` | Minimum pace for hard. |
+| `lockdown_threshold` | `4.0` | Minimum pace for lockdown. Thresholds must strictly increase and be non-negative finite numbers. |
+| `shiftable_classes` | implementer classes, internal-text, review-non-security | Eligible routing classes. Security and design-and-judgment are always excluded. |
+| `log_path` | `.shit/pace-guard.jsonl` | Confined decision log path. |
+| `pace_file` | none | Optional JSON source under `.shit/`; must resolve to a different path from `log_path`. |
+| `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
+| `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |

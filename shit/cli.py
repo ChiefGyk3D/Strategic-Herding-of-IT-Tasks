@@ -12,7 +12,16 @@ exit code 2 with the fixed usage message; the rejected text is never echoed. The
 
 import sys
 
-from . import __version__, _cli, assets, cli_tasks, privacy, threads, yardstick
+from . import (
+    __version__,
+    _cli,
+    assets,
+    cli_tasks,
+    pace_guard,
+    privacy,
+    threads,
+    yardstick,
+)
 from .errors import OK, USAGE
 
 # command -> (module, whether the module's main() expects the command name as its first argument).
@@ -30,6 +39,7 @@ ROUTES = {
     "audit": (cli_tasks, True),
     "ready": (cli_tasks, True),
     "idle": (cli_tasks, True),
+    "pace-guard": (pace_guard, False),
     "privacy-scan": (privacy, False),
     "threads": (threads, True),
     "yardstick": (yardstick, False),
@@ -48,6 +58,7 @@ SUMMARY = {
     "audit": "export and verify the hash-chained audit record",
     "ready": "print the ready task ids",
     "idle": "the idle policy (idle check)",
+    "pace-guard": "advise on dispatch pace",
     "privacy-scan": "scan the working tree for secrets and private terms",
     "threads": "print the request plan for pull request review threads",
     "yardstick": "print measured counts and labeled estimates for the project",

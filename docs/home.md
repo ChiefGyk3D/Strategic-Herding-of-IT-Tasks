@@ -12,3 +12,5 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [Task lifecycle](lifecycle.md): states and the legal moves between them.
 - [Exit codes](exit-codes.md): what each code means.
 - [Threat model](threat-model.md): boundaries and residual risks.
+
+The optional [pace guard](pace-guard.md) provides advisory dispatch warnings.
