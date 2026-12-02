@@ -178,6 +178,31 @@ def test_diagram_content_and_risk_ownership():
         } == numbers
 
 
+def test_flow_clearance_guard_rejects_crossing_unrelated_node():
+    diagram = json.loads(MODEL.read_text(encoding="utf-8"))["detail"]["diagrams"][0]
+    bad = copy.deepcopy(diagram)
+    flow = next(c for c in bad["cells"] if c["shape"] == "flow")
+    ends = {flow["source"]["cell"], flow["target"]["cell"]}
+    nodes = [c for c in bad["cells"] if c["shape"] in NODES]
+    source = next(n for n in nodes if n["id"] == flow["source"]["cell"])
+    target = next(n for n in nodes if n["id"] == flow["target"]["cell"])
+    unrelated = next(n for n in nodes if n["id"] not in ends)
+
+    def center(node):
+        x, y, right, bottom = box(node)
+        return (x + right) / 2, (y + bottom) / 2
+
+    sx, _ = center(source)
+    tx, _ = center(target)
+    ux, uy = center(unrelated)
+    flow["vertices"] = [
+        {"x": sx, "y": uy},
+        {"x": ux, "y": uy},
+        {"x": tx, "y": uy},
+    ]
+    assert "flow clearance" in layout_problems(bad)
+
+
 def test_process_dimensions_and_names():
     diagrams = json.loads(MODEL.read_text(encoding="utf-8"))["detail"]["diagrams"]
     for diagram in diagrams:
