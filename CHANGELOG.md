@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a coworker testing guide and structured feedback and bug forms (#146).
 - Read advisory pace from a bounded, user-owned JSON file maintained by external tooling; SHIT does not run pace commands (#155).
 
 - Add an OWASP Threat Dragon model with five readable diagrams (each with its own components and attached risks), a guide to reading it, and a layout test that fails on crowded, overlapping or duplicated diagrams (#152).

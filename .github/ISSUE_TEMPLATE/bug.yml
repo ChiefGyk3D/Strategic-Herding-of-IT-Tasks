@@ -1,0 +1,60 @@
+name: Bug report
+description: Report a reproducible problem.
+body:
+  - type: markdown
+    attributes:
+      value: "Do not paste secrets, internal hostnames, customer data, or private repository names."
+  - type: textarea
+    id: version
+    attributes:
+      label: SHIT version
+      description: "Run shit --version."
+    validations:
+      required: true
+  - type: textarea
+    id: os
+    attributes:
+      label: Operating system
+      description: "Include the version."
+    validations:
+      required: true
+  - type: textarea
+    id: python
+    attributes:
+      label: Python version
+      description: "Run python3 --version."
+    validations:
+      required: true
+  - type: textarea
+    id: install
+    attributes:
+      label: Install method
+      description: "For example, pipx or virtual environment."
+    validations:
+      required: true
+  - type: textarea
+    id: step
+    attributes:
+      label: Step and reproduction
+      description: "Describe the step and how to reproduce it."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: "What did you expect?"
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: "What happened?"
+    validations:
+      required: true
+  - type: textarea
+    id: exit_code
+    attributes:
+      label: Exit code
+      description: "Include the command and exit code if the command printed one."
