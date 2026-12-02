@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add a coworker guide to the task lifecycle, queue, review, recovery, and model routing.
+
 - Add a runnable human-first sample task and a persisted-data reference (#149).
 - Add a managed-computer installation and removal guide, and remove exit codes for the nonexistent doctor command.
 
