@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add a runnable human-first sample task and a persisted-data reference (#149).
 - Add a managed-computer installation and removal guide, and remove exit codes for the nonexistent doctor command.
 
 - CLI polish (#131): `shit task --help` names the program `shit`, not `shit-tasks`; `shit assets --help` prints the usage and exits 0 (bad arguments still exit 2); `shit privacy-scan --repo .` works inside a linked git worktree, whose `.git` file points at a worktree directory with a `commondir` naming a real repository. An invalid or unsafe `.git` marker still exits 5, and a path with no repository marker exits 9. The scan opens the repository root once without following a link and refuses a root that changed after discovery (exit 5); the worktree `commondir` is read once from one descriptor with a size cap.
