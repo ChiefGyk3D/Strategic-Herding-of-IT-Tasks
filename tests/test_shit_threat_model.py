@@ -50,7 +50,17 @@ def layout_problems(diagram):
             for b in group[i + 1 :]:
                 if overlaps(box(a), box(b), 40):
                     problems.append("overlap or clearance")
+                if group is nodes:
+                    ax, ay, ar, ab = box(a)
+                    bx, by, br, bb = box(b)
+                    if max(bx - ar, ax - br) < 120 and max(by - ab, ay - bb) < 80:
+                        problems.append("minimum node gap")
     for flow in (c for c in cells if c["shape"] == "flow"):
+        labels = [flow["data"]["name"]] + [
+            label["attrs"]["label"]["text"] for label in flow.get("labels", [])
+        ]
+        if any(not label.strip() or len(label.split()) > 4 for label in labels):
+            problems.append("flow label length")
         ends = [by_id[flow[k]["cell"]] for k in ("source", "target")]
 
         def center(c):
@@ -123,10 +133,25 @@ def test_layout_guard_detects_bad_geometry():
     flow = next(c for c in bad["cells"] if c["shape"] == "flow")
     flow["vertices"] = [{"x": 400, "y": 250}]
     assert "slanted flow" in layout_problems(bad)
+    bad = copy.deepcopy(diagram)
+    flow = next(c for c in bad["cells"] if c["shape"] == "flow")
+    flow["labels"][0]["attrs"]["label"]["text"] = "one two three four five"
+    assert "flow label length" in layout_problems(bad)
+    bad = copy.deepcopy(diagram)
+    nodes = [c for c in bad["cells"] if c["shape"] in NODES]
+    nodes[1]["position"]["x"] = box(nodes[0])[2] + 119
+    assert "minimum node gap" in layout_problems(bad)
+    nodes[1]["position"]["y"] = box(nodes[0])[3] + 80
+    assert "minimum node gap" not in layout_problems(bad)
 
 
 def test_verification_references_and_sections_exist():
     page = PAGE.read_text(encoding="utf-8")
+    source = (ROOT / "docs/threat-model.md").read_text(encoding="utf-8")
+    assert (
+        "tests.test_store_check.ReportTests.test_an_unindexed_task_body_without_a_database_fails_closed"
+        in source
+    )
     sections = re.split(r"^### TM-\d\d: ", page, flags=re.MULTILINE)[1:]
     assert len(sections) == 24
     for section in sections:
