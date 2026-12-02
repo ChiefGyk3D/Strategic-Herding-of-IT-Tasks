@@ -6,6 +6,8 @@ This is a code-aligned model, not an independent audit. The [source threat model
 
 Each diagram follows data from an actor through a process to a store. Boxes identify trust regions, and arrows name data crossing them. Select a process to see its threats. Severity follows the source register; Mitigated means controls are present, not that residual risk is eliminated.
 
+The diagrams show caller-controlled input, package operations, and project data as conceptual regions. Queue leases and apply slots reside in SQLite. Apply operations reserve targets; they do not perform external work. Backup orchestration is outside scope. The package does not launch subprocesses; adapters construct command plans for an external caller.
+
 ## Why the model is shaped this way
 
 Separate concern diagrams preserve space and make the trust crossings legible. They are conceptual views, not separate security sandboxes. Repository text, model output, paths, configuration and record bodies are untrusted. The local store is not a security boundary against a process running as the same operating-system user. The source model lists the full scope and exclusions.

@@ -33,6 +33,18 @@ def layout_problems(diagram):
     boundaries = [c for c in cells if c["shape"] == "trust-boundary-box"]
     by_id = {c["id"]: c for c in cells}
     problems = []
+    for cell in cells:
+        cap = 2 if cell["shape"] == "process" else 3 if cell["shape"] == "flow" else 4
+        if len(cell["data"]["name"].split()) > cap:
+            problems.append("name length")
+        if cell["shape"] == "process" and (
+            cell["size"]["width"] < 140 or cell["size"]["height"] < 140
+        ):
+            problems.append("process size")
+    for cell in cells:
+        cap = 2 if cell["shape"] == "process" else 3 if cell["shape"] == "flow" else 4
+        if len(cell["data"]["name"].split()) > cap:
+            problems.append("name length")
     for node in nodes:
         x, y, right, bottom = box(node)
         homes = [
@@ -59,7 +71,7 @@ def layout_problems(diagram):
         labels = [flow["data"]["name"]] + [
             label["attrs"]["label"]["text"] for label in flow.get("labels", [])
         ]
-        if any(not label.strip() or len(label.split()) > 4 for label in labels):
+        if any(not label.strip() or len(label.split()) > 3 for label in labels):
             problems.append("flow label length")
         ends = [by_id[flow[k]["cell"]] for k in ("source", "target")]
 
@@ -72,7 +84,23 @@ def layout_problems(diagram):
             *((v["x"], v["y"]) for v in flow.get("vertices", [])),
             center(ends[1]),
         ]
-        for a, b in pairwise(points):
+        # Labels are placed halfway along the routed polyline.
+        segments = list(pairwise(points))
+        lengths = [abs(b[0] - a[0]) + abs(b[1] - a[1]) for a, b in segments]
+        for label in flow.get("labels", []):
+            distance = sum(lengths) * label.get("position", 0.5)
+            for (a, b), length in zip(segments, lengths):
+                if distance <= length and length:
+                    x = a[0] + (b[0] - a[0]) * distance / length
+                    y = a[1] + (b[1] - a[1]) * distance / length
+                    if any(
+                        box(n)[0] <= x <= box(n)[2] and box(n)[1] <= y <= box(n)[3]
+                        for n in nodes
+                    ):
+                        problems.append("label on node")
+                    break
+                distance -= length
+        for a, b in segments:
             if a[0] != b[0] and a[1] != b[1]:
                 problems.append("slanted flow")
                 continue
@@ -123,6 +151,42 @@ def test_model_structure_and_layout():
     ) == 1
 
 
+def test_diagram_names_are_distinct():
+    diagrams = json.loads(MODEL.read_text(encoding="utf-8"))["detail"]["diagrams"]
+    names = [frozenset(c["data"]["name"] for c in d["cells"]) for d in diagrams]
+    assert len(names) == len(set(names))
+
+
+def test_diagram_content_and_risk_ownership():
+    diagrams = json.loads(MODEL.read_text(encoding="utf-8"))["detail"]["diagrams"]
+    expected = [
+        set(range(1, 5)),
+        set(range(5, 9)),
+        set(range(9, 15)),
+        set(range(15, 21)),
+        set(range(21, 25)),
+    ]
+    assert len(diagrams) == len(expected)
+    for diagram, numbers in zip(diagrams, expected):
+        cells = diagram["cells"]
+        assert 6 <= len(cells) <= 10
+        shapes = {c["shape"] for c in cells}
+        assert {"process", "flow", "trust-boundary-box"} <= shapes
+        assert shapes & {"actor", "store"}
+        assert {
+            t["number"] for c in cells for t in c["data"].get("threats", [])
+        } == numbers
+
+
+def test_process_dimensions_and_names():
+    diagrams = json.loads(MODEL.read_text(encoding="utf-8"))["detail"]["diagrams"]
+    for diagram in diagrams:
+        for cell in diagram["cells"]:
+            if cell["shape"] == "process":
+                assert cell["size"]["width"] >= 140 and cell["size"]["height"] >= 140
+                assert len(cell["data"]["name"].split()) <= 2
+
+
 def test_layout_guard_detects_bad_geometry():
     diagram = json.loads(MODEL.read_text(encoding="utf-8"))["detail"]["diagrams"][0]
     bad = copy.deepcopy(diagram)
@@ -142,6 +206,12 @@ def test_layout_guard_detects_bad_geometry():
     nodes[1]["position"]["x"] = box(nodes[0])[2] + 119
     assert "minimum node gap" in layout_problems(bad)
     nodes[1]["position"]["y"] = box(nodes[0])[3] + 80
+    bad["cells"] = [
+        c
+        for c in bad["cells"]
+        if c["id"] != nodes[-1]["id"]
+        and c.get("target", {}).get("cell") != nodes[-1]["id"]
+    ]
     assert "minimum node gap" not in layout_problems(bad)
 
 
