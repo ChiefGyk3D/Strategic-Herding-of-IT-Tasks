@@ -45,5 +45,6 @@
 **Security**
 
 - [Threat model](threat-model.md)
+- [Threat model diagrams](threat-model-diagram.md)
 - [Hostile fixtures](hostile-fixtures.md)
 - [Hostile revert proofs](hostile-revert-proofs.md)
