@@ -34,7 +34,7 @@ def decision(cfg, pace, task_class):
     return mode, bool(allowed and mode in ("shift", "lean", "hard", "lockdown"))
 
 
-def log_decision(proj, path, mode, task_class, warned):
+def log_decision(proj, path, mode, task_class, warned, max_bytes=1048576):
     row = {
         "timestamp": datetime.now(UTC).isoformat(),
         "mode": mode,
@@ -42,7 +42,10 @@ def log_decision(proj, path, mode, task_class, warned):
         "warned": warned,
     }
     proj.append(
-        path[len(".shit/") :], (json.dumps(row, ensure_ascii=True) + "\n").encode()
+        path[len(".shit/") :],
+        (json.dumps(row, ensure_ascii=True) + "\n").encode(),
+        limit=max_bytes,
+        owner_only=True,
     )
 
 
@@ -97,7 +100,17 @@ def main(argv=None):
             if not cfg["enabled"]:
                 return 0
             mode, warned = decision(cfg, read_pace(proj, cfg), task_class)
-            log_decision(proj, cfg["log_path"], mode, task_class, warned)
+            try:
+                log_decision(
+                    proj,
+                    cfg["log_path"],
+                    mode,
+                    task_class,
+                    warned,
+                    cfg["log_max_bytes"],
+                )
+            except Exception:  # noqa: BLE001, S110 - logging cannot suppress advice
+                pass
         finally:
             proj.close()
         if warned:

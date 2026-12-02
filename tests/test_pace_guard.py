@@ -2,6 +2,7 @@ import io
 import json
 
 import _bootstrap  # noqa: F401
+from test_config import GOOD
 
 from shit import pace_guard
 
@@ -110,3 +111,102 @@ def test_file_inputs(tmp_path, monkeypatch):
             ) == (mode, mode != "normal")
     finally:
         p.close()
+
+
+def test_config_rejects_huge_threshold_and_matching_paths():
+    import pytest
+
+    from shit import config
+    from shit.errors import ContractError
+
+    for settings in (
+        "shift_threshold = " + "9" * 400,
+        'pace_file = ".shit/./pace-guard.jsonl"',
+    ):
+        with pytest.raises(ContractError):
+            config.parse(GOOD + "\n[pace_guard]\n" + settings)
+
+
+def test_main_end_to_end(tmp_path, monkeypatch, capsys):
+    import subprocess
+    import time
+
+    from shit import project
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    project.Project.init(str(tmp_path)).close()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".shit" / "pace.json").write_text(
+        json.dumps({"used_percent": 2, "elapsed_percent": 1, "updated_at": time.time()})
+    )
+    config_path = tmp_path / "config.toml"
+    log = tmp_path / ".shit" / "pace-guard.jsonl"
+
+    def run(task_class):
+        monkeypatch.setattr(
+            pace_guard.sys,
+            "stdin",
+            io.TextIOWrapper(
+                io.BytesIO(json.dumps({"task_class": task_class}).encode())
+            ),
+        )
+        assert pace_guard.main([]) == 0
+        return capsys.readouterr().out
+
+    config_path.write_text(GOOD + "\n[pace_guard]\nenabled = false\n")
+    assert run("internal-text") == ""
+    assert not log.exists()
+    config_path.write_text(
+        GOOD
+        + '\n[pace_guard]\nenabled = true\npace_file = ".shit/pace.json"\nlog_max_bytes = 1048576\n'
+    )
+    assert pace_guard.WARNING in run("internal-text")
+    assert run("security-review") == ""
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [(r["mode"], r["class"], r["warned"]) for r in rows] == [
+        ("lean", "internal-text", True),
+        ("lean", "security-review", False),
+    ]
+    config_path.write_text(GOOD + '\n[pace_guard]\nenabled = "bad"\n')
+    assert run("internal-text") == ""
+    assert len(log.read_text().splitlines()) == 2
+
+
+def test_logging_cap_and_permissions_do_not_suppress_advice(
+    tmp_path, monkeypatch, capsys
+):
+    import subprocess
+    import time
+
+    from shit import project
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    project.Project.init(str(tmp_path)).close()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".shit" / "pace.json").write_text(
+        json.dumps({"used_percent": 2, "elapsed_percent": 1, "updated_at": time.time()})
+    )
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(
+        GOOD
+        + '\n[pace_guard]\nenabled = true\npace_file = ".shit/pace.json"\nlog_max_bytes = 1\n'
+    )
+    log = tmp_path / ".shit" / "pace-guard.jsonl"
+
+    def run():
+        monkeypatch.setattr(
+            pace_guard.sys,
+            "stdin",
+            io.TextIOWrapper(io.BytesIO(b'{"task_class":"internal-text"}')),
+        )
+        assert pace_guard.main([]) == 0
+        assert pace_guard.WARNING in capsys.readouterr().out
+
+    run()
+    assert log.read_bytes() == b""
+    config_path.write_text(
+        config_path.read_text().replace("log_max_bytes = 1", "log_max_bytes = 1048576")
+    )
+    log.chmod(0o644)
+    run()
+    assert log.read_bytes() == b""

@@ -160,5 +160,6 @@ Optional advisory hook; see [pace-guard.md](pace-guard.md).
 | `lockdown_threshold` | `4.0` | Minimum pace for lockdown. Thresholds must strictly increase and be non-negative finite numbers. |
 | `shiftable_classes` | implementer classes, internal-text, review-non-security | Eligible routing classes. Security and design-and-judgment are always excluded. |
 | `log_path` | `.shit/pace-guard.jsonl` | Confined decision log path. |
-| `pace_file` | none | Optional JSON source under `.shit/`. |
+| `pace_file` | none | Optional JSON source under `.shit/`; must resolve to a different path from `log_path`. |
+| `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
 | `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |

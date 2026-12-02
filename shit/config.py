@@ -13,7 +13,9 @@ is rejected. Errors are fixed strings and never echo the rejected value.
 """
 
 import math
+import os
 import re
+import sys
 import tomllib
 
 from shit import backend_name, routing
@@ -94,6 +96,7 @@ SCHEMA = {
         "log_path": "log",
         "pace_file": "ready",
         "max_age_seconds": "pace_age",
+        "log_max_bytes": "limit",
     },
     "model_output": {
         "max_bytes": "model_bytes",
@@ -145,6 +148,7 @@ DEFAULTS = {
             "review-non-security",
         ],
         "log_path": ".shit/pace-guard.jsonl",
+        "log_max_bytes": 1048576,
     },
     "model_output": {
         "max_bytes": 65536,
@@ -188,7 +192,12 @@ def _check_value(kind, value):
             )
         return value
     if kind == "pace":
-        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        if (
+            type(value) not in (int, float)
+            or value < 0
+            or value > sys.float_info.max
+            or not math.isfinite(value)
+        ):
             raise rejected("pace_guard: threshold must be a non-negative finite number")
         return value
     if kind == "weight":
@@ -440,6 +449,10 @@ def parse(text):
     if out["idle"]["source"] == "file" and "ready_file" not in out["idle"]:
         raise rejected("idle: ready_file is required when source is file")
     pace = out["pace_guard"]
+    if pace.get("pace_file") and os.path.realpath(
+        pace["pace_file"]
+    ) == os.path.realpath(pace["log_path"]):
+        raise rejected("pace_guard: pace_file and log_path must differ")
     thresholds = [pace[k + "_threshold"] for k in ("shift", "lean", "hard", "lockdown")]
     if thresholds != sorted(thresholds) or len(set(thresholds)) != 4:
         raise rejected("pace_guard: thresholds must increase")
