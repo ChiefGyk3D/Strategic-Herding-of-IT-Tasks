@@ -14,7 +14,7 @@ export PYTHONPATH="$SHIT_CHECKOUT"
 
 A person runs every command below, makes the change, inspects both files and the test output, and decides whether to accept it. The CLI requires the `wrapper` actor for the two lifecycle transitions; setting the label does not start a subprocess or verify who ran the command. The Python command makes the same edit a person could make in an editor. Before recording the review, inspect `greeting.py`, `test_greeting.py`, and `test-output.txt` yourself.
 
-This is real output from a local run. Timestamps and the test duration will differ. `check` reports missing project-wide brief, review header, and cleanup report even though `close` succeeds; these are separate checks. The privacy scan is silent on success.
+This is real output from a local run. Timestamps and the test duration will differ. The sample writes the brief, review header, and cleanup report by hand. The issue is a fictional example, and the hashes in the header are synthetic because this disposable repository has no commits. `check` exits 0. The privacy scan is silent on success.
 
 ```text
 $ git init -q
@@ -35,8 +35,8 @@ $ python3 -m shit task create rename --title "Rename greeting" --summary "Rename
   "summary": "Rename greet in both files",
   "state": "open",
   "owner": "human",
-  "created_at": "2026-12-01T16:52:01Z",
-  "updated_at": "2026-12-01T16:52:01Z",
+  "created_at": "2026-12-02T22:45:34Z",
+  "updated_at": "2026-12-02T22:45:34Z",
   "history": []
 }
 [exit 0]
@@ -50,18 +50,35 @@ $ python3 -m shit task move rename running --reason "starting work" --actor wrap
   "summary": "Rename greet in both files",
   "state": "running",
   "owner": "human",
-  "created_at": "2026-12-01T16:52:01Z",
-  "updated_at": "2026-12-01T16:52:01Z",
+  "created_at": "2026-12-02T22:45:34Z",
+  "updated_at": "2026-12-02T22:45:34Z",
   "history": [
     {
       "from": "open",
       "to": "running",
       "actor": "wrapper",
-      "at": "2026-12-01T16:52:01Z",
+      "at": "2026-12-02T22:45:34Z",
       "reason": "starting work"
     }
   ]
 }
+[exit 0]
+
+$ mkdir -p .shit/briefs
+[exit 0]
+
+$ cat > .shit/briefs/rename.md <<'EOF'
+issue: example/sample#1
+role: human
+packs: none
+objective: Rename the greeting function.
+scope: Both Python files in the sample.
+acceptance: The unit test passes.
+data_class: Sample data.
+cleanup_duty: Remove temporary work and report retained files.
+evidence: Unit test output.
+review_destination: Human reviewer.
+EOF
 [exit 0]
 
 $ python3 -c "from pathlib import Path; [p.write_text(p.read_text().replace('greet(', 'make_greeting(').replace('import greet', 'import make_greeting')) for p in (Path('greeting.py'), Path('test_greeting.py'))]"
@@ -84,7 +101,7 @@ $ python3 -m shit evidence add rename test-run --path test-output.txt --descript
   "schema_version": 1,
   "id": "test-run",
   "task_id": "rename",
-  "created_at": "2026-12-01T16:52:01Z",
+  "created_at": "2026-12-02T22:45:35Z",
   "actor": "human",
   "description": "Unit test output",
   "path": "test-output.txt",
@@ -99,7 +116,7 @@ $ python3 -m shit report add rename result --outcome success --summary "Renamed 
   "schema_version": 1,
   "id": "result",
   "task_id": "rename",
-  "created_at": "2026-12-01T16:52:01Z",
+  "created_at": "2026-12-02T22:45:35Z",
   "actor": "human",
   "outcome": "success",
   "summary": "Renamed function and test passed",
@@ -107,6 +124,27 @@ $ python3 -m shit report add rename result --outcome success --summary "Renamed 
     "test-run"
   ]
 }
+[exit 0]
+
+$ mkdir -p .shit/cleanup
+[exit 0]
+
+$ cat > .shit/reports/rename.md <<'EOF'
+ROLE: human  MODEL: n/a - human work
+HEAD: 0000000  BASE: 0000000
+GATE: python3 -m unittest  exit=0
+OTHER GATES: none
+PACKS LOADED: none
+TREE: n-a - disposable uncommitted sample
+NOT VERIFIED: External CI was not run.
+LOCAL-LLM: n/a - human work
+EOF
+[exit 0]
+
+$ cat > .shit/cleanup/rename.md <<'EOF'
+removed: No temporary files removed before review.
+kept: Sample project and test output for review.
+EOF
 [exit 0]
 
 $ python3 -m shit task move rename review --reason "work ready for review" --actor wrapper
@@ -118,21 +156,21 @@ $ python3 -m shit task move rename review --reason "work ready for review" --act
   "summary": "Rename greet in both files",
   "state": "review",
   "owner": "human",
-  "created_at": "2026-12-01T16:52:01Z",
-  "updated_at": "2026-12-01T16:52:01Z",
+  "created_at": "2026-12-02T22:45:34Z",
+  "updated_at": "2026-12-02T22:45:35Z",
   "history": [
     {
       "from": "open",
       "to": "running",
       "actor": "wrapper",
-      "at": "2026-12-01T16:52:01Z",
+      "at": "2026-12-02T22:45:34Z",
       "reason": "starting work"
     },
     {
       "from": "running",
       "to": "review",
       "actor": "wrapper",
-      "at": "2026-12-01T16:52:01Z",
+      "at": "2026-12-02T22:45:35Z",
       "reason": "work ready for review"
     }
   ]
@@ -145,7 +183,7 @@ $ python3 -m shit review add rename review-1 --report result --verdict pass --su
   "schema_version": 1,
   "id": "review-1",
   "task_id": "rename",
-  "created_at": "2026-12-01T16:52:01Z",
+  "created_at": "2026-12-02T22:45:35Z",
   "actor": "human",
   "report_id": "result",
   "verdict": "pass",
@@ -159,7 +197,7 @@ $ python3 -m shit decision add rename decision-1 --status accepted --question "A
   "schema_version": 1,
   "id": "decision-1",
   "task_id": "rename",
-  "created_at": "2026-12-01T16:52:01Z",
+  "created_at": "2026-12-02T22:45:35Z",
   "actor": "human",
   "status": "accepted",
   "question": "Accept rename?",
@@ -177,28 +215,28 @@ $ python3 -m shit task move rename approved --reason "human review passed" --act
   "summary": "Rename greet in both files",
   "state": "approved",
   "owner": "human",
-  "created_at": "2026-12-01T16:52:01Z",
-  "updated_at": "2026-12-01T16:52:01Z",
+  "created_at": "2026-12-02T22:45:34Z",
+  "updated_at": "2026-12-02T22:45:35Z",
   "history": [
     {
       "from": "open",
       "to": "running",
       "actor": "wrapper",
-      "at": "2026-12-01T16:52:01Z",
+      "at": "2026-12-02T22:45:34Z",
       "reason": "starting work"
     },
     {
       "from": "running",
       "to": "review",
       "actor": "wrapper",
-      "at": "2026-12-01T16:52:01Z",
+      "at": "2026-12-02T22:45:35Z",
       "reason": "work ready for review"
     },
     {
       "from": "review",
       "to": "approved",
       "actor": "human",
-      "at": "2026-12-01T16:52:01Z",
+      "at": "2026-12-02T22:45:35Z",
       "reason": "human review passed"
     }
   ]
@@ -214,35 +252,35 @@ $ python3 -m shit close rename --reason "accepted and complete" --actor human
   "summary": "Rename greet in both files",
   "state": "closed",
   "owner": "human",
-  "created_at": "2026-12-01T16:52:01Z",
-  "updated_at": "2026-12-01T16:52:02Z",
+  "created_at": "2026-12-02T22:45:34Z",
+  "updated_at": "2026-12-02T22:45:35Z",
   "history": [
     {
       "from": "open",
       "to": "running",
       "actor": "wrapper",
-      "at": "2026-12-01T16:52:01Z",
+      "at": "2026-12-02T22:45:34Z",
       "reason": "starting work"
     },
     {
       "from": "running",
       "to": "review",
       "actor": "wrapper",
-      "at": "2026-12-01T16:52:01Z",
+      "at": "2026-12-02T22:45:35Z",
       "reason": "work ready for review"
     },
     {
       "from": "review",
       "to": "approved",
       "actor": "human",
-      "at": "2026-12-01T16:52:01Z",
+      "at": "2026-12-02T22:45:35Z",
       "reason": "human review passed"
     },
     {
       "from": "approved",
       "to": "closed",
       "actor": "human",
-      "at": "2026-12-01T16:52:02Z",
+      "at": "2026-12-02T22:45:35Z",
       "reason": "accepted and complete"
     }
   ]
@@ -250,16 +288,12 @@ $ python3 -m shit close rename --reason "accepted and complete" --actor human
 [exit 0]
 
 $ python3 -m shit check
-shit: precondition missing
-rename: brief missing
-rename: review header missing
-rename: cleanup report missing
 store: queue 0 tasks
 store: pending 0, leases 0 live, 0 past expiry
 store: snapshot events 9, queue 0
 store: audit export verified (events 9, queue 0)
-check: failed (1 task)
-[exit 9]
+check: ok (1 task)
+[exit 0]
 
 $ python3 -m shit privacy-scan
 [exit 0]
