@@ -60,7 +60,7 @@ shit check
 shit privacy-scan
 ```
 
-`check` examines project records, store and queue invariants, and the audit export; it reports rather than repairs. In the sample, close succeeds but `check` exits 9 with `rename: brief missing`, `rename: review header missing`, and `rename: cleanup report missing`. These are separate project-wide checks. `privacy-scan` is silent on success; a match exits 6 and reports a path and line number, not matching content. Neither check proves the change is correct or that a privacy scan found every sensitive value. See [privacy scan](privacy-scan.md) and [audit export](audit-export.md).
+`check` examines project records, store and queue invariants, and the audit export; it reports rather than repairs. The sample writes a brief, review header, and cleanup report as part of the lifecycle, so `check` exits 0 after close. `privacy-scan` is silent on success; a match exits 6 and reports a path and line number, not matching content. Neither check proves the change is correct or that a privacy scan found every sensitive value. See [privacy scan](privacy-scan.md) and [audit export](audit-export.md).
 
 ## Queue, leases, and apply coordination
 

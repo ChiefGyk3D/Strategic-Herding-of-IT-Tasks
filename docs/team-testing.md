@@ -26,7 +26,7 @@ Record pass, fail, or skipped for each row, along with the relevant exit code. S
 | Install | Version and help commands run successfully. | |
 | Update | Update completes and version command runs; source revision is recorded if available. | |
 | Uninstall | The selected installation is removed; retained data is understood. | |
-| Sample task | Human completes the documented lifecycle and compares results with the sample. Its `check` exits 9 for the documented missing project-wide records; privacy scan exits 0. | |
+| Sample task | Human completes the documented lifecycle and compares results with the sample. Its `check` and privacy scan both exit 0. | |
 | Human-only real task | Human completes, checks, reviews, and records the task and decision. | |
 | Optional AI-assisted task | Human verifies the assistant's work and records the decision, or marks this skipped. | |
 | Check and privacy-scan | Results match the documented expectations for the project; unexpected findings are reported safely. | |

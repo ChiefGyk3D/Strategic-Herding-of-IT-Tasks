@@ -28,16 +28,25 @@ class SampleTaskTest(unittest.TestCase):
     def test_documented_commands(self):
         doc = (ROOT / "docs/sample-task.md").read_text()
         transcript = doc.split("```text\n", 1)[1].split("\n```", 1)[0]
-        blocks = re.findall(r"^\$ ([^\n]+)\n(.*?)^\[exit (\d+)\]$", transcript, re.MULTILINE | re.DOTALL)
+        blocks = re.findall(r"^\$ ([^\n]+?(?:<<'EOF'\n.*?\nEOF)?)\n(.*?)^\[exit (\d+)\]$", transcript, re.MULTILINE | re.DOTALL)
         self.assertGreater(len(blocks), 10)
         with tempfile.TemporaryDirectory(dir=ROOT) as scratch:
             project = Path(scratch) / "project"
             shutil.copytree(ROOT / "examples/sample-task", project)
             env = {"PATH": os.environ["PATH"], "HOME": scratch, "PYTHONPATH": str(ROOT)}
             for command, expected_output, expected_exit in blocks:
-                args = shlex.split(command)
+                args = shlex.split(command.split("\n", 1)[0])
                 output_file = None
-                if args == ["git", "init", "-q"]:
+                if args[:2] == ["mkdir", "-p"]:
+                    (project / args[2]).mkdir(parents=True, exist_ok=True)
+                    output, returncode = "", 0
+                elif args[:2] == ["cat", ">"]:
+                    self.assertEqual(args[3:], ["<<EOF"])
+                    lines = command.split("\n")
+                    self.assertEqual(lines[-1], "EOF")
+                    (project / args[2]).write_text("\n".join(lines[1:-1]) + "\n")
+                    output, returncode = "", 0
+                elif args == ["git", "init", "-q"]:
                     # The fixture needs only a repository marker; no Git command is executed.
                     (project / ".git" / "objects").mkdir(parents=True)
                     (project / ".git" / "refs").mkdir()
@@ -79,6 +88,17 @@ class SampleTaskTest(unittest.TestCase):
                     duration = r"Ran 1 test in [\d.]+s"
                     self.assertEqual(re.sub(duration, "Ran 1 test", output),
                                      re.sub(duration, "Ran 1 test", expected_output), command)
+            result = subprocess.run(["python3", "-m", "shit", "check"], cwd=project, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            for name in ("briefs/rename.md", "reports/rename.md", "cleanup/rename.md"):
+                record_path = project / ".shit" / name
+                content = record_path.read_bytes()
+                record_path.unlink()
+                missing = subprocess.run(["python3", "-m", "shit", "check"], cwd=project, env=env,
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+                self.assertEqual(missing.returncode, 9, (name, missing.stdout))
+                record_path.write_bytes(content)
             self.assertIn("make_greeting", (project / "greeting.py").read_text())
             store = project / ".shit"
             with sqlite3.connect(store / "store.sqlite3") as database:
