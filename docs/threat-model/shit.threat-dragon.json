@@ -1,0 +1,1474 @@
+{
+  "version": "2.0.0",
+  "summary": {
+    "title": "SHIT threat model",
+    "owner": "SHIT maintainers",
+    "description": "Code-aligned model of local task state, inputs, store and queue. Not an independent audit."
+  },
+  "detail": {
+    "contributors": [],
+    "diagrams": [
+      {
+        "id": "diagram-1",
+        "title": "Untrusted input and authority",
+        "diagramType": "STRIDE",
+        "cells": [
+          {
+            "id": "d0-boundary-0",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "External or caller input",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 40,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "External or caller input",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d0-node-0",
+            "shape": "actor",
+            "data": {
+              "name": "Input actor",
+              "description": "Input actor for untrusted input and authority.",
+              "threats": []
+            },
+            "position": {
+              "x": 100,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Input actor"
+              }
+            }
+          },
+          {
+            "id": "d0-boundary-1",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "SHIT package",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 440,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "SHIT package",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d0-node-1",
+            "shape": "process",
+            "data": {
+              "name": "Validation and operations",
+              "description": "Validation and operations for untrusted input and authority.",
+              "threats": [
+                {
+                  "id": "t-tm-01",
+                  "number": 1,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Spoofing",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-01: Untrusted text or hostile characters are treated as authority or unsafe terminal text.",
+                  "description": "Untrusted text or hostile characters are treated as authority or unsafe terminal text. Impact: Forged authority or misleading output. Prerequisites: An attacker controls task, issue, evidence, or model text.",
+                  "mitigation": "Text is data, approval requires actor `human`, hostile identifiers and control characters are rejected, and CLI output is ASCII-escaped."
+                },
+                {
+                  "id": "t-tm-02",
+                  "number": 2,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-02: A JSON object repeats a key so parsing and validation could use different values.",
+                  "description": "A JSON object repeats a key so parsing and validation could use different values. Impact: State, actor, or identifier confusion. Prerequisites: An attacker supplies JSON input.",
+                  "mitigation": "Strict JSON loading rejects duplicate keys before the value reaches the store."
+                },
+                {
+                  "id": "t-tm-03",
+                  "number": 3,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-03: A boolean, float, or unsupported schema version is accepted as the supported integer version.",
+                  "description": "A boolean, float, or unsupported schema version is accepted as the supported integer version. Impact: Semantic confusion and unsafe acceptance. Prerequisites: An attacker supplies versioned JSON input.",
+                  "mitigation": "Version validation requires the exact supported integer value."
+                },
+                {
+                  "id": "t-tm-04",
+                  "number": 4,
+                  "status": "Mitigated",
+                  "severity": "Critical",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-04: A crafted or replaced path escapes the project or addresses store internals.",
+                  "description": "A crafted or replaced path escapes the project or addresses store internals. Impact: Unauthorized read or write. Prerequisites: An attacker controls a path or can replace a path component.",
+                  "mitigation": "Component-aware containment and descriptor checks refuse traversal, absolute paths, internal paths, and changed filesystem objects at documented check points."
+                }
+              ]
+            },
+            "position": {
+              "x": 500,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Validation and operations"
+              }
+            }
+          },
+          {
+            "id": "d0-flow-1",
+            "shape": "flow",
+            "source": {
+              "cell": "d0-node-0"
+            },
+            "target": {
+              "cell": "d0-node-1"
+            },
+            "data": {
+              "name": "Requests and untrusted data",
+              "description": "Requests and untrusted data",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Requests and untrusted data"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "d0-boundary-2",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "Project storage",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 840,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "Project storage",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d0-node-2",
+            "shape": "store",
+            "data": {
+              "name": "Local state",
+              "description": "Local state for untrusted input and authority.",
+              "threats": []
+            },
+            "position": {
+              "x": 900,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Local state"
+              }
+            }
+          },
+          {
+            "id": "d0-flow-2",
+            "shape": "flow",
+            "source": {
+              "cell": "d0-node-1"
+            },
+            "target": {
+              "cell": "d0-node-2"
+            },
+            "data": {
+              "name": "Validated changes and reads",
+              "description": "Validated changes and reads",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Validated changes and reads"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "diagram-2",
+        "title": "Filesystem and execution",
+        "diagramType": "STRIDE",
+        "cells": [
+          {
+            "id": "d1-boundary-0",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "External or caller input",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 40,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "External or caller input",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d1-node-0",
+            "shape": "actor",
+            "data": {
+              "name": "Input actor",
+              "description": "Input actor for filesystem and execution.",
+              "threats": []
+            },
+            "position": {
+              "x": 100,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Input actor"
+              }
+            }
+          },
+          {
+            "id": "d1-boundary-1",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "SHIT package",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 440,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "SHIT package",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d1-node-1",
+            "shape": "process",
+            "data": {
+              "name": "Validation and operations",
+              "description": "Validation and operations for filesystem and execution.",
+              "threats": [
+                {
+                  "id": "t-tm-05",
+                  "number": 5,
+                  "status": "Mitigated",
+                  "severity": "Critical",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-05: A symlink, hard link, FIFO, socket, directory, or device is accepted where a regular confined file is required.",
+                  "description": "A symlink, hard link, FIFO, socket, directory, or device is accepted where a regular confined file is required. Impact: Disclosure, overwrite, blocking, or device access. Prerequisites: An attacker can create filesystem entries in a checked location.",
+                  "mitigation": "Type, ownership, mode, link-count, device, and inode checks refuse prohibited objects."
+                },
+                {
+                  "id": "t-tm-06",
+                  "number": 6,
+                  "status": "Mitigated",
+                  "severity": "Critical",
+                  "type": "Elevation of privilege",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-06: Shell syntax in task text is interpreted as a process-launch request.",
+                  "description": "Shell syntax in task text is interpreted as a process-launch request. Impact: Arbitrary command execution. Prerequisites: An attacker controls stored text.",
+                  "mitigation": "The package stores the syntax as data, prints it ASCII-escaped, and contains no process-launch path."
+                },
+                {
+                  "id": "t-tm-07",
+                  "number": 7,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-07: Package code passes data, arguments, or environment values to a child process.",
+                  "description": "Package code passes data, arguments, or environment values to a child process. Impact: Secret disclosure or command execution. Prerequisites: Package code has a process-launch path.",
+                  "mitigation": "The shipped package contains no process-launch path and statically rejects process-launch imports and call spellings."
+                },
+                {
+                  "id": "t-tm-08",
+                  "number": 8,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Information disclosure",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-08: Failure output, privacy matches, SQL, paths, or record content reaches model-visible output.",
+                  "description": "Failure output, privacy matches, SQL, paths, or record content reaches model-visible output. Impact: Disclosure of local data. Prerequisites: A command fails or a privacy rule matches.",
+                  "mitigation": "Errors use fixed codes and messages; privacy hits report location rather than matched text."
+                }
+              ]
+            },
+            "position": {
+              "x": 500,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Validation and operations"
+              }
+            }
+          },
+          {
+            "id": "d1-flow-1",
+            "shape": "flow",
+            "source": {
+              "cell": "d1-node-0"
+            },
+            "target": {
+              "cell": "d1-node-1"
+            },
+            "data": {
+              "name": "Requests and untrusted data",
+              "description": "Requests and untrusted data",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Requests and untrusted data"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "d1-boundary-2",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "Project storage",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 840,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "Project storage",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d1-node-2",
+            "shape": "store",
+            "data": {
+              "name": "Local state",
+              "description": "Local state for filesystem and execution.",
+              "threats": []
+            },
+            "position": {
+              "x": 900,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Local state"
+              }
+            }
+          },
+          {
+            "id": "d1-flow-2",
+            "shape": "flow",
+            "source": {
+              "cell": "d1-node-1"
+            },
+            "target": {
+              "cell": "d1-node-2"
+            },
+            "data": {
+              "name": "Validated changes and reads",
+              "description": "Validated changes and reads",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Validated changes and reads"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "diagram-3",
+        "title": "Validation and lifecycle",
+        "diagramType": "STRIDE",
+        "cells": [
+          {
+            "id": "d2-boundary-0",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "External or caller input",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 40,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "External or caller input",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d2-node-0",
+            "shape": "actor",
+            "data": {
+              "name": "Input actor",
+              "description": "Input actor for validation and lifecycle.",
+              "threats": []
+            },
+            "position": {
+              "x": 100,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Input actor"
+              }
+            }
+          },
+          {
+            "id": "d2-boundary-1",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "SHIT package",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 440,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "SHIT package",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d2-node-1",
+            "shape": "process",
+            "data": {
+              "name": "Validation and operations",
+              "description": "Validation and operations for validation and lifecycle.",
+              "threats": [
+                {
+                  "id": "t-tm-09",
+                  "number": 9,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-09: Store verification treats missing, corrupt, or unverifiable state as success.",
+                  "description": "Store verification treats missing, corrupt, or unverifiable state as success. Impact: A required integrity control is bypassed. Prerequisites: A check encounters an unsupported runtime, invalid schema, broken invariant, or unreadable store.",
+                  "mitigation": "Store verification fails closed with exit code 8 and fixed output; mutations use transactions that rollback or report an ambiguous commit."
+                },
+                {
+                  "id": "t-tm-10",
+                  "number": 10,
+                  "status": "Mitigated",
+                  "severity": "Critical",
+                  "type": "Spoofing",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-10: A model or wrapper records human approval or an accepted approval decision.",
+                  "description": "A model or wrapper records human approval or an accepted approval decision. Impact: Human authority is forged. Prerequisites: An attacker can request a transition or decision with a false actor.",
+                  "mitigation": "Lifecycle and decision validation require actor `human` for approval."
+                },
+                {
+                  "id": "t-tm-11",
+                  "number": 11,
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-11: Oversized or deeply nested input exhausts local resources.",
+                  "description": "Oversized or deeply nested input exhausts local resources. Impact: Local denial of service. Prerequisites: An attacker supplies records, evidence, graphs, targets, or exports.",
+                  "mitigation": "Byte, depth, graph, target, and export limits fail with bounded errors before unbounded processing."
+                },
+                {
+                  "id": "t-tm-12",
+                  "number": 12,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-12: Lifecycle or database event history is illegal, reordered, deleted, edited, or detached from current state.",
+                  "description": "Lifecycle or database event history is illegal, reordered, deleted, edited, or detached from current state. Impact: Controls are bypassed or audit history is misleading. Prerequisites: An attacker can submit invalid history or modify the database.",
+                  "mitigation": "Actor and transition rules, append-only triggers, sequence and hash chains, replay, and store verification fail closed."
+                },
+                {
+                  "id": "t-tm-13",
+                  "number": 13,
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-13: Unknown fields carry hidden or future semantics past the current reader.",
+                  "description": "Unknown fields carry hidden or future semantics past the current reader. Impact: Confused-deputy behavior. Prerequisites: An attacker adds fields to versioned input.",
+                  "mitigation": "Schemas reject unknown fields at every validated object level."
+                },
+                {
+                  "id": "t-tm-14",
+                  "number": 14,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-14: A mutation commits only part of its task, event, queue, lease, graph, or slot changes.",
+                  "description": "A mutation commits only part of its task, event, queue, lease, graph, or slot changes. Impact: Inconsistent state and unreliable evidence. Prerequisites: A process is interrupted or storage fails during a mutation.",
+                  "mitigation": "Related SQLite changes run in one write transaction and rollback on failure; ambiguous commits are reconciled by idempotency key."
+                }
+              ]
+            },
+            "position": {
+              "x": 500,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Validation and operations"
+              }
+            }
+          },
+          {
+            "id": "d2-flow-1",
+            "shape": "flow",
+            "source": {
+              "cell": "d2-node-0"
+            },
+            "target": {
+              "cell": "d2-node-1"
+            },
+            "data": {
+              "name": "Requests and untrusted data",
+              "description": "Requests and untrusted data",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Requests and untrusted data"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "d2-boundary-2",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "Project storage",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 840,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "Project storage",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d2-node-2",
+            "shape": "store",
+            "data": {
+              "name": "Local state",
+              "description": "Local state for validation and lifecycle.",
+              "threats": []
+            },
+            "position": {
+              "x": 900,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Local state"
+              }
+            }
+          },
+          {
+            "id": "d2-flow-2",
+            "shape": "flow",
+            "source": {
+              "cell": "d2-node-1"
+            },
+            "target": {
+              "cell": "d2-node-2"
+            },
+            "data": {
+              "name": "Validated changes and reads",
+              "description": "Validated changes and reads",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Validated changes and reads"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "diagram-4",
+        "title": "Queue and leases",
+        "diagramType": "STRIDE",
+        "cells": [
+          {
+            "id": "d3-boundary-0",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "External or caller input",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 40,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "External or caller input",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d3-node-0",
+            "shape": "actor",
+            "data": {
+              "name": "Input actor",
+              "description": "Input actor for queue and leases.",
+              "threats": []
+            },
+            "position": {
+              "x": 100,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Input actor"
+              }
+            }
+          },
+          {
+            "id": "d3-boundary-1",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "SHIT package",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 440,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "SHIT package",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d3-node-1",
+            "shape": "process",
+            "data": {
+              "name": "Validation and operations",
+              "description": "Validation and operations for queue and leases.",
+              "threats": [
+                {
+                  "id": "t-tm-15",
+                  "number": 15,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Denial of service",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-15: Two workers claim the same task.",
+                  "description": "Two workers claim the same task. Impact: Duplicate work. Prerequisites: Concurrent claim transactions target one ready task.",
+                  "mitigation": "SQLite write serialization, task-state checks, and one live lease row give one winner."
+                },
+                {
+                  "id": "t-tm-16",
+                  "number": 16,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Denial of service",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-16: The supplied clock moves backward or far forward.",
+                  "description": "The supplied clock moves backward or far forward. Impact: Leases expire incorrectly or history is reordered. Prerequisites: A caller supplies a time inconsistent with stored chain tips.",
+                  "mitigation": "Queue operations reject backward time; lease lifetime and renewal ceilings bound stored leases."
+                },
+                {
+                  "id": "t-tm-17",
+                  "number": 17,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Spoofing",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-17: A forged, copied, or stale lease is presented.",
+                  "description": "A forged, copied, or stale lease is presented. Impact: Work advances without the current claim. Prerequisites: An attacker guesses or reads lease data.",
+                  "mitigation": "A 128-bit lease id and generation must match the current lease row and latest claim."
+                },
+                {
+                  "id": "t-tm-18",
+                  "number": 18,
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-18: A dependency cycle, self-edge, dangling edge, or invalid graph update is accepted.",
+                  "description": "A dependency cycle, self-edge, dangling edge, or invalid graph update is accepted. Impact: Tasks wait forever or readiness is wrong. Prerequisites: A caller submits invalid dependency changes.",
+                  "mitigation": "Graph validation rejects missing nodes and cycles; graph proof and edge changes commit atomically with queue history."
+                },
+                {
+                  "id": "t-tm-19",
+                  "number": 19,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-19: A completed task is reopened, its id is reused, or an older store is restored.",
+                  "description": "A completed task is reopened, its id is reused, or an older store is restored. Impact: Closed work or history is rewritten. Prerequisites: A caller requests an illegal transition or restores old state.",
+                  "mitigation": "Done-state rules reject reopening and reuse; the separate verified audit export detects an older or divergent database."
+                },
+                {
+                  "id": "t-tm-20",
+                  "number": 20,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Spoofing",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-20: An expired or superseded worker submits with an old generation.",
+                  "description": "An expired or superseded worker submits with an old generation. Impact: Stale output overwrites a newer attempt. Prerequisites: A lease expires or a later claim wins.",
+                  "mitigation": "Every lease-bearing operation matches the current id and generation; expiry removes the old lease and apply slots transactionally."
+                }
+              ]
+            },
+            "position": {
+              "x": 500,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Validation and operations"
+              }
+            }
+          },
+          {
+            "id": "d3-flow-1",
+            "shape": "flow",
+            "source": {
+              "cell": "d3-node-0"
+            },
+            "target": {
+              "cell": "d3-node-1"
+            },
+            "data": {
+              "name": "Requests and untrusted data",
+              "description": "Requests and untrusted data",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Requests and untrusted data"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "d3-boundary-2",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "Project storage",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 840,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "Project storage",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d3-node-2",
+            "shape": "store",
+            "data": {
+              "name": "Local state",
+              "description": "Local state for queue and leases.",
+              "threats": []
+            },
+            "position": {
+              "x": 900,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Local state"
+              }
+            }
+          },
+          {
+            "id": "d3-flow-2",
+            "shape": "flow",
+            "source": {
+              "cell": "d3-node-1"
+            },
+            "target": {
+              "cell": "d3-node-2"
+            },
+            "data": {
+              "name": "Validated changes and reads",
+              "description": "Validated changes and reads",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Validated changes and reads"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          }
+        ]
+      },
+      {
+        "id": "diagram-5",
+        "title": "Apply and recovery",
+        "diagramType": "STRIDE",
+        "cells": [
+          {
+            "id": "d4-boundary-0",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "External or caller input",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 40,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "External or caller input",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d4-node-0",
+            "shape": "actor",
+            "data": {
+              "name": "Input actor",
+              "description": "Input actor for apply and recovery.",
+              "threats": []
+            },
+            "position": {
+              "x": 100,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Input actor"
+              }
+            }
+          },
+          {
+            "id": "d4-boundary-1",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "SHIT package",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 440,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "SHIT package",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d4-node-1",
+            "shape": "process",
+            "data": {
+              "name": "Validation and operations",
+              "description": "Validation and operations for apply and recovery.",
+              "threats": [
+                {
+                  "id": "t-tm-21",
+                  "number": 21,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-21: Two apply operations reserve overlapping targets, or a target path is unsafe.",
+                  "description": "Two apply operations reserve overlapping targets, or a target path is unsafe. Impact: Lost updates or unsafe filesystem access. Prerequisites: Concurrent apply claims name overlapping or hostile targets.",
+                  "mitigation": "Normalized targets are reserved all-or-none in SQLite apply slots; acquisition refuses overlap and unsafe existing path components."
+                },
+                {
+                  "id": "t-tm-22",
+                  "number": 22,
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "type": "Spoofing",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-22: Generated queue text or a report is treated as authoritative queue state or executable instruction.",
+                  "description": "Generated queue text or a report is treated as authoritative queue state or executable instruction. Impact: Forged readiness or injected instructions. Prerequisites: An attacker edits generated or untrusted text.",
+                  "mitigation": "Retired with the file protocol (removed in C7 phase 2): queue state now comes from verified SQLite rows and chains, and the store does not read the former queue file."
+                },
+                {
+                  "id": "t-tm-23",
+                  "number": 23,
+                  "status": "Mitigated",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-23: A worker renews a lease indefinitely.",
+                  "description": "A worker renews a lease indefinitely. Impact: Starvation and denial of service. Prerequisites: A worker can renew a live lease.",
+                  "mitigation": "Lease duration and renewal count are capped."
+                },
+                {
+                  "id": "t-tm-24",
+                  "number": 24,
+                  "status": "Mitigated",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "TM-24: A crash leaves a half-written mutation or inconsistent lease or apply-slot state.",
+                  "description": "A crash leaves a half-written mutation or inconsistent lease or apply-slot state. Impact: Tasks remain stuck or sources of truth disagree. Prerequisites: A process stops during a queue operation.",
+                  "mitigation": "The file-protocol pending files and lock directories are retired with the file protocol (removed in C7 phase 2); SQLite transactions leave no half-written mutation, and verification detects inconsistent rows."
+                }
+              ]
+            },
+            "position": {
+              "x": 500,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Validation and operations"
+              }
+            }
+          },
+          {
+            "id": "d4-flow-1",
+            "shape": "flow",
+            "source": {
+              "cell": "d4-node-0"
+            },
+            "target": {
+              "cell": "d4-node-1"
+            },
+            "data": {
+              "name": "Requests and untrusted data",
+              "description": "Requests and untrusted data",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Requests and untrusted data"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "d4-boundary-2",
+            "shape": "trust-boundary-box",
+            "data": {
+              "name": "Project storage",
+              "description": "Conceptual trust region."
+            },
+            "position": {
+              "x": 840,
+              "y": 40
+            },
+            "size": {
+              "width": 320,
+              "height": 300
+            },
+            "zIndex": 0,
+            "attrs": {
+              "label": {
+                "text": "Project storage",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "d4-node-2",
+            "shape": "store",
+            "data": {
+              "name": "Local state",
+              "description": "Local state for apply and recovery.",
+              "threats": []
+            },
+            "position": {
+              "x": 900,
+              "y": 140
+            },
+            "size": {
+              "width": 200,
+              "height": 80
+            },
+            "zIndex": 10,
+            "attrs": {
+              "text": {
+                "fontSize": 14,
+                "text": "Local state"
+              }
+            }
+          },
+          {
+            "id": "d4-flow-2",
+            "shape": "flow",
+            "source": {
+              "cell": "d4-node-1"
+            },
+            "target": {
+              "cell": "d4-node-2"
+            },
+            "data": {
+              "name": "Validated changes and reads",
+              "description": "Validated changes and reads",
+              "threats": []
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "labels": [
+              {
+                "position": 0.7,
+                "attrs": {
+                  "label": {
+                    "text": "Validated changes and reads"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "diagramTop": 5,
+    "reviewer": "",
+    "threatTop": 24
+  }
+}
