@@ -89,14 +89,14 @@ class SampleTaskTest(unittest.TestCase):
                     self.assertEqual(re.sub(duration, "Ran 1 test", output),
                                      re.sub(duration, "Ran 1 test", expected_output), command)
             result = subprocess.run(["python3", "-m", "shit", "check"], cwd=project, env=env,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30, check=False)
             self.assertEqual(result.returncode, 0, result.stdout)
             for name in ("briefs/rename.md", "reports/rename.md", "cleanup/rename.md"):
                 record_path = project / ".shit" / name
                 content = record_path.read_bytes()
                 record_path.unlink()
                 missing = subprocess.run(["python3", "-m", "shit", "check"], cwd=project, env=env,
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30, check=False)
                 self.assertEqual(missing.returncode, 9, (name, missing.stdout))
                 record_path.write_bytes(content)
             self.assertIn("make_greeting", (project / "greeting.py").read_text())
