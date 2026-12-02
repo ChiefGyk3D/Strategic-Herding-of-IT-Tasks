@@ -1,6 +1,7 @@
 **Start**
 
 - [Home](home.md)
+- [How it works](how-it-works.md)
 - [Getting started](getting-started.md)
 - [Install](install.md)
 - [FAQ](faq.md)
