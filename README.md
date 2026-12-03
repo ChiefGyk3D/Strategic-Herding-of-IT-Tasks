@@ -52,6 +52,10 @@ The proposed provider-neutral reviewer policy, optional cyber-program tier, avai
 
 The GitHub wiki is generated from `docs/` by `scripts/gen_wiki.py` and is never edited by hand. The sidebar comes from `docs/_sidebar.md`; every page must be listed in it. Generate it locally with `python3 scripts/gen_wiki.py --out wiki-out --repo-url URL`. The `Wiki` workflow calls the shared publish workflow from git-your-ship-together: pushes to `main` publish the generated pages to the wiki, and pull requests only generate and upload the tree.
 
+## Related projects
+
+[FAFO (Framework Activity & Flow Observability)](https://github.com/ChiefGyk3D/FAFO) is a read-only observer of AI coding sessions and CI runners. It shows what each is doing in a snapshot as a table, terminal UI, or one-line status. FAFO is a separate project, and SHIT does not require it.
+
 ## Contributing
 
 Open an issue describing the change before sending a pull request, and link that issue from the pull request. Every change goes through a pull request; the `CI green` check must pass. Report security problems privately as described in [SECURITY.md](SECURITY.md).
