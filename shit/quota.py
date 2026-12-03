@@ -17,7 +17,10 @@ WEEK = 604800
 
 
 def _number(value):
-    return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+    try:
+        return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+    except OverflowError:
+        return None
 
 
 def _timestamp(value):

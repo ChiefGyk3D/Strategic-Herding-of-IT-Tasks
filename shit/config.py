@@ -91,7 +91,7 @@ SCHEMA = {
         "ready_file": "ready",
         "message": "line",
     },
-    "quota": {"path": "line", "max_age_seconds": "pace_age"},
+    "quota": {"path": "line", "max_age_seconds": "quota_age"},
     "pace_guard": {
         "enabled": "bool",
         "shift_threshold": "pace",
@@ -192,10 +192,11 @@ def _check_value(kind, value):
         if type(value) is not int or value not in _CONTEXT_WINDOWS:
             raise rejected("context_tokens: must be 32768 or 65536")
         return value
-    if kind == "pace_age":
+    if kind in ("pace_age", "quota_age"):
         if type(value) is not int or not 0 <= value <= 10000000:
+            section = "quota" if kind == "quota_age" else "pace_guard"
             raise rejected(
-                "pace_guard: max_age_seconds must be an integer from 0 to 10000000"
+                f"{section}: max_age_seconds must be an integer from 0 to 10000000"
             )
         return value
     if kind == "pace":

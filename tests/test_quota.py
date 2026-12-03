@@ -12,6 +12,7 @@ import _bootstrap  # noqa: F401
 from test_config import GOOD
 
 from shit import cli, config, project, quota
+from shit.errors import ContractError
 
 
 class QuotaTests(unittest.TestCase):
@@ -63,6 +64,14 @@ class QuotaTests(unittest.TestCase):
         self.path.write_text(json.dumps({"windows": [{}] * (quota.MAX_ROWS + 1)}))
         self.assertEqual(self.read()["reason"], "too-large")
 
+    def test_huge_integers_are_malformed(self):
+        huge = 10 ** 400
+        for field in ("used", "reset", "capture"):
+            with self.subTest(field=field):
+                self.write(**{field: huge})
+                result = self.read()
+                self.assertEqual((result["mode"], result["reason"]), ("unknown", "malformed"))
+
     def test_session_events(self):
         self.path = Path(self.tmp.name) / "events"
         self.path.mkdir()
@@ -99,6 +108,10 @@ class QuotaTests(unittest.TestCase):
     def test_config(self):
         cfg = config.parse(GOOD + '\n[quota]\npath = "usage.json"\nmax_age_seconds = 42\n')
         self.assertEqual(cfg['quota']['max_age_seconds'], 42)
+
+    def test_invalid_quota_age_names_section(self):
+        with self.assertRaisesRegex(ContractError, "quota: max_age_seconds"):
+            config.parse(GOOD + "\n[quota]\nmax_age_seconds = -1\n")
 
 
 if __name__ == '__main__':

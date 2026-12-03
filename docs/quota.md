@@ -8,7 +8,26 @@ path = "usage.json"
 max_age_seconds = 1800
 ```
 
-Paths are relative to the repository root and confined beneath it; absolute paths and `..` components are rejected. Omit `path` to disable the reader. The age limit is in seconds and defaults to 1800. The source must not traverse symlinks or hard-linked files. A snapshot JSON file contains a `windows` array and a capture time in Unix seconds, either at the document level or on each row. This example uses invented values:
+Paths are relative to the repository root and confined beneath it; absolute paths and `..` components are rejected. Omit `path` to disable the reader. The age limit is in seconds and defaults to 1800. The source must not traverse symlinks or hard-linked files.
+
+## Getting the data into the repository
+
+SHIT never reads outside the repository. The team owns the copy step, using a scheduled job or a wrapper script they run outside SHIT; it is not part of the package. For example, from the repository root, copy a snapshot and configure its destination:
+
+```sh
+cp /example/usage-snapshot.json .shit/usage.json.tmp && mv .shit/usage.json.tmp .shit/usage.json
+```
+
+```toml
+[quota]
+path = ".shit/usage.json"
+```
+
+The copy job should write to a temporary name and rename it so the reader never sees a half-written file. With no copy, the command reports `unknown` with the reason `missing`.
+
+## Source formats
+
+A snapshot JSON file contains a `windows` array and a capture time in Unix seconds, either at the document level or on each row. This example uses invented values:
 
 ```json
 {"captured_at": 1900000000, "windows": [{"label": "weekly", "used_percent": 25, "resets_at": 1900302400}]}

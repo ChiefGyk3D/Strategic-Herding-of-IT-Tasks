@@ -178,6 +178,8 @@ Optional, one table per AI provider. Reference only: SHIT never fetches or store
 
 Optional weekly quota meter, file-only; see [weekly quota meter](quota.md) for formats and limits. Without a path the meter is off.
 
+The team must copy external usage data into the repository; see [getting the data into the repository](quota.md#getting-the-data-into-the-repository).
+
 | Key | Default | Effect |
 |---|---|---|
 | `path` | none | A snapshot file or session-events directory relative to and confined under the repository root; absolute paths, `..`, and symlink components are rejected. |
