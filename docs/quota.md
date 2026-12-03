@@ -8,7 +8,7 @@ path = "usage.json"
 max_age_seconds = 1800
 ```
 
-Relative paths start at the project root; absolute local paths are also accepted. Omit `path` to disable the reader. The age limit is in seconds and defaults to 1800. The source must not traverse symlinks or hard-linked files. A snapshot JSON file contains a `windows` array and a capture time in Unix seconds, either at the document level or on each row. This example uses invented values:
+Paths are relative to the repository root and confined beneath it; absolute paths and `..` components are rejected. Omit `path` to disable the reader. The age limit is in seconds and defaults to 1800. The source must not traverse symlinks or hard-linked files. A snapshot JSON file contains a `windows` array and a capture time in Unix seconds, either at the document level or on each row. This example uses invented values:
 
 ```json
 {"captured_at": 1900000000, "windows": [{"label": "weekly", "used_percent": 25, "resets_at": 1900302400}]}

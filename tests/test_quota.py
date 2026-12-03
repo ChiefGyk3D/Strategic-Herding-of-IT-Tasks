@@ -19,6 +19,8 @@ class QuotaTests(unittest.TestCase):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.path = Path(self.tmp.name) / "usage.json"
+        self.fd = os.open(self.tmp.name, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, self.fd)
         self.now = 1000000
 
     def write(self, used=25, capture=None, reset=None):
@@ -27,7 +29,7 @@ class QuotaTests(unittest.TestCase):
                          "resets_at": self.now + quota.WEEK / 2 if reset is None else reset}]}))
 
     def read(self):
-        return quota.read(str(self.path), now=self.now)
+        return quota.read(self.fd, str(self.path.relative_to(self.tmp.name)), now=self.now)
 
     def test_fresh_and_edges(self):
         self.write()
@@ -42,7 +44,7 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.read()["reason"], "malformed")
 
     def test_failure_reasons(self):
-        self.assertEqual(quota.read(None)["reason"], "off")
+        self.assertEqual(quota.read(self.fd, None)["reason"], "off")
         self.assertEqual(self.read()["reason"], "missing")
         self.write(capture=self.now - 1801)
         self.assertEqual(self.read()["reason"], "stale")
@@ -62,11 +64,21 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(self.read()["reason"], "too-large")
 
     def test_session_events(self):
-        self.path = Path(self.tmp.name)
+        self.path = Path(self.tmp.name) / "events"
+        self.path.mkdir()
         row = {"timestamp": self.now, "payload": {"type": "token_count", "rate_limits":
                {"secondary": {"used_percent": 50, "resets_at": self.now + quota.WEEK / 2}}}}
-        (self.path / 'events.jsonl').write_text(json.dumps(row) + '\n')
+        nested = self.path / 'nested'
+        nested.mkdir()
+        (nested / 'events.jsonl').write_text(json.dumps(row) + '\n')
         self.assertEqual(self.read()["pace"], 1)
+
+    def test_confined_paths(self):
+        self.write()
+        self.assertEqual(quota.read(self.fd, str(self.path))["reason"], "unreadable")
+        self.assertEqual(quota.read(self.fd, "../usage.json")["reason"], "unreadable")
+        (Path(self.tmp.name) / "link").symlink_to(Path(self.tmp.name), target_is_directory=True)
+        self.assertEqual(quota.read(self.fd, "link/usage.json")["reason"], "unreadable")
 
     def test_cli(self):
         subprocess.run(["git", "init", "-q", self.tmp.name], check=True)

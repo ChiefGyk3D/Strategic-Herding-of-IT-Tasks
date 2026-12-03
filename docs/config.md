@@ -180,5 +180,5 @@ Optional weekly quota meter, file-only; see [weekly quota meter](quota.md) for f
 
 | Key | Default | Effect |
 |---|---|---|
-| `path` | none | A local snapshot file or session-events directory holding a weekly usage row. |
+| `path` | none | A snapshot file or session-events directory relative to and confined under the repository root; absolute paths, `..`, and symlink components are rejected. |
 | `max_age_seconds` | `1800` | Maximum age of the reading in seconds, an integer from 0 to 10000000. |

@@ -1,14 +1,14 @@
 """Read a configured local weekly usage snapshot or session event directory."""
 
+import errno
 import json
 import math
 import os
 import time
 from datetime import datetime
 
-from . import _cli, config, idle, project
-from ._text import read_bounded
-from .errors import INPUT_LIMIT, PRECONDITION_MISSING, ContractError, ShitError
+from . import _cli, check, config, idle, project
+from .errors import PRECONDITION, ContractError, ShitError
 
 MAX_BYTES = 1048576
 MAX_ROWS = 10000
@@ -33,34 +33,67 @@ def _timestamp(value):
     return None
 
 
-def _rows(path):
-    """Return bounded rows, rejecting incomplete or ambiguous inputs."""
-    if os.path.isdir(path) and not os.path.islink(path):
-        paths = []
-        entries = 0
-        def walk_error(_error):
-            raise ValueError("unreadable")
+def _directory(repo_fd, path):
+    """Open a confined directory, or return None when the leaf is a file."""
+    fd = os.dup(repo_fd)
+    try:
+        parts = path.split("/")
+        for index, part in enumerate(parts):
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                if index == len(parts) - 1 and exc.errno == errno.ENOTDIR:
+                    return None
+                raise
+            os.close(fd)
+            fd = nxt
+        result = fd
+        fd = None
+        return result
+    finally:
+        if fd is not None:
+            os.close(fd)
 
-        for root, dirs, files in os.walk(path, followlinks=False, onerror=walk_error):
-            if any(os.path.islink(os.path.join(root, name)) for name in dirs):
-                raise ValueError("unreadable")
-            for name in files:
-                if name.endswith(".jsonl"):
-                    paths.append(os.path.join(root, name))
-                    if len(paths) > MAX_FILES:
-                        raise ValueError("too-large")
-            entries += len(dirs) + len(files)
-            if entries > MAX_ROWS:
-                raise ValueError("too-large")
-        paths.sort()
-    else:
+
+def _rows(repo_fd, path):
+    """Return bounded rows, rejecting incomplete or ambiguous inputs."""
+    if not isinstance(path, str) or any(part in ("", ".", "..") for part in path.split("/")) or "\0" in path:
+        raise ValueError("unreadable")
+    directory = _directory(repo_fd, path)
+    if directory is None:
         paths = [path]
+    else:
+        os.close(directory)
+        paths, pending, entries = [], [path], 0
+        while pending:
+            root = pending.pop()
+            fd = _directory(repo_fd, root)
+            if fd is None:
+                raise ValueError("unreadable")
+            try:
+                with os.scandir(fd) as listing:
+                    for entry in listing:
+                        entries += 1
+                        if entries > MAX_ROWS:
+                            raise ValueError("too-large")
+                        name = root + "/" + entry.name
+                        if entry.is_symlink():
+                            raise ValueError("unreadable")
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append(name)
+                        elif entry.name.endswith(".jsonl"):
+                            paths.append(name)
+                            if len(paths) > MAX_FILES:
+                                raise ValueError("too-large")
+            finally:
+                os.close(fd)
+        paths.sort()
     rows, total = [], 0
     for name in paths:
         try:
-            data = read_bounded(name, MAX_BYTES - total, base="/")
-        except ContractError as exc:
-            reason = "missing" if exc.code == PRECONDITION_MISSING else "too-large" if exc.code == INPUT_LIMIT else "unreadable"
+            data = check._read_at(repo_fd, name, MAX_BYTES - total)
+        except ShitError as exc:
+            reason = "missing" if exc.code == PRECONDITION else "unreadable"
             raise ValueError(reason) from None
         total += len(data)
         if total > MAX_BYTES:
@@ -85,7 +118,7 @@ def _rows(path):
     return rows
 
 
-def read(path, max_age_seconds=1800, now=None):
+def read(repo_fd, path, max_age_seconds=1800, now=None):
     """Return a decision; no input content or path is included in the result."""
     def unknown(reason):
         return {"mode": "unknown", "reason": reason, "used_percent": None, "elapsed_percent": None, "pace": None}
@@ -93,9 +126,11 @@ def read(path, max_age_seconds=1800, now=None):
     if not path:
         return unknown("off")
     try:
-        rows = _rows(os.path.abspath(path))
+        rows = _rows(repo_fd, path)
     except ValueError as exc:
         return unknown(str(exc) if str(exc) in ("missing", "unreadable", "too-large", "malformed") else "malformed")
+    except FileNotFoundError:
+        return unknown("missing")
     except (OSError, RecursionError):
         return unknown("unreadable")
     except ContractError:
@@ -147,13 +182,14 @@ def _run(_args):
     proj = project.Project.open(root, identity)
     try:
         settings = config.read_in(proj) or {"quota": config.DEFAULTS["quota"]}
+        cfg = settings["quota"]
+        repo_fd = proj.dup_root()
+        try:
+            return 0, [json.dumps(read(repo_fd, cfg.get("path"), cfg["max_age_seconds"]))]
+        finally:
+            os.close(repo_fd)
     finally:
         proj.close()
-    cfg = settings["quota"]
-    path = cfg.get("path")
-    if path and not os.path.isabs(path):
-        path = os.path.join(root, path)
-    return 0, [json.dumps(read(path, cfg["max_age_seconds"]))]
 
 
 def _parser():
