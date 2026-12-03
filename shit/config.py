@@ -41,6 +41,11 @@ _IDLE_MODES = ("off", "warn", "block")
 _IDLE_SOURCES = ("queue", "file")
 _MODEL_REJECT_MODES = ("block", "flag")
 _BACKENDS = (backend_name.SQLITE,)
+# Data only: the package never invokes these backends.
+SECRET_BACKENDS = frozenset({"doppler", "cyberark", "azure-key-vault", "gcp-secret-manager", "aws-secrets-manager", "hashicorp-vault"})
+_SECRET_REF = re.compile(r"ref/[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
+_SECRET_LITERAL = re.compile(r"(?i)(?:^|/)(?:sk[-_]|gh[pousr]_|xox[baprs]-|akia|bearer|password|token=|secret=)")
+
 
 # Event kinds the yardstick report (shit/yardstick.py) can weight, in docs/schemas.md event order.
 WEIGHT_KEYS = (
@@ -402,6 +407,35 @@ def _check_routing(value):
     }
 
 
+def _check_secrets(value):
+    if not isinstance(value, dict) or len(value) > 64:
+        raise rejected("secrets: must be a table of at most 64 providers")
+    clean = {}
+    for provider, entry in value.items():
+        if not _SLUG.fullmatch(provider):
+            raise rejected("secrets: provider must be a lowercase slug")
+        if not isinstance(entry, dict) or set(entry) - {"backend", "reference", "project", "config"}:
+            raise rejected("secrets: provider configuration is invalid")
+        backend = entry.get("backend")
+        if not isinstance(backend, str) or backend not in SECRET_BACKENDS:
+            raise rejected("secrets: backend is not recognized")
+        reference = entry.get("reference")
+        if (not isinstance(reference, str) or not _SECRET_REF.fullmatch(reference)
+                or _SECRET_LITERAL.search(reference) or ".." in reference.split("/")
+                or any(len(part) > 64 for part in reference.split("/"))):
+            raise rejected("secrets: reference must be a safe ref/ path, not a secret value")
+        if backend == "doppler":
+            if set(entry) != {"backend", "reference", "project", "config"}:
+                raise rejected("secrets: doppler requires project and config")
+            for key in ("project", "config"):
+                if not isinstance(entry[key], str) or not _SLUG.fullmatch(entry[key]):
+                    raise rejected("secrets: project and config must be lowercase slugs")
+        elif set(entry) != {"backend", "reference"}:
+            raise rejected("secrets: unexpected provider fields")
+        clean[provider] = dict(entry)
+    return clean
+
+
 def parse(text):
     """Validate configuration text and return a dict of tables. Raises ContractError."""
     if not isinstance(text, str):
@@ -417,12 +451,12 @@ def parse(text):
         if name in SCHEMA:
             if not isinstance(value, dict):
                 raise rejected(f"{name}: must be a table")
-        elif name != "routing" and name not in SCHEMA[""]:
+        elif name not in ("routing", "secrets") and name not in SCHEMA[""]:
             raise rejected("unknown key or table")
     for table, keys in SCHEMA.items():
         section = raw if table == "" else raw.get(table, {})
         for key in section:
-            if table == "" and (key in SCHEMA or key == "routing"):
+            if table == "" and (key in SCHEMA or key in ("routing", "secrets")):
                 continue
             if key not in keys:
                 raise rejected("unknown key")
@@ -456,6 +490,7 @@ def parse(text):
     thresholds = [pace[k + "_threshold"] for k in ("shift", "lean", "hard", "lockdown")]
     if thresholds != sorted(thresholds) or len(set(thresholds)) != 4:
         raise rejected("pace_guard: thresholds must increase")
+    out["secrets"] = _check_secrets(raw.get("secrets", {}))
     out["routing"] = _check_routing(raw.get("routing", {}))
     return out
 

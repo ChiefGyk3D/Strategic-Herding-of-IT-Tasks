@@ -140,3 +140,10 @@ on_reject = "block"
 # Kinds: task_created, state_transition, brief_recorded, report_recorded, decision_recorded,
 # evidence_recorded, review_recorded, command_failed.
 # review_recorded = 1
+
+# Optional AI provider secret references (never values); see docs/secrets-backends.md.
+# [secrets.example-ai]
+# backend = "doppler"
+# reference = "ref/example-ai/api-key"
+# project = "example-product"
+# config = "dev"
