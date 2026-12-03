@@ -86,6 +86,7 @@ SCHEMA = {
         "ready_file": "ready",
         "message": "line",
     },
+    "quota": {"path": "line", "max_age_seconds": "pace_age"},
     "pace_guard": {
         "enabled": "bool",
         "shift_threshold": "pace",
@@ -134,6 +135,7 @@ DEFAULTS = {
         "source": "queue",
         "message": "dispatch ready work before ending the turn",
     },
+    "quota": {"max_age_seconds": 1800},
     "pace_guard": {
         "enabled": False,
         "max_age_seconds": 1800,

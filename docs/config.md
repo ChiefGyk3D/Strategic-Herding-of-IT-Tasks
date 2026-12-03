@@ -163,3 +163,7 @@ Optional advisory hook; see [pace-guard.md](pace-guard.md).
 | `pace_file` | none | Optional JSON source under `.shit/`; must resolve to a different path from `log_path`. |
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
 | `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |
+
+### Weekly quota meter
+
+The optional `[quota]` table accepts `path` (a local snapshot file or session-events directory) and `max_age_seconds` (integer from 0 to 10000000; default 1800). Without a path the meter is off. See [weekly quota meter](quota.md) for formats and limits.
