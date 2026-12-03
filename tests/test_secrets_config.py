@@ -1,7 +1,10 @@
 """Reference-only optional provider configuration."""
+
 import unittest
-import _bootstrap
+
+import _bootstrap  # noqa: F401
 from test_config import GOOD
+
 from shit import config
 from shit.errors import ContractError
 
