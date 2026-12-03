@@ -19,6 +19,7 @@ from . import (
     cli_tasks,
     pace_guard,
     privacy,
+    quota,
     threads,
     yardstick,
 )
@@ -40,6 +41,7 @@ ROUTES = {
     "ready": (cli_tasks, True),
     "idle": (cli_tasks, True),
     "pace-guard": (pace_guard, False),
+    "quota": (quota, False),
     "privacy-scan": (privacy, False),
     "threads": (threads, True),
     "yardstick": (yardstick, False),
@@ -59,6 +61,7 @@ SUMMARY = {
     "ready": "print the ready task ids",
     "idle": "the idle policy (idle check)",
     "pace-guard": "advise on dispatch pace",
+    "quota": "read weekly quota pace",
     "privacy-scan": "scan the working tree for secrets and private terms",
     "threads": "print the request plan for pull request review threads",
     "yardstick": "print measured counts and labeled estimates for the project",

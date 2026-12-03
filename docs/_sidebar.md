@@ -52,3 +52,5 @@
 - [Hostile revert proofs](hostile-revert-proofs.md)
 
 - [Pace guard](pace-guard.md)
+
+- [Weekly quota meter](quota.md)

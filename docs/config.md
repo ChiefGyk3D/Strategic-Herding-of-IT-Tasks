@@ -173,3 +173,14 @@ Optional, one table per AI provider. Reference only: SHIT never fetches or store
 | `backend` | none | One of the six backends listed in [Secrets backends](secrets-backends.md). An unknown backend is a config error. |
 | `reference` | none | An operator-assigned identifier beginning `ref/`. Never a secret value; values that look like credentials are rejected. |
 | `project`, `config` | none | Required for the first backend in that list only: lowercase slugs naming its project and config (use the dev config first). |
+
+## `[quota]`
+
+Optional weekly quota meter, file-only; see [weekly quota meter](quota.md) for formats and limits. Without a path the meter is off.
+
+The team must copy external usage data into the repository; see [getting the data into the repository](quota.md#getting-the-data-into-the-repository).
+
+| Key | Default | Effect |
+|---|---|---|
+| `path` | none | A snapshot file or session-events directory relative to and confined under the repository root; absolute paths, `..`, and symlink components are rejected. |
+| `max_age_seconds` | `1800` | Maximum age of the reading in seconds, an integer from 0 to 10000000. |
