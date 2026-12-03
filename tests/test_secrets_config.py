@@ -15,7 +15,10 @@ def section(backend, reference="ref/provider/api-key", extra=""):
 
 class SecretConfigTests(unittest.TestCase):
     def test_backends(self):
-        for backend in config.SECRET_BACKENDS:
+        required = {"doppler", "cyberark", "azure-key-vault", "gcp-secret-manager", "aws-secrets-manager",
+                    "hashicorp-vault"}
+        self.assertEqual(set(config.SECRET_BACKENDS), required)
+        for backend in sorted(required):
             with self.subTest(backend=backend):
                 extra = 'project = "example-product"\nconfig = "dev"\n' if backend == "doppler" else ""
                 self.assertEqual(config.parse(section(backend, extra=extra))["secrets"]["example-ai"]["backend"], backend)
