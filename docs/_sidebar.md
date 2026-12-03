@@ -22,6 +22,7 @@
 - [Review threads](threads.md)
 - [Yardstick](yardstick.md)
 - [Configuration](config.md)
+- [Secrets backends](secrets-backends.md)
 - [Exit codes](exit-codes.md)
 
 **Store and queue**

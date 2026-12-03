@@ -164,6 +164,21 @@ Optional advisory hook; see [pace-guard.md](pace-guard.md).
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
 | `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |
 
-### Weekly quota meter
+## `[secrets.PROVIDER]`
 
-The optional `[quota]` table accepts `path` (a local snapshot file or session-events directory) and `max_age_seconds` (integer from 0 to 10000000; default 1800). Without a path the meter is off. See [weekly quota meter](quota.md) for formats and limits.
+Optional, one table per AI provider. Reference only: SHIT never fetches or stores a secret. See [Secrets backends](secrets-backends.md) for each backend's helper.
+
+| Key | Default | Effect |
+|---|---|---|
+| `backend` | none | One of the six backends listed in [Secrets backends](secrets-backends.md). An unknown backend is a config error. |
+| `reference` | none | An operator-assigned identifier beginning `ref/`. Never a secret value; values that look like credentials are rejected. |
+| `project`, `config` | none | Required for the first backend in that list only: lowercase slugs naming its project and config (use the dev config first). |
+
+## `[quota]`
+
+Optional weekly quota meter, file-only; see [weekly quota meter](quota.md) for formats and limits. Without a path the meter is off.
+
+| Key | Default | Effect |
+|---|---|---|
+| `path` | none | A local snapshot file or session-events directory holding a weekly usage row. |
+| `max_age_seconds` | `1800` | Maximum age of the reading in seconds, an integer from 0 to 10000000. |

@@ -140,6 +140,8 @@ def _check_limits(repo_fd, failures):
         if _code(exc) != PRECONDITION:  # a missing file is simply "no limits"
             failures.add(_code(exc), "config", "rejected")
         return
+    for provider, entry in sorted(cfg["secrets"].items()):
+        failures.warnings.append(f"secrets: {provider}: {entry['backend']} {entry['reference']}")
     limits = cfg["limits"]
     strict = limits["on_exceed"] == "fail"
 

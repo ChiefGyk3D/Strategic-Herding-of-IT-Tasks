@@ -25,6 +25,15 @@ class Check(RepoCase):
     def check(self, *extra):
         return run_main(check.main, ["--repo", str(self.repo), *extra])
 
+    def test_secret_reference_reporting(self):
+        from test_config import GOOD
+        self.assertNotIn("secrets:", self.check()[1])
+        (self.repo / "config.toml").write_text(GOOD +
+            '\n[secrets.example-ai]\nbackend = "cyberark"\nreference = "ref/example/key"\n', encoding="utf-8")
+        code, out, _ = self.check()
+        self.assertEqual(code, 0)
+        self.assertIn("secrets: example-ai: cyberark ref/example/key", out)
+
     def test_empty_store_passes(self):
         self.assertEqual(self.check()[0], 0)
 
