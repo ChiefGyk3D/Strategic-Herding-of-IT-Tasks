@@ -26,7 +26,7 @@ def _timestamp(value):
         return number
     if isinstance(value, str):
         try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(value)
             return parsed.timestamp() if parsed.tzinfo else None
         except (ValueError, OverflowError, OSError):
             pass
@@ -98,9 +98,9 @@ def read(path, max_age_seconds=1800, now=None):
         return unknown(str(exc) if str(exc) in ("missing", "unreadable", "too-large", "malformed") else "malformed")
     except (OSError, RecursionError):
         return unknown("unreadable")
-    except Exception as exc:
+    except ContractError:
         # The shared strict JSON parser reports malformed input with a contract error.
-        return unknown("malformed" if isinstance(exc, ContractError) else "unreadable")
+        return unknown("malformed")
     candidates = []
     for entry in rows:
         if isinstance(entry, tuple):

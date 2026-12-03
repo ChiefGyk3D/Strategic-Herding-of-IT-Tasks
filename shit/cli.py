@@ -18,8 +18,8 @@ from . import (
     assets,
     cli_tasks,
     pace_guard,
-    quota,
     privacy,
+    quota,
     threads,
     yardstick,
 )

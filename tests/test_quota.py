@@ -1,16 +1,17 @@
 import json
-import subprocess
 import os
+import subprocess
 import time
+import unittest
 from contextlib import redirect_stdout
 from io import StringIO
-import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import _bootstrap  # noqa: F401
-from shit import cli, config, project, quota
 from test_config import GOOD
+
+from shit import cli, config, project, quota
 
 
 class QuotaTests(unittest.TestCase):
