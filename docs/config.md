@@ -163,3 +163,13 @@ Optional advisory hook; see [pace-guard.md](pace-guard.md).
 | `pace_file` | none | Optional JSON source under `.shit/`; must resolve to a different path from `log_path`. |
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
 | `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |
+
+## `[secrets.PROVIDER]`
+
+Optional, one table per AI provider. Reference only: SHIT never fetches or stores a secret. See [Secrets backends](secrets-backends.md) for each backend's helper.
+
+| Key | Default | Effect |
+|---|---|---|
+| `backend` | none | One of the six backends listed in [Secrets backends](secrets-backends.md). An unknown backend is a config error. |
+| `reference` | none | An operator-assigned identifier beginning `ref/`. Never a secret value; values that look like credentials are rejected. |
+| `project`, `config` | none | Required for the first backend in that list only: lowercase slugs naming its project and config (use the dev config first). |
