@@ -106,7 +106,7 @@ SCHEMA = {
     },
     "merge_watch": {"gate": "check_name", "method": "merge_method", "threads": "thread_rule",
                     "wait_seconds": "merge_wait", "forge_cli": "forge_slug", "required_checks": "check_names",
-                    "env_pass": "env_names"},
+                    "env_pass": "env_names", "protect_paths": "protect_paths"},
     "model_output": {
         "max_bytes": "model_bytes",
         "max_depth": "model_depth",
@@ -160,7 +160,7 @@ DEFAULTS = {
         "log_path": ".shit/pace-guard.jsonl",
         "log_max_bytes": 1048576,
     },
-    "merge_watch": {"threads": "refuse", "wait_seconds": 60},
+    "merge_watch": {"threads": "refuse", "wait_seconds": 60, "protect_paths": []},
     "model_output": {
         "max_bytes": 65536,
         "max_depth": 20,
@@ -183,7 +183,24 @@ def _check_str(value):
         raise rejected("unfilled placeholder")
 
 
+def valid_relative_path(value, maximum, directory=False):
+    if not isinstance(value, str) or not 1 <= len(value) <= maximum:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9._/-]+", value):
+        return False
+    parts = value.split("/")
+    if directory and parts[-1] == "":
+        parts.pop()
+    return bool(parts) and all(part not in ("", "..") for part in parts)
+
+
 def _check_value(kind, value):
+    if kind == "protect_paths":
+        if (not isinstance(value, list) or len(value) > 64
+                or any(not valid_relative_path(path, 200, directory=True) for path in value)
+                or len(set(value)) != len(value)):
+            raise rejected("merge_watch: invalid protected paths")
+        return list(value)
     if kind == "merge_wait":
         if type(value) is not int or not 1 <= value <= 3600:
             raise rejected("merge_watch: wait_seconds must be 1 to 3600")

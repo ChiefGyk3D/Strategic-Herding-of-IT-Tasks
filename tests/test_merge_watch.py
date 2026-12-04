@@ -88,6 +88,7 @@ if mode in ("race", "rules_changed") and command == "merge":
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
+elif command == "changed": print(json.dumps({"head": head, "changes": []}))
 elif command == "head": print(json.dumps({"head": "b" * 40 if mode in ("moved", "moves_after_status") else head}))
 elif command == "merge":
     Path(os.environ["RECORD"]).write_text(json.dumps(sys.argv[1:]))
@@ -95,13 +96,90 @@ elif command == "merge":
 ''')
         fake.chmod(0o755)
 
-    def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status"):
+    def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status", allowance=None):
         env = os.environ.copy()
         env.update(PATH=str(self.path) + os.pathsep + env["PATH"], FAKE_MODE=mode, RECORD=str(self.path / "record"), LISTED_TOKEN="listed", UNLISTED_TOKEN="secret")
         if raw is not None:
             env["RAW_STATUS"] = raw
             env["RAW_COMMAND"] = raw_command
-        return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head], cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+        return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head] + (["--allow-gate-change", allowance] if allowance is not None else []), cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+
+    def test_protected_paths(self):
+        path = self.path / "config.toml"
+        path.write_text(path.read_text() + 'protect_paths = ["ci/gate.yml", "scripts/"]\n')
+        cases = [
+            ({"status": "modified", "path": "ci/gate.yml"}, 11),
+            ({"status": "added", "path": "scripts/run.py"}, 11),
+            ({"status": "modified", "path": "scripts"}, 11),
+            ({"status": "renamed", "path": "disabled", "previous_path": "scripts"}, 11),
+            ({"status": "deleted", "path": "ci/gate.yml"}, 11),
+            ({"status": "renamed", "path": "other", "previous_path": "ci/gate.yml"}, 11),
+            ({"status": "renamed", "path": "ci/gate.yml", "previous_path": "other"}, 11),
+            ({"status": "renamed", "path": "other", "previous_path": "scripts/run.py"}, 11),
+            ({"status": "copied", "path": "other", "previous_path": "ci/gate.yml"}, 11),
+            ({"status": "modified", "path": "config.toml"}, 11),
+            ({"status": "modified", "path": "scripts/merge_watch.py"}, 11),
+            ({"status": "modified", "path": "ci/./gate.yml"}, 11),
+            ({"status": "modified", "path": "CI/gate.yml"}, 0),
+            ({"status": "modified", "path": "scripts-other/run.py"}, 0),
+        ]
+        for change, expected in cases:
+            with self.subTest(change=change):
+                record = self.path / "record"
+                record.unlink(missing_ok=True)
+                raw = json.dumps({"head": HEAD, "changes": [change]})
+                result = self.invoke("raw", raw=raw, raw_command="changed")
+                self.assertEqual(result.returncode, expected)
+                self.assertEqual(record.exists(), expected == 0)
+        raw = json.dumps({"head": HEAD, "changes": [cases[0][0]]})
+        result = self.invoke("raw", raw=raw, raw_command="changed", allowance=HEAD)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"gate change allowance used", result.stdout)
+        self.assertEqual(self.invoke("raw", raw=raw, raw_command="changed", allowance="b" * 40).returncode, 2)
+
+    def test_builtin_baseline(self):
+        path = self.path / "config.toml"
+        path.write_text(path.read_text() + 'protect_paths = ["ci/gate.yml"]\n')
+        for name in ("config.toml", "scripts/merge_watch.py"):
+            with self.subTest(name=name):
+                raw = json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": name}]})
+                self.assertEqual(self.invoke("raw", raw=raw, raw_command="changed").returncode, 11)
+
+    def test_protection_off_skips_changed(self):
+        self.assertEqual(self.invoke("raw", raw="invalid", raw_command="changed").returncode, 0)
+
+    def test_invalid_changed_answers(self):
+        path = self.path / "config.toml"
+        path.write_text(path.read_text() + 'protect_paths = ["ci/gate.yml"]\n')
+        good = {"status": "modified", "path": "x"}
+        answers = ['{}', json.dumps({"head": HEAD, "paths": []}),
+                   json.dumps({"head": HEAD, "changes": 1}),
+                   json.dumps({"head": "bad", "changes": []}),
+                   json.dumps({"head": HEAD, "changes": [], "extra": 1}),
+                   '{"head":"' + HEAD + '","changes":[],"changes":[]}',
+                   '{"head":"' + HEAD + '","changes":[{"status":"added","path":"x","path":"y"}]}',
+                   json.dumps({"head": HEAD, "changes": [good] * 1001}),
+                   json.dumps({"head": "b" * 40, "changes": []})]
+        for head in (None, 1, True, [], {}):
+            answers.append(json.dumps({"head": head, "changes": []}))
+        changes = [None, 1, [], {}, {"status": "unknown", "path": "x"},
+                   {"status": None, "path": "x"}, {"status": [], "path": "x"},
+                   {"status": "modified"}, {"path": "x"}, {**good, "extra": 1}]
+        for status in ("added", "modified", "deleted"):
+            changes.append({"status": status, "path": "x", "previous_path": "y"})
+        for status in ("renamed", "copied"):
+            changes.extend([{"status": status, "path": "x"},
+                            {"status": status, "path": "x", "previous_path": None},
+                            {"status": status, "path": "x", "previous_path": "y", "extra": 1}])
+        for bad in (None, 1, "", "/a", "a//b", "a/../b", "a/", "é", "a\x00b", "x" * 301):
+            changes.extend([{**good, "path": bad}, {"status": "renamed", "path": "x", "previous_path": bad}])
+        answers.extend(json.dumps({"head": HEAD, "changes": [change]}) for change in changes)
+        for raw in answers:
+            with self.subTest(raw=raw[:100]):
+                result = self.invoke("raw", raw=raw, raw_command="changed")
+                self.assertEqual(result.returncode, 10)
+                self.assertEqual(result.stderr, b"needs a human\n")
+                self.assertFalse((self.path / "record").exists())
 
     def test_adapter_receives_only_allowed_environment(self):
         self.assertEqual(self.invoke().returncode, 0)

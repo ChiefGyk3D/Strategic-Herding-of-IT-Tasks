@@ -198,4 +198,5 @@ Optional standalone watcher settings; the gate, method, forge CLI and required c
 | `wait_seconds` | Total deadline, 1–3600 seconds; default 60. |
 | `forge_cli` | Executable name: lowercase ASCII slug beginning with a letter. |
 | `required_checks` | Nonempty list of unique check names, including the gate. |
+| `protect_paths` | List of up to 64 unique relative ASCII paths (maximum 200 characters); a trailing slash protects a directory. Default `[]` turns the whole feature off, so a pull request can change the gate. When non-empty, the built-in baseline always protects `config.toml` and `scripts/merge_watch.py`; the recommended list is the gate workflow and the scripts it calls. |
 | `env_pass` | Optional list of up to 32 unique uppercase environment names (maximum 64 characters); names cannot start with a digit, `LD_` or `PYTHON`, or be `PATH` or `HOME`. Only set names are passed. |

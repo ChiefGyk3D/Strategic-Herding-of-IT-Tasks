@@ -2,6 +2,7 @@
 """Watch a pinned pull request through a configured forge adapter; see docs/merge-watch.md."""
 import json
 import os
+import posixpath
 import re
 import resource
 import signal
@@ -85,8 +86,24 @@ def call(argv, env, deadline):
         raise Stop(10, "needs a human") from None
 
 
+def valid_change(change):
+    if not isinstance(change, dict) or "status" not in change:
+        return False
+    status = change["status"]
+    if not isinstance(status, str) or status not in ("added", "modified", "deleted", "renamed", "copied"):
+        return False
+    keys = {"status", "path", "previous_path"} if status in ("renamed", "copied") else {"status", "path"}
+    return (set(change) == keys and config.valid_relative_path(change["path"], 300)
+            and ("previous_path" not in change or config.valid_relative_path(change["previous_path"], 300)))
+
+
 def run():
-    if len(sys.argv) != 3 or not re.fullmatch(r"[1-9][0-9]{0,19}", sys.argv[1]) or not re.fullmatch(r"[0-9a-f]{40}", sys.argv[2]):
+    args = sys.argv[1:]
+    allowance = None
+    if len(args) == 4 and args[2] == "--allow-gate-change":
+        allowance = args[3]
+        args = args[:2]
+    if len(args) != 2 or (allowance is not None and allowance != args[1]) or not re.fullmatch(r"[1-9][0-9]{0,19}", args[0]) or not re.fullmatch(r"[0-9a-f]{40}", args[1]):
         raise Stop(2, "usage or config error")
     try:
         settings = config.read("config.toml")
@@ -96,7 +113,7 @@ def run():
             raise ValueError
     except (ValueError, OSError, KeyError, ShitError):
         raise Stop(2, "usage or config error") from None
-    pr, head = sys.argv[1:]
+    pr, head = args
     env = {name: os.environ[name] for name in (*ENV_ALLOW, *watch.get("env_pass", ())) if name in os.environ}
     deadline = time.monotonic() + watch["wait_seconds"]
     base = [watch["forge_cli"], repo, pr]
@@ -131,6 +148,23 @@ def run():
         raise Stop(10, "needs a human")
     if latest["head"] != head:
         raise Stop(4, "head moved")
+    protected = watch["protect_paths"]
+    if protected:
+        changed = call(base + ["changed", head], env, deadline)
+        if (not isinstance(changed, dict) or set(changed) != {"head", "changes"}
+                or not isinstance(changed["head"], str)
+                or not re.fullmatch(r"[0-9a-f]{40}", changed["head"])
+                or changed["head"] != head or not isinstance(changed["changes"], list)
+                or len(changed["changes"]) > 1000
+                or any(not valid_change(change) for change in changed["changes"])):
+            raise Stop(10, "needs a human")
+        normalized = [(posixpath.normpath(item.rstrip("/")), item.endswith("/")) for item in protected + ["config.toml", "scripts/merge_watch.py"]]
+        if any(posixpath.normpath(path) == item or (directory and (item == "." or posixpath.normpath(path).startswith(item + "/")))
+               for change in changed["changes"] for path in (change["path"], change.get("previous_path", change["path"]))
+               for item, directory in normalized):
+            if allowance is None:
+                raise Stop(11, "gate files changed, needs a human")
+            print("gate change allowance used")
     result = call(base + ["merge", watch["method"], head], env, deadline)
     if not isinstance(result, dict) or set(result) != {"merged"} or result["merged"] is not True:
         raise Stop(10, "needs a human")

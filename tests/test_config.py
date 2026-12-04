@@ -69,6 +69,16 @@ class MergeWatchTests(unittest.TestCase):
         self.assertEqual((watch["threads"], watch["wait_seconds"]), ("refuse", 60))
         self.assertEqual(config.parse(GOOD + WATCH + 'env_pass = ["TOKEN"]\n')["merge_watch"]["env_pass"], ["TOKEN"])
 
+    def test_protected_path_validation(self):
+        self.assertEqual(config.parse(GOOD + WATCH)["merge_watch"]["protect_paths"], [])
+        self.assertEqual(config.parse(GOOD + WATCH + 'protect_paths = ["a/b", "dir/"]\n')["merge_watch"]["protect_paths"], ["a/b", "dir/"])
+        values = ['1', '[1]', '[""]', '["/a"]', '["a//b"]', '["a/../b"]',
+                  '["é"]', '["a\\u0000b"]', '["' + 'x' * 201 + '"]',
+                  '["a", "a"]', '[' + ','.join('"x' + str(i) + '"' for i in range(65)) + ']']
+        for value in values:
+            with self.subTest(value=value), self.assertRaises(ContractError):
+                config.parse(GOOD + WATCH + 'protect_paths = ' + value + '\n')
+
     def test_check_list_guards_independently(self):
         for value in ([], ["CI green"] + [f"x{i}" for i in range(64)]):
             with self.subTest(value=value):
