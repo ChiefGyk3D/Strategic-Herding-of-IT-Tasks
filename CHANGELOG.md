@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Add an opt-in `web-read` routing class restricted to configured roles.
 ## Unreleased
 
 - Add a coworker testing guide and structured feedback and bug forms (#146).

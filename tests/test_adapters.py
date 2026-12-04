@@ -466,3 +466,20 @@ class RoutedLaunchTests(unittest.TestCase):
     def test_sentinel_result_unchanged_without_a_cyber_model(self):
         plan = self.prepare("codex", "public-voice", None, settings={})
         self.assertNotIn("--model", plan.argv)
+
+
+class WebReadLaunchTests(unittest.TestCase):
+    def test_role_checked_at_launch(self):
+        from test_routing import ROUTING_CONFIG
+
+        from shit import config
+        settings = config.parse(ROUTING_CONFIG.replace(
+            "pace_threshold = 1.0",
+            'pace_threshold = 1.0\nweb_read_roles = ["researcher"]',
+        ) + '\n[routing.tasks.web-read]\nmodels = ["model-a"]\n')
+        adapter = adapters.get("prompt")
+        adapter.prepare(brief_text(role="researcher", model="model-a"),
+                        settings=settings, task_class="web-read")
+        with self.assertRaisesRegex(ContractError, "researcher"):
+            adapter.prepare(brief_text(role="implementer", model="model-a"),
+                            settings=settings, task_class="web-read")
