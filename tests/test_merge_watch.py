@@ -47,7 +47,15 @@ from pathlib import Path
 mode = os.environ.get("FAKE_MODE", "green")
 Path(os.environ["RECORD"] + ".env").write_text(json.dumps(sorted(os.environ)))
 command = sys.argv[3]
+with open(os.environ["RECORD"] + ".calls", "a") as calls: calls.write(command + "\\n")
 head = "a" * 40
+if command == "gatefiles" and mode == "gate_failure":
+    print(json.dumps({"head": head, "files": [{"path": "ci/gate.yml", "content": "ok"}]}))
+    sys.exit(1)
+if command == "gatefiles" and mode == "gate_timeout": time.sleep(2)
+if command == "gatefiles" and mode == "gate_invalid_utf8":
+    sys.stdout.buffer.write(b'{"head":"' + head.encode() + b'","files":[{"path":"ci/gate.yml","content":"' + bytes([255]) + b'"}]}')
+    sys.exit(0)
 if mode == "raw" and command == os.environ.get("RAW_COMMAND", "status"):
     sys.stdout.write(os.environ["RAW_STATUS"])
     sys.exit(0)
@@ -88,6 +96,7 @@ if mode in ("race", "rules_changed") and command == "merge":
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
+elif command == "gatefiles": print(json.dumps({"head": head, "files": [{"path": "ci/gate.yml", "content": "ok"}]}))
 elif command == "changed": print(json.dumps({"head": head, "changes": []}))
 elif command == "head": print(json.dumps({"head": "b" * 40 if mode in ("moved", "moves_after_status") else head}))
 elif command == "merge":
@@ -103,6 +112,56 @@ elif command == "merge":
             env["RAW_STATUS"] = raw
             env["RAW_COMMAND"] = raw_command
         return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head] + (["--allow-gate-change", allowance] if allowance is not None else []), cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+
+    def enable_gate(self):
+        path = self.path / "config.toml"
+        path.write_text(path.read_text() + 'protect_paths = ["ci/"]\ngate_files = ["ci/gate.yml"]\ngrammar_max_bytes = 1024\ngrammar_max_lines = 10\n')
+
+    def test_gatefiles_off_and_order(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertNotIn("gatefiles", (self.path / "record.calls").read_text())
+        (self.path / "record.calls").unlink()
+        self.enable_gate()
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual((self.path / "record.calls").read_text().splitlines(),
+                         ["status", "head", "changed", "gatefiles", "merge"])
+
+    def test_gatefiles_refusals(self):
+        self.enable_gate()
+        good = {"path": "ci/gate.yml", "content": "ok"}
+        answers = [
+            {"head": "b" * 40, "files": [good]},
+            {"head": HEAD, "files": []},
+            {"head": HEAD, "files": [good, {"path": "other", "content": "ok"}]},
+            {"head": HEAD, "files": [{"path": "other", "content": "ok"}]},
+            {"head": HEAD, "files": [good, good]},
+            *[{"head": HEAD, "files": [{"path": path, "content": "ok"}]}
+              for path in ("CI/gate.yml", "./ci/gate.yml", "ci/gate.yml/")],
+            *[{"head": HEAD, "files": [{"path": "ci/gate.yml", "content": content}]}
+              for content in (1, "a\x00b", "é" * 513, "a\n" * 11, "\ud800")],
+            {"head": HEAD, "files": [good], "extra": 1},
+            {"head": HEAD},
+            {"head": HEAD, "files": [{**good, "extra": 1}]},
+            {"head": HEAD, "files": [{"path": "ci/gate.yml"}]},
+        ]
+        raw_answers = [json.dumps(answer) for answer in answers] + [
+            '{"head":"' + HEAD + '","files":[],"files":[]}',
+            '{"head":"' + HEAD + '","files":[{"path":"ci/gate.yml","content":"x","content":"y"}]}',
+            '{"head":"' + HEAD + '","files":[],"extra":NaN}',
+            ' ' * 65536,
+        ]
+        for raw in raw_answers:
+            with self.subTest(raw=raw[:100]):
+                (self.path / "record").unlink(missing_ok=True)
+                result = self.invoke("raw", raw=raw, raw_command="gatefiles")
+                self.assertEqual((result.returncode, result.stderr), (10, b"needs a human\n"))
+                self.assertFalse((self.path / "record").exists())
+        for mode in ("gate_invalid_utf8", "gate_failure", "gate_timeout"):
+            with self.subTest(mode=mode):
+                (self.path / "record").unlink(missing_ok=True)
+                result = self.invoke(mode)
+                self.assertEqual((result.returncode, result.stderr), (10, b"needs a human\n"))
+                self.assertFalse((self.path / "record").exists())
 
     def test_protected_paths(self):
         path = self.path / "config.toml"

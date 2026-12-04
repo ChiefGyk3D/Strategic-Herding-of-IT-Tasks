@@ -165,6 +165,33 @@ def run():
             if allowance is None:
                 raise Stop(11, "gate files changed, needs a human")
             print("gate change allowance used")
+    if watch["gate_files"]:
+        try:
+            gate_files = call(base + ["gatefiles", head], env, deadline)
+        except Stop as exc:
+            if exc.code == 5:
+                raise Stop(10, "needs a human") from None
+            raise
+        if (not isinstance(gate_files, dict) or set(gate_files) != {"head", "files"}
+                or gate_files["head"] != head or not isinstance(gate_files["files"], list)):
+            raise Stop(10, "needs a human")
+        seen = set()
+        for item in gate_files["files"]:
+            if (not isinstance(item, dict) or set(item) != {"path", "content"}
+                    or not isinstance(item["path"], str) or item["path"] not in watch["gate_files"]
+                    or item["path"] in seen or not isinstance(item["content"], str)):
+                raise Stop(10, "needs a human")
+            seen.add(item["path"])
+            content = item["content"]
+            try:
+                size = len(content.encode("utf-8"))
+            except UnicodeError:
+                raise Stop(10, "needs a human") from None
+            if ("\x00" in content or size > watch["grammar_max_bytes"]
+                    or len(content.splitlines()) > watch["grammar_max_lines"]):
+                raise Stop(10, "needs a human")
+        if len(seen) != len(watch["gate_files"]):
+            raise Stop(10, "needs a human")
     result = call(base + ["merge", watch["method"], head], env, deadline)
     if not isinstance(result, dict) or set(result) != {"merged"} or result["merged"] is not True:
         raise Stop(10, "needs a human")
