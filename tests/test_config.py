@@ -69,6 +69,14 @@ class ConfigValidTests(unittest.TestCase):
         self.assertIs(parsed["privacy"]["scan"], True)
         self.assertEqual(parsed["local_model"]["context_tokens"], 32768)
 
+    def test_repository_component_rules(self):
+        for name in ("-repo", ".", ".."):
+            with self.subTest(name=name):
+                self.assertEqual(code_of(config.parse, GOOD.replace("example-owner/example-repo", "owner/" + name)), 3)
+        for name in (".github", "my.repo", "a_b"):
+            with self.subTest(name=name):
+                self.assertEqual(config.parse(GOOD.replace("example-owner/example-repo", "owner/" + name))["tracker"]["repository"], "owner/" + name)
+
     def test_64k_is_the_only_opt_in_window(self):
         self.assertEqual(
             config.parse(GOOD.replace("32768", "65536"))["local_model"][

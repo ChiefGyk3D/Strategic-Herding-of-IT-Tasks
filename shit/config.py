@@ -25,7 +25,7 @@ from shit.errors import rejected
 MAX_BYTES = 8192
 
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}")
+_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/(?!-{1}|\.{1,2}$)[A-Za-z0-9._-]{1,100}")
 # Host name of the code host (for example a self-hosted GitHub Enterprise), no scheme, no port, no path.
 _HOST = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?){0,8}"

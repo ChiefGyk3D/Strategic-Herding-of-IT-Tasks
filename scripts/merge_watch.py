@@ -50,14 +50,20 @@ def call(argv, env, deadline):
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                        shell=False, env=env, preexec_fn=limit_output, start_new_session=True)  # noqa: PLW1509
+            timed_out = False
             try:
-                process.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                time.sleep(0.2)
+                while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        try:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        time.sleep(0.2)
+                        break
+                    time.sleep(min(0.01, remaining))
+            finally:
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -65,8 +71,10 @@ def call(argv, env, deadline):
                 try:
                     process.wait(timeout=1)
                 except subprocess.TimeoutExpired:
-                    pass
-                raise Stop(5, "timed out") from None
+                    if not timed_out:
+                        raise
+            if timed_out:
+                raise Stop(5, "timed out")
             if process.returncode or out.tell() >= LIMIT or err.tell() >= LIMIT:
                 raise Stop(10, "needs a human")
             out.seek(0)
