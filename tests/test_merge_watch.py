@@ -88,6 +88,7 @@ if mode in ("race", "rules_changed") and command == "merge":
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
+elif command == "changed": print(json.dumps({"head": head, "paths": []}))
 elif command == "head": print(json.dumps({"head": "b" * 40 if mode in ("moved", "moves_after_status") else head}))
 elif command == "merge":
     Path(os.environ["RECORD"]).write_text(json.dumps(sys.argv[1:]))
@@ -95,13 +96,46 @@ elif command == "merge":
 ''')
         fake.chmod(0o755)
 
-    def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status"):
+    def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status", allowance=None):
         env = os.environ.copy()
         env.update(PATH=str(self.path) + os.pathsep + env["PATH"], FAKE_MODE=mode, RECORD=str(self.path / "record"), LISTED_TOKEN="listed", UNLISTED_TOKEN="secret")
         if raw is not None:
             env["RAW_STATUS"] = raw
             env["RAW_COMMAND"] = raw_command
-        return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head], cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+        return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head] + (["--allow-gate-change", allowance] if allowance is not None else []), cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+
+    def test_protected_paths(self):
+        path = self.path / "config.toml"
+        path.write_text(path.read_text() + 'protect_paths = ["ci/gate.yml", "scripts/"]\n')
+        for changed, expected in (("ci/gate.yml", 11), ("scripts/run.py", 11),
+                                  ("other", 0), ("ci/./gate.yml", 11), ("CI/gate.yml", 0), ("scripts-other/run.py", 0)):
+            with self.subTest(changed=changed):
+                record = self.path / "record"
+                record.unlink(missing_ok=True)
+                raw = json.dumps({"head": HEAD, "paths": [changed]})
+                result = self.invoke("raw", raw=raw, raw_command="changed")
+                self.assertEqual(result.returncode, expected)
+                self.assertEqual(record.exists(), expected == 0)
+        raw = json.dumps({"head": HEAD, "paths": ["ci/gate.yml"]})
+        result = self.invoke("raw", raw=raw, raw_command="changed", allowance=HEAD)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"gate change allowance used", result.stdout)
+        self.assertEqual(self.invoke("raw", raw=raw, raw_command="changed", allowance="b" * 40).returncode, 2)
+
+    def test_invalid_changed_answers(self):
+        path = self.path / "config.toml"
+        path.write_text(path.read_text() + 'protect_paths = ["ci/gate.yml"]\n')
+        answers = ['{}', json.dumps({"head": HEAD, "paths": 1}),
+                   json.dumps({"head": "bad", "paths": []}), json.dumps({"head": HEAD, "paths": [], "extra": 1}),
+                   '{"head":"' + HEAD + '","paths":[],"paths":[]}',
+                   json.dumps({"head": HEAD, "paths": ["x"] * 1001}),
+                   json.dumps({"head": "b" * 40, "paths": []})]
+        for bad in (None, 1, "", "/a", "a//b", "a/../b", "a/", "é", "a\x00b", "x" * 301):
+            answers.append(json.dumps({"head": HEAD, "paths": [bad]}))
+        for raw in answers:
+            with self.subTest(raw=raw[:100]):
+                self.assertEqual(self.invoke("raw", raw=raw, raw_command="changed").returncode, 10)
+                self.assertFalse((self.path / "record").exists())
 
     def test_adapter_receives_only_allowed_environment(self):
         self.assertEqual(self.invoke().returncode, 0)
