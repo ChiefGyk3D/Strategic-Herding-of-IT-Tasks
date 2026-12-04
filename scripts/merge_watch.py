@@ -86,6 +86,17 @@ def call(argv, env, deadline):
         raise Stop(10, "needs a human") from None
 
 
+def valid_change(change):
+    if not isinstance(change, dict) or "status" not in change:
+        return False
+    status = change["status"]
+    if not isinstance(status, str) or status not in ("added", "modified", "deleted", "renamed", "copied"):
+        return False
+    keys = {"status", "path", "previous_path"} if status in ("renamed", "copied") else {"status", "path"}
+    return (set(change) == keys and config.valid_relative_path(change["path"], 300)
+            and ("previous_path" not in change or config.valid_relative_path(change["previous_path"], 300)))
+
+
 def run():
     args = sys.argv[1:]
     allowance = None
@@ -140,16 +151,17 @@ def run():
     protected = watch["protect_paths"]
     if protected:
         changed = call(base + ["changed", head], env, deadline)
-        if (not isinstance(changed, dict) or set(changed) != {"head", "paths"}
+        if (not isinstance(changed, dict) or set(changed) != {"head", "changes"}
                 or not isinstance(changed["head"], str)
                 or not re.fullmatch(r"[0-9a-f]{40}", changed["head"])
-                or changed["head"] != head or not isinstance(changed["paths"], list)
-                or len(changed["paths"]) > 1000
-                or any(not config.valid_relative_path(path, 300) for path in changed["paths"])):
+                or changed["head"] != head or not isinstance(changed["changes"], list)
+                or len(changed["changes"]) > 1000
+                or any(not valid_change(change) for change in changed["changes"])):
             raise Stop(10, "needs a human")
-        normalized = [(posixpath.normpath(item.rstrip("/")), item.endswith("/")) for item in protected]
+        normalized = [(posixpath.normpath(item.rstrip("/")), item.endswith("/")) for item in protected + ["config.toml", "scripts/merge_watch.py"]]
         if any(posixpath.normpath(path) == item or (directory and (item == "." or posixpath.normpath(path).startswith(item + "/")))
-               for path in changed["paths"] for item, directory in normalized):
+               for change in changed["changes"] for path in (change["path"], change.get("previous_path", change["path"]))
+               for item, directory in normalized):
             if allowance is None:
                 raise Stop(11, "gate files changed, needs a human")
             print("gate change allowance used")
