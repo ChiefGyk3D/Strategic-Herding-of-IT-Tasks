@@ -165,6 +165,27 @@ def run():
             if allowance is None:
                 raise Stop(11, "gate files changed, needs a human")
             print("gate change allowance used")
+    for path in watch["gate_files"]:
+        if not config.valid_relative_path(path, 200) or path.endswith("/"):
+            raise Stop(10, "needs a human")
+        try:
+            item = call(base + ["gatefiles", path, head], env, deadline)
+        except Stop as exc:
+            if exc.code == 5:
+                raise Stop(10, "needs a human") from None
+            raise
+        if (not isinstance(item, dict) or set(item) != {"head", "path", "content"}
+                or item["head"] != head or item["path"] != path
+                or not isinstance(item["content"], str)):
+            raise Stop(10, "needs a human")
+        content = item["content"]
+        try:
+            size = len(content.encode("utf-8"))
+        except UnicodeError:
+            raise Stop(10, "needs a human") from None
+        if ("\x00" in content or size > watch["grammar_max_bytes"]
+                or len(content.splitlines()) > watch["grammar_max_lines"]):
+            raise Stop(10, "needs a human")
     result = call(base + ["merge", watch["method"], head], env, deadline)
     if not isinstance(result, dict) or set(result) != {"merged"} or result["merged"] is not True:
         raise Stop(10, "needs a human")

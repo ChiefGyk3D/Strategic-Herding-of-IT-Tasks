@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Read and validate each pinned gate workflow file response before merging; workflow parsing is not yet implemented (#189).
+
 - Validate opt-in gate workflow grammar configuration; enforcement is not yet implemented (#188).
 
 - Add an opt-in `web-read` routing class restricted to configured roles (#170).
