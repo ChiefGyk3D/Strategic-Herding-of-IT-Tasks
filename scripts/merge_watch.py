@@ -57,22 +57,22 @@ def call(argv, env, deadline):
                     os.killpg(process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
-                try:
-                    process.wait(timeout=0.2)
-                except subprocess.TimeoutExpired:
-                    pass
+                time.sleep(0.2)
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                process.wait(timeout=1)
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
                 raise Stop(5, "timed out") from None
             if process.returncode or out.tell() >= LIMIT or err.tell() >= LIMIT:
                 raise Stop(10, "needs a human")
             out.seek(0)
             return json.loads(out.read(LIMIT), object_pairs_hook=unique_object,
                               parse_constant=reject_constant)
-    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+    except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
         raise Stop(10, "needs a human") from None
 
 

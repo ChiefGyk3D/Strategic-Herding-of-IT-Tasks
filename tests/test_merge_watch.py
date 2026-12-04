@@ -41,7 +41,7 @@ wait_seconds = 1
 ''')
         fake = self.path / "fake-forge"
         fake.write_text('''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, signal, sys, time
 from pathlib import Path
 mode = os.environ.get("FAKE_MODE", "green")
 command = sys.argv[3]
@@ -49,6 +49,19 @@ head = "a" * 40
 if mode == "raw" and command == "status":
     sys.stdout.write(os.environ["RAW_STATUS"])
     sys.exit(0)
+if mode == "ignore_term":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(2)
+    Path(os.environ["RECORD"]).write_text("survived")
+    sys.exit(0)
+if mode == "escaped":
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        time.sleep(2)
+        Path(os.environ["RECORD"]).write_text("survived")
+        os._exit(0)
+    time.sleep(10)
 if mode == "descendant":
     pid = os.fork()
     if pid == 0:
@@ -62,7 +75,7 @@ if mode == "race" and command == "merge":
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
-elif command == "head": print(json.dumps({"head": "b" * 40 if mode == "moved" else head}))
+elif command == "head": print(json.dumps({"head": "b" * 40 if mode in ("moved", "moves_after_status") else head}))
 elif command == "merge":
     Path(os.environ["RECORD"]).write_text(json.dumps(sys.argv[1:]))
     print(json.dumps({"merged": True}))
@@ -141,6 +154,52 @@ elif command == "merge":
         stat = Path(f"/proc/{pid}/stat")
         if stat.exists():
             self.assertEqual(stat.read_text().split()[2], "Z")
+
+    def test_deep_json_needs_human_without_traceback(self):
+        result = self.invoke("raw", raw="[" * 1200 + "0" + "]" * 1200)
+        self.assertEqual(result.returncode, 10)
+        self.assertEqual(result.stderr, b"needs a human\n")
+
+    def test_json_recursion_error_maps_to_needs_human(self):
+        spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.object(module.json, "loads", side_effect=RecursionError), self.assertRaises(module.Stop) as caught:
+            module.call([str(self.path / "fake-forge"), "repo", "12", "status"], os.environ.copy(), time.monotonic() + 1)
+        self.assertEqual((caught.exception.code, caught.exception.message), (10, "needs a human"))
+
+    def test_head_moves_after_status_before_merge(self):
+        self.assertEqual(self.invoke("moves_after_status").returncode, 4)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_sigkill_stops_adapter_ignoring_sigterm(self):
+        result = self.invoke("ignore_term")
+        self.assertEqual(result.returncode, 5)
+        self.assertEqual(result.stderr, b"timed out\n")
+        time.sleep(1.1)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_escaped_session_can_survive_timeout_no_containment_guarantee(self):
+        result = self.invoke("escaped")
+        self.assertEqual(result.returncode, 5)
+        time.sleep(1.1)
+        self.assertEqual((self.path / "record").read_text(), "survived")
+
+    def test_post_kill_reap_timeout_still_reports_timeout(self):
+        spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        process = mock.Mock(pid=123)
+        process.wait.side_effect = subprocess.TimeoutExpired("fake", 1)
+        with mock.patch.object(module.subprocess, "Popen", return_value=process), mock.patch.object(module.os, "killpg"), mock.patch.object(module.time, "sleep"), self.assertRaises(module.Stop) as caught:
+            module.call(["fake"], {}, time.monotonic() + 1)
+        self.assertEqual((caught.exception.code, caught.exception.message), (5, "timed out"))
+        self.assertEqual(process.wait.call_count, 2)
+
+    # parse_constant is defense in depth: later type checks reject these values too.
+    def test_nonfinite_constants_rejected_by_state_validation(self):
+        raw = '{"head":"' + HEAD + '","checks":{"CI green":"green"},"unresolved_threads":NaN}'
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
 
     def test_atomic_merge_rejects_race(self):
         self.assertEqual(self.invoke("race").returncode, 10)
