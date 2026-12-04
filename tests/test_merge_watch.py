@@ -110,6 +110,8 @@ elif command == "merge":
         cases = [
             ({"status": "modified", "path": "ci/gate.yml"}, 11),
             ({"status": "added", "path": "scripts/run.py"}, 11),
+            ({"status": "modified", "path": "scripts"}, 11),
+            ({"status": "renamed", "path": "disabled", "previous_path": "scripts"}, 11),
             ({"status": "deleted", "path": "ci/gate.yml"}, 11),
             ({"status": "renamed", "path": "other", "previous_path": "ci/gate.yml"}, 11),
             ({"status": "renamed", "path": "ci/gate.yml", "previous_path": "other"}, 11),
