@@ -1,0 +1,34 @@
+# GitHub merge watcher adapter
+
+Install the adapter in a trusted directory on PATH, for example:
+
+```sh
+install -m 755 scripts/gh_adapter.py "$HOME/.local/bin/shit-gh-adapter"
+```
+
+Configure the repository and adapter (replace the invented values with your own):
+
+```toml
+[tracker]
+repository = "example/project"
+
+[merge_watch]
+gate = "gate / CI green"
+method = "squash"
+threads = "refuse"
+wait_seconds = 120
+forge_cli = "shit-gh-adapter"
+required_checks = ["gate / CI green"]
+env_pass = ["GH_TOKEN"]
+protect_paths = [".github/workflows/"]
+```
+
+`forge_cli` names the installed lowercase slug. Put the selected credential variable in `env_pass`; the adapter accepts `GH_TOKEN` or `GITHUB_TOKEN` only. For example, with a token already in `GH_TOKEN`, run:
+
+```sh
+python3 scripts/merge_watch.py 123 0123456789abcdef0123456789abcdef01234567
+```
+
+Use the exact check run name returned by GitHub, including any workflow prefix. The adapter reads all check and review-thread pages within bounded limits and refuses incomplete results. It counts outdated unresolved threads. It refuses unsupported file types and incomplete change lists.
+
+Token permissions (UNVERIFIED): a fine-grained token may require repository Checks: read, Contents: read, and Pull requests: write for these reads and the merge; confirm the minimum permissions for your repository and GitHub deployment before use. GitHub's `--match-head-commit` provides the atomic head comparison; checks and threads can change independently. Keep branch protection enabled to enforce merge requirements at merge time. A timed-out merge may have succeeded: inspect GitHub before retrying.
