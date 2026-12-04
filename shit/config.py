@@ -105,7 +105,8 @@ SCHEMA = {
         "log_max_bytes": "limit",
     },
     "merge_watch": {"gate": "check_name", "method": "merge_method", "threads": "thread_rule",
-                    "wait_seconds": "merge_wait", "forge_cli": "forge_slug", "required_checks": "check_names"},
+                    "wait_seconds": "merge_wait", "forge_cli": "forge_slug", "required_checks": "check_names",
+                    "env_pass": "env_names"},
     "model_output": {
         "max_bytes": "model_bytes",
         "max_depth": "model_depth",
@@ -192,6 +193,16 @@ def _check_value(kind, value):
         if not isinstance(value, str) or value not in allowed:
             raise rejected("merge_watch: invalid setting")
         return value
+    if kind == "env_names":
+        if not isinstance(value, list) or len(value) > 32:
+            raise rejected("merge_watch: env_pass must be a list of at most 32 names")
+        for name in value:
+            if (not isinstance(name, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", name)
+                    or name.startswith(("LD_", "PYTHON")) or name in ("PATH", "HOME")):
+                raise rejected("merge_watch: invalid environment name")
+        if len(set(value)) != len(value):
+            raise rejected("merge_watch: duplicate environment name")
+        return list(value)
     if kind == "check_names":
         if not isinstance(value, list) or not value or len(value) > 64:
             raise rejected("merge_watch: required_checks must be a non-empty list")

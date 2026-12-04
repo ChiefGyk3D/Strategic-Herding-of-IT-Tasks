@@ -38,12 +38,14 @@ method = "squash"
 forge_cli = "fake-forge"
 required_checks = ["CI green"]
 wait_seconds = 1
+env_pass = ["FAKE_MODE", "RECORD", "RAW_STATUS", "RAW_COMMAND", "LISTED_TOKEN"]
 ''')
         fake = self.path / "fake-forge"
         fake.write_text('''#!/usr/bin/env python3
 import json, os, signal, sys, time
 from pathlib import Path
 mode = os.environ.get("FAKE_MODE", "green")
+Path(os.environ["RECORD"] + ".env").write_text(json.dumps(sorted(os.environ)))
 command = sys.argv[3]
 head = "a" * 40
 if mode == "raw" and command == os.environ.get("RAW_COMMAND", "status"):
@@ -81,8 +83,8 @@ if mode == "pending" and command == "status":
     count_file.write_text(str(count))
     print(json.dumps({"head": head, "checks": {"CI green": "pending" if count == 1 else "green"}, "unresolved_threads": 0}))
     sys.exit(0)
-if mode == "race" and command == "merge":
-    sys.exit(1)  # Atomic adapter observes a different current head.
+if mode in ("race", "rules_changed") and command == "merge":
+    sys.exit(1)  # Adapter refuses a changed head or forge rules at merge time.
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
@@ -95,11 +97,17 @@ elif command == "merge":
 
     def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status"):
         env = os.environ.copy()
-        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], FAKE_MODE=mode, RECORD=str(self.path / "record"))
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], FAKE_MODE=mode, RECORD=str(self.path / "record"), LISTED_TOKEN="listed", UNLISTED_TOKEN="secret")
         if raw is not None:
             env["RAW_STATUS"] = raw
             env["RAW_COMMAND"] = raw_command
         return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head], cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+
+    def test_adapter_receives_only_allowed_environment(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        names = json.loads((self.path / "record.env").read_text())
+        self.assertIn("LISTED_TOKEN", names)
+        self.assertNotIn("UNLISTED_TOKEN", names)
 
     def test_green_pins_merge(self):
         self.assertEqual(self.invoke().returncode, 0)
@@ -240,6 +248,10 @@ elif command == "merge":
 
     def test_atomic_merge_rejects_race(self):
         self.assertEqual(self.invoke("race").returncode, 10)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_adapter_refuses_changed_forge_rules_at_merge(self):
+        self.assertEqual(self.invoke("rules_changed").returncode, 10)
         self.assertFalse((self.path / "record").exists())
 
     def test_non_executable_adapter(self):

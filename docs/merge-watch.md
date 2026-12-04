@@ -10,11 +10,20 @@ threads = "refuse"
 wait_seconds = 120
 forge_cli = "example-forge"
 required_checks = ["CI green", "security"]
+env_pass = ["FORGE_TOKEN"]
 ```
 
-Run `python3 scripts/merge_watch.py 123 0123456789abcdef0123456789abcdef01234567` with the actual PR number and pinned lowercase commit SHA. The configured tracker repository is passed to the adapter. The helper passes its whole environment to the adapter; run it with a minimal environment and supply only the credentials the adapter needs. For example: `env -i PATH=/usr/bin:/bin python3 scripts/merge_watch.py 123 0123456789abcdef0123456789abcdef01234567`. The adapter must protect credentials and never expose them in its outputs. Use a trusted PATH and adapter. No adapter is bundled.
+Run `python3 scripts/merge_watch.py 123 0123456789abcdef0123456789abcdef01234567` with the actual PR number and pinned lowercase commit SHA. The configured tracker repository is passed to the adapter. The watcher passes only `PATH`, `HOME`, `LANG`, `LC_ALL`, and `TMPDIR` when set, plus set variables explicitly named in `env_pass`. Name the forge credential in `env_pass` explicitly. Names must be unique uppercase letters, digits or underscores, start with a letter or underscore, and be at most 64 characters; at most 32 names are allowed. `LD_` and `PYTHON` prefixes, `PATH`, and `HOME` are prohibited. The adapter must protect credentials and never expose them in its outputs. Use a trusted PATH and adapter. No adapter is bundled.
 
 The adapter protocol is JSON on stdout, no stdin. Arguments are `REPOSITORY PR status HEAD`, `REPOSITORY PR head`, and `REPOSITORY PR merge METHOD HEAD`. Status returns exactly `{"head":"<40 lowercase hex>","checks":{"CI green":"green","security":"green"},"unresolved_threads":0}`. Each required check must be `green`, `red`, or `pending`. The adapter must return complete, current check and review-thread data, including all pages, and associate checks with the supplied head. Head returns `{"head":"<40 lowercase hex>"}`. Merge must atomically reject a changed head and return `{"merged":true}` only after success. The adapter is responsible for enforcing that atomic comparison and forge-side rules. The watcher cannot detect a naive adapter that ignores the pinned head at merge time. A nonzero exit, invalid or oversized output, missing data, or unknown state needs a human. Pending checks are polled within the total deadline. A timed-out merge may have succeeded; inspect the forge before retrying.
+
+The watcher cannot make its status read and merge atomic over checks and threads: the pinned head guarantees only the same commit. Forge branch protection is the authority at merge time; keep it enabled. The watcher is a second safeguard.
+
+Contract the adapter must keep:
+
+- Return complete, current checks and review threads for the supplied head.
+- Refuse the merge unless the head still matches and the forge's required-check and review rules are satisfied at merge time.
+- Return `{"merged":true}` only after a successful merge.
 
 | Exit | Meaning |
 | --- | --- |

@@ -187,7 +187,7 @@ The team must copy external usage data into the repository; see [getting the dat
 
 ## `[merge_watch]`
 
-Optional standalone watcher settings; all fields except the two defaults are required when the table exists. See [merge watcher](merge-watch.md).
+Optional standalone watcher settings; the gate, method, forge CLI and required checks are required when the table exists. See [merge watcher](merge-watch.md).
 
 | Key | Meaning |
 | --- | --- |
@@ -197,3 +197,4 @@ Optional standalone watcher settings; all fields except the two defaults are req
 | `wait_seconds` | Total deadline, 1–3600 seconds; default 60. |
 | `forge_cli` | Executable name: lowercase ASCII slug beginning with a letter. |
 | `required_checks` | Nonempty list of unique check names, including the gate. |
+| `env_pass` | Optional list of up to 32 unique uppercase environment names (maximum 64 characters); names cannot start with a digit, `LD_` or `PYTHON`, or be `PATH` or `HOME`. Only set names are passed. |

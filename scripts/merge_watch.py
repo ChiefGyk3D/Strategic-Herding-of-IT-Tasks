@@ -17,6 +17,7 @@ from shit.errors import ShitError
 
 LIMIT = 65536
 MAX_THREADS = 100000
+ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 
 
 def unique_object(pairs):
@@ -96,7 +97,7 @@ def run():
     except (ValueError, OSError, KeyError, ShitError):
         raise Stop(2, "usage or config error") from None
     pr, head = sys.argv[1:]
-    env = os.environ.copy()
+    env = {name: os.environ[name] for name in (*ENV_ALLOW, *watch.get("env_pass", ())) if name in os.environ}
     deadline = time.monotonic() + watch["wait_seconds"]
     base = [watch["forge_cli"], repo, pr]
     while True:

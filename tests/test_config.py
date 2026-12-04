@@ -54,6 +54,58 @@ def code_of(fn, *args):
     return None
 
 
+WATCH = """
+[merge_watch]
+gate = "CI green"
+method = "squash"
+forge_cli = "fake-forge"
+required_checks = ["CI green"]
+"""
+
+
+class MergeWatchTests(unittest.TestCase):
+    def test_valid_and_defaults(self):
+        watch = config.parse(GOOD + WATCH)["merge_watch"]
+        self.assertEqual((watch["threads"], watch["wait_seconds"]), ("refuse", 60))
+        self.assertEqual(config.parse(GOOD + WATCH + 'env_pass = ["TOKEN"]\n')["merge_watch"]["env_pass"], ["TOKEN"])
+
+    def test_check_list_guards_independently(self):
+        for value in ([], ["CI green"] + [f"x{i}" for i in range(64)]):
+            with self.subTest(value=value):
+                self.assertEqual(code_of(config._check_value, "check_names", value), 3)
+
+    def test_invalid_settings(self):
+        cases = []
+        for line in WATCH.splitlines()[2:]:
+            cases.append(("missing " + line.split(" =")[0], WATCH.replace(line + "\n", "")))
+        for key, values in {
+            "gate": ['1', '"bad!"', '"other"', '"' + 'a' * 101 + '"'],
+            "method": ['1', '"invalid"'],
+            "forge_cli": ['1', '"Bad"', '"a' + 'b' * 64 + '"'],
+            "required_checks": ['1', '[]', '["CI green", "CI green"]',
+                                '["CI green",' + ','.join(f'"x{i}"' for i in range(64)) + ']',
+                                '["CI green", "bad!"]', '["CI green", 1]'],
+        }.items():
+            line = next(line for line in WATCH.splitlines() if line.startswith(key + " ="))
+            for value in values:
+                cases.append((key + " " + value, WATCH.replace(line, key + " = " + value)))
+        for key, values in {
+            "wait_seconds": ['0', '3601', '1.5', 'true'],
+            "threads": ['1', '"invalid"'],
+            "env_pass": ['1', '["LD_PRELOAD"]', '["PYTHONPATH"]', '["PATH"]', '["HOME"]',
+                         '["lower"]', '["1BAD"]', '["BAD-NAME"]', '["' + 'A' * 65 + '"]', '[1]',
+                         '["TOKEN", "TOKEN"]', '[' + ','.join(f'"X{i}"' for i in range(33)) + ']'],
+            "unknown": ['true'],
+        }.items():
+            for value in values:
+                cases.append((key + " " + value, WATCH + key + " = " + value + "\n"))
+        cases.append(("repository", WATCH))
+        for label, watch in cases:
+            with self.subTest(label=label):
+                base = GOOD.replace('example-owner/example-repo', '-bad/repo') if label == "repository" else GOOD
+                self.assertEqual(code_of(config.parse, base + watch), 3)
+
+
 class ConfigValidTests(unittest.TestCase):
     def test_valid_file_passes(self):
         parsed = config.parse(GOOD)
