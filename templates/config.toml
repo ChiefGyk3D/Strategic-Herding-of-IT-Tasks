@@ -146,7 +146,9 @@ on_reject = "block"
 # config = "dev"
 
 # Grammar configuration only; the check is not enforced yet (docs/merge-watch.md).
-# Add these under an existing [merge_watch] table and protect each gate file explicitly.
+# Uncomment the [merge_watch] header together with the settings (the table needs its own required
+# keys; see docs/merge-watch.md), and protect each gate file explicitly with protect_paths.
+# [merge_watch]
 # gate_files = [".github/workflows/ci.yml"]
 # grammar_interpreters = ["python3", "bash"]
 # grammar_flags = ["-e"]
