@@ -106,7 +106,10 @@ SCHEMA = {
     },
     "merge_watch": {"gate": "check_name", "method": "merge_method", "threads": "thread_rule",
                     "wait_seconds": "merge_wait", "forge_cli": "forge_slug", "required_checks": "check_names",
-                    "env_pass": "env_names", "protect_paths": "protect_paths"},
+                    "env_pass": "env_names", "protect_paths": "protect_paths",
+                    "gate_files": "gate_files", "grammar_interpreters": "grammar_interpreters",
+                    "grammar_flags": "grammar_flags", "grammar_setup_installers": "grammar_setup_installers",
+                    "grammar_max_bytes": "grammar_max_bytes", "grammar_max_lines": "grammar_max_lines"},
     "model_output": {
         "max_bytes": "model_bytes",
         "max_depth": "model_depth",
@@ -160,7 +163,7 @@ DEFAULTS = {
         "log_path": ".shit/pace-guard.jsonl",
         "log_max_bytes": 1048576,
     },
-    "merge_watch": {"threads": "refuse", "wait_seconds": 60, "protect_paths": []},
+    "merge_watch": {"threads": "refuse", "wait_seconds": 60, "protect_paths": [], "gate_files": []},
     "model_output": {
         "max_bytes": 65536,
         "max_depth": 20,
@@ -194,7 +197,32 @@ def valid_relative_path(value, maximum, directory=False):
     return bool(parts) and all(part not in ("", "..") for part in parts)
 
 
+def _normalized_relative_path(value):
+    return "/".join(part for part in value.split("/") if part and part != ".") or "."
+
+
 def _check_value(kind, value):
+    if kind in ("gate_files", "grammar_interpreters", "grammar_flags", "grammar_setup_installers"):
+        limit = 8 if kind == "grammar_setup_installers" else 16
+        if not isinstance(value, list) or len(value) > limit:
+            raise rejected("merge_watch: invalid grammar list")
+        for item in value:
+            if kind == "gate_files":
+                valid = valid_relative_path(item, 200) and item.split("/")[-1] != "."
+            elif kind == "grammar_flags":
+                valid = isinstance(item, str) and bool(re.fullmatch(r"--?[A-Za-z0-9][A-Za-z0-9-]*", item)) and len(item) <= 64
+            else:
+                valid = isinstance(item, str) and bool(_SLUG.fullmatch(item))
+            if not valid:
+                raise rejected("merge_watch: invalid grammar list")
+        if len(set(value)) != len(value):
+            raise rejected("merge_watch: duplicate grammar entry")
+        return list(value)
+    if kind in ("grammar_max_bytes", "grammar_max_lines"):
+        low, high = (1024, 262144) if kind == "grammar_max_bytes" else (10, 20000)
+        if type(value) is not int or not low <= value <= high:
+            raise rejected("merge_watch: invalid grammar limit")
+        return value
     if kind == "protect_paths":
         if (not isinstance(value, list) or len(value) > 64
                 or any(not valid_relative_path(path, 200, directory=True) for path in value)
@@ -545,6 +573,16 @@ def parse(text):
         watch = out["merge_watch"]
         if not {"gate", "method", "forge_cli", "required_checks"} <= watch.keys():
             raise rejected("merge_watch: required setting missing")
+        if watch["gate_files"]:
+            if any(not any(_normalized_relative_path(path) == _normalized_relative_path(protected)
+                           or (protected.endswith("/") and (_normalized_relative_path(protected) == "."
+                               or _normalized_relative_path(path).startswith(_normalized_relative_path(protected) + "/")))
+                           for protected in watch["protect_paths"]) for path in watch["gate_files"]):
+                raise rejected("merge_watch: gate files must be protected")
+            for key, default in (("grammar_interpreters", ["python3", "bash"]),
+                                 ("grammar_flags", ["-e"]), ("grammar_setup_installers", []),
+                                 ("grammar_max_bytes", 65536), ("grammar_max_lines", 2000)):
+                watch.setdefault(key, default)
         if watch["gate"] not in watch["required_checks"]:
             raise rejected("merge_watch: gate must be required")
     if out["idle"]["source"] == "file" and "ready_file" not in out["idle"]:

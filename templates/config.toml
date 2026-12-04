@@ -1,7 +1,4 @@
-# Project configuration (minimal). Read by shit/config.py. Copy to the project root as config.toml and
-# replace every <placeholder>; the validator refuses the file until each one is filled. Unknown keys,
-# unknown tables, wrong types and duplicate keys are refused. Keep this file free of host identifiers, serial
-# numbers, personal identifiers, employer names and personal paths. It holds no secrets.
+# Project configuration. Copy as config.toml and replace every <placeholder>. No secrets or personal data.
 
 # Version of this configuration format. Must be the integer 1. Any other value is refused.
 schema_version = 1
@@ -147,3 +144,14 @@ on_reject = "block"
 # reference = "ref/example-ai/api-key"
 # project = "example-product"
 # config = "dev"
+
+# Grammar configuration only; the check is not enforced yet (docs/merge-watch.md).
+# Uncomment the [merge_watch] header together with the settings (the table needs its own required
+# keys; see docs/merge-watch.md), and protect each gate file explicitly with protect_paths.
+# [merge_watch]
+# gate_files = [".github/workflows/ci.yml"]
+# grammar_interpreters = ["python3", "bash"]
+# grammar_flags = ["-e"]
+# grammar_setup_installers = []
+# grammar_max_bytes = 65536
+# grammar_max_lines = 2000

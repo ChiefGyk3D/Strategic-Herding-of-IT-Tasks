@@ -199,4 +199,10 @@ Optional standalone watcher settings; the gate, method, forge CLI and required c
 | `forge_cli` | Executable name: lowercase ASCII slug beginning with a letter. |
 | `required_checks` | Nonempty list of unique check names, including the gate. |
 | `protect_paths` | List of up to 64 unique relative ASCII paths (maximum 200 characters); a trailing slash protects a directory. Default `[]` turns the whole feature off, so a pull request can change the gate. When non-empty, the built-in baseline always protects `config.toml` and `scripts/merge_watch.py`; the recommended list is the gate workflow and the scripts it calls. |
+| `gate_files` | Up to 16 unique relative ASCII file paths, at most 200 characters each, using the same path rules as `protect_paths` without trailing slashes. Every file must be covered by an explicit `protect_paths` file or directory entry. Default `[]` disables the grammar configuration. |
+| `grammar_interpreters` | Up to 16 unique lowercase ASCII slugs (maximum 64 characters). When enabled and absent, defaults to `["python3", "bash"]`. |
+| `grammar_flags` | Up to 16 unique no-value flags, beginning with `-` or `--` followed by an ASCII letter or digit and then ASCII letters, digits or dashes, maximum 64 characters. When enabled and absent, defaults to `["-e"]`. |
+| `grammar_setup_installers` | Up to 8 unique lowercase ASCII slugs (maximum 64 characters). When enabled and absent, defaults to `[]`, so setup attestation is unavailable. |
+| `grammar_max_bytes` | Integer from 1024 to 262144; when enabled and absent, defaults to 65536. |
+| `grammar_max_lines` | Integer from 10 to 20000; when enabled and absent, defaults to 2000. |
 | `env_pass` | Optional list of up to 32 unique uppercase environment names (maximum 64 characters); names cannot start with a digit, `LD_` or `PYTHON`, or be `PATH` or `HOME`. Only set names are passed. |
