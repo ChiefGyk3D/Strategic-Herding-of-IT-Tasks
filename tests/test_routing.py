@@ -398,6 +398,7 @@ class CyberTierGateTests(unittest.TestCase):
                         with self.subTest(task_class=name, local_only=local_only,
                                           pace=pace, variant=variant):
                             routing_cfg = dict(base["routing"])
+                            routing_cfg["web_read_roles"] = ["researcher"]
                             routing_cfg["local_models"] = ["local-model", variant]
                             routing_cfg["tasks"] = {
                                 name: {"models": [variant, "model-a"],
@@ -407,7 +408,7 @@ class CyberTierGateTests(unittest.TestCase):
                             }
                             result = routing.resolve(
                                 {"routing": routing_cfg}, name,
-                                current_pace=pace, local_only=local_only,
+                                current_pace=pace, local_only=local_only, role="researcher",
                             )
                             names = result["models"] + [
                                 s["model"] for s in result["ask_first"]
@@ -437,8 +438,9 @@ class CyberTierGateTests(unittest.TestCase):
         for name in NON_SECURITY:
             with self.subTest(task_class=name):
                 settings = config.parse(ROUTING_CONFIG)
+                settings["routing"]["web_read_roles"] = ["researcher"]
                 for local_only in (False, True):
-                    result = routing.resolve(settings, name, local_only=local_only)
+                    result = routing.resolve(settings, name, local_only=local_only, role="researcher")
                     if "excluded" in result:
                         self.assertIn("cyber-model-x", result["excluded"])
 
@@ -452,7 +454,7 @@ class CyberTierGateTests(unittest.TestCase):
                             routing.resolve(settings, name)["models"], ["cyber-model-x"])
                         continue
                     with self.assertRaises(ContractError) as caught:
-                        routing.resolve(settings, name, local_only=local_only)
+                        routing.resolve(settings, name, local_only=local_only, role="researcher")
                     self.assertEqual(caught.exception.code, 3)
 
     def test_one_provider_config_without_cyber_model_still_works(self):
@@ -573,6 +575,7 @@ class ExactCyberCheckTests(unittest.TestCase):
     def _hand_settings(self, task_class, models, fallbacks, pace, local):
         base = config.parse(ROUTING_CONFIG)
         cfg = dict(base["routing"])
+        cfg["web_read_roles"] = ["researcher"]
         cfg["local_models"] = local
         cfg["tasks"] = {task_class: {"models": models, "fallbacks": fallbacks,
                                      "pace_models": pace, "evidence": None}}
@@ -631,7 +634,50 @@ class ExactCyberCheckTests(unittest.TestCase):
                         task_class, spellings + ["model-a"], spellings, spellings,
                         spellings + ["local-model"])
                     result = routing.resolve(settings, task_class, current_pace=99,
-                                             local_only=local_only)
+                                             local_only=local_only, role="researcher")
                     returned = result["models"] + [s["model"] for s in result["ask_first"]]
                     for spelling in spellings:
                         self.assertNotIn(spelling, returned)
+
+
+class WebReadTests(unittest.TestCase):
+    def test_allowed_roles_and_pace(self):
+        text = ROUTING_CONFIG.replace(
+            "pace_threshold = 1.0",
+            'pace_threshold = 1.0\nweb_read_roles = ["researcher", "web-fetch"]',
+        ) + '\n[routing.tasks.web-read]\nmodels = ["model-a"]\npace_models = ["local-model"]\n'
+        settings = config.parse(text)
+        for pace, expected in ((None, "model-a"), (1, "model-a"), (2, "local-model")):
+            self.assertEqual(routing.resolve(settings, "web-read", role="researcher",
+                                             current_pace=pace)["models"], [expected])
+        with self.assertRaisesRegex(ContractError, "researcher, web-fetch"):
+            routing.resolve(settings, "web-read", role="implementer")
+        with self.assertRaises(ContractError):
+            routing.select_model(settings, "web-read", "cyber-model-x", role="researcher")
+        with self.assertRaises(ContractError):
+            config.parse(text.replace('models = ["model-a"]\npace_models',
+                                      'models = ["cyber-model-x"]\npace_models'))
+
+    def test_default_refuses(self):
+        with self.assertRaisesRegex(ContractError, "allowed roles: none"):
+            routing.resolve(config.parse(ROUTING_CONFIG), "web-read", role="researcher")
+
+    def test_invalid_role_lists_are_rejected(self):
+        bad = {
+            "a string, not a list": '"researcher"',
+            "a non-string role": "[1]",
+            "an uppercase role": '["Researcher"]',
+            "a leading dash": '["-researcher"]',
+            "an empty role": '[""]',
+            "a role with a space": '["web fetch"]',
+            "a duplicate role": '["researcher", "researcher"]',
+            "an over-long role": '["' + "a" * 65 + '"]',
+            "too many roles": "[" + ", ".join(f'"role-{n}"' for n in range(config._MAX_MODELS + 1)) + "]",
+        }
+        for label, value in bad.items():
+            with self.subTest(label):
+                text = ROUTING_CONFIG.replace("pace_threshold = 1.0", f"pace_threshold = 1.0\nweb_read_roles = {value}")
+                with self.assertRaisesRegex(ContractError, "web-read roles"):
+                    config.parse(text)
+        good = ROUTING_CONFIG.replace("pace_threshold = 1.0", 'pace_threshold = 1.0\nweb_read_roles = ["researcher"]')
+        self.assertEqual(config.parse(good)["routing"]["web_read_roles"], ["researcher"])

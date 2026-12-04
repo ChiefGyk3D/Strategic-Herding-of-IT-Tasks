@@ -130,6 +130,7 @@ Optional task-to-model routing; routing is off when the table is absent. Names a
 | `cyber_model` | none | The operator-named model for security work. Must be in `models`, cannot be gated, and a security route must use exactly this id. It is refused for every non-security task class. |
 | `gated_models` | `{}` | Table of model name to reason. These are returned only as ask-first suggestions, never automatic choices. |
 | `pace_threshold` | none | Non-negative number. When current pace is strictly above it, `pace_models` replaces the primary list. With none, pace switching is off. |
+| `web_read_roles` | `[]` | Role slugs allowed to use `web-read`; an empty list refuses it. |
 | `tasks` | `{}` | One sub-table per task class, `[routing.tasks.CLASS]`, described below. |
 
 ### Task route keys

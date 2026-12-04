@@ -358,7 +358,7 @@ def _check_model_list(
 
 # Keys the [routing] table and each [routing.tasks.CLASS] table accept (docs/config.md lists exactly these).
 ROUTING_KEYS = frozenset(
-    {"models", "local_models", "cyber_model", "gated_models", "pace_threshold", "tasks"}
+    {"models", "local_models", "cyber_model", "gated_models", "pace_threshold", "tasks", "web_read_roles"}
 )
 ROUTE_KEYS = frozenset({"models", "fallbacks", "pace_models", "evidence"})
 
@@ -398,6 +398,11 @@ def _check_routing(value):
         or pace < 0
     ):
         raise rejected("routing: pace threshold must be a non-negative number")
+    roles = value.get("web_read_roles", [])
+    if (not isinstance(roles, list) or len(roles) > _MAX_MODELS
+            or any(not isinstance(role, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", role)
+                   for role in roles) or len(set(roles)) != len(roles)):
+        raise rejected("routing: web-read roles must be unique lowercase slugs")
     tasks = value.get("tasks", {})
     if not isinstance(tasks, dict):
         raise rejected("routing: tasks must be a table")
@@ -442,6 +447,7 @@ def _check_routing(value):
         "gated_models": clean_gated,
         "pace_threshold": pace,
         "tasks": clean_tasks,
+        "web_read_roles": roles,
     }
 
 
