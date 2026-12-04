@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: MIT
+"""Watch a pinned pull request through a configured forge adapter; see docs/merge-watch.md."""
+import json
+import os
+import re
+import resource
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from shit import config
+from shit.errors import ShitError
+
+LIMIT = 65536
+MAX_THREADS = 100000
+ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def reject_constant(value):
+    raise ValueError("invalid JSON constant")
+
+
+class Stop(Exception):
+    def __init__(self, code, message):
+        self.code = code
+        self.message = message
+
+
+def limit_output():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT, LIMIT))
+
+
+def call(argv, env, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Stop(5, "timed out")
+    try:
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                       shell=False, env=env, preexec_fn=limit_output, start_new_session=True)  # noqa: PLW1509
+            timed_out = False
+            try:
+                while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        try:
+                            os.killpg(process.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        time.sleep(0.2)
+                        break
+                    time.sleep(min(0.01, remaining))
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    if not timed_out:
+                        raise
+            if timed_out:
+                raise Stop(5, "timed out")
+            if process.returncode or out.tell() >= LIMIT or err.tell() >= LIMIT:
+                raise Stop(10, "needs a human")
+            out.seek(0)
+            return json.loads(out.read(LIMIT), object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
+    except (OSError, ValueError, UnicodeError, RecursionError, subprocess.SubprocessError):
+        raise Stop(10, "needs a human") from None
+
+
+def run():
+    if len(sys.argv) != 3 or not re.fullmatch(r"[1-9][0-9]{0,19}", sys.argv[1]) or not re.fullmatch(r"[0-9a-f]{40}", sys.argv[2]):
+        raise Stop(2, "usage or config error")
+    try:
+        settings = config.read("config.toml")
+        watch = settings["merge_watch"]
+        repo = settings["tracker"]["repository"]
+        if not {"gate", "method", "forge_cli", "required_checks"} <= watch.keys():
+            raise ValueError
+    except (ValueError, OSError, KeyError, ShitError):
+        raise Stop(2, "usage or config error") from None
+    pr, head = sys.argv[1:]
+    env = {name: os.environ[name] for name in (*ENV_ALLOW, *watch.get("env_pass", ())) if name in os.environ}
+    deadline = time.monotonic() + watch["wait_seconds"]
+    base = [watch["forge_cli"], repo, pr]
+    while True:
+        state = call(base + ["status", head], env, deadline)
+        if not isinstance(state, dict) or set(state) != {"head", "checks", "unresolved_threads"}:
+            raise Stop(10, "needs a human")
+        if not isinstance(state["head"], str) or not re.fullmatch(r"[0-9a-f]{40}", state["head"]):
+            raise Stop(10, "needs a human")
+        if state["head"] != head:
+            raise Stop(4, "head moved")
+        checks = state["checks"]
+        threads = state["unresolved_threads"]
+        if not isinstance(checks, dict) or type(threads) is not int or not 0 <= threads <= MAX_THREADS:
+            raise Stop(10, "needs a human")
+        values = [checks.get(name) for name in watch["required_checks"]]
+        if any(value not in ("green", "red", "pending") for value in values):
+            raise Stop(10, "needs a human")
+        if "red" in values:
+            raise Stop(1, "check failed")
+        if watch["threads"] == "refuse" and threads:
+            raise Stop(3, "threads unresolved")
+        if "pending" not in values:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Stop(5, "timed out")
+        time.sleep(min(1, remaining))
+    # Re-read immediately before the atomic pinned merge. The adapter must enforce the pin too.
+    latest = call(base + ["head"], env, deadline)
+    if not isinstance(latest, dict) or set(latest) != {"head"} or not isinstance(latest["head"], str) or not re.fullmatch(r"[0-9a-f]{40}", latest["head"]):
+        raise Stop(10, "needs a human")
+    if latest["head"] != head:
+        raise Stop(4, "head moved")
+    result = call(base + ["merge", watch["method"], head], env, deadline)
+    if not isinstance(result, dict) or set(result) != {"merged"} or result["merged"] is not True:
+        raise Stop(10, "needs a human")
+    print("merged")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run())
+    except Stop as exc:
+        print(exc.message, file=sys.stderr)
+        sys.exit(exc.code)

@@ -25,7 +25,7 @@ from shit.errors import rejected
 MAX_BYTES = 8192
 
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}")
+_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/(?!-{1}|\.{1,2}$)[A-Za-z0-9._-]{1,100}")
 # Host name of the code host (for example a self-hosted GitHub Enterprise), no scheme, no port, no path.
 _HOST = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?){0,8}"
@@ -104,6 +104,9 @@ SCHEMA = {
         "max_age_seconds": "pace_age",
         "log_max_bytes": "limit",
     },
+    "merge_watch": {"gate": "check_name", "method": "merge_method", "threads": "thread_rule",
+                    "wait_seconds": "merge_wait", "forge_cli": "forge_slug", "required_checks": "check_names",
+                    "env_pass": "env_names"},
     "model_output": {
         "max_bytes": "model_bytes",
         "max_depth": "model_depth",
@@ -157,6 +160,7 @@ DEFAULTS = {
         "log_path": ".shit/pace-guard.jsonl",
         "log_max_bytes": 1048576,
     },
+    "merge_watch": {"threads": "refuse", "wait_seconds": 60},
     "model_output": {
         "max_bytes": 65536,
         "max_depth": 20,
@@ -180,6 +184,33 @@ def _check_str(value):
 
 
 def _check_value(kind, value):
+    if kind == "merge_wait":
+        if type(value) is not int or not 1 <= value <= 3600:
+            raise rejected("merge_watch: wait_seconds must be 1 to 3600")
+        return value
+    if kind in ("merge_method", "thread_rule"):
+        allowed = ("merge", "squash", "rebase") if kind == "merge_method" else ("refuse", "ignore")
+        if not isinstance(value, str) or value not in allowed:
+            raise rejected("merge_watch: invalid setting")
+        return value
+    if kind == "env_names":
+        if not isinstance(value, list) or len(value) > 32:
+            raise rejected("merge_watch: env_pass must be a list of at most 32 names")
+        for name in value:
+            if (not isinstance(name, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", name)
+                    or name.startswith(("LD_", "PYTHON")) or name in ("PATH", "HOME")):
+                raise rejected("merge_watch: invalid environment name")
+        if len(set(value)) != len(value):
+            raise rejected("merge_watch: duplicate environment name")
+        return list(value)
+    if kind == "check_names":
+        if not isinstance(value, list) or not value or len(value) > 64:
+            raise rejected("merge_watch: required_checks must be a non-empty list")
+        for item in value:
+            _check_value("check_name", item)
+        if len(set(value)) != len(value):
+            raise rejected("merge_watch: duplicate check")
+        return list(value)
     if kind == "int1":
         if type(value) is not int or value != 1:
             raise rejected("schema_version: must be the integer 1")
@@ -274,6 +305,10 @@ def _check_value(kind, value):
             raise rejected("roles: duplicate name")
         return list(value)
     _check_str(value)
+    if kind == "forge_slug" and not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", value):
+        raise rejected("merge_watch: invalid forge CLI")
+    if kind == "check_name" and (len(value) > 100 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]*", value)):
+        raise rejected("merge_watch: invalid check name")
     if kind == "line" and "\n" in value:
         raise rejected("value must be a single line")
     if kind == "slug" and not _SLUG.fullmatch(value):
@@ -489,6 +524,12 @@ def parse(text):
     for table, defaults in DEFAULTS.items():
         if table not in out:
             out[table] = dict(defaults)
+    if "merge_watch" in raw:
+        watch = out["merge_watch"]
+        if not {"gate", "method", "forge_cli", "required_checks"} <= watch.keys():
+            raise rejected("merge_watch: required setting missing")
+        if watch["gate"] not in watch["required_checks"]:
+            raise rejected("merge_watch: gate must be required")
     if out["idle"]["source"] == "file" and "ready_file" not in out["idle"]:
         raise rejected("idle: ready_file is required when source is file")
     pace = out["pace_guard"]

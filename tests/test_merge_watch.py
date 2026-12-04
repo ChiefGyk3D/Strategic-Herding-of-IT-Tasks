@@ -1,0 +1,292 @@
+# SPDX-License-Identifier: MIT
+"""Exercise the watcher with a fake forge adapter."""
+import importlib.util
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+HEAD = "a" * 40
+
+
+class Watcher(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name)
+        (self.path / "config.toml").write_text('''schema_version = 1
+[project]
+name = "example"
+[tracker]
+repository = "example/project"
+[review]
+destination = "example"
+[storage]
+root = ".shit"
+[log]
+file = ".shit/events.jsonl"
+[local_model]
+context_tokens = 32768
+[merge_watch]
+gate = "CI green"
+method = "squash"
+forge_cli = "fake-forge"
+required_checks = ["CI green"]
+wait_seconds = 1
+env_pass = ["FAKE_MODE", "RECORD", "RAW_STATUS", "RAW_COMMAND", "LISTED_TOKEN"]
+''')
+        fake = self.path / "fake-forge"
+        fake.write_text('''#!/usr/bin/env python3
+import json, os, signal, sys, time
+from pathlib import Path
+mode = os.environ.get("FAKE_MODE", "green")
+Path(os.environ["RECORD"] + ".env").write_text(json.dumps(sorted(os.environ)))
+command = sys.argv[3]
+head = "a" * 40
+if mode == "raw" and command == os.environ.get("RAW_COMMAND", "status"):
+    sys.stdout.write(os.environ["RAW_STATUS"])
+    sys.exit(0)
+if mode == "ignore_term":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    time.sleep(2)
+    Path(os.environ["RECORD"]).write_text("survived")
+    sys.exit(0)
+if mode == "escaped":
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        time.sleep(2)
+        Path(os.environ["RECORD"]).write_text("survived")
+        os._exit(0)
+    time.sleep(10)
+if mode == "descendant":
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(2)
+        Path(os.environ["RECORD"]).write_text("survived")
+        os._exit(0)
+    Path(os.environ["RECORD"] + ".pid").write_text(str(pid))
+    time.sleep(10)
+if mode == "success_child" and command == "status":
+    if os.fork() == 0:
+        time.sleep(2)
+        Path(os.environ["RECORD"] + ".child").write_text("survived")
+        os._exit(0)
+if mode == "pending" and command == "status":
+    count_file = Path(os.environ["RECORD"] + ".count")
+    count = int(count_file.read_text()) + 1 if count_file.exists() else 1
+    count_file.write_text(str(count))
+    print(json.dumps({"head": head, "checks": {"CI green": "pending" if count == 1 else "green"}, "unresolved_threads": 0}))
+    sys.exit(0)
+if mode in ("race", "rules_changed") and command == "merge":
+    sys.exit(1)  # Adapter refuses a changed head or forge rules at merge time.
+if mode == "timeout": time.sleep(2)
+if command == "status":
+    print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
+elif command == "head": print(json.dumps({"head": "b" * 40 if mode in ("moved", "moves_after_status") else head}))
+elif command == "merge":
+    Path(os.environ["RECORD"]).write_text(json.dumps(sys.argv[1:]))
+    print(json.dumps({"merged": True}))
+''')
+        fake.chmod(0o755)
+
+    def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status"):
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], FAKE_MODE=mode, RECORD=str(self.path / "record"), LISTED_TOKEN="listed", UNLISTED_TOKEN="secret")
+        if raw is not None:
+            env["RAW_STATUS"] = raw
+            env["RAW_COMMAND"] = raw_command
+        return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head], cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+
+    def test_adapter_receives_only_allowed_environment(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        names = json.loads((self.path / "record.env").read_text())
+        self.assertIn("LISTED_TOKEN", names)
+        self.assertNotIn("UNLISTED_TOKEN", names)
+
+    def test_green_pins_merge(self):
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(json.loads((self.path / "record").read_text()), ["example/project", "12", "merge", "squash", HEAD])
+
+    def test_success_kills_same_group_child(self):
+        self.assertEqual(self.invoke("success_child").returncode, 0)
+        time.sleep(2.1)
+        self.assertFalse((self.path / "record.child").exists())
+
+    def test_pending_is_reread_before_merge(self):
+        path = self.path / "config.toml"
+        path.write_text(path.read_text().replace("wait_seconds = 1", "wait_seconds = 4"))
+        self.assertEqual(self.invoke("pending").returncode, 0)
+        self.assertEqual((self.path / "record.count").read_text(), "2")
+        self.assertTrue((self.path / "record").exists())
+
+    def test_check_names_are_exact(self):
+        for name in ("CI green extra", "CI  green", "CI green!"):
+            raw = json.dumps({"head": HEAD, "checks": {name: "green"}, "unresolved_threads": 0})
+            with self.subTest(name=name):
+                self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
+
+    def test_malformed_head_and_merge_answers(self):
+        for command, answers in (("head", ('{}', '{"head": 1}', '{"head": "' + HEAD + '", "extra": 1}')),
+                                 ("merge", ('{}', '{"merged": 1}', '{"merged": true, "extra": 1}'))):
+            for raw in answers:
+                with self.subTest(command=command, raw=raw):
+                    self.assertEqual(self.invoke("raw", raw=raw, raw_command=command).returncode, 10)
+
+    def test_guards(self):
+        for mode, code in (("red", 1), ("moved", 4), ("thread", 3), ("unknown", 10), ("timeout", 5)):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.invoke(mode).returncode, code)
+                self.assertFalse((self.path / "record").exists())
+
+    def test_hostile_arguments(self):
+        for pr, head in (("1;bad", HEAD), ("1", "a" * 39 + ";")):
+            self.assertEqual(self.invoke(pr=pr, head=head).returncode, 2)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_bad_forge(self):
+        path = self.path / "config.toml"
+        path.write_text(path.read_text().replace('fake-forge', '../bad'))
+        self.assertEqual(self.invoke().returncode, 2)
+
+    def test_json_and_state_validation(self):
+        valid = {"head": HEAD, "checks": {"CI green": "green"}, "unresolved_threads": 0}
+        invalid = [
+            '{"head":"' + HEAD + '","checks":{"CI green":"red","CI green":"green"},"unresolved_threads":0}',
+            '{"head":"' + HEAD + '","head":"' + HEAD + '","checks":{"CI green":"green"},"unresolved_threads":0}',
+            '', ' ' * 65536, json.dumps({**valid, "extra": 1}),
+        ]
+        for field in valid:
+            invalid.append(json.dumps({k: v for k, v in valid.items() if k != field}))
+            for value in (None, True, 1.5, float("nan"), float("inf"), -float("inf")):
+                invalid.append(json.dumps({**valid, field: value}))
+        invalid += [json.dumps({**valid, "head": HEAD.upper()}),
+                    json.dumps({**valid, "checks": {"CI green": "Green"}}),
+                    json.dumps({**valid, "checks": {"ci green": "green"}})]
+        for raw in invalid:
+            with self.subTest(raw=raw[:100]):
+                self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
+
+    def test_first_status_head_moved(self):
+        raw = json.dumps({"head": "b" * 40, "checks": {"CI green": "green"}, "unresolved_threads": 0})
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 4)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_threads_limit_and_ignore(self):
+        config = self.path / "config.toml"
+        raw = json.dumps({"head": HEAD, "checks": {"CI green": "green"}, "unresolved_threads": 100001})
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
+        config.write_text(config.read_text() + 'threads = "ignore"\n')
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
+        self.assertEqual(self.invoke("thread").returncode, 0)
+
+    def test_multiple_checks(self):
+        config = self.path / "config.toml"
+        config.write_text(config.read_text().replace('["CI green"]', '["CI green", "security", "tests"]'))
+        raw = json.dumps({"head": HEAD, "checks": {"CI green": "green", "security": "red", "tests": "green"}, "unresolved_threads": 0})
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 1)
+
+    def test_timeout_kills_descendants(self):
+        self.assertEqual(self.invoke("descendant").returncode, 5)
+        pid = int((self.path / "record.pid").read_text())
+        time.sleep(1.3)
+        self.assertFalse((self.path / "record").exists())
+        stat = Path(f"/proc/{pid}/stat")
+        if stat.exists():
+            self.assertEqual(stat.read_text().split()[2], "Z")
+
+    def test_deep_json_needs_human_without_traceback(self):
+        result = self.invoke("raw", raw="[" * 1200 + "0" + "]" * 1200)
+        self.assertEqual(result.returncode, 10)
+        self.assertEqual(result.stderr, b"needs a human\n")
+
+    def test_json_recursion_error_maps_to_needs_human(self):
+        spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.object(module.json, "loads", side_effect=RecursionError), self.assertRaises(module.Stop) as caught:
+            module.call([str(self.path / "fake-forge"), "repo", "12", "status"], os.environ.copy(), time.monotonic() + 1)
+        self.assertEqual((caught.exception.code, caught.exception.message), (10, "needs a human"))
+
+    def test_head_moves_after_status_before_merge(self):
+        self.assertEqual(self.invoke("moves_after_status").returncode, 4)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_sigkill_stops_adapter_ignoring_sigterm(self):
+        result = self.invoke("ignore_term")
+        self.assertEqual(result.returncode, 5)
+        self.assertEqual(result.stderr, b"timed out\n")
+        time.sleep(1.1)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_escaped_session_can_survive_timeout_no_containment_guarantee(self):
+        result = self.invoke("escaped")
+        self.assertEqual(result.returncode, 5)
+        time.sleep(1.1)
+        self.assertEqual((self.path / "record").read_text(), "survived")
+
+    def test_post_kill_reap_timeout_still_reports_timeout(self):
+        spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        process = mock.Mock(pid=123)
+        process.wait.side_effect = subprocess.TimeoutExpired("fake", 1)
+        with mock.patch.object(module.subprocess, "Popen", return_value=process), mock.patch.object(module.os, "killpg"), mock.patch.object(module.os, "waitid", return_value=None), mock.patch.object(module.time, "sleep"), self.assertRaises(module.Stop) as caught:
+            module.call(["fake"], {}, time.monotonic() + 1)
+        self.assertEqual((caught.exception.code, caught.exception.message), (5, "timed out"))
+        self.assertEqual(process.wait.call_count, 1)
+
+    # parse_constant is defense in depth: later type checks reject these values too.
+    def test_nonfinite_constants_rejected_by_state_validation(self):
+        raw = '{"head":"' + HEAD + '","checks":{"CI green":"green"},"unresolved_threads":NaN}'
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
+
+    def test_atomic_merge_rejects_race(self):
+        self.assertEqual(self.invoke("race").returncode, 10)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_adapter_refuses_changed_forge_rules_at_merge(self):
+        self.assertEqual(self.invoke("rules_changed").returncode, 10)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_non_executable_adapter(self):
+        (self.path / "fake-forge").chmod(0o644)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 10)
+        self.assertEqual(result.stderr, b"needs a human\n")
+
+    def test_preexec_failure(self):
+        spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.object(module.subprocess, "Popen", side_effect=subprocess.SubprocessError("preexec failed")), self.assertRaises(module.Stop) as caught:
+            module.call(["fake"], {}, time.monotonic() + 1)
+        self.assertEqual((caught.exception.code, caught.exception.message), (10, "needs a human"))
+
+    def test_invalid_config(self):
+        path = self.path / "config.toml"
+        original = path.read_text()
+        changes = [('required_checks = ["CI green"]', 'required_checks = ["security"]'),
+                   ('method = "squash"', 'method = "-merge"'),
+                   ('repository = "example/project"', 'repository = "-bad/project"'),
+                   ('repository = "example/project"', 'repository = "é/project"'),
+                   ('gate = "CI green"', 'gate = "-bad"'),
+                   ('gate = "CI green"', 'gate = "é"'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "CI green"]'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "-bad"]'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "é"]'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "bad\\u0000name"]'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "bad\\u0001name"]')]
+        for old, new in changes:
+            with self.subTest(value=new):
+                path.write_text(original.replace(old, new))
+                self.assertEqual(self.invoke().returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

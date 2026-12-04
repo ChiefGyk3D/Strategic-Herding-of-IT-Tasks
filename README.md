@@ -65,3 +65,5 @@ Open an issue describing the change before sending a pull request, and link that
 Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 The optional [pace guard](docs/pace-guard.md) advises on dispatch pace.
+
+The optional [merge watcher](docs/merge-watch.md) runs outside the package through a configured forge adapter.

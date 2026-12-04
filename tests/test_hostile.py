@@ -622,7 +622,7 @@ class NetworkDenial(unittest.TestCase):
             self.assertEqual(os_surface_findings(path.read_text()), set(), path.relative_to(ROOT).as_posix())
         # Outside the package the only program that may launch a process is named here, exactly. A new script
         # that launches one fails this test until a person adds it with a reason.
-        launchers = {"refresh.py": "regenerates the starter set", "threads_run.py": "runs a review-thread plan with gh"}
+        launchers = {"refresh.py": "regenerates the starter set", "threads_run.py": "runs a review-thread plan with gh", "merge_watch.py": "runs a configured forge adapter"}
         for path in sorted((ROOT / "scripts").glob("*.py")):
             if process_launch_uses(path.read_text()):
                 self.assertIn(path.name, launchers, path.name)
