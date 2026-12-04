@@ -4,6 +4,7 @@ import json
 import os
 import re
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,20 @@ from shit import config
 from shit.errors import ShitError
 
 LIMIT = 65536
+MAX_THREADS = 100000
+
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def reject_constant(value):
+    raise ValueError("invalid JSON constant")
 
 
 class Stop(Exception):
@@ -33,15 +48,31 @@ def call(argv, env, deadline):
         raise Stop(5, "timed out")
     try:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-            result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                    shell=False, env=env, timeout=remaining, preexec_fn=limit_output, check=False)
-            if result.returncode or out.tell() >= LIMIT or err.tell() >= LIMIT:
+            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                       shell=False, env=env, preexec_fn=limit_output, start_new_session=True)  # noqa: PLW1509
+            try:
+                process.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    pass
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=1)
+                raise Stop(5, "timed out") from None
+            if process.returncode or out.tell() >= LIMIT or err.tell() >= LIMIT:
                 raise Stop(10, "needs a human")
             out.seek(0)
-            return json.loads(out.read(LIMIT))
-    except subprocess.TimeoutExpired:
-        raise Stop(5, "timed out") from None
-    except (OSError, ValueError, UnicodeError):
+            return json.loads(out.read(LIMIT), object_pairs_hook=unique_object,
+                              parse_constant=reject_constant)
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
         raise Stop(10, "needs a human") from None
 
 
@@ -70,7 +101,7 @@ def run():
             raise Stop(4, "head moved")
         checks = state["checks"]
         threads = state["unresolved_threads"]
-        if not isinstance(checks, dict) or type(threads) is not int or threads < 0:
+        if not isinstance(checks, dict) or type(threads) is not int or not 0 <= threads <= MAX_THREADS:
             raise Stop(10, "needs a human")
         values = [checks.get(name) for name in watch["required_checks"]]
         if any(value not in ("green", "red", "pending") for value in values):

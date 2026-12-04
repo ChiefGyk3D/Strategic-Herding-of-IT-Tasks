@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: MIT
 """Exercise the watcher with a fake forge adapter."""
+import importlib.util
+import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 HEAD = "a" * 40
@@ -42,6 +46,19 @@ from pathlib import Path
 mode = os.environ.get("FAKE_MODE", "green")
 command = sys.argv[3]
 head = "a" * 40
+if mode == "raw" and command == "status":
+    sys.stdout.write(os.environ["RAW_STATUS"])
+    sys.exit(0)
+if mode == "descendant":
+    pid = os.fork()
+    if pid == 0:
+        time.sleep(2)
+        Path(os.environ["RECORD"]).write_text("survived")
+        os._exit(0)
+    Path(os.environ["RECORD"] + ".pid").write_text(str(pid))
+    time.sleep(10)
+if mode == "race" and command == "merge":
+    sys.exit(1)  # Atomic adapter observes a different current head.
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
@@ -52,9 +69,11 @@ elif command == "merge":
 ''')
         fake.chmod(0o755)
 
-    def invoke(self, mode="green", pr="12", head=HEAD):
+    def invoke(self, mode="green", pr="12", head=HEAD, raw=None):
         env = os.environ.copy()
         env.update(PATH=str(self.path) + os.pathsep + env["PATH"], FAKE_MODE=mode, RECORD=str(self.path / "record"))
+        if raw is not None:
+            env["RAW_STATUS"] = raw
         return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head], cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
 
     def test_green_pins_merge(self):
@@ -76,6 +95,88 @@ elif command == "merge":
         path = self.path / "config.toml"
         path.write_text(path.read_text().replace('fake-forge', '../bad'))
         self.assertEqual(self.invoke().returncode, 2)
+
+    def test_json_and_state_validation(self):
+        valid = {"head": HEAD, "checks": {"CI green": "green"}, "unresolved_threads": 0}
+        invalid = [
+            '{"head":"' + HEAD + '","checks":{"CI green":"red","CI green":"green"},"unresolved_threads":0}',
+            '{"head":"' + HEAD + '","head":"' + HEAD + '","checks":{"CI green":"green"},"unresolved_threads":0}',
+            '', ' ' * 65536, json.dumps({**valid, "extra": 1}),
+        ]
+        for field in valid:
+            invalid.append(json.dumps({k: v for k, v in valid.items() if k != field}))
+            for value in (None, True, 1.5, float("nan"), float("inf"), -float("inf")):
+                invalid.append(json.dumps({**valid, field: value}))
+        invalid += [json.dumps({**valid, "head": HEAD.upper()}),
+                    json.dumps({**valid, "checks": {"CI green": "Green"}}),
+                    json.dumps({**valid, "checks": {"ci green": "green"}})]
+        for raw in invalid:
+            with self.subTest(raw=raw[:100]):
+                self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
+
+    def test_first_status_head_moved(self):
+        raw = json.dumps({"head": "b" * 40, "checks": {"CI green": "green"}, "unresolved_threads": 0})
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 4)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_threads_limit_and_ignore(self):
+        config = self.path / "config.toml"
+        raw = json.dumps({"head": HEAD, "checks": {"CI green": "green"}, "unresolved_threads": 100001})
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
+        config.write_text(config.read_text() + 'threads = "ignore"\n')
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
+        self.assertEqual(self.invoke("thread").returncode, 0)
+
+    def test_multiple_checks(self):
+        config = self.path / "config.toml"
+        config.write_text(config.read_text().replace('["CI green"]', '["CI green", "security", "tests"]'))
+        raw = json.dumps({"head": HEAD, "checks": {"CI green": "green", "security": "red", "tests": "green"}, "unresolved_threads": 0})
+        self.assertEqual(self.invoke("raw", raw=raw).returncode, 1)
+
+    def test_timeout_kills_descendants(self):
+        self.assertEqual(self.invoke("descendant").returncode, 5)
+        pid = int((self.path / "record.pid").read_text())
+        time.sleep(1.3)
+        self.assertFalse((self.path / "record").exists())
+        stat = Path(f"/proc/{pid}/stat")
+        if stat.exists():
+            self.assertEqual(stat.read_text().split()[2], "Z")
+
+    def test_atomic_merge_rejects_race(self):
+        self.assertEqual(self.invoke("race").returncode, 10)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_non_executable_adapter(self):
+        (self.path / "fake-forge").chmod(0o644)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 10)
+        self.assertEqual(result.stderr, b"needs a human\n")
+
+    def test_preexec_failure(self):
+        spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with mock.patch.object(module.subprocess, "Popen", side_effect=subprocess.SubprocessError("preexec failed")), self.assertRaises(module.Stop) as caught:
+            module.call(["fake"], {}, time.monotonic() + 1)
+        self.assertEqual((caught.exception.code, caught.exception.message), (10, "needs a human"))
+
+    def test_invalid_config(self):
+        path = self.path / "config.toml"
+        original = path.read_text()
+        changes = [('method = "squash"', 'method = "-merge"'),
+                   ('repository = "example/project"', 'repository = "-bad/project"'),
+                   ('repository = "example/project"', 'repository = "é/project"'),
+                   ('gate = "CI green"', 'gate = "-bad"'),
+                   ('gate = "CI green"', 'gate = "é"'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "CI green"]'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "-bad"]'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "é"]'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "bad\\u0000name"]'),
+                   ('required_checks = ["CI green"]', 'required_checks = ["CI green", "bad\\u0001name"]')]
+        for old, new in changes:
+            with self.subTest(value=new):
+                path.write_text(original.replace(old, new))
+                self.assertEqual(self.invoke().returncode, 2)
 
 
 if __name__ == "__main__":
