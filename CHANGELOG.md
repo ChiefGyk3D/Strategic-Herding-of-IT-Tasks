@@ -1,9 +1,8 @@
 # Changelog
 
-
-- Add an opt-in `web-read` routing class restricted to configured roles.
 ## Unreleased
 
+- Add an opt-in `web-read` routing class restricted to configured roles (#170).
 - Add a coworker testing guide and structured feedback and bug forms (#146).
 - Read advisory pace from a bounded, user-owned JSON file maintained by external tooling; SHIT does not run pace commands (#155).
 

@@ -661,3 +661,23 @@ class WebReadTests(unittest.TestCase):
     def test_default_refuses(self):
         with self.assertRaisesRegex(ContractError, "allowed roles: none"):
             routing.resolve(config.parse(ROUTING_CONFIG), "web-read", role="researcher")
+
+    def test_invalid_role_lists_are_rejected(self):
+        bad = {
+            "a string, not a list": '"researcher"',
+            "a non-string role": "[1]",
+            "an uppercase role": '["Researcher"]',
+            "a leading dash": '["-researcher"]',
+            "an empty role": '[""]',
+            "a role with a space": '["web fetch"]',
+            "a duplicate role": '["researcher", "researcher"]',
+            "an over-long role": '["' + "a" * 65 + '"]',
+            "too many roles": "[" + ", ".join(f'"role-{n}"' for n in range(config._MAX_MODELS + 1)) + "]",
+        }
+        for label, value in bad.items():
+            with self.subTest(label):
+                text = ROUTING_CONFIG.replace("pace_threshold = 1.0", f"pace_threshold = 1.0\nweb_read_roles = {value}")
+                with self.assertRaisesRegex(ContractError, "web-read roles"):
+                    config.parse(text)
+        good = ROUTING_CONFIG.replace("pace_threshold = 1.0", 'pace_threshold = 1.0\nweb_read_roles = ["researcher"]')
+        self.assertEqual(config.parse(good)["routing"]["web_read_roles"], ["researcher"])
