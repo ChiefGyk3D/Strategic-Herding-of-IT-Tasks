@@ -1,0 +1,29 @@
+# Merge watcher
+
+This optional helper invokes an operator-supplied forge adapter from PATH. It does not implement a particular forge CLI: use an adapter you trust, with credentials configured for that adapter. Run from the project root, after adding this to `config.toml`:
+
+```toml
+[merge_watch]
+gate = "CI green"
+method = "squash"
+threads = "refuse"
+wait_seconds = 120
+forge_cli = "example-forge"
+required_checks = ["CI green", "security"]
+```
+
+Run `python3 scripts/merge_watch.py 123 0123456789abcdef0123456789abcdef01234567` with the actual PR number and pinned lowercase commit SHA. The configured tracker repository is passed to the adapter. The helper copies its environment to the adapter; the adapter must protect credentials and never expose them in its outputs. Use a trusted PATH and adapter. No adapter is bundled.
+
+The adapter protocol is JSON on stdout, no stdin. Arguments are `REPOSITORY PR status HEAD`, `REPOSITORY PR head`, and `REPOSITORY PR merge METHOD HEAD`. Status returns exactly `{"head":"<40 lowercase hex>","checks":{"CI green":"green","security":"green"},"unresolved_threads":0}`. Each required check must be `green`, `red`, or `pending`. The adapter must return complete, current check and review-thread data, including all pages, and associate checks with the supplied head. Head returns `{"head":"<40 lowercase hex>"}`. Merge must atomically reject a changed head and return `{"merged":true}` only after success. The adapter is responsible for enforcing that atomic comparison and forge-side rules. A nonzero exit, invalid or oversized output, missing data, or unknown state needs a human. Pending checks are polled within the total deadline. A timed-out merge may have succeeded; inspect the forge before retrying.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Merged |
+| 1 | Required check failed |
+| 2 | Usage or config error |
+| 3 | Unresolved threads |
+| 4 | Head moved |
+| 5 | Deadline expired |
+| 10 | Needs a human |
+
+The watcher refuses a missing or unknown check, malformed response, or failed adapter call. It rereads the head before merging and supplies the pin to the merge operation. Thread refusal is the default; `ignore` is an explicit opt-out. Adapter output is never printed.

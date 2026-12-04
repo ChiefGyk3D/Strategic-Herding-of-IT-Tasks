@@ -1,0 +1,106 @@
+# SPDX-License-Identifier: MIT
+"""Watch a pinned pull request through a configured forge adapter; see docs/merge-watch.md."""
+import json
+import os
+import re
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from shit import config
+from shit.errors import ShitError
+
+LIMIT = 65536
+
+
+class Stop(Exception):
+    def __init__(self, code, message):
+        self.code = code
+        self.message = message
+
+
+def limit_output():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT, LIMIT))
+
+
+def call(argv, env, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Stop(5, "timed out")
+    try:
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                    shell=False, env=env, timeout=remaining, preexec_fn=limit_output, check=False)
+            if result.returncode or out.tell() >= LIMIT or err.tell() >= LIMIT:
+                raise Stop(10, "needs a human")
+            out.seek(0)
+            return json.loads(out.read(LIMIT))
+    except subprocess.TimeoutExpired:
+        raise Stop(5, "timed out") from None
+    except (OSError, ValueError, UnicodeError):
+        raise Stop(10, "needs a human") from None
+
+
+def run():
+    if len(sys.argv) != 3 or not re.fullmatch(r"[1-9][0-9]{0,19}", sys.argv[1]) or not re.fullmatch(r"[0-9a-f]{40}", sys.argv[2]):
+        raise Stop(2, "usage or config error")
+    try:
+        settings = config.read("config.toml")
+        watch = settings["merge_watch"]
+        repo = settings["tracker"]["repository"]
+        if not {"gate", "method", "forge_cli", "required_checks"} <= watch.keys():
+            raise ValueError
+    except (ValueError, OSError, KeyError, ShitError):
+        raise Stop(2, "usage or config error") from None
+    pr, head = sys.argv[1:]
+    env = os.environ.copy()
+    deadline = time.monotonic() + watch["wait_seconds"]
+    base = [watch["forge_cli"], repo, pr]
+    while True:
+        state = call(base + ["status", head], env, deadline)
+        if not isinstance(state, dict) or set(state) != {"head", "checks", "unresolved_threads"}:
+            raise Stop(10, "needs a human")
+        if not isinstance(state["head"], str) or not re.fullmatch(r"[0-9a-f]{40}", state["head"]):
+            raise Stop(10, "needs a human")
+        if state["head"] != head:
+            raise Stop(4, "head moved")
+        checks = state["checks"]
+        threads = state["unresolved_threads"]
+        if not isinstance(checks, dict) or type(threads) is not int or threads < 0:
+            raise Stop(10, "needs a human")
+        values = [checks.get(name) for name in watch["required_checks"]]
+        if any(value not in ("green", "red", "pending") for value in values):
+            raise Stop(10, "needs a human")
+        if "red" in values:
+            raise Stop(1, "check failed")
+        if watch["threads"] == "refuse" and threads:
+            raise Stop(3, "threads unresolved")
+        if "pending" not in values:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Stop(5, "timed out")
+        time.sleep(min(1, remaining))
+    # Re-read immediately before the atomic pinned merge. The adapter must enforce the pin too.
+    latest = call(base + ["head"], env, deadline)
+    if not isinstance(latest, dict) or set(latest) != {"head"} or not isinstance(latest["head"], str) or not re.fullmatch(r"[0-9a-f]{40}", latest["head"]):
+        raise Stop(10, "needs a human")
+    if latest["head"] != head:
+        raise Stop(4, "head moved")
+    result = call(base + ["merge", watch["method"], head], env, deadline)
+    if not isinstance(result, dict) or set(result) != {"merged"} or result["merged"] is not True:
+        raise Stop(10, "needs a human")
+    print("merged")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(run())
+    except Stop as exc:
+        print(exc.message, file=sys.stderr)
+        sys.exit(exc.code)

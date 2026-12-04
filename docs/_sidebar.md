@@ -54,3 +54,5 @@
 - [Pace guard](pace-guard.md)
 
 - [Weekly quota meter](quota.md)
+
+- [Merge watcher](merge-watch.md)

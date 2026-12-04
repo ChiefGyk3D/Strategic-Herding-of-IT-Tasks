@@ -184,3 +184,16 @@ The team must copy external usage data into the repository; see [getting the dat
 |---|---|---|
 | `path` | none | A snapshot file or session-events directory relative to and confined under the repository root; absolute paths, `..`, and symlink components are rejected. |
 | `max_age_seconds` | `1800` | Maximum age of the reading in seconds, an integer from 0 to 10000000. |
+
+## `[merge_watch]`
+
+Optional standalone watcher settings; all fields except the two defaults are required when the table exists. See [merge watcher](merge-watch.md).
+
+| Key | Meaning |
+| --- | --- |
+| `gate` | Required gate name, also listed in required_checks. |
+| `method` | `merge`, `squash`, or `rebase`. |
+| `threads` | `refuse` (default) or `ignore`. |
+| `wait_seconds` | Total deadline, 1–3600 seconds; default 60. |
+| `forge_cli` | Executable name: lowercase ASCII slug beginning with a letter. |
+| `required_checks` | Nonempty list of unique check names, including the gate. |
