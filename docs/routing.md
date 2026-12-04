@@ -81,10 +81,10 @@ Every name used by `models`, `fallbacks`, `pace_models`, `local_models`, `cyber_
 must occur in `routing.models`. Lists are ordered. Duplicate names, unknown keys or classes, unlisted names,
 and invalid types are refused.
 
-The fourteen recognized task classes are `public-voice`, `internal-text`, `implementer-well-specified`,
+The fifteen recognized task classes are `public-voice`, `internal-text`, `implementer-well-specified`,
 `implementer-ambiguous`, `review-non-security`, `security-review`, `adversarial-security-review`,
 `security-findings-report`, `security-handoff`, `security-remediation-advice`, `design-and-judgment`, `lead`,
-`cheap-mechanical`, and `local-text`.
+`cheap-mechanical`, `local-text`, and `web-read`.
 
 The optional `evidence` value is free text retained with the row. Suggested vocabulary is:
 
@@ -96,10 +96,16 @@ The optional `evidence` value is free text retained with the row. Suggested voca
 These labels are operator notes, not tool judgments. SHIT validates only that the note is bounded text and never
 ships measured claims about any model.
 
+Configure `web_read_roles = ["researcher"]` in `[routing]` to allow named read-only roles to use
+`web-read`; the default empty list refuses every role. Define a `[routing.tasks.web-read]` route using
+general models, including any pace choices. The configured cyber model is excluded in every mode.
+The role is an operator assertion, not a permissions or network access control.
+
 ## Resolution
 
 Call `shit.routing.resolve(settings, task_class)` with settings returned by `shit.config.read` or
-`shit.config.parse`. It returns a structured result:
+`shit.config.parse`. For `web-read`, pass `role="researcher"` (or another configured role);
+a missing or unlisted role is refused. It returns a structured result:
 
 ```python
 {

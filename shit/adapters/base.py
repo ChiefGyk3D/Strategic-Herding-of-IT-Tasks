@@ -141,7 +141,7 @@ class Adapter:
         elif task_class not in routing.TASK_CLASSES:
             raise rejected("routing: a known task class is required")
         else:
-            model = routing.select_model(settings, task_class, fields.get("model"))
+            model = routing.select_model(settings, task_class, fields.get("model"), role=fields["role"])
             if model is not None:
                 fields["model"] = model
         adapter_settings, overrides = self._settings(config, override)

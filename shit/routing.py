@@ -20,6 +20,7 @@ TASK_CLASSES = (
     "lead",
     "cheap-mechanical",
     "local-text",
+    "web-read",
 )
 
 # The one place that names the classes where the operator-named cyber model may be used: security and
@@ -93,12 +94,12 @@ def _resolve_security(route, cyber, task_class, local_only):
     return {"models": [cyber], "ask_first": []}
 
 
-def select_model(settings, task_class, model=None, *, current_pace=None):
+def select_model(settings, task_class, model=None, *, current_pace=None, role=None):
     """The single launch-boundary check: run the resolver and return the model a launch may use, or None for
     'caller's choice'. A model the caller names must be the resolver's result; for a non-security class the
     sentinel result allows any named model except one that folds to the cyber model, and with a cyber model
     configured a named model is required (never the tool's default). Raises on any mismatch."""
-    result = resolve(settings, task_class, current_pace=current_pace)
+    result = resolve(settings, task_class, current_pace=current_pace, role=role)
     chosen = result["models"]
     if chosen == [ANY_MODEL]:
         cyber = settings.get("routing", {}).get("cyber_model")
@@ -115,7 +116,7 @@ def select_model(settings, task_class, model=None, *, current_pace=None):
     return model
 
 
-def resolve(settings, task_class, *, current_pace=None, local_only=False):
+def resolve(settings, task_class, *, current_pace=None, local_only=False, role=None):
     """Return automatic model choices and gated ask-first suggestions.
 
     The configuration parser validates the routing shape. An unconfigured
@@ -131,6 +132,10 @@ def resolve(settings, task_class, *, current_pace=None, local_only=False):
     ):
         raise rejected("routing: current pace must be a non-negative number")
     routing = settings.get("routing", {})
+    if task_class == "web-read":
+        roles = routing.get("web_read_roles", [])
+        if role not in roles or not roles:
+            raise rejected("routing: web-read: allowed roles: " + (", ".join(roles) or "none"))
     route = routing.get("tasks", {}).get(task_class)
     local_models = routing.get("local_models", [])
     gated = routing.get("gated_models", {})
