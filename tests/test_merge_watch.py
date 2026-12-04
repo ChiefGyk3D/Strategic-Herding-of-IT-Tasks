@@ -48,13 +48,15 @@ mode = os.environ.get("FAKE_MODE", "green")
 Path(os.environ["RECORD"] + ".env").write_text(json.dumps(sorted(os.environ)))
 command = sys.argv[3]
 with open(os.environ["RECORD"] + ".calls", "a") as calls: calls.write(command + "\\n")
+with open(os.environ["RECORD"] + ".args", "a") as args: args.write(json.dumps(sys.argv[1:]) + "\\n")
+if command == "gatefiles" and mode == "second_failure" and sys.argv[4] == "ci/second.yml": sys.exit(1)
 head = "a" * 40
 if command == "gatefiles" and mode == "gate_failure":
-    print(json.dumps({"head": head, "files": [{"path": "ci/gate.yml", "content": "ok"}]}))
+    print(json.dumps({"head": head, "path": sys.argv[4], "content": "ok"}))
     sys.exit(1)
 if command == "gatefiles" and mode == "gate_timeout": time.sleep(2)
 if command == "gatefiles" and mode == "gate_invalid_utf8":
-    sys.stdout.buffer.write(b'{"head":"' + head.encode() + b'","files":[{"path":"ci/gate.yml","content":"' + bytes([255]) + b'"}]}')
+    sys.stdout.buffer.write(b'{"head":"' + head.encode() + b'","path":"ci/gate.yml","content":"' + bytes([255]) + b'"}')
     sys.exit(0)
 if mode == "raw" and command == os.environ.get("RAW_COMMAND", "status"):
     sys.stdout.write(os.environ["RAW_STATUS"])
@@ -96,7 +98,7 @@ if mode in ("race", "rules_changed") and command == "merge":
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
-elif command == "gatefiles": print(json.dumps({"head": head, "files": [{"path": "ci/gate.yml", "content": "ok"}]}))
+elif command == "gatefiles": print(json.dumps({"head": head, "path": sys.argv[4], "content": "ok"}))
 elif command == "changed": print(json.dumps({"head": head, "changes": []}))
 elif command == "head": print(json.dumps({"head": "b" * 40 if mode in ("moved", "moves_after_status") else head}))
 elif command == "merge":
@@ -128,26 +130,18 @@ elif command == "merge":
 
     def test_gatefiles_refusals(self):
         self.enable_gate()
-        good = {"path": "ci/gate.yml", "content": "ok"}
+        good = {"head": HEAD, "path": "ci/gate.yml", "content": "ok"}
         answers = [
-            {"head": "b" * 40, "files": [good]},
-            {"head": HEAD, "files": []},
-            {"head": HEAD, "files": [good, {"path": "other", "content": "ok"}]},
-            {"head": HEAD, "files": [{"path": "other", "content": "ok"}]},
-            {"head": HEAD, "files": [good, good]},
-            *[{"head": HEAD, "files": [{"path": path, "content": "ok"}]}
-              for path in ("CI/gate.yml", "./ci/gate.yml", "ci/gate.yml/")],
-            *[{"head": HEAD, "files": [{"path": "ci/gate.yml", "content": content}]}
-              for content in (1, "a\x00b", "é" * 513, "a\n" * 11, "\ud800")],
-            {"head": HEAD, "files": [good], "extra": 1},
-            {"head": HEAD},
-            {"head": HEAD, "files": [{**good, "extra": 1}]},
-            {"head": HEAD, "files": [{"path": "ci/gate.yml"}]},
+            {**good, "head": "b" * 40},
+            *[{**good, "path": path} for path in ("other", "CI/gate.yml", "./ci/gate.yml", "ci/gate.yml/")],
+            *[{**good, "content": content} for content in (1, "a\x00b", "é" * 513, "a\n" * 11, "\ud800")],
+            {**good, "extra": 1},
+            *[{k: v for k, v in good.items() if k != field} for field in good],
         ]
         raw_answers = [json.dumps(answer) for answer in answers] + [
-            '{"head":"' + HEAD + '","files":[],"files":[]}',
-            '{"head":"' + HEAD + '","files":[{"path":"ci/gate.yml","content":"x","content":"y"}]}',
-            '{"head":"' + HEAD + '","files":[],"extra":NaN}',
+            '{"head":"' + HEAD + '","head":"' + HEAD + '","path":"ci/gate.yml","content":"ok"}',
+            '{"head":"' + HEAD + '","path":"ci/gate.yml","content":"x","content":"y"}',
+            '{"head":"' + HEAD + '","path":"ci/gate.yml","content":"ok","extra":NaN}',
             ' ' * 65536,
         ]
         for raw in raw_answers:
@@ -162,6 +156,30 @@ elif command == "merge":
                 result = self.invoke(mode)
                 self.assertEqual((result.returncode, result.stderr), (10, b"needs a human\n"))
                 self.assertFalse((self.path / "record").exists())
+
+    def test_gatefiles_two_files_and_second_failure(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text().replace('["ci/gate.yml"]', '["ci/gate.yml", "ci/second.yml"]'))
+        self.assertEqual(self.invoke().returncode, 0)
+        calls = [json.loads(line) for line in (self.path / "record.args").read_text().splitlines()]
+        self.assertEqual(calls[3:5], [["example/project", "12", "gatefiles", path, HEAD]
+                                      for path in ("ci/gate.yml", "ci/second.yml")])
+        (self.path / "record").unlink()
+        self.assertEqual(self.invoke("second_failure").returncode, 10)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_gate_path_validated_before_adapter(self):
+        spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        watch = {"gate": "CI green", "method": "squash", "forge_cli": "fake", "required_checks": ["CI green"],
+                 "wait_seconds": 10, "threads": "refuse", "protect_paths": [], "gate_files": ["../bad"]}
+        responses = [{"head": HEAD, "checks": {"CI green": "green"}, "unresolved_threads": 0}, {"head": HEAD}]
+        with mock.patch.object(module.config, "read", return_value={"merge_watch": watch, "tracker": {"repository": "example/project"}}), mock.patch.object(module, "call", side_effect=responses) as call, mock.patch.object(module.sys, "argv", ["watch", "12", HEAD]), self.assertRaises(module.Stop) as caught:
+            module.run()
+        self.assertEqual(caught.exception.code, 10)
+        self.assertEqual(call.call_count, 2)
 
     def test_protected_paths(self):
         path = self.path / "config.toml"
