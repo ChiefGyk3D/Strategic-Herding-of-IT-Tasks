@@ -210,7 +210,8 @@ def _check_value(kind, value):
             if kind == "gate_files":
                 valid = valid_relative_path(item, 200) and item.split("/")[-1] != "."
             elif kind == "grammar_flags":
-                valid = isinstance(item, str) and bool(re.fullmatch(r"--?[A-Za-z0-9][A-Za-z0-9-]*", item)) and len(item) <= 64
+                valid = (isinstance(item, str) and bool(re.fullmatch(r"--?[A-Za-z0-9][A-Za-z0-9-]*", item))
+                         and len(item) <= 64 and item not in {"-c", "-m", "-s", "-i", "--command", "--module", "--rcfile", "--init-file"})
             else:
                 valid = isinstance(item, str) and bool(_SLUG.fullmatch(item))
             if not valid:

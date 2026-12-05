@@ -100,7 +100,7 @@ class MergeWatchTests(unittest.TestCase):
         cases = {
             "gate_files": [1, [1], [""], ["/a"], ["a//b"], ["a/../b"], ["a/"], ["."], ["a/."], ["./"], ["é"], ["a\x00b"], ["x" * 201], ["a", "a"], [str(i) for i in range(17)]],
             "grammar_interpreters": [1, [1], ["Bad"], ["a_b"], ["x" * 65], ["a", "a"], [str(i) for i in range(17)]],
-            "grammar_flags": [1, [1], ["e"], ["-"], ["--"], ["-a_b"], ["-" + "a" * 64], ["-e", "-e"], ["-" + str(i) for i in range(17)]],
+            "grammar_flags": [1, [1], ["e"], ["-"], ["--"], ["-a_b"], ["-" + "a" * 64], ["-e", "-e"], ["-" + str(i) for i in range(17)], *[[flag] for flag in ("-c", "-m", "-s", "-i", "--command", "--module", "--rcfile", "--init-file")]],
             "grammar_setup_installers": [1, [1], ["Bad"], ["a_b"], ["x" * 65], ["a", "a"], [str(i) for i in range(9)]],
         }
         for kind, values in cases.items():
