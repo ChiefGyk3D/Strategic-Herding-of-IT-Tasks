@@ -12,6 +12,21 @@ The whole file is checked on every command that reads settings, by `shit/config.
 |---|---|---|
 | `schema_version` | none, required | Must be the integer `1`. Any other value is refused. |
 
+## `[queue_providers]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `instances` | none | Up to 64 unique instance names, each a lowercase ASCII slug of 1–64 characters (`[a-z0-9][a-z0-9-]{0,63}`). Order is preserved; names are not normalized. |
+| `caps` | none | Optional table mapping configured instance names to integer caps from 0 to 1000. Reserved meaning: once claim enforcement exists (a later stage), a cap of zero will refuse every new claim and an instance without a cap will be unlimited. This stage only validates and records the policy; it changes no claim. |
+
+For example, `[queue_providers]` may contain `instances = ["worker-a"]`, followed by
+`[queue_providers.caps]` and `worker-a = 2`. An absent section defines no instances or caps.
+The immutable policy accessor fingerprints sorted instances and caps with SHA-256. A future
+claim transaction will compare fingerprints so cooperating callers with different policies fail
+closed. A cap coordinates cooperating callers sharing one store; it does not authenticate a
+provider, and separate stores do not share a limit. This stage changes no claims or enforcement.
+The proposed reviewer-provider registry is separate pending a design decision on unification.
+
 ## `[project]`
 
 | Key | Default | Effect |
