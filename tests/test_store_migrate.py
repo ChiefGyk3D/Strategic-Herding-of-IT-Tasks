@@ -274,6 +274,86 @@ class MigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(store_migrate.MigrationRefused, store_migrate.MESSAGES['reconciliation']):
             store_migrate.migrate_v1_to_v2(self.conn)
 
+    def test_precheck_reconciliation_before_writes(self):
+        self.conn.execute('DELETE FROM leases WHERE task_id = (SELECT min(task_id) FROM leases)')
+        before = store_migrate._snapshot(self.conn)
+        self.assertTrue(store.verify(self.conn))
+        store_migrate._chains(self.conn)
+        writes = []
+        with self.assertRaises(store_migrate.MigrationRefused) as caught:
+            store_migrate.migrate_v1_to_v2(self.conn, _after_statement=writes.append)
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES['reconciliation'])
+        self.assertEqual(writes, [])
+        self.assertEqual(self.conn.execute('PRAGMA user_version').fetchone()[0], 1)
+        self.assertEqual(store.fingerprint(self.conn), store.PINNED_FINGERPRINT_V1)
+        self.assertEqual(store_migrate._snapshot(self.conn), before)
+
+    def test_foreign_keys_restored_after_success(self):
+        self.conn.execute('PRAGMA foreign_keys = ON')
+        store_migrate.migrate_v1_to_v2(self.conn)
+        self.assertEqual(self.conn.execute('PRAGMA foreign_keys').fetchone()[0], 1)
+
+    def test_foreign_keys_restored_after_failure(self):
+        self.conn.execute('PRAGMA foreign_keys = ON')
+        def fail(_index):
+            raise RuntimeError('injected')
+        with self.assertRaises(store_migrate.MigrationRefused):
+            store_migrate.migrate_v1_to_v2(self.conn, _after_statement=fail)
+        self.assertEqual(self.conn.execute('PRAGMA foreign_keys').fetchone()[0], 1)
+
+    def test_foreign_keys_off_after_success_and_failure(self):
+        self.assertEqual(self.conn.execute('PRAGMA foreign_keys').fetchone()[0], 0)
+        def fail(_index):
+            raise RuntimeError('injected')
+        with self.assertRaises(store_migrate.MigrationRefused):
+            store_migrate.migrate_v1_to_v2(self.conn, _after_statement=fail)
+        self.assertEqual(self.conn.execute('PRAGMA foreign_keys').fetchone()[0], 0)
+        store_migrate.migrate_v1_to_v2(self.conn)
+        self.assertEqual(self.conn.execute('PRAGMA foreign_keys').fetchone()[0], 0)
+
+    def test_begin_immediate_precedes_rebuild(self):
+        statements = []
+        self.conn.set_trace_callback(statements.append)
+        store_migrate.migrate_v1_to_v2(self.conn)
+        statements = [statement.strip().upper() for statement in statements]
+        self.assertNotIn('BEGIN', statements)
+        self.assertLess(statements.index('BEGIN IMMEDIATE'),
+                        next(i for i, sql in enumerate(statements) if sql.startswith('CREATE TABLE')))
+
+    def test_write_lock_refused_without_writes(self):
+        before = store_migrate._snapshot(self.conn)
+        self.conn.execute('PRAGMA busy_timeout = 50')
+        writes = []
+        with contextlib.closing(sqlite3.connect(self.path, isolation_level=None)) as other:
+            other.execute('BEGIN IMMEDIATE')
+            with self.assertRaises(store_migrate.MigrationRefused):
+                store_migrate.migrate_v1_to_v2(self.conn, _after_statement=writes.append)
+            self.assertTrue(other.in_transaction)
+            other.execute('COMMIT')
+        self.assertEqual(writes, [])
+        self.assertEqual(store_migrate._snapshot(self.conn), before)
+        self.assertTrue(verify_v1_fixture(self.path))
+
+    def test_provider_check_leases(self):
+        before = store_migrate._snapshot(self.conn)
+        real = self.conn
+
+        class ConnectionProxy:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def execute(self, sql, *args):
+                if sql.startswith('INSERT INTO leases (rowid, '):
+                    sql = sql.replace(') SELECT _rid, ', ', provider) SELECT _rid, ', 1)
+                    sql = sql.replace(' FROM leases_v1save', ", 'injected' FROM leases_v1save", 1)
+                return real.execute(sql, *args)
+
+        with self.assertRaises(store_migrate.MigrationRefused) as caught:
+            store_migrate.migrate_v1_to_v2(ConnectionProxy())
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES['provider'])
+        self.assertEqual(store_migrate._snapshot(self.conn), before)
+        self.assertTrue(verify_v1_fixture(self.path))
+
     def test_idempotence(self):
         store_migrate.migrate_v1_to_v2(self.conn)
         before = store_migrate._snapshot(self.conn)
