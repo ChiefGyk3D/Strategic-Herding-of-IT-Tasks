@@ -61,8 +61,29 @@ The root permits `name`, `on`, `permissions`, and `jobs`; `concurrency` is refus
 | unsupported command | `python3 -c pass` |
 | unprotected script | `python3 other/check.py` outside protected paths |
 
-Each refusal prints `gate workflow refused: <class>; needs a human` and exits 12 without printing its detail or workflow content. Setup lines and `uses` steps are refused for now. Exact setup-line attestation is stage 4; final message polish is stage 5. The check does not run or evaluate workflows, expressions, scripts, actions, or installs. A protected script can do anything; acceptance does not establish its safety or replace forge protections.
+Each refusal prints `gate workflow refused: <class>; needs a human` and exits 12 without printing its detail or workflow content. `uses` steps are refused. Final message polish is stage 5 and is still to come. The check does not run or evaluate workflows, expressions, scripts, actions, or installs. A protected script can do anything; acceptance does not establish its safety or replace forge protections.
 
 Each script named by a gate workflow must be a regular repository file at the pinned head. After every workflow passes the grammar, the watcher fetches each unique script through the pinned `gatefiles PATH HEAD` adapter call and discards its content before merging. The `grammar_max_bytes` and `grammar_max_lines` limits apply to scripts too; a larger script is refused. Raise `grammar_max_bytes` up to its configured limit or split the script. The reference adapter refuses symlinks, directories and submodules by type. Protect script directories by prefix: the gate-file change guard catches a parent directory converted into a symlink when that path is protected.
 
 A pull request can add a sibling module that shadows an import and exits successfully before a protected Python check runs. Similar sibling files can affect other interpreters, so protecting only the script file is insufficient. List its containing directory as a directory entry such as `scripts/ci/`; a root-level script requires `./` to protect the whole repository.
+
+
+## Options
+
+| Option | Purpose |
+| --- | --- |
+| `--allow-gate-change HEAD` | Permit a protected change at the pinned head. |
+| `--allow-setup-line HEAD LINE` | Attest one exact setup line at the pinned head; repeat up to eight times. |
+
+## Setup-line attestation
+
+Configure `grammar_setup_installers` to the exact installer names permitted. Supply `--allow-setup-line HEAD LINE` for each line, with LINE as one shell argument. HEAD must equal the pinned head; the complete decoded workflow line must equal LINE byte for byte, including whitespace. An allowance applies only to that line, not a script or a whole step. It is independent of `--allow-gate-change`. The watcher prints `setup line allowance used` for each consumed allowance.
+
+| Setup grammar | Accepted | Refused |
+| --- | --- | --- |
+| Up to four parts joined by exactly ` && ` | `sudo apt-get update -qq && sudo apt-get install -y python3` | `apt-get update; apt-get install git` |
+| Configured installer, optional leading `sudo`, then `update` or `install` | `apt-get update` | `sudo sh install git` |
+| Flags `-y`, `-q`, `-qq`, `--yes`, `--quiet`, `--no-install-recommends` only | `apt-get install -y --no-install-recommends git make` | `apt-get install -o x git` |
+| Update accepts flags only; install requires up to 32 plain lowercase package names | `apt-get install git` | `apt-get update git` or `apt-get install ./x.deb` |
+
+Package names have at most 64 characters, start with a lowercase letter or digit, and otherwise contain only lowercase letters, digits, `+`, `.`, and `-`. Suffixes `.deb`, `.sh`, `.py`, `.pl`, and `.rb` are refused. Lines are limited to 500 characters. Invalid lines, an empty installer list, a wrong head, more than eight allowances and unused allowances are usage errors (exit 2). A package can run code in CI; attestation does not establish package safety. Exact attestation is safer than loosening the general grammar because unrelated commands remain subject to the existing checks.

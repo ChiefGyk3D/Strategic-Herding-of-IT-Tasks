@@ -19,6 +19,10 @@ DETAILS = (
     'tilde', 'hash-inside', 'double-space-or-tab', 'leading-trailing-space',
     'nonascii', 'first-token', 'flag', 'script-path', 'script-unprotected',
     'script-dir-unprotected', 'script-is-directory', 'arg-chars', 'too-many-args', 'too-many-scripts',
+    'setup-line-length', 'setup-empty-part', 'setup-separator', 'setup-shell-character',
+    'setup-sudo', 'setup-installer', 'setup-subcommand', 'setup-flag', 'setup-update-args',
+    'setup-no-packages', 'setup-package-name', 'setup-package-suffix',
+    'setup-too-many-packages', 'setup-too-many-parts',
 )
 
 
@@ -29,6 +33,52 @@ class GateRefusal(Exception):
         self.klass = klass
         self.detail = detail
         super().__init__(klass, detail)
+
+
+_SETUP_FLAGS = {'-y', '-q', '-qq', '--yes', '--quiet', '--no-install-recommends'}
+
+
+def check_setup_line(line, installers):
+    """Validate a complete, literal package setup line."""
+    if len(line) > 500:
+        return 'setup-line-length'
+    parts = line.split(' && ')
+    if any(not part for part in parts):
+        return 'setup-empty-part'
+    if len(parts) > 4:
+        return 'setup-too-many-parts'
+    if '&' in ''.join(parts) or '  ' in line or any(c.isspace() and c != ' ' for c in line) or line != line.strip():
+        return 'setup-separator'
+    if any(c in line for c in "\"'`$\\;|<>(){}*?!#"):
+        return 'setup-shell-character'
+    for part in parts:
+        words = part.split(' ')
+        if words[0] == 'sudo':
+            words = words[1:]
+        if 'sudo' in words or not words:
+            return 'setup-sudo'
+        if words[0] not in installers:
+            return 'setup-installer'
+        if len(words) < 2 or words[1] not in ('update', 'install'):
+            return 'setup-subcommand'
+        args = words[2:]
+        if any(word.startswith('-') and word not in _SETUP_FLAGS for word in args):
+            return 'setup-flag'
+        packages = [word for word in args if word not in _SETUP_FLAGS]
+        if words[1] == 'update':
+            if packages:
+                return 'setup-update-args'
+            continue
+        if not packages:
+            return 'setup-no-packages'
+        if len(packages) > 32:
+            return 'setup-too-many-packages'
+        for package in packages:
+            if not re.fullmatch(r'[a-z0-9][a-z0-9+.-]{0,63}', package):
+                return 'setup-package-name'
+            if package.endswith(('.deb', '.sh', '.py', '.pl', '.rb')):
+                return 'setup-package-suffix'
+    return None
 
 
 def _metadata(value):
@@ -129,7 +179,7 @@ def _line(line, interpreters, flags, is_protected, is_dir_protected, is_dir_entr
     return normalized
 
 
-def _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes):
+def _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes, attested, installers, consumed):
     if isinstance(text, str) and '${{' in text:
         raise GateRefusal('expression', 'expression-marker')
     root = gate_yaml.parse(text, max_lines, max_bytes)
@@ -196,32 +246,39 @@ def _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_e
             if not lines:
                 raise GateRefusal('workflow shape', 'empty-run')
             for line in lines:
+                if line in attested:
+                    detail = check_setup_line(line, installers)
+                    if detail is not None:
+                        raise GateRefusal('unsupported command', detail)
+                    consumed.add(line)
+                    continue
                 path = _line(line, interpreters, flags, is_protected, is_dir_protected, is_dir_entry)
                 if path not in scripts:
                     scripts.append(path)
                     if len(scripts) > 16:
                         raise GateRefusal('unsupported command', 'too-many-scripts')
-    return scripts
+    return scripts, consumed
 
 
-def scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes):
+def scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes, attested, installers):
     """Return a content-free refusal and the accepted unique script paths."""
+    consumed = set()
     try:
-        scripts = _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes)
+        scripts, consumed = _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes, attested, installers, consumed)
     except gate_yaml.ParseError as exc:
-        return ('workflow shape', 'parse-' + exc.reason), []
+        return ('workflow shape', 'parse-' + exc.reason), [], set()
     except GateRefusal as exc:
-        return (exc.klass, exc.detail), []
+        return (exc.klass, exc.detail), [], consumed
     except Exception:  # noqa: BLE001 - fail closed on unexpected errors
-        return ('workflow shape', 'internal'), []
-    return None, scripts
+        return ('workflow shape', 'internal'), [], set()
+    return None, scripts, consumed
 
 
-def inspect_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes):
+def inspect_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes, attested, installers):
     """Return a content-free refusal, or None on acceptance."""
-    return scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes)[0]
+    return scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes, attested, installers)[0]
 
 
-def check_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes):
-    result = inspect_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes)
+def check_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes, attested, installers):
+    result = inspect_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes, attested, installers)
     return result[0] if result else None

@@ -19,7 +19,7 @@ def workflow(run='python3 scripts/check.py', job='', step='', top=''):
 
 def inspect(text):
     return grammar.inspect_workflow(text, ['python3', 'bash'], ['-e'],
-                                    lambda path: path == 'scripts' or path.startswith('scripts/'), lambda path: path == 'scripts', lambda path: path == 'scripts', 10000, 200000)
+                                    lambda path: path == 'scripts' or path.startswith('scripts/'), lambda path: path == 'scripts', lambda path: path == 'scripts', 10000, 200000, frozenset(), [])
 
 
 CASES = [
@@ -85,11 +85,53 @@ CASES += [
 ]
 
 
+SETUP_CASES = [
+    ('apt-get install ' + 'a' * 501, 'setup-line-length'),
+    ('apt-get update &&  && apt-get update', 'setup-empty-part'),
+    ('apt-get  update', 'setup-separator'),
+    ('apt-get install x;bad', 'setup-shell-character'),
+    ('apt-get sudo install x', 'setup-sudo'),
+    ('yum install x', 'setup-installer'),
+    ('apt-get upgrade', 'setup-subcommand'),
+    ('apt-get install -o x', 'setup-flag'),
+    ('apt-get update x', 'setup-update-args'),
+    ('apt-get install -y', 'setup-no-packages'),
+    ('apt-get install x/y', 'setup-package-name'),
+    ('apt-get install x.deb', 'setup-package-suffix'),
+    ('apt-get install ' + ' '.join(['x'] * 33), 'setup-too-many-packages'),
+    (' && '.join(['apt-get update'] * 5), 'setup-too-many-parts'),
+]
+
+
 class GrammarTests(unittest.TestCase):
+    def test_setup_lines(self):
+        installers = ['apt-get', 'apt']
+        for line, detail in SETUP_CASES:
+            with self.subTest(detail=detail):
+                self.assertEqual(grammar.check_setup_line(line, installers), detail)
+                self.assertEqual(grammar.inspect_workflow(workflow(line), [], [], lambda _: True,
+                                 lambda _: True, lambda _: False, 100, 10000,
+                                 frozenset([line]), installers), ('unsupported command', detail))
+        for line in ('sudo apt-get update -qq && sudo apt-get install -y python3',
+                     'apt-get install -y --no-install-recommends git make', 'apt-get update'):
+            self.assertIsNone(grammar.check_setup_line(line, installers))
+            self.assertEqual(grammar.scan_workflow(workflow(line), [], [], lambda _: True,
+                             lambda _: True, lambda _: False, 100, 10000,
+                             frozenset([line]), installers), (None, [], {line}))
+        for flag in ('-o', '--option', '-z'):
+            self.assertEqual(grammar.check_setup_line('apt-get install ' + flag + ' git', installers), 'setup-flag')
+
+    def test_attestation_requires_exact_line(self):
+        line = 'apt-get update'
+        text = workflow('|' + "\n          " + line + ' ' + "\n")
+        self.assertEqual(grammar.inspect_workflow(text, [], [], lambda _: True,
+                         lambda _: True, lambda _: False, 100, 10000,
+                         frozenset([line]), ['apt-get'])[0], 'shell syntax')
+
     def test_coverage(self):
         self.assertEqual(len(grammar.DETAILS), len(set(grammar.DETAILS)))
         self.assertEqual(len(CASES), len({row[3] for row in CASES}))
-        self.assertEqual(set(grammar.DETAILS), {row[3] for row in CASES})
+        self.assertEqual(set(grammar.DETAILS), {row[3] for row in CASES} | {row[1] for row in SETUP_CASES})
 
     def test_refusals(self):
         for name, text, klass, detail in CASES:
@@ -99,13 +141,13 @@ class GrammarTests(unittest.TestCase):
                         grammar._line('python3 scripts/check.py \u00e9', ['python3'], [], lambda _: True, lambda _: True, lambda _: False)
                     self.assertEqual((error.exception.klass, error.exception.detail), (klass, detail))
                 elif detail == 'script-dir-unprotected':
-                    self.assertEqual(grammar.inspect_workflow(text, ['python3'], [], lambda _: True, lambda _: False, lambda _: False, 10000, 200000), (klass, detail))
+                    self.assertEqual(grammar.inspect_workflow(text, ['python3'], [], lambda _: True, lambda _: False, lambda _: False, 10000, 200000, frozenset(), []), (klass, detail))
                 else:
                     self.assertEqual(inspect(text), (klass, detail))
 
     def test_root_directory_operand(self):
         self.assertEqual(grammar.inspect_workflow(workflow('python3 .'), ['python3'], [],
-                         lambda _: True, lambda _: True, lambda path: path == '.', 100, 10000),
+                         lambda _: True, lambda _: True, lambda path: path == '.', 100, 10000, frozenset(), []),
                          ('unprotected script', 'script-is-directory'))
 
     def test_acceptance(self):
@@ -121,12 +163,12 @@ class GrammarTests(unittest.TestCase):
 
     def test_scan_scripts(self):
         text = workflow('|\n          python3 ./scripts/a.sh\n          python3 scripts/a.sh\n          bash scripts/b.sh\n')
-        self.assertEqual(grammar.scan_workflow(text, ['python3', 'bash'], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000),
-                         (None, ['scripts/a.sh', 'scripts/b.sh']))
-        self.assertEqual(grammar.scan_workflow(workflow('bad'), [], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000)[1], [])
+        self.assertEqual(grammar.scan_workflow(text, ['python3', 'bash'], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000, frozenset(), []),
+                         (None, ['scripts/a.sh', 'scripts/b.sh'], set()))
+        self.assertEqual(grammar.scan_workflow(workflow('bad'), [], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000, frozenset(), [])[1], [])
         with patch.object(grammar.gate_yaml, 'parse', side_effect=RuntimeError()):
-            self.assertEqual(grammar.scan_workflow(text, [], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000),
-                             (('workflow shape', 'internal'), []))
+            self.assertEqual(grammar.scan_workflow(text, [], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000, frozenset(), []),
+                             (('workflow shape', 'internal'), [], set()))
 
     def test_boundaries(self):
         jobs = lambda n: 'jobs:\n' + ''.join(f'  j{i}:\n    steps:\n      - run: python3 scripts/check.py\n' for i in range(n))
@@ -148,7 +190,7 @@ class GrammarTests(unittest.TestCase):
     def test_normalized_parent(self):
         text = workflow('python3 ./scripts/./check.py')
         self.assertIsNone(grammar.inspect_workflow(text, ['python3'], [], lambda _: True,
-                                                   lambda path: path == 'scripts', lambda _: False, 100, 10000))
+                                                   lambda path: path == 'scripts', lambda _: False, 100, 10000, frozenset(), []))
 
     def test_metadata_variants(self):
         for trigger in ('pull_request_target', 'workflow_run', 'workflow_call', 'schedule',
@@ -168,5 +210,5 @@ class GrammarTests(unittest.TestCase):
         self.assertEqual(inspect('jobs: ['), ('workflow shape', 'parse-plain-forbidden-start'))
         with patch.object(grammar.gate_yaml, 'parse', side_effect=RuntimeError()):
             self.assertEqual(inspect(workflow()), ('workflow shape', 'internal'))
-        self.assertEqual(grammar.check_workflow(workflow(), ['python3'], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000), None)
-        self.assertEqual(grammar.check_workflow(workflow('bad'), [], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000), 'unsupported command')
+        self.assertEqual(grammar.check_workflow(workflow(), ['python3'], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000, frozenset(), []), None)
+        self.assertEqual(grammar.check_workflow(workflow('bad'), [], [], lambda _: True, lambda _: True, lambda _: False, 100, 10000, frozenset(), []), 'unsupported command')

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add exact-head, exact-line setup attestations to the gate workflow grammar.
+
 - Reject gate grammar flags and interpreter commands that can prevent protected scripts from running (#190).
 
 - Require explicit directory protection for gate scripts to prevent sibling-file shadowing (#190).
@@ -50,3 +52,4 @@
 - Remove the file queue and multi-file commit implementation. Record bodies remain files by design.
 
 - Add an optional advisory dispatch pace guard.
+
