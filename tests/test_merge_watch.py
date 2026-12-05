@@ -171,6 +171,79 @@ elif command == "merge":
         self.assertEqual((result.returncode, result.stdout, result.stderr),
                          (12, b"", b"gate workflow refused: shell syntax; needs a human\n"))
 
+    def test_merge_spawn_failures_and_interrupt(self):
+        self.enable_gate()
+        launcher = """import runpy, subprocess, sys
+original = subprocess.Popen
+kind, script = sys.argv[1:]
+def popen(args, *a, **kw):
+    if args[-3] == 'merge':
+        raise {'missing': FileNotFoundError, 'denied': PermissionError,
+               'subprocess': subprocess.SubprocessError, 'interrupt': KeyboardInterrupt}[kind]()
+    return original(args, *a, **kw)
+subprocess.Popen = popen
+sys.argv = [script, '12', 'a' * 40]
+runpy.run_path(script, run_name='__main__')
+"""
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], RECORD=str(self.path / "record"))
+        for kind in ("missing", "denied", "subprocess", "interrupt"):
+            with self.subTest(kind=kind):
+                (self.path / "record.calls").unlink(missing_ok=True)
+                result = subprocess.run(["python3", "-c", launcher, kind, str(ROOT / "scripts/merge_watch.py")],
+                                        cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+                code = 13 if kind == "interrupt" else 10
+                message = (b"merge outcome unknown; check the forge, do not replay; needs a human\n"
+                           if code == 13 else b"needs a human\n")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (code, b"", message))
+                calls = (self.path / "record.calls").read_text().splitlines()
+                self.assertIn("status", calls)
+                self.assertIn("changed", calls)
+                self.assertNotIn("merge", calls)
+
+    def test_success_output_is_one_write_and_flushed(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        line = "apt-get install x"
+        self.workflow("gate.yml", "|\n          " + line + "\n          python3 ci/check.py\n")
+        launcher = r"""import runpy, sys
+class Stream:
+    def write(self, text):
+        if sys.argv[1] == 'broken': raise BrokenPipeError()
+        with open(sys.argv[2], 'a') as f: f.write('W' + repr(text) + '\n')
+        return len(text)
+    def flush(self):
+        with open(sys.argv[2], 'a') as f: f.write('F\n')
+mode, record, script = sys.argv[1:4]
+sys.stdout = Stream()
+sys.argv = [script, '12', 'a' * 40, '--allow-gate-change', 'a' * 40,
+            '--allow-setup-line', 'a' * 40, 'apt-get install x']
+runpy.run_path(script, run_name='__main__')
+"""
+        # Preserve the mode and record independently of the watcher's argument rewrite.
+        launcher = launcher.replace("if sys.argv[1] == 'broken'", "if mode == 'broken'").replace(
+            "open(sys.argv[2], 'a')", "open(record, 'a')")
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], RECORD=str(self.path / "record"),
+                   FAKE_MODE="raw", RAW_COMMAND="changed", RAW_STATUS=json.dumps(
+                       {"head": HEAD, "changes": [{"status": "modified", "path": "ci/gate.yml"}]}))
+        for mode in ("normal", "broken"):
+            with self.subTest(mode=mode):
+                capture = self.path / "writes"
+                capture.unlink(missing_ok=True)
+                result = subprocess.run(["python3", "-c", launcher, mode, str(capture),
+                                         str(ROOT / "scripts/merge_watch.py")], cwd=self.path, env=env,
+                                        capture_output=True, timeout=5, check=False)
+                if mode == "normal":
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+                    self.assertEqual(capture.read_text().splitlines(),
+                                     ["W'gate change allowance used\\nsetup line allowance used\\nmerged\\n'", "F", "F"])
+                else:
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (13, b"", b"merge outcome unknown; check the forge, do not replay; needs a human\n"))
+                    self.assertNotIn("W", capture.read_text() if capture.exists() else "")
+
     def test_merge_failures_are_ambiguous(self):
         for mode in ("merge_error", "merge_timeout", "merge_empty", "merge_invalid", "merge_utf8", "merge_large"):
             with self.subTest(mode=mode):

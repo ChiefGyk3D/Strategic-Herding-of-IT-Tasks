@@ -84,8 +84,12 @@ def call(argv, env, deadline):
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             if len(argv) >= 3 and argv[-3] == "merge":
                 merge_started = True
-            process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                       shell=False, env=env, preexec_fn=limit_output, start_new_session=True)  # noqa: PLW1509
+            try:
+                process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                           shell=False, env=env, preexec_fn=limit_output, start_new_session=True)  # noqa: PLW1509
+            except (OSError, subprocess.SubprocessError):
+                merge_started = False
+                raise Stop(10, "needs a human") from None
             timed_out = False
             try:
                 while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
@@ -297,9 +301,8 @@ def run():
     result = call(base + ["merge", watch["method"], head], env, deadline)
     if not isinstance(result, dict) or set(result) != {"merged"} or result["merged"] is not True:
         raise Stop(10, "needs a human")
-    for notice in notices:
-        print(notice)
-    print("merged")
+    sys.stdout.write("\n".join([*notices, "merged"]) + "\n")
+    sys.stdout.flush()
     return 0
 
 
