@@ -11,7 +11,16 @@ from unittest import mock
 import _bootstrap  # noqa: F401
 from v1_fixture import build_v1_store, verify_v1_fixture
 
-from shit import audit_export, cli, cli_store, store, store_backup, store_migrate
+from shit import (
+    audit_export,
+    cli,
+    cli_store,
+    privacy,
+    project,
+    store,
+    store_backup,
+    store_migrate,
+)
 
 
 class CommandTests(unittest.TestCase):
@@ -58,6 +67,76 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
             self.assertFalse(store.verify(conn, deep=True) or store.verify_tasks(conn))
             self.assertEqual(audit_export.render(store.audit_chains(conn)), (self.backup / 'audit-export-v1').read_bytes())
+
+    def test_lease_renew_and_release_after_migration(self):
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup))[0], 0)
+        root, identity = privacy.repo_root_identity(str(self.root))
+        with contextlib.closing(project.Project.open(root, identity)) as proj, contextlib.closing(store.connect(proj)) as conn:
+            row = conn.execute("SELECT task_id, lease_id, generation FROM leases WHERE task_id = 'live-one'").fetchone()
+            lease = dict(zip(('task_id', 'lease_id', 'generation'), row, strict=True))
+            store.queue_renew(conn, lease, '2026-01-01T01:07:20Z')
+            store.queue_release(conn, lease, '2026-01-01T01:07:21Z')
+            self.assertFalse(store.verify(conn, deep=True) or store.verify_tasks(conn))
+
+    def test_order_backup_completes_before_migration(self):
+        original_backup = store_backup.make_backup
+        original_migrate = store_migrate.migrate_v1_to_v2
+        steps = []
+        before = self.db.read_bytes()
+        def backup(conn, path):
+            self.assertEqual(self.db.read_bytes(), before)
+            result = original_backup(conn, path)
+            self.assertEqual(self.db.read_bytes(), before)
+            steps.append('backup')
+            return result
+        def migrate(conn, **kwargs):
+            self.assertEqual(steps, ['backup'])
+            steps.append('migration')
+            return original_migrate(conn, **kwargs)
+        with (mock.patch.object(store_backup, 'make_backup', side_effect=backup),
+              mock.patch.object(store_migrate, 'migrate_v1_to_v2', side_effect=migrate)):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup))[0], 0)
+        self.assertEqual(steps, ['backup', 'migration'])
+
+    def test_post_deep_verification_failure(self):
+        original = store.verify
+        def verify(conn, **kwargs):
+            if conn.execute('PRAGMA user_version').fetchone()[0] == 2:
+                return ['failed']
+            return original(conn, **kwargs)
+        with mock.patch.object(store, 'verify', side_effect=verify):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                             (8, '', cli_store.POST_FAILURE + '\n'))
+
+    def test_interrupt_before_commit_is_fixed(self):
+        with mock.patch.object(store_backup, 'make_backup', side_effect=KeyboardInterrupt):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                             (8, '', 'migrate: migration failed\n'))
+        self.assertTrue(verify_v1_fixture(self.db))
+        self.assertFalse(self.backup.exists())
+
+    def test_tampered_chain_refused_without_changes(self):
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            trigger = conn.execute("SELECT sql FROM sqlite_master WHERE name='queue_entries_no_update'").fetchone()[0]
+            conn.execute('DROP TRIGGER queue_entries_no_update')
+            conn.execute("UPDATE queue_entries SET hash = CASE substr(hash,1,1) WHEN '0' THEN '1' ELSE '0' END || substr(hash,2) WHERE seq=1")
+            conn.execute(trigger)
+        before = hashlib.sha256(self.db.read_bytes()).digest()
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                         (8, '', 'migrate: migration failed\n'))
+        self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), before)
+        self.assertFalse(self.backup.exists())
+
+    def test_corrupt_backup_export_is_removed(self):
+        original = store_backup._write
+        def corrupt(path, data):
+            return original(path, b'corrupt' if str(path).endswith('audit-export-v1') else data)
+        before = hashlib.sha256(self.db.read_bytes()).digest()
+        with mock.patch.object(store_backup, '_write', side_effect=corrupt):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                             (8, '', 'migrate: migration failed\n'))
+        self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), before)
+        self.assertFalse(self.backup.exists())
 
     def test_stale_backup(self):
         real = store_backup.make_backup
