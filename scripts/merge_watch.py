@@ -174,8 +174,7 @@ def run():
             if allowance is None:
                 raise Stop(11, "gate files changed, needs a human")
             print("gate change allowance used")
-    contents = []
-    for path in watch["gate_files"]:
+    def read_gate_file(path):
         if not config.valid_relative_path(path, 200) or path.endswith("/"):
             raise Stop(10, "needs a human")
         try:
@@ -196,18 +195,28 @@ def run():
         if ("\x00" in content or size > watch["grammar_max_bytes"]
                 or len(content.splitlines()) > watch["grammar_max_lines"]):
             raise Stop(10, "needs a human")
-        contents.append(content)
+        return content
+
+    contents = [read_gate_file(path) for path in watch["gate_files"]]
+    scripts = []
     for content in contents:
         try:
-            refusal = gate_grammar.inspect_workflow(
+            refusal, found = gate_grammar.scan_workflow(
                 content, watch["grammar_interpreters"], watch["grammar_flags"],
                 is_protected, watch["grammar_max_lines"], watch["grammar_max_bytes"])
         except Exception:  # noqa: BLE001 - an unexpected check failure must refuse
-            refusal = ("workflow shape", "internal")
+            refusal, found = ("workflow shape", "internal"), []
         if refusal is not None:
             klass = refusal[0] if refusal[0] in ("workflow shape", "expression", "shell syntax",
                                                   "unsupported command", "unprotected script") else "workflow shape"
             raise Stop(12, f"gate workflow refused: {klass}; needs a human")
+        for path in found:
+            if path not in scripts:
+                scripts.append(path)
+                if len(scripts) > 16:
+                    raise Stop(12, "gate workflow refused: unsupported command; needs a human")
+    for path in scripts:
+        read_gate_file(path)
     result = call(base + ["merge", watch["method"], head], env, deadline)
     if not isinstance(result, dict) or set(result) != {"merged"} or result["merged"] is not True:
         raise Stop(10, "needs a human")

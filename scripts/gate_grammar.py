@@ -17,7 +17,7 @@ DETAILS = (
     'redirect-angle', 'paren', 'brace', 'asterisk', 'question', 'exclamation',
     'tilde', 'hash-inside', 'double-space-or-tab', 'leading-trailing-space',
     'nonascii', 'first-token', 'flag', 'script-path', 'script-unprotected',
-    'arg-chars', 'too-many-args',
+    'arg-chars', 'too-many-args', 'too-many-scripts',
 )
 
 
@@ -120,6 +120,7 @@ def _line(line, interpreters, flags, is_protected):
         raise GateRefusal('unsupported command', 'too-many-args')
     if any(not re.fullmatch(r'[A-Za-z0-9._/=:+@%,\-]{1,100}', arg) for arg in args):
         raise GateRefusal('shell syntax', 'arg-chars')
+    return normalized
 
 
 def _inspect(text, interpreters, flags, is_protected, max_lines, max_bytes):
@@ -146,6 +147,7 @@ def _inspect(text, interpreters, flags, is_protected, max_lines, max_bytes):
     if len(jobs) > 200:
         raise GateRefusal('workflow shape', 'too-many-jobs')
     count = 0
+    scripts = []
     for job in jobs.values():
         if not isinstance(job, dict):
             raise GateRefusal('workflow shape', 'job-shape')
@@ -188,20 +190,30 @@ def _inspect(text, interpreters, flags, is_protected, max_lines, max_bytes):
             if not lines:
                 raise GateRefusal('workflow shape', 'empty-run')
             for line in lines:
-                _line(line, interpreters, flags, is_protected)
+                path = _line(line, interpreters, flags, is_protected)
+                if path not in scripts:
+                    scripts.append(path)
+                    if len(scripts) > 16:
+                        raise GateRefusal('unsupported command', 'too-many-scripts')
+    return scripts
+
+
+def scan_workflow(text, interpreters, flags, is_protected, max_lines, max_bytes):
+    """Return a content-free refusal and the accepted unique script paths."""
+    try:
+        scripts = _inspect(text, interpreters, flags, is_protected, max_lines, max_bytes)
+    except gate_yaml.ParseError as exc:
+        return ('workflow shape', 'parse-' + exc.reason), []
+    except GateRefusal as exc:
+        return (exc.klass, exc.detail), []
+    except Exception:  # noqa: BLE001 - fail closed on unexpected errors
+        return ('workflow shape', 'internal'), []
+    return None, scripts
 
 
 def inspect_workflow(text, interpreters, flags, is_protected, max_lines, max_bytes):
     """Return a content-free refusal, or None on acceptance."""
-    try:
-        _inspect(text, interpreters, flags, is_protected, max_lines, max_bytes)
-    except gate_yaml.ParseError as exc:
-        return 'workflow shape', 'parse-' + exc.reason
-    except GateRefusal as exc:
-        return exc.klass, exc.detail
-    except Exception:  # noqa: BLE001 - fail closed on unexpected errors
-        return 'workflow shape', 'internal'
-    return None
+    return scan_workflow(text, interpreters, flags, is_protected, max_lines, max_bytes)[0]
 
 
 def check_workflow(text, interpreters, flags, is_protected, max_lines, max_bytes):

@@ -77,6 +77,7 @@ CASES += [
     ('assignment', workflow('PYTHONPATH=x python3 scripts/check.py'), 'unsupported command', 'first-token'),
     ('flag', workflow('python3 -c pass'), 'unsupported command', 'flag'),
     ('unprotected', workflow('python3 other/check.py'), 'unprotected script', 'script-unprotected'),
+    ('many scripts', workflow('|\n' + ''.join(f'          python3 scripts/s{i}.py\n' for i in range(17))), 'unsupported command', 'too-many-scripts'),
     ('many args', workflow('python3 scripts/check.py ' + ' '.join(['x'] * 17)), 'unsupported command', 'too-many-args'),
     ('setup option', workflow('sudo apt-get install -o option package'), 'unsupported command', 'first-token'),
     ('setup file', workflow('sudo apt-get install ./package.deb'), 'unsupported command', 'first-token'),
@@ -108,6 +109,15 @@ class GrammarTests(unittest.TestCase):
                      workflow() + '  second:\n    needs: build\n    steps:\n      - run: python3 scripts/check.py\n'):
             with self.subTest(text=text):
                 self.assertIsNone(inspect(text))
+
+    def test_scan_scripts(self):
+        text = workflow('|\n          python3 ./scripts/a.sh\n          python3 scripts/a.sh\n          bash scripts/b.sh\n')
+        self.assertEqual(grammar.scan_workflow(text, ['python3', 'bash'], [], lambda _: True, 100, 10000),
+                         (None, ['scripts/a.sh', 'scripts/b.sh']))
+        self.assertEqual(grammar.scan_workflow(workflow('bad'), [], [], lambda _: True, 100, 10000)[1], [])
+        with patch.object(grammar.gate_yaml, 'parse', side_effect=RuntimeError()):
+            self.assertEqual(grammar.scan_workflow(text, [], [], lambda _: True, 100, 10000),
+                             (('workflow shape', 'internal'), []))
 
     def test_metadata_variants(self):
         for trigger in ('pull_request_target', 'workflow_run', 'workflow_call', 'schedule',

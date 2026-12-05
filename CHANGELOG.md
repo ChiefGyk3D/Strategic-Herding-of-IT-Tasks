@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Verify gate workflow scripts are regular files at the pinned head before merging.
+
 - Enforce the configured gate workflow grammar before merge, with content-free refusals (#190).
 
 - Add a pinned GitHub CLI adapter for the merge watcher (#195).
