@@ -100,7 +100,7 @@ class MergeWatchTests(unittest.TestCase):
         cases = {
             "gate_files": [1, [1], [""], ["/a"], ["a//b"], ["a/../b"], ["a/"], ["."], ["a/."], ["./"], ["é"], ["a\x00b"], ["x" * 201], ["a", "a"], [str(i) for i in range(17)]],
             "grammar_interpreters": [1, [1], ["Bad"], ["a_b"], ["x" * 65], ["a", "a"], [str(i) for i in range(17)]],
-            "grammar_flags": [1, [1], ["e"], ["-"], ["--"], ["-a_b"], ["-" + "a" * 64], ["-e", "-e"], ["-" + str(i) for i in range(17)]],
+            "grammar_flags": [1, [1], ["e"], ["-"], ["--"], ["-a_b"], ["-" + "a" * 64], ["-e", "-e"], ["-" + str(i) for i in range(17)], *[[flag] for flag in ("-ex", "-mfoo", "-cpass", "--foo=bar", "--Upper", "-W", "-X", "-O", "-p", "-c", "-m", "-s", "-i", "--command", "--module", "--rcfile", "--init-file")]],
             "grammar_setup_installers": [1, [1], ["Bad"], ["a_b"], ["x" * 65], ["a", "a"], [str(i) for i in range(9)]],
         }
         for kind, values in cases.items():
@@ -108,10 +108,30 @@ class MergeWatchTests(unittest.TestCase):
                 with self.subTest(kind=kind, value=value):
                     self.assertEqual(code_of(config._check_value, kind, value), 3)
         for kind, value in (("gate_files", ["a/b"]), ("grammar_interpreters", ["python3"]),
-                            ("grammar_flags", ["-e", "--quiet"]), ("grammar_setup_installers", ["apt-get"])):
+                            ("grammar_flags", ["-e", "-x", "-u", "-9", "--quiet", "--no-cache"]), ("grammar_setup_installers", ["apt-get"])):
             self.assertEqual(config._check_value(kind, value), value)
         with self.assertRaises(ContractError):
             config.parse(GOOD + WATCH + 'grammar_unknown = []\n')
+
+    def test_grammar_denied_entries_and_allowed_defaults(self):
+        flags = ("-c", "-m", "-s", "-i", "-W", "-X", "-O", "-p", "--command", "--module", "--rcfile", "--init-file",
+                 "-n", "-h", "-V", "--help", "--version", "--check", "--dry-run", "--noexec", "--syntax-only",
+                 "--compile", "--list", "-l", "-t", "-D", "-d")
+        interpreters = ("true", "false", "echo", "cat", "test", "printf", "exit", ":", "read", "type", "command",
+                        "builtin", "env", "sudo", "time", "nice", "nohup", "xargs", "timeout", "eval", "exec",
+                        "source", ".", "sh/bash", "python3.11")
+        for kind, entries in (("grammar_flags", flags), ("grammar_interpreters", interpreters)):
+            for entry in entries:
+                with self.subTest(kind=kind, entry=entry):
+                    self.assertEqual(code_of(config._check_value, kind, [entry]), 3, entry)
+        for kind, entries in (("grammar_flags", ["-e", "-x", "-u", "-v", "--quiet"]),
+                              ("grammar_interpreters", ["python3", "bash", "perl"])):
+            for entry in entries:
+                with self.subTest(kind=kind, entry=entry):
+                    self.assertEqual(config._check_value(kind, [entry]), [entry])
+        watch = config.parse(GOOD + WATCH + 'protect_paths = ["a/"]\ngate_files = ["a/b.yml"]\n')["merge_watch"]
+        for kind in ("grammar_flags", "grammar_interpreters"):
+            self.assertEqual(config._check_value(kind, watch[kind]), watch[kind])
 
     def test_grammar_limits(self):
         for kind, low, high in (("grammar_max_bytes", 1024, 262144), ("grammar_max_lines", 10, 20000)):

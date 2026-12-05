@@ -12,7 +12,10 @@ import tempfile
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+import gate_grammar
+
 from shit import config
 from shit.errors import ShitError
 
@@ -149,6 +152,26 @@ def run():
     if latest["head"] != head:
         raise Stop(4, "head moved")
     protected = watch["protect_paths"]
+    def normalize_entries(entries):
+        return [(posixpath.normpath(item.rstrip("/")), item.endswith("/")) for item in entries]
+
+    normalized = normalize_entries(protected)
+    baseline = normalize_entries(["config.toml", "scripts/merge_watch.py", "scripts/gate_grammar.py",
+                                  "scripts/gate_yaml.py", "scripts/gh_adapter.py"])
+
+    def is_protected(path):
+        path = posixpath.normpath(path)
+        return any(path == item or (directory and (item == "." or path.startswith(item + "/")))
+                   for item, directory in normalized + baseline)
+
+    def is_dir_protected(path):
+        path = posixpath.normpath(path)
+        return any(directory and (item == "." or path == item or path.startswith(item + "/"))
+                   for item, directory in normalized)
+
+    def is_dir_entry(path):
+        return any(directory and posixpath.normpath(path) == item for item, directory in normalized)
+
     if protected:
         changed = call(base + ["changed", head], env, deadline)
         if (not isinstance(changed, dict) or set(changed) != {"head", "changes"}
@@ -158,14 +181,12 @@ def run():
                 or len(changed["changes"]) > 1000
                 or any(not valid_change(change) for change in changed["changes"])):
             raise Stop(10, "needs a human")
-        normalized = [(posixpath.normpath(item.rstrip("/")), item.endswith("/")) for item in protected + ["config.toml", "scripts/merge_watch.py"]]
-        if any(posixpath.normpath(path) == item or (directory and (item == "." or posixpath.normpath(path).startswith(item + "/")))
-               for change in changed["changes"] for path in (change["path"], change.get("previous_path", change["path"]))
-               for item, directory in normalized):
+        if any(is_protected(path) for change in changed["changes"]
+               for path in (change["path"], change.get("previous_path", change["path"]))):
             if allowance is None:
                 raise Stop(11, "gate files changed, needs a human")
             print("gate change allowance used")
-    for path in watch["gate_files"]:
+    def read_gate_file(path):
         if not config.valid_relative_path(path, 200) or path.endswith("/"):
             raise Stop(10, "needs a human")
         try:
@@ -186,6 +207,28 @@ def run():
         if ("\x00" in content or size > watch["grammar_max_bytes"]
                 or len(content.splitlines()) > watch["grammar_max_lines"]):
             raise Stop(10, "needs a human")
+        return content
+
+    contents = [read_gate_file(path) for path in watch["gate_files"]]
+    scripts = []
+    for content in contents:
+        try:
+            refusal, found = gate_grammar.scan_workflow(
+                content, watch["grammar_interpreters"], watch["grammar_flags"],
+                is_protected, is_dir_protected, is_dir_entry, watch["grammar_max_lines"], watch["grammar_max_bytes"])
+        except Exception:  # noqa: BLE001 - an unexpected check failure must refuse
+            refusal, found = ("workflow shape", "internal"), []
+        if refusal is not None:
+            klass = refusal[0] if refusal[0] in ("workflow shape", "expression", "shell syntax",
+                                                  "unsupported command", "unprotected script") else "workflow shape"
+            raise Stop(12, f"gate workflow refused: {klass}; needs a human")
+        for path in found:
+            if path not in scripts:
+                scripts.append(path)
+                if len(scripts) > 16:
+                    raise Stop(12, "gate workflow refused: unsupported command; needs a human")
+    for path in scripts:
+        read_gate_file(path)
     result = call(base + ["merge", watch["method"], head], env, deadline)
     if not isinstance(result, dict) or set(result) != {"merged"} or result["merged"] is not True:
         raise Stop(10, "needs a human")

@@ -2,11 +2,19 @@
 
 ## Unreleased
 
+- Reject gate grammar flags and interpreter commands that can prevent protected scripts from running (#190).
+
+- Require explicit directory protection for gate scripts to prevent sibling-file shadowing (#190).
+
+- Verify gate workflow scripts are regular files at the pinned head before merging.
+
+- Enforce the configured gate workflow grammar before merge, with content-free refusals (#190).
+
 - Add a pinned GitHub CLI adapter for the merge watcher (#195).
 
 - Read and validate each pinned gate workflow file response before merging; workflow parsing is not yet implemented (#189).
 
-- Validate opt-in gate workflow grammar configuration; enforcement is not yet implemented (#188).
+- Validate opt-in gate workflow grammar configuration (#188).
 
 - Add an opt-in `web-read` routing class restricted to configured roles (#170).
 - Add a coworker testing guide and structured feedback and bug forms (#146).

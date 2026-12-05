@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -49,6 +50,10 @@ Path(os.environ["RECORD"] + ".env").write_text(json.dumps(sorted(os.environ)))
 command = sys.argv[3]
 with open(os.environ["RECORD"] + ".calls", "a") as calls: calls.write(command + "\\n")
 with open(os.environ["RECORD"] + ".args", "a") as args: args.write(json.dumps(sys.argv[1:]) + "\\n")
+if command == "gatefiles" and sys.argv[4].endswith(".py") and mode == "script_failure": sys.exit(1)
+if command == "gatefiles" and sys.argv[4].endswith(".py") and mode == "script_raw":
+    sys.stdout.write(os.environ["RAW_STATUS"])
+    sys.exit(0)
 if command == "gatefiles" and mode == "second_failure" and sys.argv[4] == "ci/second.yml": sys.exit(1)
 head = "a" * 40
 if command == "gatefiles" and mode == "gate_failure":
@@ -98,7 +103,7 @@ if mode in ("race", "rules_changed") and command == "merge":
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
-elif command == "gatefiles": print(json.dumps({"head": head, "path": sys.argv[4], "content": "ok"}))
+elif command == "gatefiles": print(json.dumps({"head": head, "path": sys.argv[4], "content": Path(os.environ["RECORD"] + "." + Path(sys.argv[4]).name).read_text()}))
 elif command == "changed": print(json.dumps({"head": head, "changes": []}))
 elif command == "head": print(json.dumps({"head": "b" * 40 if mode in ("moved", "moves_after_status") else head}))
 elif command == "merge":
@@ -106,6 +111,13 @@ elif command == "merge":
     print(json.dumps({"merged": True}))
 ''')
         fake.chmod(0o755)
+        self.workflow("gate.yml", "python3 ci/check.py")
+        self.workflow("second.yml", "python3 ci/check.py")
+        (self.path / "record.check.py").write_text("SCRIPT_CONTENT_SECRET")
+
+    def workflow(self, name, command, prefix=""):
+        (self.path / ("record." + name)).write_text(
+            prefix + "jobs:\n  gate:\n    steps:\n      - run: " + command + "\n")
 
     def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status", allowance=None):
         env = os.environ.copy()
@@ -125,8 +137,107 @@ elif command == "merge":
         (self.path / "record.calls").unlink()
         self.enable_gate()
         self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(json.loads((self.path / "record").read_text()),
+                         ["example/project", "12", "merge", "squash", HEAD])
         self.assertEqual((self.path / "record.calls").read_text().splitlines(),
-                         ["status", "head", "changed", "gatefiles", "merge"])
+                         ["status", "head", "changed", "gatefiles", "gatefiles", "merge"])
+
+    def test_script_reads_are_pinned_ordered_and_deduplicated(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text().replace('["ci/gate.yml"]', '["ci/gate.yml", "ci/second.yml"]'))
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0)
+        calls = [json.loads(line) for line in (self.path / "record.args").read_text().splitlines()]
+        self.assertEqual([c[2:] for c in calls], [["status", HEAD], ["head"], ["changed", HEAD],
+            ["gatefiles", "ci/gate.yml", HEAD], ["gatefiles", "ci/second.yml", HEAD],
+            ["gatefiles", "ci/check.py", HEAD], ["merge", "squash", HEAD]])
+        self.assertNotIn(b"SCRIPT_CONTENT_SECRET", result.stdout + result.stderr)
+
+    def test_script_read_refusals(self):
+        self.enable_gate()
+        good = {"head": HEAD, "path": "ci/check.py", "content": "ok"}
+        answers = [{**good, "head": "b" * 40}, {**good, "path": "ci/other.py"},
+                   {**good, "extra": 1}, {**good, "content": 1},
+                   {**good, "content": "a\x00b"}, {**good, "content": "x" * 1025},
+                   {**good, "content": "x\n" * 11}]
+        raw_answers = [json.dumps(x) for x in answers] + [
+            '{"head":"' + HEAD + '","head":"' + HEAD + '","path":"ci/check.py","content":"ok"}']
+        for mode, raw in [("script_failure", None)] + [("script_raw", x) for x in raw_answers]:
+            with self.subTest(mode=mode, raw=raw):
+                (self.path / "record").unlink(missing_ok=True)
+                result = self.invoke(mode, raw=raw)
+                self.assertEqual((result.returncode, result.stderr), (10, b"needs a human\n"))
+                self.assertFalse((self.path / "record").exists())
+
+    def test_too_many_scripts_across_workflows(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text().replace('["ci/gate.yml"]', '["ci/gate.yml", "ci/second.yml"]').replace('grammar_max_lines = 10', 'grammar_max_lines = 100'))
+        for name, indices in (("gate.yml", range(9)), ("second.yml", range(9, 17))):
+            self.workflow(name, "|\n" + "".join(f"          python3 ci/s{i}.py\n" for i in indices))
+        result = self.invoke()
+        self.assertEqual(result.returncode, 12)
+        self.assertIn(b"unsupported command", result.stderr)
+        calls = [json.loads(line) for line in (self.path / "record.args").read_text().splitlines()]
+        self.assertEqual([c[3] for c in calls if c[2] == "gatefiles"], ["ci/gate.yml", "ci/second.yml"])
+        self.assertFalse((self.path / "record").exists())
+
+    def test_grammar_refusals_and_no_leaks(self):
+        self.enable_gate()
+        marker = "SECRET_MARKER"
+        cases = {
+            "workflow shape": ("python3 ci/check.py", marker + ": bad\n"),
+            "expression": ("python3 ci/check.py", "# ${{ " + marker + " }}\n"),
+            "shell syntax": ("python3 ci/check.py;" + marker, ""),
+            "unsupported command": ("unknown ci/check.py " + marker, ""),
+            "unprotected script": ("python3 elsewhere/check.py " + marker, ""),
+        }
+        for klass, (command, prefix) in cases.items():
+            with self.subTest(klass=klass):
+                self.workflow("gate.yml", command, prefix)
+                (self.path / "record").unlink(missing_ok=True)
+                result = self.invoke()
+                self.assertEqual(result.returncode, 12)
+                self.assertEqual(result.stderr, f"gate workflow refused: {klass}; needs a human\n".encode())
+                self.assertNotIn(marker.encode(), result.stdout + result.stderr)
+                self.assertFalse((self.path / "record").exists())
+
+    def test_grammar_second_file_and_allowance(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text().replace('["ci/gate.yml"]', '["ci/gate.yml", "ci/second.yml"]'))
+        self.workflow("second.yml", "python3 elsewhere/check.py")
+        result = self.invoke()
+        self.assertEqual(result.returncode, 12)
+        self.assertFalse((self.path / "record").exists())
+        self.assertEqual((self.path / "record.calls").read_text().splitlines(),
+                         ["status", "head", "changed", "gatefiles", "gatefiles"])
+        raw = json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": "ci/gate.yml"}]})
+        result = self.invoke("raw", raw=raw, raw_command="changed", allowance=HEAD)
+        self.assertEqual(result.returncode, 12)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_grammar_exception_refuses(self):
+        self.enable_gate()
+        spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        responses = [{"head": HEAD, "checks": {"CI green": "green"}, "unresolved_threads": 0},
+                     {"head": HEAD}, {"head": HEAD, "changes": []},
+                     {"head": HEAD, "path": "ci/gate.yml", "content": "valid"}]
+        with mock.patch.object(module.config, "read", return_value={"merge_watch": {
+            "gate": "CI green", "method": "squash", "forge_cli": "fake", "required_checks": ["CI green"],
+            "wait_seconds": 10, "threads": "refuse", "protect_paths": ["ci/"], "gate_files": ["ci/gate.yml"],
+            "grammar_interpreters": ["python3"], "grammar_flags": [], "grammar_max_bytes": 1024,
+            "grammar_max_lines": 10}, "tracker": {"repository": "example/project"}}), \
+             mock.patch.object(module, "call", side_effect=responses) as call, \
+             mock.patch.object(module.gate_grammar, "scan_workflow", side_effect=RuntimeError("secret")), \
+             mock.patch.object(module.sys, "argv", ["watch", "12", HEAD]), self.assertRaises(module.Stop) as caught:
+            module.run()
+        self.assertEqual((caught.exception.code, caught.exception.message),
+                         (12, "gate workflow refused: workflow shape; needs a human"))
+        self.assertEqual(call.call_count, 4)
 
     def test_gatefiles_refusals(self):
         self.enable_gate()
@@ -181,6 +292,30 @@ elif command == "merge":
         self.assertEqual(caught.exception.code, 10)
         self.assertEqual(call.call_count, 2)
 
+    def test_script_directory_protection(self):
+        path = self.path / "config.toml"
+        base = path.read_text()
+        for script, entries, expected in (
+            ("scripts/check.py", '["ci/gate.yml", "scripts/check.py"]', 12),
+            ("scripts/check.py", '["ci/gate.yml", "scripts", "scripts/check.py"]', 12),
+            ("scripts/check.py", '["ci/gate.yml", "scripts/"]', 0),
+            ("ci/lint/check.sh", '["ci/"]', 0),
+            ("ci/lint/check.sh", '["ci/gate.yml", "ci/lint/check.sh", "ci/other/"]', 12),
+            ("check.py", '["ci/", "check.py"]', 12),
+            ("check.py", '["./"]', 0),
+        ):
+            with self.subTest(script=script, entries=entries):
+                path.write_text(base + f'protect_paths = {entries}\ngate_files = ["ci/gate.yml"]\n')
+                self.workflow("gate.yml", "python3 " + script)
+                (self.path / ("record." + Path(script).name)).write_text("pass")
+                record = self.path / "record"
+                record.unlink(missing_ok=True)
+                result = self.invoke()
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(record.exists(), expected == 0)
+                if expected:
+                    self.assertIn(b"unprotected script", result.stderr + result.stdout)
+
     def test_protected_paths(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text() + 'protect_paths = ["ci/gate.yml", "scripts/"]\n')
@@ -214,10 +349,52 @@ elif command == "merge":
         self.assertIn(b"gate change allowance used", result.stdout)
         self.assertEqual(self.invoke("raw", raw=raw, raw_command="changed", allowance="b" * 40).returncode, 2)
 
+    def test_directory_script_operand(self):
+        self.enable_gate()
+        path = self.path / "config.toml"
+        original = path.read_text()
+        for entries in ('["ci/", "scripts/"]', '["ci/", "scripts/", "./"]'):
+            with self.subTest(entries=entries):
+                path.write_text(original.replace('["ci/"]', entries))
+                self.workflow("gate.yml", "python3 scripts")
+                (self.path / "record.scripts").write_text("pass")
+                (self.path / "record").unlink(missing_ok=True)
+                result = self.invoke()
+                self.assertEqual(result.returncode, 12)
+                self.assertIn(b"unprotected script", result.stderr)
+                self.assertFalse((self.path / "record").exists())
+                self.workflow("gate.yml", "python3 scripts/check.py")
+                self.assertEqual(self.invoke().returncode, 0)
+
+    def test_checkout_root_cannot_shadow_imports(self):
+        self.enable_gate()
+        self.workflow("gate.yml", "python3 -c bad")
+        shutil.copytree(ROOT / "scripts", self.path / "scripts")
+        shutil.copytree(ROOT / "shit", self.path / "shit")
+        for name in ("gate_grammar", "gate_yaml", "json"):
+            (self.path / (name + ".py")).write_text('print("SHADOW_MARKER_' + name + '")\nraise SystemExit(0)\n')
+        (self.path / "bin").mkdir()
+        shutil.copy(self.path / "fake-forge", self.path / "bin/fake-forge")
+        env = os.environ.copy()
+        env.update(PATH=str(self.path / "bin") + os.pathsep + env["PATH"], RECORD=str(self.path / "record"))
+        result = subprocess.run(["python3", str(self.path / "scripts/merge_watch.py"), "12", HEAD],
+                                cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 12, result.stderr)
+        self.assertNotIn(b"SHADOW_MARKER", result.stdout + result.stderr)
+        self.assertFalse((self.path / "record").exists())
+        launcher = ("import json, runpy, sys; sys.path.insert(0, sys.argv[1]); "
+                    "sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+        result = subprocess.run(["python3", "-I", "-c", launcher, str(self.path),
+                                 str(self.path / "scripts/merge_watch.py"), "12", HEAD],
+                                cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 12, result.stderr)
+        self.assertNotIn(b"SHADOW_MARKER", result.stdout + result.stderr)
+
     def test_builtin_baseline(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text() + 'protect_paths = ["ci/gate.yml"]\n')
-        for name in ("config.toml", "scripts/merge_watch.py"):
+        for name in ("config.toml", "scripts/merge_watch.py", "scripts/gate_grammar.py",
+                     "scripts/gate_yaml.py", "scripts/gh_adapter.py"):
             with self.subTest(name=name):
                 raw = json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": name}]})
                 self.assertEqual(self.invoke("raw", raw=raw, raw_command="changed").returncode, 11)
