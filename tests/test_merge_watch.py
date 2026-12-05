@@ -127,6 +127,34 @@ elif command == "merge":
             env["RAW_COMMAND"] = raw_command
         return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head] + (["--allow-gate-change", allowance] if allowance is not None else []) + [item for pair in setup for item in ("--allow-setup-line", *pair)], cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
 
+    def assert_usage_guard_refuses(self, args):
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], RECORD=str(self.path / "record"))
+        result = subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), *args],
+                                cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"usage or config error\n")
+        calls = self.path / "record.calls"
+        self.assertNotIn("merge", calls.read_text().splitlines() if calls.exists() else [])
+        self.assertFalse(calls.exists(), "usage error must precede all forge calls")
+
+    def test_argument_count_guard_refuses_zero_and_one_argument(self):
+        for args in ([], ["12"]):
+            with self.subTest(args=args):
+                self.assert_usage_guard_refuses(args)
+
+    def test_unknown_option_guard_refuses_unrecognized_option(self):
+        self.assert_usage_guard_refuses(["12", HEAD, "--allow-foo"])
+
+    def test_setup_installers_guard_refuses_empty_installers(self):
+        line = "sudo apt-get install -y python3"
+        self.assert_usage_guard_refuses(["12", HEAD, "--allow-setup-line", HEAD, line])
+    def test_setup_installers_guard_refuses_invalid_grammar(self):
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        self.assert_usage_guard_refuses(["12", HEAD, "--allow-setup-line", HEAD, "apt-get install -o x"])
+
     def enable_gate(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text() + 'protect_paths = ["ci/"]\ngate_files = ["ci/gate.yml"]\ngrammar_max_bytes = 1024\ngrammar_max_lines = 10\n')
