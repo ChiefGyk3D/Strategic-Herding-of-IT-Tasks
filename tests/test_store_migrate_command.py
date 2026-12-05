@@ -49,6 +49,60 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn(str(self.root), out.getvalue() + err.getvalue())
         return code, out.getvalue(), err.getvalue()
 
+    def test_unknown_subcommand_is_usage_and_creates_nothing(self):
+        before = self.db.read_bytes()
+        self.assertEqual(self.run_command('frobnicate', '--backup-dir', str(self.backup)),
+                         (2, '', 'shit: usage error\n'))
+        self.assertFalse(self.backup.exists())
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_newer_schema_is_reported_without_changes(self):
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            conn.execute('PRAGMA user_version = 3')
+        before = self.db.read_bytes()
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                         (8, '', 'store: schema is newer than supported\n'))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertFalse(self.backup.exists())
+
+    def test_cleanup_exception_after_commit(self):
+        real = store_migrate.migrate_v1_to_v2
+        class Proxy:
+            def __init__(self, conn, error):
+                self.conn, self.error, self.committed = conn, error, False
+            @property
+            def in_transaction(self):
+                return self.conn.in_transaction
+            def execute(self, sql, *args):
+                if self.committed and sql.startswith('PRAGMA foreign_keys ='):
+                    raise self.error
+                result = self.conn.execute(sql, *args)
+                if sql == 'COMMIT':
+                    self.committed = True
+                return result
+        for error in (ValueError(), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                def migrate(conn, _error=error, **kwargs):
+                    return real(Proxy(conn, _error), **kwargs)
+                with mock.patch.object(store_migrate, 'migrate_v1_to_v2', side_effect=migrate):
+                    self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                                     (8, '', cli_store.POST_FAILURE + '\n'))
+                with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+                    self.assertEqual(store_migrate.schema_version(conn), 2)
+                if isinstance(error, ValueError):
+                    self.backup = self.root / 'backup2'
+                    self.db.unlink()
+                    build_v1_store(self.db)
+
+    def test_version_reread_after_unmarked_commit(self):
+        real = store_migrate.migrate_v1_to_v2
+        def migrate(conn, **kwargs):
+            real(conn, **kwargs)
+            raise ValueError('ambiguous')
+        with mock.patch.object(store_migrate, 'migrate_v1_to_v2', side_effect=migrate):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                             (8, '', cli_store.POST_FAILURE + '\n'))
+
     def test_success_and_order(self):
         real = store_backup.make_backup
         def backup(conn, path):

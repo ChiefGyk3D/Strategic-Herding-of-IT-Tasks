@@ -51,7 +51,7 @@ ALLOWED_METHODS = {
     "_open_once": {"execute", "setconfig"}, "_install_schema": {"execute"}, "_check_header": {"execute"},
     "_check_settings": {"execute"}, "fingerprint": {"execute"}, "expected_fingerprint": {"execute"},
     "write_transaction": {"execute"}, "_fail_transaction": {"execute"}, "_verify_unmapped": {"execute"},
-    "_check_json": {"execute"},
+    "_check_json": {"execute"}, "copy_database": {"backup"},
     # C3 (issue 61): reads, the snapshot owner and the three write helpers. Every statement in a write helper is a
     # literal; the writes sit lexically inside `with write_transaction(conn)`.
     "read_snapshot": {"execute"}, "_task_row": {"execute"}, "_history_rows": {"execute"}, "get_record": {"execute"},
@@ -80,7 +80,7 @@ ALLOWED_METHODS = {
 IN_TRANSACTION = {"_append_entry", "_lifecycle_step", "_insert_lease", "_renew_lease_row", "_drop_lease", "_take_slot",
                   "_release_slots", "_expire", "_maintain", "_begin"}
 ALLOWED_REFLECTION = {("_open_once", "setconfig")}
-CONNECTORS = {"_open_once", "expected_fingerprint"}
+CONNECTORS = {"_open_once", "expected_fingerprint", "copy_database"}
 # The only functions that may assemble SQL text: schema DDL from this code's own vocabulary.
 BUILDERS = {(STORE, name) for name in (
     "schema_statements", "_guard", "_no_pair", "_queue_guards", "_lease_guards", "_chain_guard", "_stamp_check",
@@ -293,6 +293,8 @@ def _connect_shape_ok(call, function):
     first = call.args[0]
     if function == "_open_once":
         return isinstance(first, ast.Call) and isinstance(first.func, ast.Name) and first.func.id == "_uri"
+    if function == "copy_database":
+        return isinstance(first, ast.Name) and first.id == "dest_path"
     if function == "expected_fingerprint":
         return _text(first) == ":memory:"
     return False

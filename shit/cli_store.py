@@ -25,12 +25,17 @@ def main(argv=None):
     project = None
     conn = None
     committed = False
+    path = None
     try:
         root, identity = repo_root_identity(None)
         project = Project.open(root, identity)
         path = os.path.join(project._root, store.DB_NAME)
         conn = store.connect_for_migration(path, timeout=TIMEOUT)
-        if conn.execute('PRAGMA user_version').fetchone()[0] == 2:
+        version = store_migrate.schema_version(conn)
+        if version > 2:
+            print('store: schema is newer than supported', file=sys.stderr)
+            return FAILED_CLOSED
+        if version == 2:
             print('store: schema is already current', file=sys.stderr)
             return FAILED_CLOSED
         backup = store_backup.make_backup(conn, args[2])
@@ -49,7 +54,16 @@ def main(argv=None):
         print('backup manifest sha256 ' + backup['manifest_sha256'])
         return 0
     except BaseException as exc:  # noqa: BLE001  # fixed messages, including interrupts
-        if committed:
+        if not committed and not isinstance(exc, store_migrate.MigrationCommitted) and path is not None:
+            try:
+                fresh = store.connect_for_migration(path, timeout=TIMEOUT)
+                try:
+                    committed = store_migrate.schema_version(fresh) == 2
+                finally:
+                    fresh.close()
+            except BaseException:  # noqa: BLE001, S110
+                pass
+        if committed or isinstance(exc, store_migrate.MigrationCommitted):
             message, code = POST_FAILURE, FAILED_CLOSED
         elif isinstance(exc, store_backup.BackupRefused) and str(exc) in (
                 store_backup.MESSAGES['exists'], store_backup.MESSAGES['parent']):

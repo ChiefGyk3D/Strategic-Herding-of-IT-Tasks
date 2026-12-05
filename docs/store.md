@@ -95,6 +95,6 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 | 8 | `migration: unexpected failure` | An unexpected error caused rollback. |
 | 8 | `migration: connection already in a transaction`, `migration: invalid application`, `migration: unsupported version`, `migration: invalid schema`, `migration: invalid chains`, or `migration: invalid reconciliation` | A migration precondition failed. |
 | 8 | `migration: foreign key check failed`, `migration: integrity check failed`, `migration: schema check failed`, `migration: row count check failed`, `migration: row digest check failed`, or `migration: provider check failed` | An in-transaction check failed and the migration rolled back. |
-| 8 | `migrate: post-migration verification failed; restore the backup` | Migration committed, but verification failed. |
+| 8 | `migrate: post-migration verification failed; restore the backup` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
 
 `shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Provider identity is not yet recorded on claims (stage 3), and caps are not yet enforced (stage 4).

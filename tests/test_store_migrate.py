@@ -354,6 +354,15 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(store_migrate._snapshot(self.conn), before)
         self.assertTrue(verify_v1_fixture(self.path))
 
+    def test_snapshot_queries_cover_v1_columns(self):
+        tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        self.assertEqual({name for name, _ in store_migrate.SNAPSHOT_QUERIES}, tables)
+        for name, sql in store_migrate.SNAPSHOT_QUERIES:
+            cursor = self.conn.execute(sql)
+            actual = [column[0] for column in cursor.description]
+            expected = [row[1] for row in self.conn.execute('PRAGMA table_info("' + name + '")')]
+            self.assertEqual(actual, expected, name)
+
     def test_idempotence(self):
         store_migrate.migrate_v1_to_v2(self.conn)
         before = store_migrate._snapshot(self.conn)

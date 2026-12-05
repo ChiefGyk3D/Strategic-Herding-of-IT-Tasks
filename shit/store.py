@@ -2569,3 +2569,12 @@ def audit_chains(conn):
             previous = digest
         out[chain] = items
     return out
+
+
+def copy_database(conn, dest_path):
+    """Copy an open database into an already-created backup file."""
+    dest = sqlite3.connect(dest_path, isolation_level=None)
+    try:
+        conn.backup(dest)
+    finally:
+        dest.close()

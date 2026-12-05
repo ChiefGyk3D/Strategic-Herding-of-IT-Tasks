@@ -61,11 +61,7 @@ def make_backup(conn, backup_dir):
         db = os.path.join(path, names[0])
         export = os.path.join(path, names[1])
         _write(db, b'')
-        dest = store.sqlite3.connect(db, isolation_level=None)
-        try:
-            conn.backup(dest)
-        finally:
-            dest.close()
+        store.copy_database(conn, db)
         fd = os.open(db, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
