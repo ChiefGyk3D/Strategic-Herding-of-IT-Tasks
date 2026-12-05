@@ -6,7 +6,63 @@ all final LFs, and |+ retains all final LFs represented by content lines.
 """
 import unicodedata
 
-REASONS = ("input", "limit", "indent", "syntax", "duplicate", "depth", "nodes")
+UNICODE = "unicode"
+NOT_TEXT = "not-text"
+TOO_MANY_BYTES = "too-many-bytes"
+TOO_MANY_LINES = "too-many-lines"
+LINE_TOO_LONG = "line-too-long"
+CONTROL_CHAR = "control-char"
+NODE_LIMIT = "node-limit"
+SINGLE_QUOTE_TAIL = "single-quote-tail"
+SINGLE_QUOTE_UNCLOSED = "single-quote-unclosed"
+DOUBLE_QUOTE_INVALID = "double-quote-invalid"
+DOUBLE_QUOTE_TAIL = "double-quote-tail"
+PLAIN_FORBIDDEN_START = "plain-forbidden-start"
+PLAIN_COLON_SPACE = "plain-colon-space"
+EMPTY_BLOCK_SCALAR = "empty-block-scalar"
+BLOCK_INDENT = "block-indent"
+BAD_MAPPING = "bad-mapping"
+BAD_KEY = "bad-key"
+CHILD_INDENT = "child-indent"
+DEPTH_LIMIT = "depth-limit"
+COLLECTION_INDENT = "collection-indent"
+DOC_MARKER = "doc-marker"
+SEQUENCE_ENTRY = "sequence-entry"
+INLINE_DEPTH_LIMIT = "inline-depth-limit"
+DUPLICATE_INLINE_KEY = "duplicate-inline-key"
+DUPLICATE_KEY = "duplicate-key"
+EMPTY_DOCUMENT = "empty-document"
+ROOT_INDENT = "root-indent"
+
+REASONS = (
+    UNICODE,
+    NOT_TEXT,
+    TOO_MANY_BYTES,
+    TOO_MANY_LINES,
+    LINE_TOO_LONG,
+    CONTROL_CHAR,
+    NODE_LIMIT,
+    SINGLE_QUOTE_TAIL,
+    SINGLE_QUOTE_UNCLOSED,
+    DOUBLE_QUOTE_INVALID,
+    DOUBLE_QUOTE_TAIL,
+    PLAIN_FORBIDDEN_START,
+    PLAIN_COLON_SPACE,
+    EMPTY_BLOCK_SCALAR,
+    BLOCK_INDENT,
+    BAD_MAPPING,
+    BAD_KEY,
+    CHILD_INDENT,
+    DEPTH_LIMIT,
+    COLLECTION_INDENT,
+    DOC_MARKER,
+    SEQUENCE_ENTRY,
+    INLINE_DEPTH_LIMIT,
+    DUPLICATE_INLINE_KEY,
+    DUPLICATE_KEY,
+    EMPTY_DOCUMENT,
+    ROOT_INDENT,
+)
 
 
 class ParseError(Exception):
@@ -19,30 +75,30 @@ def parse(text, max_lines, max_bytes):
     """Return mappings, sequences and strings, or refuse with a fixed reason."""
     try:
         return _parse(text, max_lines, max_bytes)
-    except RecursionError:
-        raise ParseError("depth") from None
     except UnicodeError:
-        raise ParseError("input") from None
+        raise ParseError(UNICODE) from None
 
 
 def _parse(text, max_lines, max_bytes):
     if not isinstance(text, str):
-        raise ParseError("input")
+        raise ParseError(NOT_TEXT)
     if len(text.encode("utf-8")) > max_bytes:
-        raise ParseError("limit")
+        raise ParseError(TOO_MANY_BYTES)
     lines = text.split("\n")
-    if len(lines) > max_lines or any(len(line) > 1000 for line in lines):
-        raise ParseError("limit")
+    if len(lines) > max_lines:
+        raise ParseError(TOO_MANY_LINES)
+    if any(len(line) > 1000 for line in lines):
+        raise ParseError(LINE_TOO_LONG)
     if any((ord(c) < 32 and c != "\n") or unicodedata.category(c) in ("Cc", "Cf")
            for c in text if c != "\n"):
-        raise ParseError("input")
+        raise ParseError(CONTROL_CHAR)
     count = 0
 
     def node(value):
         nonlocal count
         count += 1
         if count > 2000:
-            raise ParseError("nodes")
+            raise ParseError(NODE_LIMIT)
         return value
 
     def info(i):
@@ -70,25 +126,25 @@ def _parse(text, max_lines, max_bytes):
                         continue
                     tail = value[pos + 1:]
                     if tail and not (tail.startswith(" ") and tail.lstrip().startswith("#")):
-                        raise ParseError("syntax")
+                        raise ParseError(SINGLE_QUOTE_TAIL)
                     return node(result)
                 result += value[pos]
                 pos += 1
-            raise ParseError("syntax")
+            raise ParseError(SINGLE_QUOTE_UNCLOSED)
         if value.startswith('"'):
             end = value.find('"', 1)
             if end < 0 or "\\" in value[1:end]:
-                raise ParseError("syntax")
+                raise ParseError(DOUBLE_QUOTE_INVALID)
             tail = value[end + 1:]
             if tail and not (tail.startswith(" ") and tail.lstrip().startswith("#")):
-                raise ParseError("syntax")
+                raise ParseError(DOUBLE_QUOTE_TAIL)
             return node(value[1:end])
         if not value:
             return node("")
         if value[0] in "&*!|>%@`{}[],?" or value.startswith("- "):
-            raise ParseError("syntax")
+            raise ParseError(PLAIN_FORBIDDEN_START)
         if ": " in value:
-            raise ParseError("syntax")
+            raise ParseError(PLAIN_COLON_SPACE)
         # A comment starts only after a space; it is not part of the scalar.
         marker = value.find(" #")
         if marker >= 0:
@@ -100,10 +156,10 @@ def _parse(text, max_lines, max_bytes):
         while i < len(lines) and not lines[i].strip(" "):
             i += 1
         if i == len(lines) or info(i)[0] <= parent:
-            raise ParseError("syntax")
+            raise ParseError(EMPTY_BLOCK_SCALAR)
         level = info(i)[0]
         if level != parent + 2:
-            raise ParseError("indent")
+            raise ParseError(BLOCK_INDENT)
         out = [""] * (i - start)
         while i < len(lines):
             indent, content = info(i)
@@ -127,10 +183,10 @@ def _parse(text, max_lines, max_bytes):
     def mapping_entry(content):
         colon = content.find(":")
         if colon < 1 or (colon + 1 < len(content) and content[colon + 1] != " "):
-            raise ParseError("syntax")
+            raise ParseError(BAD_MAPPING)
         key = content[:colon]
         if not all(c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" for c in key):
-            raise ParseError("syntax")
+            raise ParseError(BAD_KEY)
         return key, content[colon + 1:].lstrip(" ")
 
     def value_at(value, i, indent, depth):
@@ -144,15 +200,13 @@ def _parse(text, max_lines, max_bytes):
             nxt = skip(i)
             if nxt < len(lines) and info(nxt)[0] > indent:
                 if info(nxt)[0] != indent + 2:
-                    raise ParseError("indent")
+                    raise ParseError(CHILD_INDENT)
                 return collection(nxt, indent + 2, depth + 1)
         return scalar(value), i
 
     def collection(i, indent, depth):
         if depth > 12:
-            raise ParseError("depth")
-        if indent % 2:
-            raise ParseError("indent")
+            raise ParseError(DEPTH_LIMIT)
         sequence = info(i)[1].startswith("- ")
         result = node([] if sequence else {})
         while True:
@@ -163,19 +217,19 @@ def _parse(text, max_lines, max_bytes):
             if level < indent:
                 break
             if level != indent:
-                raise ParseError("indent")
+                raise ParseError(COLLECTION_INDENT)
             if content in ("---", "..."):
-                raise ParseError("syntax")
+                raise ParseError(DOC_MARKER)
             if sequence:
                 if not content.startswith("- "):
-                    raise ParseError("syntax")
+                    raise ParseError(SEQUENCE_ENTRY)
                 item = content[2:]
                 # Inline mappings are identified only by a valid mapping separator.
                 colon = item.find(":")
                 if colon > 0 and (colon + 1 == len(item) or item[colon + 1] == " "):
                     key, value = mapping_entry(item)
                     if depth + 1 > 12:
-                        raise ParseError("depth")
+                        raise ParseError(INLINE_DEPTH_LIMIT)
                     child = node({})
                     child[key], i = value_at(value, i + 1, indent + 2, depth + 1)
                     i = skip(i)
@@ -183,7 +237,7 @@ def _parse(text, max_lines, max_bytes):
                         extra = info(i)[1]
                         key, value = mapping_entry(extra)
                         if key in child:
-                            raise ParseError("duplicate")
+                            raise ParseError(DUPLICATE_INLINE_KEY)
                         child[key], i = value_at(value, i + 1, indent + 2, depth + 1)
                         i = skip(i)
                     result.append(child)
@@ -193,16 +247,14 @@ def _parse(text, max_lines, max_bytes):
             else:
                 key, value = mapping_entry(content)
                 if key in result:
-                    raise ParseError("duplicate")
+                    raise ParseError(DUPLICATE_KEY)
                 result[key], i = value_at(value, i + 1, indent, depth)
         return result, i
 
     first = skip(0)
     if first == len(lines):
-        raise ParseError("input")
+        raise ParseError(EMPTY_DOCUMENT)
     if info(first)[0] != 0:
-        raise ParseError("indent")
-    result, end = collection(first, 0, 0)
-    if skip(end) != len(lines):
-        raise ParseError("syntax")
+        raise ParseError(ROOT_INDENT)
+    result, _ = collection(first, 0, 0)
     return result
