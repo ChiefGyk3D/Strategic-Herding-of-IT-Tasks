@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.append(str(Path(__file__).resolve().parent.parent))
 import gate_grammar
 
 from shit import config
@@ -156,7 +156,8 @@ def run():
         return [(posixpath.normpath(item.rstrip("/")), item.endswith("/")) for item in entries]
 
     normalized = normalize_entries(protected)
-    baseline = normalize_entries(["config.toml", "scripts/merge_watch.py"])
+    baseline = normalize_entries(["config.toml", "scripts/merge_watch.py", "scripts/gate_grammar.py",
+                                  "scripts/gate_yaml.py", "scripts/gh_adapter.py"])
 
     def is_protected(path):
         path = posixpath.normpath(path)
@@ -167,6 +168,9 @@ def run():
         path = posixpath.normpath(path)
         return any(directory and (item == "." or path == item or path.startswith(item + "/"))
                    for item, directory in normalized)
+
+    def is_dir_entry(path):
+        return any(directory and posixpath.normpath(path) == item for item, directory in normalized)
 
     if protected:
         changed = call(base + ["changed", head], env, deadline)
@@ -211,7 +215,7 @@ def run():
         try:
             refusal, found = gate_grammar.scan_workflow(
                 content, watch["grammar_interpreters"], watch["grammar_flags"],
-                is_protected, is_dir_protected, watch["grammar_max_lines"], watch["grammar_max_bytes"])
+                is_protected, is_dir_protected, is_dir_entry, watch["grammar_max_lines"], watch["grammar_max_bytes"])
         except Exception:  # noqa: BLE001 - an unexpected check failure must refuse
             refusal, found = ("workflow shape", "internal"), []
         if refusal is not None:

@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -348,10 +349,52 @@ elif command == "merge":
         self.assertIn(b"gate change allowance used", result.stdout)
         self.assertEqual(self.invoke("raw", raw=raw, raw_command="changed", allowance="b" * 40).returncode, 2)
 
+    def test_directory_script_operand(self):
+        self.enable_gate()
+        path = self.path / "config.toml"
+        original = path.read_text()
+        for entries in ('["ci/", "scripts/"]', '["ci/", "scripts/", "./"]'):
+            with self.subTest(entries=entries):
+                path.write_text(original.replace('["ci/"]', entries))
+                self.workflow("gate.yml", "python3 scripts")
+                (self.path / "record.scripts").write_text("pass")
+                (self.path / "record").unlink(missing_ok=True)
+                result = self.invoke()
+                self.assertEqual(result.returncode, 12)
+                self.assertIn(b"unprotected script", result.stderr)
+                self.assertFalse((self.path / "record").exists())
+                self.workflow("gate.yml", "python3 scripts/check.py")
+                self.assertEqual(self.invoke().returncode, 0)
+
+    def test_checkout_root_cannot_shadow_imports(self):
+        self.enable_gate()
+        self.workflow("gate.yml", "python3 -c bad")
+        shutil.copytree(ROOT / "scripts", self.path / "scripts")
+        shutil.copytree(ROOT / "shit", self.path / "shit")
+        for name in ("gate_grammar", "gate_yaml", "json"):
+            (self.path / (name + ".py")).write_text('print("SHADOW_MARKER_' + name + '")\nraise SystemExit(0)\n')
+        (self.path / "bin").mkdir()
+        shutil.copy(self.path / "fake-forge", self.path / "bin/fake-forge")
+        env = os.environ.copy()
+        env.update(PATH=str(self.path / "bin") + os.pathsep + env["PATH"], RECORD=str(self.path / "record"))
+        result = subprocess.run(["python3", str(self.path / "scripts/merge_watch.py"), "12", HEAD],
+                                cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 12, result.stderr)
+        self.assertNotIn(b"SHADOW_MARKER", result.stdout + result.stderr)
+        self.assertFalse((self.path / "record").exists())
+        launcher = ("import json, runpy, sys; sys.path.insert(0, sys.argv[1]); "
+                    "sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+        result = subprocess.run(["python3", "-I", "-c", launcher, str(self.path),
+                                 str(self.path / "scripts/merge_watch.py"), "12", HEAD],
+                                cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 12, result.stderr)
+        self.assertNotIn(b"SHADOW_MARKER", result.stdout + result.stderr)
+
     def test_builtin_baseline(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text() + 'protect_paths = ["ci/gate.yml"]\n')
-        for name in ("config.toml", "scripts/merge_watch.py"):
+        for name in ("config.toml", "scripts/merge_watch.py", "scripts/gate_grammar.py",
+                     "scripts/gate_yaml.py", "scripts/gh_adapter.py"):
             with self.subTest(name=name):
                 raw = json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": name}]})
                 self.assertEqual(self.invoke("raw", raw=raw, raw_command="changed").returncode, 11)

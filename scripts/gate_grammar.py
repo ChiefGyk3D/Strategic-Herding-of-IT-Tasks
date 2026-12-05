@@ -18,7 +18,7 @@ DETAILS = (
     'redirect-angle', 'paren', 'brace', 'asterisk', 'question', 'exclamation',
     'tilde', 'hash-inside', 'double-space-or-tab', 'leading-trailing-space',
     'nonascii', 'first-token', 'flag', 'script-path', 'script-unprotected',
-    'script-dir-unprotected', 'arg-chars', 'too-many-args', 'too-many-scripts',
+    'script-dir-unprotected', 'script-is-directory', 'arg-chars', 'too-many-args', 'too-many-scripts',
 )
 
 
@@ -85,7 +85,7 @@ def _timeout(value):
     if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,6}', value):
         raise GateRefusal('workflow shape', 'timeout-value')
 
-def _line(line, interpreters, flags, is_protected, is_dir_protected):
+def _line(line, interpreters, flags, is_protected, is_dir_protected, is_dir_entry):
     for chars, detail in (("'", 'quote-single'), ('"', 'quote-double'), ('$', 'dollar'),
                           ('`', 'backtick'), ('\\', 'backslash'), (';', 'semicolon'),
                           ('&', 'ampersand'), ('|', 'pipe'), ('<<', 'heredoc-marker'),
@@ -115,6 +115,8 @@ def _line(line, interpreters, flags, is_protected, is_dir_protected):
             or normalized.startswith('/') or normalized.endswith('/')):
         raise GateRefusal('shell syntax', 'script-path')
     normalized = posixpath.normpath(normalized)
+    if is_dir_entry(normalized):
+        raise GateRefusal('unprotected script', 'script-is-directory')
     if not is_protected(normalized):
         raise GateRefusal('unprotected script', 'script-unprotected')
     if not is_dir_protected(posixpath.dirname(normalized) or '.'):
@@ -127,7 +129,7 @@ def _line(line, interpreters, flags, is_protected, is_dir_protected):
     return normalized
 
 
-def _inspect(text, interpreters, flags, is_protected, is_dir_protected, max_lines, max_bytes):
+def _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes):
     if isinstance(text, str) and '${{' in text:
         raise GateRefusal('expression', 'expression-marker')
     root = gate_yaml.parse(text, max_lines, max_bytes)
@@ -194,7 +196,7 @@ def _inspect(text, interpreters, flags, is_protected, is_dir_protected, max_line
             if not lines:
                 raise GateRefusal('workflow shape', 'empty-run')
             for line in lines:
-                path = _line(line, interpreters, flags, is_protected, is_dir_protected)
+                path = _line(line, interpreters, flags, is_protected, is_dir_protected, is_dir_entry)
                 if path not in scripts:
                     scripts.append(path)
                     if len(scripts) > 16:
@@ -202,10 +204,10 @@ def _inspect(text, interpreters, flags, is_protected, is_dir_protected, max_line
     return scripts
 
 
-def scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, max_lines, max_bytes):
+def scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes):
     """Return a content-free refusal and the accepted unique script paths."""
     try:
-        scripts = _inspect(text, interpreters, flags, is_protected, is_dir_protected, max_lines, max_bytes)
+        scripts = _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes)
     except gate_yaml.ParseError as exc:
         return ('workflow shape', 'parse-' + exc.reason), []
     except GateRefusal as exc:
@@ -215,11 +217,11 @@ def scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, max
     return None, scripts
 
 
-def inspect_workflow(text, interpreters, flags, is_protected, is_dir_protected, max_lines, max_bytes):
+def inspect_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes):
     """Return a content-free refusal, or None on acceptance."""
-    return scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, max_lines, max_bytes)[0]
+    return scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes)[0]
 
 
-def check_workflow(text, interpreters, flags, is_protected, is_dir_protected, max_lines, max_bytes):
-    result = inspect_workflow(text, interpreters, flags, is_protected, is_dir_protected, max_lines, max_bytes)
+def check_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes):
+    result = inspect_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes)
     return result[0] if result else None
