@@ -25,6 +25,26 @@ MAX_THREADS = 100000
 ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 
 
+EXIT_MESSAGES = {
+    0: ("merged",),
+    1: ("check failed",),
+    2: ("usage or config error",),
+    3: ("threads unresolved",),
+    4: ("head moved",),
+    5: ("timed out",),
+    10: ("needs a human",),
+    11: ("gate files changed, needs a human",),
+    12: ("gate workflow refused: workflow shape; needs a human",
+         "gate workflow refused: expression; needs a human",
+         "gate workflow refused: shell syntax; needs a human",
+         "gate workflow refused: unprotected script; needs a human",
+         "gate workflow refused: unsupported command; needs a human"),
+}
+NOTICE_MESSAGES = ("gate change allowance used", "setup line allowance used")
+FIXED_MESSAGES = frozenset(message for messages in EXIT_MESSAGES.values() for message in messages) | frozenset(NOTICE_MESSAGES)
+REFUSAL_MESSAGES = dict(zip(("workflow shape", "expression", "shell syntax", "unprotected script", "unsupported command"), EXIT_MESSAGES[12]))
+
+
 def unique_object(pairs):
     result = {}
     for key, value in pairs:
@@ -252,7 +272,7 @@ def run():
                 if len(scripts) > 16:
                     raise Stop(12, "gate workflow refused: unsupported command; needs a human")
     if pending_refusal is not None:
-        raise Stop(12, f"gate workflow refused: {pending_refusal}; needs a human")
+        raise Stop(12, REFUSAL_MESSAGES[pending_refusal])
     if consumed != attested:
         raise Stop(2, "usage or config error")
     for line in setup:
@@ -274,3 +294,6 @@ if __name__ == "__main__":
     except Stop as exc:
         print(exc.message, file=sys.stderr)
         sys.exit(exc.code)
+    except Exception:  # noqa: BLE001 - Unexpected failures must not expose input or tracebacks.
+        print(EXIT_MESSAGES[10][0], file=sys.stderr)
+        sys.exit(10)

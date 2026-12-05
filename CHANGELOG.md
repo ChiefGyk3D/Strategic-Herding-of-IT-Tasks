@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Complete stages 1 to 5 of the gate-workflow grammar, including fixed output and end-to-end checks.
+
 - Restrict setup attestations to modeled package managers and preserve grammar refusal precedence.
 
 - Count setup attestations per occurrence and refuse package action modifiers.

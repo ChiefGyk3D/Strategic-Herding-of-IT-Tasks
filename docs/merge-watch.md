@@ -61,7 +61,7 @@ The root permits `name`, `on`, `permissions`, and `jobs`; `concurrency` is refus
 | unsupported command | `python3 -c pass` |
 | unprotected script | `python3 other/check.py` outside protected paths |
 
-Each refusal prints `gate workflow refused: <class>; needs a human` and exits 12 without printing its detail or workflow content. `uses` steps are refused. Final message polish is stage 5 and is still to come. The check does not run or evaluate workflows, expressions, scripts, actions, or installs. A protected script can do anything; acceptance does not establish its safety or replace forge protections.
+Each refusal prints `gate workflow refused: <class>; needs a human` and exits 12 without printing its detail or workflow content. `uses` steps are refused. The check does not run or evaluate workflows, expressions, scripts, actions, or installs. A protected script can do anything; acceptance does not establish its safety or replace forge protections.
 
 Each script named by a gate workflow must be a regular repository file at the pinned head. After every workflow passes the grammar, the watcher fetches each unique script through the pinned `gatefiles PATH HEAD` adapter call and discards its content before merging. The `grammar_max_bytes` and `grammar_max_lines` limits apply to scripts too; a larger script is refused. Raise `grammar_max_bytes` up to its configured limit or split the script. The reference adapter refuses symlinks, directories and submodules by type. Protect script directories by prefix: the gate-file change guard catches a parent directory converted into a symlink when that path is protected.
 
@@ -87,3 +87,33 @@ Configure `grammar_setup_installers` to a subset of `apt`, `apt-get`, `aptitude`
 | Update accepts flags only; install requires up to 32 plain lowercase package names | `apt-get install git` | `apt-get update git` or `apt-get install ./x.deb` |
 
 Flags may repeat and may appear after package names. Package names ending in `-` or `+` are refused because apt treats them as removal or installation modifiers; this also refuses `g++`, which requires a protected script. Package names have at most 64 characters, start with a lowercase letter or digit, and otherwise contain only lowercase letters, digits, `+`, `.`, and `-`. Suffixes `.deb`, `.sh`, `.py`, `.pl`, and `.rb` are refused. Lines are limited to 500 characters. Invalid lines, an empty installer list, a wrong head, more than eight allowances and unused allowances are usage errors (exit 2) when the grammar scan completes without a refusal. A grammar refusal takes precedence (exit 12). A package can run code in CI; attestation does not establish package safety. Exact attestation is safer than loosening the general grammar because unrelated commands remain subject to the existing checks.
+
+
+## Exit code contract
+
+Each output line is fixed; notices `gate change allowance used` and `setup line allowance used` may precede the final message. Unexpected errors also exit 10 with the fixed message. Refusal detail words are test-only and are never printed.
+
+| Exit code | Fixed message | Meaning | Operator action |
+| --- | --- | --- | --- |
+| 0 | `merged` | Merge accepted | None |
+| 1 | `check failed` | A required check failed | Inspect the check |
+| 2 | `usage or config error` | Arguments or configuration are invalid | Correct the arguments or configuration |
+| 3 | `threads unresolved` | Review threads remain unresolved | Resolve the threads |
+| 4 | `head moved` | The head changed | Review the new head and retry |
+| 5 | `timed out` | The deadline expired | Inspect the adapter and checks before retrying |
+| 10 | `needs a human` | A response or operation could not be trusted | Inspect the adapter and configuration |
+| 11 | `gate files changed, needs a human` | A protected file changed | Review it and supply an exact-head allowance if appropriate |
+| 12 | `gate workflow refused: workflow shape; needs a human` | The workflow failed grammar inspection | Review the class below |
+| 12 | `gate workflow refused: expression; needs a human` | The workflow failed grammar inspection | Review the class below |
+| 12 | `gate workflow refused: shell syntax; needs a human` | The workflow failed grammar inspection | Review the class below |
+| 12 | `gate workflow refused: unprotected script; needs a human` | The workflow failed grammar inspection | Review the class below |
+| 12 | `gate workflow refused: unsupported command; needs a human` | The workflow failed grammar inspection | Review the class below |
+
+
+The [grammar design](design/gate-workflow-grammar.md) and [setup-line attestation](design/gate-workflow-grammar.md#setup-line-attestation-and-refusal) explain the accepted forms and their limits. A human must review a refusal:
+
+- **Workflow shape:** the workflow has a form the inspector cannot safely traverse. It refuses because execution might be hidden. Move commands into a protected script, or use an attestation for an eligible setup line.
+- **Expression:** an expression can change execution at runtime. It refuses because static inspection cannot establish its result. Use a protected script with literal inputs, or an attestation for an eligible setup line.
+- **Shell syntax:** the command contains shell syntax outside the supported literal form. It refuses because additional execution could be concealed. Move the work into a protected script, or attest an eligible setup line.
+- **Unprotected script:** the script or its directory lacks the required protection. It refuses because its contents can change without the required review. Protect the script and directory, or attest an eligible setup line.
+- **Unsupported command:** the command is outside the supported interpreter and script form. It refuses because its behavior is not modeled. Move it into a protected script, or attest an eligible setup line.

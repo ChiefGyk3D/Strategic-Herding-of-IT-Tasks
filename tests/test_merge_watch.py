@@ -100,6 +100,9 @@ if mode == "pending" and command == "status":
     sys.exit(0)
 if mode in ("race", "rules_changed") and command == "merge":
     sys.exit(1)  # Adapter refuses a changed head or forge rules at merge time.
+if mode == "hostile_error":
+    print("canarytoken", file=sys.stderr)
+    sys.exit(1)
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
@@ -158,6 +161,71 @@ elif command == "merge":
     def enable_gate(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text() + 'protect_paths = ["ci/"]\ngate_files = ["ci/gate.yml"]\ngrammar_max_bytes = 1024\ngrammar_max_lines = 10\n')
+
+    def test_exit_contract_matches_documentation(self):
+        spec = importlib.util.spec_from_file_location("merge_watch_contract", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        import re
+        page = (ROOT / "docs/merge-watch.md").read_text()
+        section = page.split("## Exit code contract", 1)[1].split("\n\nThe [grammar design]", 1)[0]
+        rows = re.findall(r"^\| (\d+) \| `([^`]+)` \|", section, re.MULTILINE)
+        self.assertEqual(rows, [(str(code), message) for code, messages in module.EXIT_MESSAGES.items() for message in messages])
+
+    def test_hostile_output_all_exits_and_merge_counts(self):
+        spec = importlib.util.spec_from_file_location("merge_watch_output", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text().replace('name = "example"', 'name = "canarytoken"') + 'grammar_setup_installers = ["apt-get"]\n')
+        canary = "canarytoken"
+        cases = [("green", 0), ("red", 1), ("thread", 3), ("moved", 4), ("timeout", 5), ("unknown", 10), ("hostile_error", 10)]
+        for mode, code in cases:
+            with self.subTest(code=code):
+                (self.path / "record.calls").unlink(missing_ok=True)
+                result = self.invoke(mode)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), int(code == 0))
+                if code == 0:
+                    self.assertEqual(json.loads((self.path / "record").read_text())[-1], HEAD)
+                self.assertNotIn(canary.encode(), result.stdout + result.stderr)
+                self.assertTrue(set((result.stdout + result.stderr).decode().splitlines()) <= module.FIXED_MESSAGES)
+        cases = {"workflow shape": ("python3 ci/canarytoken.py", "canarytoken: bad\n"),
+                 "expression": ("python3 ci/canarytoken.py", "# ${{ canarytoken }}\n"),
+                 "shell syntax": ("python3 ci/canarytoken.py;canarytoken", ""),
+                 "unprotected script": ("python3 elsewhere/canarytoken.py", ""),
+                 "unsupported command": ("canarytoken ci/check.py", "")}
+        for klass, (command, prefix) in cases.items():
+            with self.subTest(code=12, klass=klass):
+                self.workflow("gate.yml", command, prefix)
+                (self.path / "record.calls").unlink(missing_ok=True)
+                result = self.invoke()
+                self.assertEqual(result.returncode, 12)
+                self.assertEqual(result.stderr.decode().strip(), module.REFUSAL_MESSAGES[klass])
+                self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), 0)
+                self.assertNotIn(canary.encode(), result.stdout + result.stderr)
+                self.assertTrue(set((result.stdout + result.stderr).decode().splitlines()) <= module.FIXED_MESSAGES)
+        self.workflow("gate.yml", "apt-get install canarytoken", "name: canarytoken\n")
+        gate = self.path / "record.gate.yml"
+        gate.write_text(gate.read_text().replace("- run:", "- name: canarytoken\n        run:"))
+        (self.path / "record.calls").unlink(missing_ok=True)
+        result = self.invoke(setup=[(HEAD, "apt-get install canarytoken")])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), 1)
+        self.assertEqual(json.loads((self.path / "record").read_text())[-1], HEAD)
+        self.assertNotIn(canary.encode(), result.stdout + result.stderr)
+        self.assertTrue(set((result.stdout + result.stderr).decode().splitlines()) <= module.FIXED_MESSAGES)
+        for code, kwargs in ((2, {"pr": canary}), (10, {"mode": "raw", "raw": canary}),
+                             (11, {"mode": "raw", "raw_command": "changed", "raw": json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": "ci/gate.yml"}]})})):
+            with self.subTest(code=code):
+                (self.path / "record.calls").unlink(missing_ok=True)
+                result = self.invoke(**kwargs)
+                self.assertEqual(result.returncode, code)
+                calls = self.path / "record.calls"
+                self.assertEqual(calls.read_text().splitlines().count("merge") if calls.exists() else 0, 0)
+                self.assertNotIn(canary.encode(), result.stdout + result.stderr)
+                self.assertTrue(set((result.stdout + result.stderr).decode().splitlines()) <= module.FIXED_MESSAGES)
 
     def test_setup_allowance_counts(self):
         self.enable_gate()
