@@ -1,0 +1,40 @@
+# GitHub merge watcher adapter
+
+Install the adapter in a trusted directory on PATH, for example:
+
+```sh
+install -m 755 scripts/gh_adapter.py "$HOME/.local/bin/shit-gh-adapter"
+```
+
+Configure the repository and adapter (replace the invented values with your own):
+
+```toml
+[tracker]
+repository = "example/project"
+
+[merge_watch]
+gate = "gate / CI green"
+method = "squash"
+threads = "refuse"
+wait_seconds = 120
+forge_cli = "shit-gh-adapter"
+required_checks = ["gate / CI green"]
+env_pass = ["GH_TOKEN"]
+protect_paths = [".github/workflows/"]
+```
+
+`forge_cli` names the installed lowercase slug. A non-empty token is required: put exactly one of `GH_TOKEN` or `GITHUB_TOKEN` in `env_pass`. The adapter deliberately ignores stored gh logins by using a fresh private configuration directory. For example, with a token already in `GH_TOKEN`, run:
+
+```sh
+python3 scripts/merge_watch.py 123 0123456789abcdef0123456789abcdef01234567
+```
+
+Use the exact check run name returned by GitHub, including any workflow prefix. The adapter reads all check and review-thread pages within bounded limits and refuses incomplete results. It counts outdated unresolved threads. It refuses unsupported file types and incomplete change lists.
+
+Token permissions (UNVERIFIED): a fine-grained token may require repository Checks: read, Contents: read, and Pull requests: write for these reads and the merge; confirm the minimum permissions for your repository and GitHub deployment before use. GitHub's `--match-head-commit` provides the atomic head comparison; checks and threads can change independently. Keep branch protection enabled to enforce merge requirements at merge time. A timed-out merge may have succeeded: inspect GitHub before retrying.
+
+Merge queues are unsupported: the adapter reports success only after GitHub confirms the pull request is merged.
+
+The compare endpoint is called once with explicit base and head SHAs. GitHub returns files only on the first page and caps them at 300, so the adapter accepts at most 299 files and refuses 300 or more. It accepts `behind`: the head is an ancestor of the base, so the empty diff is safe for `protect_paths`.
+
+Each gh call runs in a separate process group, which is terminated after exit or timeout. A descendant that calls `setsid()` can escape; use a service scope for stronger containment.

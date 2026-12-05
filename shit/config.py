@@ -352,7 +352,7 @@ def _check_value(kind, value):
     _check_str(value)
     if kind == "forge_slug" and not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", value):
         raise rejected("merge_watch: invalid forge CLI")
-    if kind == "check_name" and (len(value) > 100 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._-]*", value)):
+    if kind == "check_name" and (len(value) > 100 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ./_-]*", value)):
         raise rejected("merge_watch: invalid check name")
     if kind == "line" and "\n" in value:
         raise rejected("value must be a single line")
