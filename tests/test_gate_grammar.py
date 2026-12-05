@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""Table-driven tests of the gate workflow grammar."""
+"""Table-driven tests of the gate workflow grammar.
+
+The grammar relies on validated configuration; direct callers must validate flags
+and interpreters before passing them to the grammar.
+"""
 import sys
 import unittest
 from pathlib import Path

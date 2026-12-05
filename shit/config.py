@@ -24,6 +24,17 @@ from shit.errors import rejected
 
 MAX_BYTES = 8192
 
+# Reject flags that supply code or suppress execution of the protected script.
+_GRAMMAR_DENIED_FLAGS = frozenset({
+    "-c", "-m", "-s", "-i", "-W", "-X", "-O", "-p", "--command", "--module", "--rcfile", "--init-file",
+    "-n", "-h", "-V", "--help", "--version", "--check", "--dry-run", "--noexec", "--syntax-only",
+    "--compile", "--list", "-l", "-t", "-D", "-d",
+})
+_GRAMMAR_DENIED_INTERPRETERS = frozenset({
+    "true", "false", "echo", "cat", "test", "printf", "exit", ":", "read", "type", "command", "builtin",
+    "env", "sudo", "time", "nice", "nohup", "xargs", "timeout", "eval", "exec", "source", ".",
+})
+
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/(?!-{1}|\.{1,2}$)[A-Za-z0-9._-]{1,100}")
 # Host name of the code host (for example a self-hosted GitHub Enterprise), no scheme, no port, no path.
@@ -211,9 +222,11 @@ def _check_value(kind, value):
                 valid = valid_relative_path(item, 200) and item.split("/")[-1] != "."
             elif kind == "grammar_flags":
                 valid = (isinstance(item, str) and bool(re.fullmatch(r"(?:-[A-Za-z0-9]|--[a-z][a-z0-9-]*)", item))
-                         and len(item) <= 64 and item not in {"-c", "-m", "-s", "-i", "-W", "-X", "-O", "-p", "--command", "--module", "--rcfile", "--init-file"})
+                         and len(item) <= 64 and item not in _GRAMMAR_DENIED_FLAGS)
             else:
                 valid = isinstance(item, str) and bool(_SLUG.fullmatch(item))
+                if kind == "grammar_interpreters":
+                    valid = valid and item not in _GRAMMAR_DENIED_INTERPRETERS
             if not valid:
                 raise rejected("merge_watch: invalid grammar list")
         if len(set(value)) != len(value):

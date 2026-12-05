@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject gate grammar flags and interpreter commands that can prevent protected scripts from running (#190).
+
 - Require explicit directory protection for gate scripts to prevent sibling-file shadowing (#190).
 
 - Verify gate workflow scripts are regular files at the pinned head before merging.
