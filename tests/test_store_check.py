@@ -286,3 +286,41 @@ class VersionDiagnosticTests(StoreCheckCase):
         code, lines = check.run_check(self.repo)
         self.assertEqual(code, 8)
         self.assertIn('store: schema is newer than supported', lines)
+
+    def test_diagnose_reports_older_directly(self):
+        self.make_v1()
+        findings, lines, warnings = store_check.diagnose(self.proj)
+        self.assertEqual(findings, [(8, 'schema 1 is older; migration required')])
+        self.assertEqual((lines, warnings), ([], []))
+
+    def test_diagnose_reports_newer_directly(self):
+        self.make_v1()
+        self.raw_write('PRAGMA user_version = 123456789')
+        findings, lines, warnings = store_check.diagnose(self.proj)
+        self.assertEqual(findings, [(8, 'schema is newer than supported')])
+        self.assertEqual((lines, warnings), ([], []))
+
+    def test_newer_diagnostic_does_not_echo_version_or_path(self):
+        self.make_v1()
+        self.raw_write('PRAGMA user_version = 123456789')
+        with self.assertRaises(store.SchemaVersionError) as caught:
+            store.connect(self.proj)
+        code, lines = check.run_check(self.repo)
+        self.assertEqual(code, 8)
+        diagnostic = next(line for line in lines if line.startswith('store: schema'))
+        self.assertEqual(diagnostic, 'store: schema is newer than supported')
+        self.assertEqual(str(caught.exception), diagnostic)
+        for text in (str(caught.exception), diagnostic):
+            self.assertNotIn(str(self.repo), text)
+            self.assertNotIn('123456789', text)
+
+    def test_older_diagnostic_does_not_echo_path(self):
+        self.make_v1()
+        with self.assertRaises(store.SchemaVersionError) as caught:
+            store.connect(self.proj)
+        code, lines = check.run_check(self.repo)
+        self.assertEqual(code, 8)
+        diagnostic = next(line for line in lines if line.startswith('store: schema'))
+        self.assertEqual(diagnostic, 'store: schema 1 is older; migration required')
+        self.assertEqual(str(caught.exception), diagnostic)
+        self.assertNotIn(str(self.repo), diagnostic)
