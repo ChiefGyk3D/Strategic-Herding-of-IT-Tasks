@@ -185,6 +185,35 @@ class BackupTests(unittest.TestCase):
         self.assertEqual((victim / 'store-v1.db').read_bytes(), b'keep')
         self.assertFalse((moved / 'backup').exists())
 
+    def test_copy_directory_swap_refused(self):
+        real = store.copy_database
+        moved = self.root / 'moved'
+        def swap(conn, path):
+            self.target.rename(moved)
+            self.target.mkdir(mode=0o700)
+            (self.target / 'store-v1.db').touch(mode=0o600)
+            real(conn, path)
+        with (mock.patch.object(store, 'copy_database', side_effect=swap),
+              mock.patch.object(store_backup, '_open_verified', wraps=store_backup._open_verified) as opened,
+              self.assertRaises(store_backup.BackupRefused)):
+            store_backup.make_backup(self.conn, self.target)
+        opened.assert_not_called()
+        self.assertEqual({p.name for p in self.target.iterdir()}, {'store-v1.db'})
+
+    def test_verification_directory_swap_refused(self):
+        real = store.connect_for_migration
+        moved = self.root / 'moved'
+        def swap(path, **kwargs):
+            self.target.rename(moved)
+            self.target.mkdir(mode=0o700)
+            (self.target / 'store-v1.db').write_bytes((moved / 'store-v1.db').read_bytes())
+            (self.target / 'store-v1.db').chmod(0o600)
+            return real(path, **kwargs)
+        with (mock.patch.object(store, 'connect_for_migration', side_effect=swap),
+              self.assertRaises(store_backup.BackupRefused)):
+            store_backup.make_backup(self.conn, self.target)
+        self.assertEqual({p.name for p in self.target.iterdir()}, {'store-v1.db'})
+
     def test_backup(self):
         before = hashlib.sha256(self.db.read_bytes()).digest()
         result = store_backup.make_backup(self.conn, self.target)

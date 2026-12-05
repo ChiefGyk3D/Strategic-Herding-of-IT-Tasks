@@ -36,6 +36,23 @@ def _read(dir_fd, name):
         return stream.read()
 
 
+def _same_file(path, expected):
+    actual = os.stat(path, follow_symlinks=False)
+    if (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+        raise BackupRefused(MESSAGES['failure'])
+
+
+def _open_verified(path, expected):
+    _same_file(path, expected)
+    copy = store.connect_for_migration(path, readonly=True, immutable=True)
+    try:
+        _same_file(path, expected)
+    except BaseException:
+        store.close_database(copy)
+        raise
+    return copy
+
+
 def verify_backup(result):
     """Revalidate the backup immediately before migration commits."""
     fd = None
@@ -51,7 +68,8 @@ def verify_backup(result):
             data = _read(fd, item['name'])
             if len(data) != item['size'] or hashlib.sha256(data).hexdigest() != item['sha256']:
                 raise ValueError('file')
-        copy = store.connect_for_migration(result['database'], readonly=True, immutable=True)
+        info = os.stat('store-v1.db', dir_fd=fd, follow_symlinks=False)
+        copy = _open_verified(result['database'], info)
         try:
             store_migrate.precheck_v1(copy)
             if store_migrate.snapshot_digest(store_migrate._snapshot(copy)) != result['row_digests_sha256']:
@@ -101,14 +119,18 @@ def make_backup(conn, backup_dir):
         db = os.path.join(path, names[0])
         export = os.path.join(path, names[1])
         _write(backup_fd, names[0], b'')
+        before = os.stat(names[0], dir_fd=backup_fd, follow_symlinks=False)
         store.copy_database(conn, db)
+        after = os.stat(names[0], dir_fd=backup_fd, follow_symlinks=False)
+        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino) or after.st_size <= 0:
+            raise BackupRefused(MESSAGES['failure'])
         fd = os.open(names[0], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=backup_fd)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
         _write(backup_fd, names[1], audit_export.render(store.audit_chains(conn)))
-        copy = store.connect_for_migration(db, readonly=True, immutable=True)
+        copy = _open_verified(db, after)
         try:
             store_migrate.precheck_v1(copy)
             snapshot = store_migrate._snapshot(copy)
