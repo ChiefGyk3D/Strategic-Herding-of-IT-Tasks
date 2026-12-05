@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,7 +12,7 @@ import _bootstrap  # noqa: F401
 from v1_fixture import build_v1_store
 
 from shit import audit_export, store, store_backup, store_migrate
-from shit.errors import ShitError
+from shit.errors import CONFINEMENT, FAILED_CLOSED, USAGE, ShitError
 
 
 class BackupTests(unittest.TestCase):
@@ -24,6 +25,119 @@ class BackupTests(unittest.TestCase):
         self.conn = store.connect_for_migration(self.db)
         self.addCleanup(self.conn.close)
         self.target = self.root / 'canary-backup'
+
+    def test_migration_bool_timeout_refused_before_open(self):
+        for timeout in (True, False):
+            with self.subTest(timeout=timeout), mock.patch.object(store.os, 'open') as opened:
+                with self.assertRaises(ShitError) as caught:
+                    store.connect_for_migration(self.db, timeout=timeout)
+                self.assertEqual(caught.exception.code, USAGE)
+                opened.assert_not_called()
+
+    def test_migration_timeout_range(self):
+        maximum = store.MAX_BUSY_TIMEOUT_MS / 1000
+        for timeout in (-0.001, maximum + 0.001, float('nan'), float('inf')):
+            with self.subTest(timeout=timeout), self.assertRaises(ShitError) as caught:
+                store.connect_for_migration(self.db, timeout=timeout)
+            self.assertEqual(caught.exception.code, USAGE)
+        for timeout in (0, maximum):
+            with self.subTest(timeout=timeout), contextlib.closing(
+                    store.connect_for_migration(self.db, timeout=timeout)) as conn:
+                self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
+
+    def test_migration_symlink_parent_refused(self):
+        real = self.root / 'real'
+        real.mkdir(mode=0o700)
+        inner = real / 'inner'
+        inner.mkdir(mode=0o700)
+        db = inner / 'store.db'
+        build_v1_store(db)
+        link = self.root / 'alias'
+        link.symlink_to(real, target_is_directory=True)
+        with (mock.patch.object(store, '_open_once') as opened,
+              self.assertRaises(ShitError) as caught):
+            store.connect_for_migration(link / 'inner' / 'store.db')
+        self.assertEqual(caught.exception.code, CONFINEMENT)
+        opened.assert_not_called()
+        with contextlib.closing(store.connect_for_migration(db)) as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
+
+    def test_migration_floor_checked_before_store_open(self):
+        with (mock.patch.object(store, '_check_floor', side_effect=ShitError(FAILED_CLOSED)) as floor,
+              mock.patch.object(store, '_open_once') as opened,
+              self.assertRaises(ShitError) as caught):
+            store.connect_for_migration(self.db)
+        self.assertEqual(caught.exception.code, FAILED_CLOSED)
+        floor.assert_called_once_with()
+        opened.assert_not_called()
+
+    def test_backup_symlink_parent_leaves_source_and_target_untouched(self):
+        real = self.root / 'real'
+        real.mkdir()
+        inner = real / 'inner'
+        inner.mkdir(mode=0o700)
+        link = self.root / 'alias'
+        link.symlink_to(real, target_is_directory=True)
+        before = self.db.read_bytes()
+        with self.assertRaises(store_backup.BackupRefused) as caught:
+            store_backup.make_backup(self.conn, link / 'inner' / 'backup')
+        self.assertEqual(str(caught.exception), store_backup.MESSAGES['parent'])
+        self.assertEqual(list(inner.iterdir()), [])
+        self.assertFalse((link / 'inner' / 'backup').exists())
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_backup_regular_file_parent(self):
+        parent = self.root / 'file'
+        parent.write_bytes(b'canary')
+        parent.chmod(0o600)
+        with self.assertRaises(store_backup.BackupRefused) as caught:
+            store_backup.make_backup(self.conn, parent / 'dest')
+        self.assertEqual(str(caught.exception), store_backup.MESSAGES['parent'])
+        self.assertEqual(parent.read_bytes(), b'canary')
+
+    def test_backup_foreign_parent(self):
+        with (mock.patch.object(store_backup.os, 'geteuid', return_value=self.root.stat().st_uid + 1),
+              self.assertRaises(store_backup.BackupRefused) as caught):
+            store_backup.make_backup(self.conn, self.target)
+        self.assertEqual(str(caught.exception), store_backup.MESSAGES['parent'])
+        self.assertFalse(self.target.exists())
+
+    def test_backup_directory_mode_refused_and_cleaned(self):
+        before = self.db.read_bytes()
+        old = os.umask(0o277)
+        try:
+            with (mock.patch.object(store_backup, '_write', wraps=store_backup._write) as write,
+                  self.assertRaises(store_backup.BackupRefused) as caught):
+                store_backup.make_backup(self.conn, self.target)
+            write.assert_not_called()
+        finally:
+            os.umask(old)
+        self.assertEqual(str(caught.exception), store_backup.MESSAGES['failure'])
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.db.read_bytes(), before)
+
+    def test_backup_cleanup_removes_wal_side_files(self):
+        real = store_migrate.precheck_v1
+        connections = []
+        def verify(conn):
+            if conn is self.conn:
+                return real(conn)
+            side = store.sqlite3.connect(self.target / 'store-v1.db', isolation_level=None)
+            connections.append(side)
+            side.execute('PRAGMA journal_mode = WAL')
+            side.execute('CREATE TABLE cleanup_canary (value INTEGER)')
+            self.assertTrue((self.target / 'store-v1.db-wal').exists())
+            self.assertTrue((self.target / 'store-v1.db-shm').exists())
+            raise ValueError('verification failed')
+        try:
+            with (mock.patch.object(store_migrate, 'precheck_v1', side_effect=verify),
+                  self.assertRaises(store_backup.BackupRefused) as caught):
+                store_backup.make_backup(self.conn, self.target)
+            self.assertEqual(str(caught.exception), store_backup.MESSAGES['failure'])
+            self.assertFalse(self.target.exists())
+        finally:
+            for conn in connections:
+                conn.close()
 
     def test_backup(self):
         before = hashlib.sha256(self.db.read_bytes()).digest()
