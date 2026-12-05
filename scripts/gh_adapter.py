@@ -43,7 +43,7 @@ def limit_file():
 
 
 def gh(args, parse=True):
-    env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN", "GITHUB_TOKEN") if key in os.environ}
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER") if key in os.environ}
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         result = subprocess.run(["gh", *args], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                 env=env, shell=False, timeout=30, preexec_fn=limit_file, check=False)
@@ -61,21 +61,27 @@ def valid_head(value):
 
 def status(repo, pr, head):
     checks = {}
-    count = 0
+    ids = set()
+    expected = None
     for page in range(1, 11):
         data = gh(["api", f"repos/{repo}/commits/{head}/check-runs?per_page=100&filter=latest&page={page}"])
         require(isinstance(data, dict) and type(data.get("total_count")) is int and data["total_count"] >= 0 and isinstance(data.get("check_runs"), list))
+        if expected is None:
+            expected = data["total_count"]
+        require(data["total_count"] == expected)
         runs = data["check_runs"]
         require(len(runs) <= 100)
-        count += len(runs)
         for run in runs:
             require(isinstance(run, dict) and isinstance(run.get("name"), str) and len(run["name"]) <= 200 and isinstance(run.get("status"), str) and "conclusion" in run and (run["conclusion"] is None or isinstance(run["conclusion"], str)))
+            require(type(run.get("id")) is int and run["id"] not in ids)
+            ids.add(run["id"])
             state = "pending" if run["status"] != "completed" else "green" if run["conclusion"] == "success" else "red"
             name = run["name"]
             if name not in checks or {"green": 0, "pending": 1, "red": 2}[state] > {"green": 0, "pending": 1, "red": 2}[checks[name]]:
                 checks[name] = state
             require(len(checks) <= 500)
-        if count >= data["total_count"]:
+        require(len(ids) <= expected)
+        if len(ids) == expected:
             break
         require(len(runs) == 100)
     else:
@@ -111,10 +117,19 @@ def status(repo, pr, head):
 
 
 def changed(repo, pr, head):
+    def view():
+        data = gh(["pr", "view", pr, "--repo", repo, "--json", "headRefOid,baseRefOid"])
+        require(isinstance(data, dict) and valid_head(data.get("headRefOid")) and valid_head(data.get("baseRefOid")))
+        return data["headRefOid"], data["baseRefOid"]
+
+    first_head, base = view()
+    require(first_head == head)
     changes = []
-    for page in range(1, 31):
-        rows = gh(["api", f"repos/{repo}/pulls/{pr}/files?per_page=100&page={page}"])
-        require(isinstance(rows, list) and len(rows) <= 100)
+    for page in range(1, 5):
+        data = gh(["api", f"repos/{repo}/compare/{base}...{head}?per_page=100&page={page}"])
+        require(isinstance(data, dict) and data.get("status") in ("ahead", "diverged", "identical", "behind") and type(data.get("total_commits")) is int and 0 <= data["total_commits"] <= 250 and isinstance(data.get("files"), list))
+        rows = data["files"]
+        require(len(rows) <= 100)
         for row in rows:
             require(isinstance(row, dict) and path_ok(row.get("filename"), 300))
             kind = row.get("status")
@@ -124,8 +139,9 @@ def changed(repo, pr, head):
                 require(path_ok(row.get("previous_filename"), 300))
                 item["previous_path"] = row["previous_filename"]
             changes.append(item)
-            require(len(changes) <= 1000)
+            require(len(changes) < 300)
         if len(rows) < 100:
+            require(view() == (first_head, base))
             return {"head": head, "changes": changes}
     raise ValueError
 
@@ -161,12 +177,18 @@ def run(args):
     if command == "gatefiles":
         return gatefile(repo, *rest)
     gh(["pr", "merge", pr, "--repo", repo, "--" + rest[0], "--match-head-commit", rest[1]], parse=False)
+    data = gh(["pr", "view", pr, "--repo", repo, "--json", "state,headRefOid,mergeCommit"])
+    require(isinstance(data, dict) and data.get("state") == "MERGED" and isinstance(data.get("mergeCommit"), dict) and valid_head(data["mergeCommit"].get("oid")))
     return {"merged": True}
 
 
 if __name__ == "__main__":
     try:
-        answer = json.dumps(run(sys.argv[1:]), ensure_ascii=True, separators=(",", ":"))
+        require(sum(bool(os.environ.get(key)) for key in ("GH_TOKEN", "GITHUB_TOKEN")) == 1 and not ("GH_TOKEN" in os.environ and "GITHUB_TOKEN" in os.environ))
+        with tempfile.TemporaryDirectory() as config:
+            os.chmod(config, 0o700)
+            os.environ.update(GH_CONFIG_DIR=config, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1")
+            answer = json.dumps(run(sys.argv[1:]), ensure_ascii=True, separators=(",", ":"))
         require(len(answer.encode()) < 65536)
         print(answer)
     except (ValueError, KeyError, TypeError, IndexError, OSError, UnicodeError, RecursionError, subprocess.SubprocessError, binascii.Error):

@@ -1,15 +1,18 @@
 # SPDX-License-Identifier: MIT
 """Exercise the GitHub adapter through a fake gh executable."""
 import base64
+import importlib.util
 import json
 import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 HEAD = 'a' * 40
+BASE = 'b' * 40
 
 
 class Adapter(unittest.TestCase):
@@ -24,12 +27,24 @@ from pathlib import Path
 p = Path(os.environ["HOME"])
 with (p / "calls").open("a") as f: f.write(json.dumps(sys.argv[1:]) + "\\n")
 args = sys.argv[1:]
+config = Path(os.environ["GH_CONFIG_DIR"])
+assert config.is_dir() and not list(config.iterdir()) and config != p / ".config/gh"
+assert config.stat().st_mode & 0o777 == 0o700
+assert all(os.environ.get(k) == "1" for k in ("GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER"))
+with (p / "configs").open("a") as f: f.write(str(config) + "\\n")
 if (p / "fail").exists(): sys.exit(1)
 if args[:2] == ["pr", "merge"]: sys.exit(0)
-if args[:2] == ["pr", "view"]: key = "head"
+if args[:2] == ["pr", "view"]:
+    if args[-1] == "state,headRefOid,mergeCommit": key = "mergeview"
+    elif args[-1] == "headRefOid,baseRefOid":
+        n = len([x for x in (p / "calls").read_text().splitlines() if "headRefOid,baseRefOid" in x])
+        key = "view2" if n > 1 and (p / "view2").exists() else "view"
+    else: key = "head"
 elif "graphql" in args: key = "threads2" if any(x.startswith("c=") for x in args) else "threads"
-elif "/check-runs?" in args[1]: key = "checks"
-elif "/files?" in args[1]: key = "files"
+elif "/check-runs?" in args[1]: key = "checks2" if "page=2" in args[1] and (p / "checks2").exists() else "checks"
+elif "/compare/" in args[1]:
+    page = args[1].split("page=")[-1]
+    key = "files" + page if (p / ("files" + page)).exists() else "files"
 else: key = "contents"
 sys.stdout.buffer.write((p / key).read_bytes())
 ''')
@@ -38,15 +53,18 @@ sys.stdout.buffer.write((p / key).read_bytes())
         self.write('checks', {'total_count': 1, 'check_runs': [self.check()]})
         self.write('threads', self.threads())
         self.write('threads2', self.threads())
-        self.write('files', [])
+        self.write('view', {'headRefOid': HEAD, 'baseRefOid': BASE})
+        self.write('mergeview', {'state': 'MERGED', 'headRefOid': HEAD, 'mergeCommit': {'oid': BASE}})
+        self.write('files', {'status': 'ahead', 'total_commits': 1, 'files': []})
         self.write('contents', {'type': 'file', 'encoding': 'base64', 'size': 2, 'content': 'b2s='})
-        self.env = {'PATH': str(self.dir) + os.pathsep + os.environ['PATH'], 'HOME': str(self.dir)}
+        self.env = {'PATH': str(self.dir) + os.pathsep + os.environ['PATH'], 'HOME': str(self.dir), 'GH_TOKEN': 'test'}
 
     def write(self, name, value):
         (self.dir / name).write_text(json.dumps(value))
 
     def check(self, conclusion='success', status='completed'):
-        return {'name': 'gate / CI green', 'status': status, 'conclusion': conclusion}
+        self.next_id = getattr(self, 'next_id', 0) + 1
+        return {'id': self.next_id, 'name': 'gate / CI green', 'status': status, 'conclusion': conclusion}
 
     def threads(self, nodes=None, more=False, head=HEAD):
         return {'data': {'repository': {'pullRequest': {'headRefOid': head, 'reviewThreads': {'pageInfo': {'hasNextPage': more, 'endCursor': 'next'}, 'nodes': nodes or []}}}}}
@@ -72,7 +90,7 @@ sys.stdout.buffer.write((p / key).read_bytes())
         self.assertEqual(self.answer('head'), {'head': HEAD})
         self.assertEqual(self.answer('merge', 'squash', HEAD), {'merged': True})
         calls = [json.loads(x) for x in (self.dir / 'calls').read_text().splitlines()]
-        self.assertEqual(calls[-1], ['pr', 'merge', '12', '--repo', 'example/project', '--squash', '--match-head-commit', HEAD])
+        self.assertEqual(calls[-2], ['pr', 'merge', '12', '--repo', 'example/project', '--squash', '--match-head-commit', HEAD])
         (self.dir / 'calls').unlink()
         for args in [('bad', '12', 'head'), ('x/y', '01', 'head'), ('x/y', '1', 'status', 'bad'), ('x/y', '1', 'merge', 'bad', HEAD), ('x/y', '1', 'gatefiles', '../bad', HEAD)]:
             self.assertNotEqual(self.invoke(*args).returncode, 0)
@@ -90,27 +108,103 @@ sys.stdout.buffer.write((p / key).read_bytes())
         self.write('threads2', self.threads([{'isResolved': True, 'isOutdated': False}]))
         self.assertEqual(self.answer('status', HEAD)['unresolved_threads'], 1)
         self.write('threads2', self.threads(more=True))
+        (self.dir / 'calls').unlink(missing_ok=True)
         self.refuses('status', HEAD)
+        calls = (self.dir / 'calls').read_text().splitlines()
+        self.assertEqual(sum('graphql' in call for call in calls), 2)
         self.write('threads', self.threads())
         self.write('checks', {'total_count': 2, 'check_runs': [self.check()]})
         self.refuses('status', HEAD)
 
+    def compare(self, rows, **extra):
+        self.write('files', {'status': 'ahead', 'total_commits': 1, 'files': rows, **extra})
+
     def test_changes(self):
         rows = [{'filename': 'new', 'status': status, 'previous_filename': 'old'} for status in ('renamed', 'copied', 'removed')]
-        self.write('files', rows)
+        self.compare(rows)
         changes = self.answer('changed', HEAD)['changes']
         self.assertEqual(changes, [{'status': 'renamed', 'path': 'new', 'previous_path': 'old'}, {'status': 'copied', 'path': 'new', 'previous_path': 'old'}, {'status': 'deleted', 'path': 'new'}])
         for row in ({'filename': 'x', 'status': 'renamed'}, {'filename': 'x', 'status': 'renamed', 'previous_filename': '../bad'}, {'filename': 'x', 'status': 'unchanged'}):
-            self.write('files', [row])
+            self.compare([row])
             self.refuses('changed', HEAD)
         (self.dir / 'calls').unlink(missing_ok=True)
-        self.write('files', [{'filename': 'x', 'status': 'added'}] * 100)
+        self.compare([{'filename': 'x', 'status': 'added'}] * 100)
         self.refuses('changed', HEAD)
-        self.assertEqual(len((self.dir / 'calls').read_text().splitlines()), 11)
+        self.assertEqual(len((self.dir / 'calls').read_text().splitlines()), 4)
+
+    def test_compare_binding_and_refusals(self):
+        self.answer('changed', HEAD)
+        calls = [json.loads(x) for x in (self.dir / 'calls').read_text().splitlines()]
+        self.assertTrue(any(f'/compare/{BASE}...{HEAD}?' in ' '.join(call) for call in calls))
+        self.assertFalse(any('/pulls/12/files' in ' '.join(call) for call in calls))
+        for view in ({'headRefOid': BASE, 'baseRefOid': BASE}, {'headRefOid': HEAD, 'baseRefOid': 'bad'}):
+            self.write('view', view)
+            self.refuses('changed', HEAD)
+        self.write('view', {'headRefOid': HEAD, 'baseRefOid': BASE})
+        for view in ({'headRefOid': BASE, 'baseRefOid': BASE}, {'headRefOid': HEAD, 'baseRefOid': HEAD}):
+            (self.dir / 'calls').unlink(missing_ok=True)
+            self.write('view2', view)
+            self.refuses('changed', HEAD)
+        (self.dir / 'view2').unlink()
+        for data in ({'total_commits': 251}, {'status': None}, {'files': None}):
+            self.compare([], **data)
+            self.refuses('changed', HEAD)
+        for key in ('status', 'files'):
+            data = {'status': 'ahead', 'total_commits': 1, 'files': []}
+            del data[key]
+            self.write('files', data)
+            self.refuses('changed', HEAD)
+        self.compare([{'filename': 'x', 'status': 'added'}] * 100)
+        self.refuses('changed', HEAD)
+
+    def test_check_pagination(self):
+        first = [self.check() for _ in range(100)]
+        last = self.check()
+        self.write('checks', {'total_count': 101, 'check_runs': first})
+        self.write('checks2', {'total_count': 101, 'check_runs': [last]})
+        self.answer('status', HEAD)
+        for second in ({'total_count': 102, 'check_runs': [last]}, {'total_count': 101, 'check_runs': [first[0], last]}, {'total_count': 101, 'check_runs': []}):
+            self.write('checks2', second)
+            self.refuses('status', HEAD)
+        for value in (None, '1'):
+            self.write('checks', {'total_count': 1, 'check_runs': [{**last, 'id': value}]})
+            self.refuses('status', HEAD)
+        self.write('checks', {'total_count': 1, 'check_runs': [{k: v for k, v in last.items() if k != 'id'}]})
+        self.refuses('status', HEAD)
+
+    def test_merge_verification(self):
+        for data in ({'state': 'OPEN', 'mergeCommit': None}, {'state': 'MERGED', 'mergeCommit': None}):
+            self.write('mergeview', data)
+            self.refuses('merge', 'squash', HEAD)
+        (self.dir / 'mergeview').unlink()
+        self.refuses('merge', 'squash', HEAD)
+        calls = [json.loads(x) for x in (self.dir / 'calls').read_text().splitlines()]
+        self.assertEqual(sum(call[:2] == ['pr', 'merge'] for call in calls), 3)
+
+    def test_credentials(self):
+        self.env.pop('GH_TOKEN')
+        self.refuses('head')
+        self.assertFalse((self.dir / 'calls').exists())
+        self.env.update(GH_TOKEN='a', GITHUB_TOKEN='b')
+        self.refuses('head')
+        self.assertFalse((self.dir / 'calls').exists())
+        del self.env['GH_TOKEN']
+        self.answer('head')
+        for config in (self.dir / 'configs').read_text().splitlines():
+            self.assertFalse(Path(config).exists())
 
     def test_gatefile_refusals(self):
         self.assertEqual(self.answer('gatefiles', 'ci/a', HEAD)['content'], 'ok')
         base = {'type': 'file', 'encoding': 'base64', 'size': 2, 'content': 'b2s='}
+        large = b'x' * 262145
+        self.write('contents', {'type': 'file', 'encoding': 'base64', 'size': len(large), 'content': base64.b64encode(large).decode()})
+        self.refuses('gatefiles', 'ci/a', HEAD)
+        spec = importlib.util.spec_from_file_location('gh_adapter', ROOT / 'scripts/gh_adapter.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        data = {'type': 'file', 'encoding': 'base64', 'size': len(large), 'content': base64.b64encode(large).decode()}
+        with patch.object(module, 'gh', return_value=data), self.assertRaises(ValueError):
+            module.gatefile('example/project', 'ci/a', HEAD)
         for bad in ({'type': 'dir'}, {'type': 'symlink'}, {'type': 'submodule'}, {'content': 'b2s=!!!!'}, {'size': 262145}, {'size': 1, 'content': base64.b64encode(b'\xff').decode()}, {'size': 1, 'content': 'AA=='}):
             self.write('contents', {**base, **bad})
             self.refuses('gatefiles', 'ci/a', HEAD)
@@ -143,6 +237,7 @@ context_tokens = 32768
 gate = "CI green"
 method = "squash"
 forge_cli = "gh-adapter"
+env_pass = ["GH_TOKEN"]
 required_checks = ["gate / CI green", "CI green"]
 wait_seconds = 5
 '''
