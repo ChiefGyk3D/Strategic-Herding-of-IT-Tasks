@@ -98,7 +98,7 @@ if mode in ("race", "rules_changed") and command == "merge":
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
-elif command == "gatefiles": print(json.dumps({"head": head, "path": sys.argv[4], "content": "ok"}))
+elif command == "gatefiles": print(json.dumps({"head": head, "path": sys.argv[4], "content": Path(os.environ["RECORD"] + "." + Path(sys.argv[4]).name).read_text()}))
 elif command == "changed": print(json.dumps({"head": head, "changes": []}))
 elif command == "head": print(json.dumps({"head": "b" * 40 if mode in ("moved", "moves_after_status") else head}))
 elif command == "merge":
@@ -106,6 +106,12 @@ elif command == "merge":
     print(json.dumps({"merged": True}))
 ''')
         fake.chmod(0o755)
+        self.workflow("gate.yml", "python3 ci/check.py")
+        self.workflow("second.yml", "python3 ci/check.py")
+
+    def workflow(self, name, command, prefix=""):
+        (self.path / ("record." + name)).write_text(
+            prefix + "jobs:\n  gate:\n    steps:\n      - run: " + command + "\n")
 
     def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status", allowance=None):
         env = os.environ.copy()
@@ -125,8 +131,66 @@ elif command == "merge":
         (self.path / "record.calls").unlink()
         self.enable_gate()
         self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(json.loads((self.path / "record").read_text()),
+                         ["example/project", "12", "merge", "squash", HEAD])
         self.assertEqual((self.path / "record.calls").read_text().splitlines(),
                          ["status", "head", "changed", "gatefiles", "merge"])
+
+    def test_grammar_refusals_and_no_leaks(self):
+        self.enable_gate()
+        marker = "SECRET_MARKER"
+        cases = {
+            "workflow shape": ("python3 ci/check.py", marker + ": bad\n"),
+            "expression": ("python3 ci/check.py", "# ${{ " + marker + " }}\n"),
+            "shell syntax": ("python3 ci/check.py;" + marker, ""),
+            "unsupported command": ("unknown ci/check.py " + marker, ""),
+            "unprotected script": ("python3 elsewhere/check.py " + marker, ""),
+        }
+        for klass, (command, prefix) in cases.items():
+            with self.subTest(klass=klass):
+                self.workflow("gate.yml", command, prefix)
+                (self.path / "record").unlink(missing_ok=True)
+                result = self.invoke()
+                self.assertEqual(result.returncode, 12)
+                self.assertEqual(result.stderr, f"gate workflow refused: {klass}; needs a human\n".encode())
+                self.assertNotIn(marker.encode(), result.stdout + result.stderr)
+                self.assertFalse((self.path / "record").exists())
+
+    def test_grammar_second_file_and_allowance(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text().replace('["ci/gate.yml"]', '["ci/gate.yml", "ci/second.yml"]'))
+        self.workflow("second.yml", "python3 elsewhere/check.py")
+        result = self.invoke()
+        self.assertEqual(result.returncode, 12)
+        self.assertFalse((self.path / "record").exists())
+        self.assertEqual((self.path / "record.calls").read_text().splitlines(),
+                         ["status", "head", "changed", "gatefiles", "gatefiles"])
+        raw = json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": "ci/gate.yml"}]})
+        result = self.invoke("raw", raw=raw, raw_command="changed", allowance=HEAD)
+        self.assertEqual(result.returncode, 12)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_grammar_exception_refuses(self):
+        self.enable_gate()
+        spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        responses = [{"head": HEAD, "checks": {"CI green": "green"}, "unresolved_threads": 0},
+                     {"head": HEAD}, {"head": HEAD, "changes": []},
+                     {"head": HEAD, "path": "ci/gate.yml", "content": "valid"}]
+        with mock.patch.object(module.config, "read", return_value={"merge_watch": {
+            "gate": "CI green", "method": "squash", "forge_cli": "fake", "required_checks": ["CI green"],
+            "wait_seconds": 10, "threads": "refuse", "protect_paths": ["ci/"], "gate_files": ["ci/gate.yml"],
+            "grammar_interpreters": ["python3"], "grammar_flags": [], "grammar_max_bytes": 1024,
+            "grammar_max_lines": 10}, "tracker": {"repository": "example/project"}}), \
+             mock.patch.object(module, "call", side_effect=responses) as call, \
+             mock.patch.object(module.gate_grammar, "inspect_workflow", side_effect=RuntimeError("secret")), \
+             mock.patch.object(module.sys, "argv", ["watch", "12", HEAD]), self.assertRaises(module.Stop) as caught:
+            module.run()
+        self.assertEqual((caught.exception.code, caught.exception.message),
+                         (12, "gate workflow refused: workflow shape; needs a human"))
+        self.assertEqual(call.call_count, 4)
 
     def test_gatefiles_refusals(self):
         self.enable_gate()
