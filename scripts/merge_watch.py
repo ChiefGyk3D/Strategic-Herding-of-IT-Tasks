@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -103,10 +104,26 @@ def valid_change(change):
 def run():
     args = sys.argv[1:]
     allowance = None
-    if len(args) == 4 and args[2] == "--allow-gate-change":
-        allowance = args[3]
-        args = args[:2]
-    if len(args) != 2 or (allowance is not None and allowance != args[1]) or not re.fullmatch(r"[1-9][0-9]{0,19}", args[0]) or not re.fullmatch(r"[0-9a-f]{40}", args[1]):
+    setup = []
+    if len(args) < 2:
+        raise Stop(2, "usage or config error")
+    pr, head = args[:2]
+    options = args[2:]
+    while options:
+        if options[0] == "--allow-gate-change" and len(options) >= 2 and allowance is None:
+            allowance = options[1]
+            options = options[2:]
+        elif options[0] == "--allow-setup-line" and len(options) >= 3:
+            if options[1] != head:
+                raise Stop(2, "usage or config error")
+            setup.append(options[2])
+            options = options[3:]
+        else:
+            raise Stop(2, "usage or config error")
+    if (len(setup) > 8
+            or (allowance is not None and allowance != head)
+            or not re.fullmatch(r"[1-9][0-9]{0,19}", pr)
+            or not re.fullmatch(r"[0-9a-f]{40}", head)):
         raise Stop(2, "usage or config error")
     try:
         settings = config.read("config.toml")
@@ -116,7 +133,10 @@ def run():
             raise ValueError
     except (ValueError, OSError, KeyError, ShitError):
         raise Stop(2, "usage or config error") from None
-    pr, head = args
+    installers = watch.get("grammar_setup_installers", [])
+    if setup and (not installers or any(gate_grammar.check_setup_line(line, installers) is not None for line in setup)):
+        raise Stop(2, "usage or config error")
+    attested = Counter(setup)
     env = {name: os.environ[name] for name in (*ENV_ALLOW, *watch.get("env_pass", ())) if name in os.environ}
     deadline = time.monotonic() + watch["wait_seconds"]
     base = [watch["forge_cli"], repo, pr]
@@ -211,22 +231,34 @@ def run():
 
     contents = [read_gate_file(path) for path in watch["gate_files"]]
     scripts = []
+    consumed = Counter()
+    pending_refusal = None
     for content in contents:
         try:
-            refusal, found = gate_grammar.scan_workflow(
+            refusal, found, used = gate_grammar.scan_workflow(
                 content, watch["grammar_interpreters"], watch["grammar_flags"],
-                is_protected, is_dir_protected, is_dir_entry, watch["grammar_max_lines"], watch["grammar_max_bytes"])
+                is_protected, is_dir_protected, is_dir_entry, watch["grammar_max_lines"], watch["grammar_max_bytes"], attested - consumed, installers)
         except Exception:  # noqa: BLE001 - an unexpected check failure must refuse
-            refusal, found = ("workflow shape", "internal"), []
+            refusal, found, used = ("workflow shape", "internal"), [], Counter()
+        consumed.update(used)
         if refusal is not None:
             klass = refusal[0] if refusal[0] in ("workflow shape", "expression", "shell syntax",
                                                   "unsupported command", "unprotected script") else "workflow shape"
-            raise Stop(12, f"gate workflow refused: {klass}; needs a human")
+            pending_refusal = klass
+            continue
         for path in found:
             if path not in scripts:
                 scripts.append(path)
                 if len(scripts) > 16:
                     raise Stop(12, "gate workflow refused: unsupported command; needs a human")
+    if pending_refusal is not None:
+        raise Stop(12, f"gate workflow refused: {pending_refusal}; needs a human")
+    if consumed != attested:
+        raise Stop(2, "usage or config error")
+    for line in setup:
+        if consumed[line]:
+            print("setup line allowance used")
+            consumed[line] -= 1
     for path in scripts:
         read_gate_file(path)
     result = call(base + ["merge", watch["method"], head], env, deadline)

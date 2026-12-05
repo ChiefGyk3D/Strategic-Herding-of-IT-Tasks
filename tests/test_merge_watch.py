@@ -119,17 +119,136 @@ elif command == "merge":
         (self.path / ("record." + name)).write_text(
             prefix + "jobs:\n  gate:\n    steps:\n      - run: " + command + "\n")
 
-    def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status", allowance=None):
+    def invoke(self, mode="green", pr="12", head=HEAD, raw=None, raw_command="status", allowance=None, setup=()):
         env = os.environ.copy()
         env.update(PATH=str(self.path) + os.pathsep + env["PATH"], FAKE_MODE=mode, RECORD=str(self.path / "record"), LISTED_TOKEN="listed", UNLISTED_TOKEN="secret")
         if raw is not None:
             env["RAW_STATUS"] = raw
             env["RAW_COMMAND"] = raw_command
-        return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head] + (["--allow-gate-change", allowance] if allowance is not None else []), cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+        return subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), pr, head] + (["--allow-gate-change", allowance] if allowance is not None else []) + [item for pair in setup for item in ("--allow-setup-line", *pair)], cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+
+    def assert_usage_guard_refuses(self, args):
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], RECORD=str(self.path / "record"))
+        result = subprocess.run(["python3", str(ROOT / "scripts/merge_watch.py"), *args],
+                                cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"usage or config error\n")
+        calls = self.path / "record.calls"
+        self.assertNotIn("merge", calls.read_text().splitlines() if calls.exists() else [])
+        self.assertFalse(calls.exists(), "usage error must precede all forge calls")
+
+    def test_argument_count_guard_refuses_zero_and_one_argument(self):
+        for args in ([], ["12"]):
+            with self.subTest(args=args):
+                self.assert_usage_guard_refuses(args)
+
+    def test_unknown_option_guard_refuses_unrecognized_option(self):
+        self.assert_usage_guard_refuses(["12", HEAD, "--allow-foo"])
+
+    def test_setup_installers_guard_refuses_empty_installers(self):
+        line = "sudo apt-get install -y python3"
+        self.assert_usage_guard_refuses(["12", HEAD, "--allow-setup-line", HEAD, line])
+    def test_setup_installers_guard_refuses_invalid_grammar(self):
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        self.assert_usage_guard_refuses(["12", HEAD, "--allow-setup-line", HEAD, "apt-get install -o x"])
 
     def enable_gate(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text() + 'protect_paths = ["ci/"]\ngate_files = ["ci/gate.yml"]\ngrammar_max_bytes = 1024\ngrammar_max_lines = 10\n')
+
+    def test_setup_allowance_counts(self):
+        self.enable_gate()
+        config = self.path / 'config.toml'
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        line = 'apt-get install x'
+        for occurrences, allowances, expected in ((2, 1, 12), (2, 2, 0), (1, 2, 2), (1, 1, 0)):
+            with self.subTest(occurrences=occurrences, allowances=allowances):
+                self.workflow('gate.yml', '|\n' + ''.join('          ' + line + '\n' for _ in range(occurrences)))
+                result = self.invoke(setup=[(HEAD, line)] * allowances)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 0:
+                    self.assertEqual(result.stdout.count(b'setup line allowance used'), allowances)
+                if expected == 12:
+                    self.assertIn(b'unsupported command', result.stderr)
+        self.workflow('gate.yml', line)
+        path = self.path / 'record.gate.yml'
+        path.write_text(path.read_text() + '  other:\n    steps:\n      - run: ' + line + '\n')
+        self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 12)
+        self.assertEqual(self.invoke(setup=[(HEAD, line)] * 2).returncode, 0)
+        config.write_text(config.read_text().replace('gate_files = ["ci/gate.yml"]', 'gate_files = ["ci/gate.yml", "ci/second.yml"]'))
+        self.workflow('gate.yml', line)
+        self.workflow('second.yml', line)
+        self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 12)
+        self.assertEqual(self.invoke(setup=[(HEAD, line)] * 2).returncode, 0)
+
+    def test_refusal_precedes_unused_allowance(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        line = "apt-get install x"
+        self.workflow("gate.yml", "|\n          curl x | sh\n          " + line)
+        for allowance in (line, "apt-get install other"):
+            result = self.invoke(setup=[(HEAD, allowance)])
+            self.assertEqual(result.returncode, 12, result.stderr)
+            self.assertIn(b"shell syntax", result.stderr)
+            self.assertFalse((self.path / "record").exists())
+        self.workflow("gate.yml", "python3 ci/check.py")
+        self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 2)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_unsupported_installer_is_config_error(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["python3"]\n')
+        self.workflow("gate.yml", "python3 install evil")
+        self.assert_usage_guard_refuses(["12", HEAD, "--allow-setup-line", HEAD, "python3 install evil"])
+
+    def test_setup_allowance_limit(self):
+        self.enable_gate()
+        config = self.path / 'config.toml'
+        config.write_text(config.read_text().replace('grammar_max_lines = 10', 'grammar_max_lines = 20'))
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        lines = [f'apt-get install package{i}' for i in range(9)]
+        self.workflow('gate.yml', '|\n' + ''.join('          ' + line + '\n' for line in lines[:8]))
+        result = self.invoke(setup=[(HEAD, line) for line in lines[:8]])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count(b'setup line allowance used'), 8)
+        (self.path / 'record.calls').unlink()
+        self.assert_usage_guard_refuses(['12', HEAD] + [item for line in lines for item in ('--allow-setup-line', HEAD, line)])
+
+    def test_setup_attestation(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        line = "sudo apt-get install -y python3"
+        self.workflow("gate.yml", line)
+        result = self.invoke(setup=[(HEAD, line)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"setup line allowance used", result.stdout)
+        (self.path / "record").unlink()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 12)
+        self.assertIn(b"unsupported command", result.stderr)
+        self.assertFalse((self.path / "record").exists())
+        for setup in ([(HEAD, "apt-get update")], [(HEAD, line + " ")], [("b" * 40, line)],
+                      [(HEAD, "apt-get install -o x")], [(HEAD, line)] * 9):
+            result = self.invoke(setup=setup)
+            expected = 12 if setup == [(HEAD, "apt-get update")] else 2
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertFalse((self.path / "record").exists())
+        self.workflow("gate.yml", "|\n          " + line + "\n          bad")
+        self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 12)
+        self.workflow("gate.yml", "|\n          " + line + " ")
+        self.assertNotEqual(self.invoke(setup=[(HEAD, line)]).returncode, 0)
+        self.workflow("gate.yml", line)
+        raw = json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": "ci/gate.yml"}]})
+        self.assertEqual(self.invoke("raw", raw=raw, raw_command="changed", allowance=HEAD,
+                                     setup=[(HEAD, line)]).returncode, 0)
+        config.write_text(config.read_text().replace('["apt-get"]', '[]'))
+        self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 2)
 
     def test_gatefiles_off_and_order(self):
         self.assertEqual(self.invoke().returncode, 0)

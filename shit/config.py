@@ -22,6 +22,8 @@ from shit import backend_name, routing
 from shit._text import check_size, check_text, decode, has_placeholder, read_bounded
 from shit.errors import rejected
 
+SETUP_INSTALLERS = frozenset({"apt", "apt-get", "aptitude", "dnf", "yum", "zypper", "apk"})
+
 MAX_BYTES = 8192
 
 # Reject flags that supply code or suppress execution of the protected script.
@@ -220,6 +222,10 @@ def _check_value(kind, value):
         for item in value:
             if kind == "gate_files":
                 valid = valid_relative_path(item, 200) and item.split("/")[-1] != "."
+            elif kind == "grammar_setup_installers":
+                if not isinstance(item, str) or item not in SETUP_INSTALLERS:
+                    raise rejected("merge_watch: installers allowed: apt, apt-get, aptitude, dnf, yum, zypper, apk")
+                valid = True
             elif kind == "grammar_flags":
                 valid = (isinstance(item, str) and bool(re.fullmatch(r"(?:-[A-Za-z0-9]|--[a-z][a-z0-9-]*)", item))
                          and len(item) <= 64 and item not in _GRAMMAR_DENIED_FLAGS)
