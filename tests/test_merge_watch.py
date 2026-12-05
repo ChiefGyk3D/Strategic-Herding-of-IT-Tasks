@@ -878,6 +878,63 @@ runpy.run_path(script, run_name='__main__')
         self.assertEqual(observed, calls)
         self.assertEqual(observed.count("merge"), 0)
 
+    def test_call_exception_handler_at_status_and_merge(self):
+        # Observe the Stop at its origin: caller validation otherwise masks a swallowed error.
+        launcher = """import json, os, runpy, subprocess, sys
+kind, target, script = sys.argv[1:4]
+sys.argv = [script, '12', 'a' * 40]
+real_popen, real_loads, real_killpg = subprocess.Popen, json.loads, os.killpg
+current = ['']
+def popen(argv, *args, **kwargs):
+    current[0] = argv[3]
+    process = real_popen(argv, *args, **kwargs)
+    if kind == 'wait' and current[0] == target:
+        real_wait = process.wait
+        def wait(*args, **kwargs):
+            real_wait(*args, **kwargs)
+            raise subprocess.SubprocessError('CANARY')
+        process.wait = wait
+    return process
+def loads(data, *args, **kwargs):
+    if current[0] == target:
+        data = {'json': b'CANARY{', 'utf8': bytes([255]),
+                'recursion': b'[' * 1200 + b'0' + b']' * 1200}.get(kind, data)
+    return real_loads(data, *args, **kwargs)
+def killpg(pid, sig):
+    real_killpg(pid, sig)
+    if kind == 'oserror' and current[0] == target:
+        raise OSError('CANARY')
+def trace(frame, event, arg):
+    if (event == 'exception' and frame.f_code.co_name == 'call'
+            and frame.f_code.co_filename == script and arg[0].__name__ == 'Stop'):
+        open(os.environ['RECORD'] + '.handler', 'w').close()
+    return trace
+subprocess.Popen, json.loads, os.killpg = popen, loads, killpg
+sys.settrace(trace)
+runpy.run_path(script, run_name='__main__')
+"""
+        for target in ("status", "merge"):
+            for kind in ("json", "utf8", "recursion", "oserror", "wait"):
+                with self.subTest(target=target, kind=kind):
+                    for suffix in ("", ".calls", ".handler"):
+                        (self.path / ("record" + suffix)).unlink(missing_ok=True)
+                    env = os.environ.copy()
+                    env.update(PATH=str(self.path) + os.pathsep + env["PATH"],
+                               RECORD=str(self.path / "record"))
+                    result = subprocess.run(
+                        ["python3", "-c", launcher, kind, target, str(ROOT / "scripts/merge_watch.py")],
+                        cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+                    code = 13 if target == "merge" else 10
+                    message = (b"merge outcome unknown; check the forge, do not replay; needs a human\n"
+                               if target == "merge" else b"needs a human\n")
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (code, b"", message))
+                    self.assertNotIn(b"CANARY", result.stdout + result.stderr)
+                    self.assertNotIn(b"Traceback", result.stdout + result.stderr)
+                    calls = (self.path / "record.calls").read_text().splitlines()
+                    self.assertEqual(calls.count("merge"), int(target == "merge"))
+                    if kind != "recursion":
+                        self.assertTrue((self.path / "record.handler").exists())
+
     def test_deadline_expires_before_first_forge_call(self):
         self.assert_refusal(self.invoke_instrumented("before"), 5, b"timed out", [])
         self.assertFalse((self.path / "record.started").exists())
@@ -992,8 +1049,9 @@ runpy.run_path(script, run_name='__main__')
         spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        env = {**os.environ, "RECORD": str(self.path / "record")}
         with mock.patch.object(module.json, "loads", side_effect=RecursionError), self.assertRaises(module.Stop) as caught:
-            module.call([str(self.path / "fake-forge"), "repo", "12", "status"], os.environ.copy(), time.monotonic() + 1)
+            module.call([str(self.path / "fake-forge"), "repo", "12", "status"], env, time.monotonic() + 1)
         self.assertEqual((caught.exception.code, caught.exception.message), (10, "needs a human"))
 
     def test_head_moves_after_status_before_merge(self):
