@@ -716,10 +716,10 @@ except AttributeError:  # non-Linux fallback: O_NONBLOCK keeps special files fro
     _SIDECAR_OPEN = os.O_RDONLY | os.O_NONBLOCK
 
 
-def _verify_sidecars(project):
+def _verify_sidecars(project, db_name=DB_NAME):
     """Refuse an unsafe SQLite sidecar, while accepting its normal create/remove transitions."""
     for suffix in _SIDECARS:
-        name = DB_NAME + suffix
+        name = db_name + suffix
         try:
             named = os.stat(name, dir_fd=project._fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -748,11 +748,11 @@ def _open(project, busy_timeout_ms, initialize):
     return _open_once(project, timeout, initialize)
 
 
-def _open_once(project, timeout, initialize):
+def _open_once(project, timeout, initialize, *, migration_name=None):
     _check_directory(project)
-    path = _db_path(project)
+    path = _db_path(project) if migration_name is None else os.path.join(project._root, migration_name)
     before = _lstat(path, required=True)
-    _verify_sidecars(project)
+    _verify_sidecars(project, migration_name or DB_NAME)
     conn = None
     try:
         # (ms + 0.5) / 1000 so the conversion to whole milliseconds inside sqlite3 never rounds down.
@@ -766,13 +766,16 @@ def _open_once(project, timeout, initialize):
         _check_json(conn)
         if initialize:
             _install_schema(conn)
-        _check_header(conn)
-        if fingerprint(conn) != PINNED_FINGERPRINT:
+        if migration_name is None:
+            _check_header(conn)
+            if fingerprint(conn) != PINNED_FINGERPRINT:
+                raise ShitError(FAILED_CLOSED)
+        elif conn.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
             raise ShitError(FAILED_CLOSED)
         _require_wal(conn.execute("PRAGMA journal_mode = WAL").fetchone())
         conn.execute("PRAGMA synchronous = FULL")
         _check_settings(conn, timeout)
-        _verify_sidecars(project)
+        _verify_sidecars(project, migration_name or DB_NAME)
         _check_directory(project)
         return conn
     except BaseException as exc:
@@ -928,6 +931,28 @@ def connect(project, busy_timeout_ms=None, *, allow_file_protocol_state=False):
         _refuse_file_protocol_state(project)
     return _open(project, busy_timeout_ms, initialize=False)
 
+
+
+def connect_for_migration(path, *, timeout=5.0):
+    """Open an existing store without requiring a particular schema version."""
+    from types import SimpleNamespace
+
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_BUSY_TIMEOUT_MS / 1000:
+        raise ShitError(USAGE)
+    milliseconds = int(timeout * 1000)
+    path = os.path.abspath(os.fspath(path))
+    parent, name = os.path.split(path)
+    if os.path.realpath(parent) != parent:
+        raise ShitError(CONFINEMENT)
+    try:
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise _os_error(exc) from None
+    try:
+        _check_floor()
+        return _open_once(SimpleNamespace(_root=parent, _fd=fd), milliseconds, False, migration_name=name)
+    finally:
+        os.close(fd)
 
 class AmbiguousCommit(ShitError):
     """COMMIT raised and the connection is no longer in a transaction, so the write may or may not be durable.
