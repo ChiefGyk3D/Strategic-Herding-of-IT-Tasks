@@ -4,9 +4,9 @@
 Literal blocks join content lines with LF: | retains one final LF, |- strips
 all final LFs, and |+ retains all final LFs represented by content lines.
 """
-import unicodedata
+import re
 
-UNICODE = "unicode"
+NON_ASCII = "non-ascii"
 NOT_TEXT = "not-text"
 TOO_MANY_BYTES = "too-many-bytes"
 TOO_MANY_LINES = "too-many-lines"
@@ -35,7 +35,7 @@ EMPTY_DOCUMENT = "empty-document"
 ROOT_INDENT = "root-indent"
 
 REASONS = (
-    UNICODE,
+    NON_ASCII,
     NOT_TEXT,
     TOO_MANY_BYTES,
     TOO_MANY_LINES,
@@ -73,15 +73,14 @@ class ParseError(Exception):
 
 def parse(text, max_lines, max_bytes):
     """Return mappings, sequences and strings, or refuse with a fixed reason."""
-    try:
-        return _parse(text, max_lines, max_bytes)
-    except UnicodeError:
-        raise ParseError(UNICODE) from None
+    return _parse(text, max_lines, max_bytes)
 
 
 def _parse(text, max_lines, max_bytes):
     if not isinstance(text, str):
         raise ParseError(NOT_TEXT)
+    if not text.isascii():
+        raise ParseError(NON_ASCII)
     if len(text.encode("utf-8")) > max_bytes:
         raise ParseError(TOO_MANY_BYTES)
     lines = text.split("\n")
@@ -89,8 +88,7 @@ def _parse(text, max_lines, max_bytes):
         raise ParseError(TOO_MANY_LINES)
     if any(len(line) > 1000 for line in lines):
         raise ParseError(LINE_TOO_LONG)
-    if any((ord(c) < 32 and c != "\n") or unicodedata.category(c) in ("Cc", "Cf")
-           for c in text if c != "\n"):
+    if any((ord(c) < 32 and c != "\n") or ord(c) == 127 for c in text):
         raise ParseError(CONTROL_CHAR)
     count = 0
 
@@ -248,7 +246,11 @@ def _parse(text, max_lines, max_bytes):
                 key, value = mapping_entry(content)
                 if key in result:
                     raise ParseError(DUPLICATE_KEY)
-                result[key], i = value_at(value, i + 1, indent, depth)
+                if depth == 0 and key == "on" and re.fullmatch(r"\[[a-z_]+(?:, *[a-z_]+)*\]", value):
+                    result[key] = node([node(item.strip()) for item in value[1:-1].split(",")])
+                    i += 1
+                else:
+                    result[key], i = value_at(value, i + 1, indent, depth)
         return result, i
 
     first = skip(0)

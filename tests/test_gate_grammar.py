@@ -23,6 +23,10 @@ CASES = [
     ('root', '- x', 'workflow shape', 'root'),
     ('top key', workflow(top='env: x\n'), 'workflow shape', 'top-key'),
     ('metadata', workflow(top='name:\n  a:\n    b:\n      c: x\n'), 'workflow shape', 'metadata'),
+    ('permissions', workflow(top='permissions: write-all\n'), 'workflow shape', 'permissions-value'),
+    ('trigger', workflow(top='on: pull_request_target\n'), 'workflow shape', 'on-trigger'),
+    ('on shape', workflow(top='on:\n  push: main\n'), 'workflow shape', 'on-shape'),
+    ('timeout', workflow(job='    timeout-minutes: x\n'), 'workflow shape', 'timeout-value'),
     ('jobs', 'jobs: x', 'workflow shape', 'jobs'),
     ('many jobs', 'jobs:\n' + ''.join(f'  j{i}: x\n' for i in range(201)), 'workflow shape', 'too-many-jobs'),
     ('job shape', 'jobs:\n  build: x', 'workflow shape', 'job-shape'),
@@ -61,12 +65,12 @@ for name, line, detail in [
     ('hash', 'python3 scripts/check.py x#y', 'hash-inside'),
     ('spaces', 'python3  scripts/check.py', 'double-space-or-tab'),
     ('leading', ' python3 scripts/check.py', 'leading-trailing-space'),
-    ('nonascii', 'python3 scripts/check.py é', 'nonascii'),
     ('path', 'python3 scripts/../check.py', 'script-path'),
     ('args', 'python3 scripts/check.py x^y', 'arg-chars'),
 ]:
     CASES.append((name, workflow(run='|\n          # comment\n          ' + line + '\n'), 'shell syntax', detail))
 CASES += [
+    ('nonascii', workflow(run='python3 scripts/check.py'), 'shell syntax', 'nonascii'),
     ('quoted command', workflow(run='|\n          python3 scripts/check.py "x; other"\n'), 'shell syntax', 'quote-double'),
     ('quoted arg', workflow(run="|\n          python3 scripts/check.py 'x\n"), 'shell syntax', 'quote-single'),
     ('first', workflow('sudo apt-get install -y python3'), 'unsupported command', 'first-token'),
@@ -87,14 +91,37 @@ class GrammarTests(unittest.TestCase):
     def test_refusals(self):
         for name, text, klass, detail in CASES:
             with self.subTest(name=name):
-                self.assertEqual(inspect(text), (klass, detail))
+                if detail == 'nonascii':
+                    with self.assertRaises(grammar.GateRefusal) as error:
+                        grammar._line('python3 scripts/check.py \u00e9', ['python3'], [], lambda _: True)
+                    self.assertEqual((error.exception.klass, error.exception.detail), (klass, detail))
+                else:
+                    self.assertEqual(inspect(text), (klass, detail))
 
     def test_acceptance(self):
-        for text in (workflow(), workflow('bash -e scripts/check.sh'),
+        for text in (workflow(top='on: [pull_request]\n'),
+                     workflow(top='on:\n  push:\n    branches:\n      - main\n'),
+                     workflow(top='permissions:\n  contents: read\n'),
+                     workflow(top='permissions: read-all\n'),
+                     workflow(), workflow('bash -e scripts/check.sh'),
                      workflow('|\n          # comment\n\n          python3 ./scripts/check.py --strict key=value a,b\n'),
                      workflow() + '  second:\n    needs: build\n    steps:\n      - run: python3 scripts/check.py\n'):
             with self.subTest(text=text):
                 self.assertIsNone(inspect(text))
+
+    def test_metadata_variants(self):
+        for trigger in ('pull_request_target', 'workflow_run', 'workflow_call', 'schedule',
+                        'issue_comment', 'repository_dispatch'):
+            self.assertEqual(inspect(workflow(top=f'on: {trigger}\n')), ('workflow shape', 'on-trigger'))
+        for value in ('write-all', 'write', 'other'):
+            for prefix in ('top', 'job'):
+                text = workflow(top=f'permissions: {value}\n') if prefix == 'top' else workflow(job=f'    permissions: {value}\n')
+                self.assertEqual(inspect(text), ('workflow shape', 'permissions-value'))
+        self.assertEqual(inspect(workflow(top='permissions:\n  - read\n')), ('workflow shape', 'permissions-value'))
+        self.assertEqual(inspect(workflow(job='    permissions:\n      - read\n')), ('workflow shape', 'permissions-value'))
+        self.assertEqual(inspect(workflow(top='concurrency: x\n')), ('workflow shape', 'top-key'))
+        self.assertEqual(inspect(workflow(step='        timeout-minutes: 1234567\n')), ('workflow shape', 'timeout-value'))
+        self.assertEqual(inspect(workflow(top='on:\n  - push\n  - push\n')), ('workflow shape', 'on-shape'))
 
     def test_errors_fail_closed(self):
         self.assertEqual(inspect('jobs: ['), ('workflow shape', 'parse-plain-forbidden-start'))

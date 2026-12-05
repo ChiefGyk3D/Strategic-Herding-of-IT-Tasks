@@ -14,7 +14,7 @@ def nested(depth, leaf="end: x"):
 
 # Each case targets one distinct guard, with limits overridden where needed.
 CASES = [
-    ("unicode", "a: \ud800", gate_yaml.UNICODE, 10000, 200000),
+    ("non-ascii", "a: \u2028", gate_yaml.NON_ASCII, 10000, 200000),
     ("not text", None, gate_yaml.NOT_TEXT, 10000, 200000),
     ("bytes", "a: x", gate_yaml.TOO_MANY_BYTES, 10000, 3),
     ("lines", "a: x\n", gate_yaml.TOO_MANY_LINES, 1, 200000),
@@ -55,6 +55,20 @@ class ParserTests(unittest.TestCase):
                 with self.assertRaises(gate_yaml.ParseError) as error:
                     gate_yaml.parse(text, lines, size)
                 self.assertEqual(error.exception.reason, reason)
+
+    def test_non_ascii_variants(self):
+        for text in ("name: x\u2028", "name: x\u2029", "name: x\u0085",
+                     "name: x\u00a0", "\ufeffname: x", "name: x\ufeff",
+                     "name: x\u200b", "name: x\u202e", "name: x\U0001f600",
+                     "name: safe\u2028env:\u2028  BASH_ENV:\u2028    ci/attacker.sh"):
+            with self.subTest(text=ascii(text)), self.assertRaises(gate_yaml.ParseError) as error:
+                gate_yaml.parse(text, 10000, 200000)
+            self.assertEqual(error.exception.reason, gate_yaml.NON_ASCII)
+
+    def test_del(self):
+        with self.assertRaises(gate_yaml.ParseError) as error:
+            gate_yaml.parse("a: x\x7f", 100, 1000)
+        self.assertEqual(error.exception.reason, gate_yaml.CONTROL_CHAR)
 
     def test_workflow(self):
         text = """# intro

@@ -5,7 +5,8 @@ import re
 import gate_yaml
 
 DETAILS = (
-    'expression-marker', 'root', 'top-key', 'metadata', 'jobs', 'too-many-jobs',
+    'expression-marker', 'root', 'top-key', 'metadata', 'permissions-value',
+    'on-trigger', 'on-shape', 'timeout-value', 'jobs', 'too-many-jobs',
     'job-shape', 'job-strategy', 'job-container', 'job-services',
     'job-if', 'job-uses', 'job-with', 'job-secrets', 'job-outputs',
     'job-defaults', 'job-env', 'job-key', 'job-field', 'steps', 'too-many-steps',
@@ -41,6 +42,47 @@ def _metadata(value):
                    for k, v in value.items())
     return False
 
+
+
+_TRIGGERS = {'pull_request', 'push', 'workflow_dispatch', 'merge_group'}
+_FILTERS = {'branches', 'branches-ignore', 'paths', 'paths-ignore', 'types'}
+
+
+def _permissions(value):
+    if not (value == 'read-all' or (isinstance(value, dict) and all(
+        re.fullmatch(r'[a-z-]+', key) and val in ('read', 'none')
+        for key, val in value.items()))):
+        raise GateRefusal('workflow shape', 'permissions-value')
+
+
+def _on(value):
+    if isinstance(value, str):
+        triggers = [value]
+    elif isinstance(value, list):
+        if not value or any(not isinstance(item, str) for item in value) or len(set(value)) != len(value):
+            return 'on-shape'
+        triggers = value
+    elif isinstance(value, dict):
+        if not value:
+            return 'on-shape'
+        triggers = value.keys()
+        for options in value.values():
+            if options in ('', 'null', 'Null', 'NULL', '~'):
+                continue
+            if not isinstance(options, dict) or any(
+                key not in _FILTERS or not isinstance(items, list) or not items
+                or any(not isinstance(item, str) or not item for item in items)
+                for key, items in options.items()
+            ):
+                return 'on-shape'
+    else:
+        return 'on-shape'
+    return 'on-trigger' if any(trigger not in _TRIGGERS for trigger in triggers) else None
+
+
+def _timeout(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[0-9]{1,6}', value):
+        raise GateRefusal('workflow shape', 'timeout-value')
 
 def _line(line, interpreters, flags, is_protected):
     for chars, detail in (("'", 'quote-single'), ('"', 'quote-double'), ('$', 'dollar'),
@@ -86,10 +128,18 @@ def _inspect(text, interpreters, flags, is_protected, max_lines, max_bytes):
     root = gate_yaml.parse(text, max_lines, max_bytes)
     if not isinstance(root, dict):
         raise GateRefusal('workflow shape', 'root')
-    if any(k not in ('name', 'on', 'permissions', 'concurrency', 'jobs') for k in root):
+    if any(k not in ('name', 'on', 'permissions', 'jobs') for k in root):
         raise GateRefusal('workflow shape', 'top-key')
-    if any(not _metadata(v) for k, v in root.items() if k != 'jobs'):
+    if 'name' in root and not _metadata(root['name']):
         raise GateRefusal('workflow shape', 'metadata')
+    if 'permissions' in root:
+        _permissions(root['permissions'])
+    if 'on' in root:
+        detail = _on(root['on'])
+        if detail == 'on-trigger':
+            raise GateRefusal('workflow shape', 'on-trigger')
+        if detail == 'on-shape':
+            raise GateRefusal('workflow shape', 'on-shape')
     jobs = root.get('jobs')
     if not isinstance(jobs, dict) or not jobs:
         raise GateRefusal('workflow shape', 'jobs')
@@ -105,8 +155,12 @@ def _inspect(text, interpreters, flags, is_protected, max_lines, max_bytes):
                 raise GateRefusal('workflow shape', 'job-' + key)
             if key not in ('name', 'runs-on', 'needs', 'permissions', 'timeout-minutes', 'steps'):
                 raise GateRefusal('workflow shape', 'job-key')
-        if any(not isinstance(job[k], str) for k in ('name', 'runs-on', 'timeout-minutes') if k in job) or any(not _metadata(job[k]) for k in ('needs', 'permissions') if k in job):
+        if any(not isinstance(job[k], str) for k in ('name', 'runs-on') if k in job) or any(not _metadata(job[k]) for k in ('needs',) if k in job):
             raise GateRefusal('workflow shape', 'job-field')
+        if 'permissions' in job:
+            _permissions(job['permissions'])
+        if 'timeout-minutes' in job:
+            _timeout(job['timeout-minutes'])
         steps = job.get('steps')
         if not isinstance(steps, list) or not steps:
             raise GateRefusal('workflow shape', 'steps')
@@ -121,8 +175,10 @@ def _inspect(text, interpreters, flags, is_protected, max_lines, max_bytes):
                     raise GateRefusal('workflow shape', 'step-' + key)
                 if key not in ('name', 'id', 'run', 'shell', 'timeout-minutes'):
                     raise GateRefusal('workflow shape', 'step-key')
-            if any(not isinstance(step[k], str) for k in ('name', 'id', 'timeout-minutes') if k in step):
+            if any(not isinstance(step[k], str) for k in ('name', 'id') if k in step):
                 raise GateRefusal('workflow shape', 'step-field')
+            if 'timeout-minutes' in step:
+                _timeout(step['timeout-minutes'])
             if 'shell' in step and step['shell'] not in ('bash', 'sh'):
                 raise GateRefusal('workflow shape', 'shell')
             run = step.get('run')

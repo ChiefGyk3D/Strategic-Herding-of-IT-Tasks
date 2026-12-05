@@ -100,7 +100,7 @@ class MergeWatchTests(unittest.TestCase):
         cases = {
             "gate_files": [1, [1], [""], ["/a"], ["a//b"], ["a/../b"], ["a/"], ["."], ["a/."], ["./"], ["é"], ["a\x00b"], ["x" * 201], ["a", "a"], [str(i) for i in range(17)]],
             "grammar_interpreters": [1, [1], ["Bad"], ["a_b"], ["x" * 65], ["a", "a"], [str(i) for i in range(17)]],
-            "grammar_flags": [1, [1], ["e"], ["-"], ["--"], ["-a_b"], ["-" + "a" * 64], ["-e", "-e"], ["-" + str(i) for i in range(17)], *[[flag] for flag in ("-c", "-m", "-s", "-i", "--command", "--module", "--rcfile", "--init-file")]],
+            "grammar_flags": [1, [1], ["e"], ["-"], ["--"], ["-a_b"], ["-" + "a" * 64], ["-e", "-e"], ["-" + str(i) for i in range(17)], *[[flag] for flag in ("-ex", "-mfoo", "-cpass", "--foo=bar", "--Upper", "-W", "-X", "-O", "-p", "-c", "-m", "-s", "-i", "--command", "--module", "--rcfile", "--init-file")]],
             "grammar_setup_installers": [1, [1], ["Bad"], ["a_b"], ["x" * 65], ["a", "a"], [str(i) for i in range(9)]],
         }
         for kind, values in cases.items():
@@ -108,7 +108,7 @@ class MergeWatchTests(unittest.TestCase):
                 with self.subTest(kind=kind, value=value):
                     self.assertEqual(code_of(config._check_value, kind, value), 3)
         for kind, value in (("gate_files", ["a/b"]), ("grammar_interpreters", ["python3"]),
-                            ("grammar_flags", ["-e", "--quiet"]), ("grammar_setup_installers", ["apt-get"])):
+                            ("grammar_flags", ["-e", "-x", "-u", "-9", "--quiet", "--no-cache"]), ("grammar_setup_installers", ["apt-get"])):
             self.assertEqual(config._check_value(kind, value), value)
         with self.assertRaises(ContractError):
             config.parse(GOOD + WATCH + 'grammar_unknown = []\n')
