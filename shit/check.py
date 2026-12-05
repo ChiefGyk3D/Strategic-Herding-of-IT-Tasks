@@ -320,6 +320,8 @@ def run_check(repo, task=None, identity=None):
                         _root_unchanged(repo, repo_fd, project, failures)
                     store_findings, store_lines, store_warnings = store_check.diagnose(
                         project, conn=conn, audit_files=audit_files)
+        except store.SchemaVersionError as exc:
+            store_findings = [(exc.code, exc.message.removeprefix("store: "))]
         except _cli.EXPECTED as exc:
             store_findings = [(_code(exc), "cannot be opened or its audit export cannot be read")]
         finally:

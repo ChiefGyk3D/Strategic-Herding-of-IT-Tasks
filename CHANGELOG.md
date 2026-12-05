@@ -1,5 +1,7 @@
 # Changelog
 
+- Define store schema v2 provider guards and version diagnostics.
+
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased

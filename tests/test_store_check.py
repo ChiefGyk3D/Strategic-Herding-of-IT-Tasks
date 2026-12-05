@@ -261,3 +261,28 @@ class PriorityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class VersionDiagnosticTests(StoreCheckCase):
+    def make_v1(self):
+        from v1_schema import V1_DDL
+        conn = sqlite3.connect(self.db_path(), isolation_level=None)
+        try:
+            for sql in V1_DDL:
+                conn.execute(sql)
+            self.assertEqual(store.fingerprint(conn), store.PINNED_FINGERPRINT_V1)
+        finally:
+            conn.close()
+        os.chmod(self.db_path(), 0o600)
+
+    def test_check_reports_older(self):
+        self.make_v1()
+        code, lines = check.run_check(self.repo)
+        self.assertEqual(code, 8)
+        self.assertIn('store: schema 1 is older; migration required', lines)
+
+    def test_check_reports_newer(self):
+        self.make_v1()
+        self.raw_write('PRAGMA user_version = 3')
+        code, lines = check.run_check(self.repo)
+        self.assertEqual(code, 8)
+        self.assertIn('store: schema is newer than supported', lines)

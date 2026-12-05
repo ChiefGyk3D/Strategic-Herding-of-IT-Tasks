@@ -50,7 +50,7 @@ _PRIVATE_FILE = stat.S_IRUSR | stat.S_IWUSR
 _PRIVATE_DIR = stat.S_IRWXU
 # ASCII "SHIT". A different application id in the header means this is not our database.
 APPLICATION_ID = 0x53484954
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_BUSY_TIMEOUT_MS = 60000
 MAX_BUSY_TIMEOUT_MS = 600000
 MIN_SQLITE = (3, 37, 0)  # STRICT tables
@@ -400,6 +400,10 @@ def _lease_guards():
     claim = ("(SELECT q.seq FROM queue_entries q WHERE q.task_id = NEW.task_id AND q.kind = 'claimed' "
              "ORDER BY q.seq DESC LIMIT 1)")
     return [
+        _guard("leases_provider_matches_claim", "BEFORE INSERT", "leases",
+               "NEW.provider IS NOT " + _claim("provider"), "E13"),
+        _guard("leases_provider_immutable", "BEFORE UPDATE", "leases",
+               "NEW.provider IS NOT OLD.provider", "E14"),
         _guard("leases_match_claim", "BEFORE INSERT", "leases",
                "NOT EXISTS (SELECT 1 FROM queue_entries q WHERE q.seq = " + claim
                + " AND q.lease_id = NEW.lease_id AND q.generation = NEW.generation AND q.step = NEW.step "
@@ -502,6 +506,7 @@ def schema_statements():
         "generation INTEGER CHECK (generation IS NULL OR generation >= 1), "
         "worker TEXT CHECK (worker IS NULL OR (" + _slug_check("worker") + ")), "
         "worker_kind TEXT CHECK (worker_kind IS NULL OR worker_kind IN (" + worker_kinds + ")), "
+        "provider TEXT CHECK (provider IS NULL OR (" + _slug_check("provider") + ")), "
         "step TEXT CHECK (step IS NULL OR step IN (" + steps + ")), "
         "hold_kind TEXT CHECK (hold_kind IS NULL OR hold_kind IN (" + _literal_list(queue_records.HOLD_KINDS) + ")), "
         "not_before TEXT CHECK (not_before IS NULL OR (" + _stamp_check("not_before") + ")), "
@@ -513,6 +518,7 @@ def schema_statements():
         + str(MAX_RECORD_BYTES) + ")), "
         "prev_hash TEXT NOT NULL CHECK (" + _hex_check("prev_hash", 64) + "), "
         "hash TEXT NOT NULL UNIQUE CHECK (" + _hex_check("hash", 64) + "), "
+        "CHECK (provider IS NULL OR kind = 'claimed'), "
         "CHECK (" + _kind_rules() + "), "
         "CHECK (kind NOT IN ('failed', 'held') OR ((lease_id IS NULL) = (generation IS NULL))), "
         "CHECK (kind <> 'held' OR state_after = 'hold-' || hold_kind), "
@@ -525,6 +531,7 @@ def schema_statements():
         "step TEXT NOT NULL CHECK (step IN (" + steps + ")), "
         "worker TEXT NOT NULL CHECK (" + _slug_check("worker") + "), "
         "worker_kind TEXT NOT NULL CHECK (worker_kind IN (" + worker_kinds + ")), "
+        "provider TEXT CHECK (provider IS NULL OR (" + _slug_check("provider") + ")), "
         "claimed_at TEXT NOT NULL CHECK (" + _stamp_check("claimed_at") + "), "
         "expires_at TEXT NOT NULL CHECK (" + _stamp_check("expires_at") + " AND expires_at > claimed_at AND "
         + _seconds("expires_at") + " - " + _seconds("claimed_at") + " <= " + str(queue_records.MAX_LIFETIME) + "), "
@@ -592,7 +599,9 @@ def fingerprint(conn):
 # The reviewed fingerprint of schema version 1, written out so that the value checked at open does not depend on the
 # builders above. A change to the DDL changes the generated value; `tests/test_store.py` fails until this literal is
 # updated on purpose, in the same change and with the schema review.
-PINNED_FINGERPRINT = "63962044ba8ad8c8fa97a8e7119b0382aa1dd11a4572b5c6d81191ee3dbbb7ca"
+PINNED_FINGERPRINT_V1 = "63962044ba8ad8c8fa97a8e7119b0382aa1dd11a4572b5c6d81191ee3dbbb7ca"
+# Reviewed schema version 2 fingerprint.
+PINNED_FINGERPRINT = "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
 
 
 @functools.lru_cache(maxsize=1)
@@ -758,11 +767,11 @@ def _open_once(project, timeout, initialize):
         if initialize:
             _install_schema(conn)
         _check_header(conn)
+        if fingerprint(conn) != PINNED_FINGERPRINT:
+            raise ShitError(FAILED_CLOSED)
         _require_wal(conn.execute("PRAGMA journal_mode = WAL").fetchone())
         conn.execute("PRAGMA synchronous = FULL")
         _check_settings(conn, timeout)
-        if fingerprint(conn) != PINNED_FINGERPRINT:
-            raise ShitError(FAILED_CLOSED)
         _verify_sidecars(project)
         _check_directory(project)
         return conn
@@ -793,10 +802,25 @@ def _check_json(conn):
         raise ShitError(FAILED_CLOSED)
 
 
+class SchemaVersionError(ShitError):
+    """Fixed, content-free version diagnostic."""
+
+    def __init__(self, message):
+        super().__init__(FAILED_CLOSED)
+        self.message = "store: " + message
+        self.args = (self.message,)
+
+
 def _check_header(conn):
     app = conn.execute("PRAGMA application_id").fetchone()[0]
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if app != APPLICATION_ID or version != SCHEMA_VERSION:
+    if app != APPLICATION_ID:
+        raise ShitError(FAILED_CLOSED)
+    if version == 1 and fingerprint(conn) == PINNED_FINGERPRINT_V1:
+        raise SchemaVersionError("schema 1 is older; migration required")
+    if version > SCHEMA_VERSION:
+        raise SchemaVersionError("schema is newer than supported")
+    if version != SCHEMA_VERSION:
         raise ShitError(FAILED_CLOSED)
 
 

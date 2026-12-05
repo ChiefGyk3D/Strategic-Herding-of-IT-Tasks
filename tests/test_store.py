@@ -1701,7 +1701,7 @@ class FingerprintTests(Base):
         self.assertEqual(code_of(store.connect, self.proj), errors.FAILED_CLOSED)
 
     def test_other_user_version_is_refused(self):
-        for version in (0, 2):
+        for version in (0, 3):
             with self.subTest(version=version):
                 self.tamper(f"PRAGMA user_version = {version}")
                 self.assertEqual(code_of(store.connect, self.proj), errors.FAILED_CLOSED)
@@ -1973,3 +1973,99 @@ class ErrorMappingTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+class SchemaV2Tests(Base):
+    def v1(self):
+        from v1_schema import V1_DDL
+        conn = self.raw()
+        for sql in V1_DDL:
+            conn.execute(sql)
+        self.assertEqual(store.fingerprint(conn), store.PINNED_FINGERPRINT_V1)
+        conn.close()
+        os.chmod(self.db, 0o600)
+
+    def test_v1_is_read_only_and_reports_migration(self):
+        self.v1()
+        before = (hashlib.sha256(self.db.read_bytes()).digest(), self.db.stat().st_mtime_ns)
+        with self.assertRaises(store.SchemaVersionError) as caught:
+            store.connect(self.proj)
+        self.assertEqual((caught.exception.code, caught.exception.message),
+                         (8, 'store: schema 1 is older; migration required'))
+        self.assertEqual(before, (hashlib.sha256(self.db.read_bytes()).digest(), self.db.stat().st_mtime_ns))
+        self.assertFalse(Path(str(self.db) + '-wal').exists())
+        self.assertFalse(Path(str(self.db) + '-shm').exists())
+
+    def test_version_and_header_refusals(self):
+        self.v1()
+        for version in (0, -1, 3):
+            with self.subTest(version=version):
+                conn = self.raw()
+                conn.execute('PRAGMA user_version = ' + str(version))
+                conn.close()
+                with self.assertRaises(ShitError) as caught:
+                    store.connect(self.proj)
+                self.assertEqual(caught.exception.code, 8)
+                if version == 3:
+                    self.assertEqual(caught.exception.message, 'store: schema is newer than supported')
+                else:
+                    self.assertNotIsInstance(caught.exception, store.SchemaVersionError)
+        conn = self.raw()
+        conn.execute('PRAGMA application_id = 0')
+        conn.close()
+        with self.assertRaises(ShitError) as caught:
+            store.connect(self.proj)
+        self.assertNotIsInstance(caught.exception, store.SchemaVersionError)
+
+    def test_tampered_v1_fails_closed(self):
+        self.v1()
+        conn = self.raw()
+        conn.execute('DROP TRIGGER events_no_update')
+        conn.close()
+        with self.assertRaises(ShitError) as caught:
+            store.connect(self.proj)
+        self.assertNotIsInstance(caught.exception, store.SchemaVersionError)
+        self.assertEqual(caught.exception.code, 8)
+
+    def test_tampered_v2_fails_closed(self):
+        self.init_store()
+        conn = self.raw()
+        conn.execute('DROP TRIGGER leases_provider_immutable')
+        conn.close()
+        self.assertEqual(code_of(store.connect, self.proj), 8)
+
+
+class ProviderGuardTests(LeaseSlotTests):
+    def test_claim_slug_guard(self):
+        self.reach('ready')
+        for value in ('', 'a' * 65, 'A', 'a_b', '-a', '-', '١', 'a\x00b', 'a\nb'):
+            with self.subTest(value=repr(value)):
+                self.assertIsNotNone(self.put_code('claimed', 'dispatched', **self.lease_cols(provider=value)))
+        self.assertIsNone(self.put_code('claimed', 'dispatched', **self.lease_cols(provider='a-')))
+        for value in ('a', 'a' * 64, 'a-'):
+            self.assertEqual(self.conn.execute('SELECT ' + store._slug_check('provider')
+                                               + ' FROM (SELECT ? AS provider)', (value,)).fetchone()[0], 1)
+
+    def test_non_claim_refused(self):
+        self.assertIsNotNone(self.put_code('enqueued', 'waiting', actor='human', provider='a'))
+
+    def test_lease_mismatch_and_immutable(self):
+        row = self.claim()
+        self.assertIsNotNone(code_of(self.insert, 'leases', {**row, 'provider': 'a'}))
+        self.insert('leases', row)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.conn.execute("UPDATE leases SET provider='a', expires_at=?, renewals=1", (self.stamp(1800),))
+
+    def test_provider_is_immutable_across_valid_renewal(self):
+        self.put("enqueued", "waiting", actor="human")
+        self.put("ready", "ready")
+        self.put("claimed", "dispatched", **self.lease_cols(provider="alpha"))
+        claimed, expires = self.conn.execute("SELECT timestamp, expires_at FROM queue_entries WHERE kind='claimed'").fetchone()
+        row = {"task_id": "alpha", "lease_id": self.LEASE, "generation": 1, "step": "draft",
+               "worker": "worker-one", "worker_kind": "ai", "claimed_at": claimed, "expires_at": expires,
+               "renewals": 0, "provider": "alpha"}
+        self.assertEqual(code_of(self.insert, "leases", {**row, "provider": None}), errors.LEASE_REFUSED)
+        self.insert("leases", row)
+        for value in (None, "beta"):
+            with self.subTest(value=value), self.assertRaises(sqlite3.IntegrityError):
+                self.conn.execute("UPDATE leases SET provider=?, expires_at=?, renewals=1", (value, self.stamp(1800)))
+        self.conn.execute("UPDATE leases SET expires_at=?, renewals=1", (self.stamp(1800),))
