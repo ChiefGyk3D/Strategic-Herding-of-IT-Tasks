@@ -30,12 +30,15 @@ def _chains(conn):
         raise MigrationRefused(MESSAGES['chains']) from None
 
 
-def _precheck(conn):
+def precheck_v1(conn):
     _require(conn.execute('PRAGMA application_id').fetchone()[0] == store.APPLICATION_ID, 'application')
     _require(conn.execute('PRAGMA user_version').fetchone()[0] == 1, 'version')
     _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT_V1, 'schema')
     _chains(conn)
     _require(not store.verify(conn) and not store.verify_tasks(conn), 'reconciliation')
+
+
+_precheck = precheck_v1
 
 
 def _snapshot(conn, columns=None):

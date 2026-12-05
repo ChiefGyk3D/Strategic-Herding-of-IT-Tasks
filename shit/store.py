@@ -935,8 +935,6 @@ def connect(project, busy_timeout_ms=None, *, allow_file_protocol_state=False):
 
 def connect_for_migration(path, *, timeout=5.0):
     """Open an existing store without requiring a particular schema version."""
-    from types import SimpleNamespace
-
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_BUSY_TIMEOUT_MS / 1000:
         raise ShitError(USAGE)
     milliseconds = int(timeout * 1000)
@@ -950,7 +948,11 @@ def connect_for_migration(path, *, timeout=5.0):
         raise _os_error(exc) from None
     try:
         _check_floor()
-        return _open_once(SimpleNamespace(_root=parent, _fd=fd), milliseconds, False, migration_name=name)
+        class MigrationDirectory:
+            _root = parent
+            _fd = fd
+
+        return _open_once(MigrationDirectory(), milliseconds, False, migration_name=name)
     finally:
         os.close(fd)
 

@@ -47,6 +47,10 @@ def make_backup(conn, backup_dir):
             raise BackupRefused(MESSAGES['parent'])
     except OSError:
         raise BackupRefused(MESSAGES['parent']) from None
+    try:
+        store_migrate.precheck_v1(conn)
+    except BaseException:  # noqa: BLE001
+        raise BackupRefused(MESSAGES['failure']) from None
     created = False
     names = ('store-v1.db', 'audit-export-v1', 'manifest.json.tmp', 'manifest.json')
     try:
@@ -54,7 +58,6 @@ def make_backup(conn, backup_dir):
         created = True
         if stat.S_IMODE(os.lstat(path).st_mode) != 0o700:
             raise BackupRefused(MESSAGES['failure'])
-        store_migrate._precheck(conn)
         db = os.path.join(path, names[0])
         export = os.path.join(path, names[1])
         _write(db, b'')
@@ -71,7 +74,7 @@ def make_backup(conn, backup_dir):
         _write(export, audit_export.render(store.audit_chains(conn)))
         copy = store.connect_for_migration(db)
         try:
-            store_migrate._precheck(copy)
+            store_migrate.precheck_v1(copy)
             snapshot = store_migrate._snapshot(copy)
             if snapshot != store_migrate._snapshot(conn):
                 raise BackupRefused(MESSAGES['failure'])
@@ -99,7 +102,10 @@ def make_backup(conn, backup_dir):
             for name in (*names, 'store-v1.db-wal', 'store-v1.db-shm', 'store-v1.db-journal'):
                 try:
                     os.unlink(os.path.join(path, name))
-                except FileNotFoundError:
+                except OSError:
                     pass
-            os.rmdir(path)
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
         raise BackupRefused(MESSAGES['failure']) from None
