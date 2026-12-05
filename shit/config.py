@@ -12,11 +12,15 @@ is rejected. Errors are fixed strings and never echo the rejected value.
     python3 -c "from shit import config; print(config.read('config.toml'))"
 """
 
+import hashlib
+import json
 import math
 import os
 import re
 import sys
 import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
 
 from shit import backend_name, routing
 from shit._text import check_size, check_text, decode, has_placeholder, read_bounded
@@ -545,6 +549,48 @@ def _check_secrets(value):
     return clean
 
 
+@dataclass(frozen=True)
+class QueueProviderPolicy:
+    """Immutable policy derived from one validated configuration snapshot."""
+
+    instances: tuple[str, ...]
+    caps: Mapping[str, int]
+    caps_enabled: bool
+    fingerprint: str
+
+
+def _check_queue_providers(value):
+    if not isinstance(value, dict) or set(value) - {"instances", "caps"}:
+        raise rejected("queue_providers: invalid table or keys")
+    instances = value.get("instances", [])
+    if not isinstance(instances, list) or len(instances) > 64:
+        raise rejected("queue_providers: invalid instance list")
+    if any(not isinstance(item, str) or not _SLUG.fullmatch(item) for item in instances):
+        raise rejected("queue_providers: invalid instance slug")
+    if len(set(instances)) != len(instances):
+        raise rejected("queue_providers: duplicate instance")
+    caps = value.get("caps", {})
+    if not isinstance(caps, dict):
+        raise rejected("queue_providers: caps must be a table")
+    if any(key not in instances for key in caps):
+        raise rejected("queue_providers: unknown capped instance")
+    if any(type(cap) is not int or not 0 <= cap <= 1000 for cap in caps.values()):
+        raise rejected("queue_providers: invalid cap")
+    return {"instances": list(instances), "caps": dict(caps)}
+
+
+def queue_providers(cfg):
+    """Build a policy from a validated snapshot without reading configuration again."""
+    section = cfg["queue_providers"]
+    instances = tuple(section["instances"])
+    caps = dict(section["caps"])
+    canonical = json.dumps(
+        ["queue-providers-v1", sorted(instances), sorted(caps.items())],
+        ensure_ascii=True, separators=(",", ":"),
+    ).encode("ascii")
+    return QueueProviderPolicy(instances, caps.keys().mapping, bool(caps), hashlib.sha256(canonical).hexdigest())
+
+
 def parse(text):
     """Validate configuration text and return a dict of tables. Raises ContractError."""
     if not isinstance(text, str):
@@ -560,12 +606,12 @@ def parse(text):
         if name in SCHEMA:
             if not isinstance(value, dict):
                 raise rejected(f"{name}: must be a table")
-        elif name not in ("routing", "secrets") and name not in SCHEMA[""]:
+        elif name not in ("routing", "secrets", "queue_providers") and name not in SCHEMA[""]:
             raise rejected("unknown key or table")
     for table, keys in SCHEMA.items():
         section = raw if table == "" else raw.get(table, {})
         for key in section:
-            if table == "" and (key in SCHEMA or key in ("routing", "secrets")):
+            if table == "" and (key in SCHEMA or key in ("routing", "secrets", "queue_providers")):
                 continue
             if key not in keys:
                 raise rejected("unknown key")
@@ -615,6 +661,7 @@ def parse(text):
     thresholds = [pace[k + "_threshold"] for k in ("shift", "lean", "hard", "lockdown")]
     if thresholds != sorted(thresholds) or len(set(thresholds)) != 4:
         raise rejected("pace_guard: thresholds must increase")
+    out["queue_providers"] = _check_queue_providers(raw.get("queue_providers", {}))
     out["secrets"] = _check_secrets(raw.get("secrets", {}))
     out["routing"] = _check_routing(raw.get("routing", {}))
     return out
