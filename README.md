@@ -67,3 +67,5 @@ Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 The optional [pace guard](docs/pace-guard.md) advises on dispatch pace.
 
 The optional [merge watcher](docs/merge-watch.md) runs outside the package through a configured forge adapter, including the bundled [GitHub adapter](docs/merge-watch-github.md).
+
+See the [gate workflow grammar design](docs/design/gate-workflow-grammar.md) and [setup-line attestation](docs/design/gate-workflow-grammar.md#setup-line-attestation-and-refusal).

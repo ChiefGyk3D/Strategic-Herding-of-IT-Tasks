@@ -98,8 +98,22 @@ if mode == "pending" and command == "status":
     count_file.write_text(str(count))
     print(json.dumps({"head": head, "checks": {"CI green": "pending" if count == 1 else "green"}, "unresolved_threads": 0}))
     sys.exit(0)
+if command == "merge" and mode.startswith("merge_"):
+    Path(os.environ["RECORD"]).write_text("merged")
+    if mode == "merge_error":
+        print("canarytoken", file=sys.stderr)
+        sys.exit(1)
+    if mode == "merge_timeout": time.sleep(2)
+    if mode == "merge_empty": print("{}")
+    if mode == "merge_invalid": print("canarytoken{")
+    if mode == "merge_utf8": sys.stdout.buffer.write(bytes([255]))
+    if mode == "merge_large": print("x" * 65536)
+    sys.exit(0)
 if mode in ("race", "rules_changed") and command == "merge":
     sys.exit(1)  # Adapter refuses a changed head or forge rules at merge time.
+if mode == "hostile_error":
+    print("canarytoken", file=sys.stderr)
+    sys.exit(1)
 if mode == "timeout": time.sleep(2)
 if command == "status":
     print(json.dumps({"head": head, "checks": {"CI green": "red" if mode == "red" else "mystery" if mode == "unknown" else "green"}, "unresolved_threads": 1 if mode == "thread" else 0}))
@@ -139,6 +153,154 @@ elif command == "merge":
         self.assertNotIn("merge", calls.read_text().splitlines() if calls.exists() else [])
         self.assertFalse(calls.exists(), "usage error must precede all forge calls")
 
+    def test_allowance_notices_only_after_success(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        line = "apt-get install x"
+        self.workflow("gate.yml", "|\n          " + line + "\n          python3 ci/check.py\n")
+        result = self.invoke("script_failure", setup=[(HEAD, line)])
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (10, b"", b"needs a human\n"))
+        self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), 0)
+        raw = json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": "ci/gate.yml"}]})
+        result = self.invoke("raw", raw=raw, raw_command="changed", allowance=HEAD, setup=[(HEAD, line)])
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, b"gate change allowance used\nsetup line allowance used\nmerged\n", b""))
+        self.workflow("gate.yml", "python3 ci/check.py; false")
+        result = self.invoke("raw", raw=raw, raw_command="changed", allowance=HEAD)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (12, b"", b"gate workflow refused: shell syntax; needs a human\n"))
+
+    def test_merge_spawn_failures_and_interrupt(self):
+        self.enable_gate()
+        launcher = """import runpy, subprocess, sys
+original = subprocess.Popen
+kind, script = sys.argv[1:]
+def popen(args, *a, **kw):
+    if args[-3] == 'merge':
+        raise {'missing': FileNotFoundError, 'denied': PermissionError,
+               'subprocess': subprocess.SubprocessError, 'interrupt': KeyboardInterrupt}[kind]()
+    return original(args, *a, **kw)
+subprocess.Popen = popen
+sys.argv = [script, '12', 'a' * 40]
+runpy.run_path(script, run_name='__main__')
+"""
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], RECORD=str(self.path / "record"))
+        for kind in ("missing", "denied", "subprocess", "interrupt"):
+            with self.subTest(kind=kind):
+                (self.path / "record.calls").unlink(missing_ok=True)
+                result = subprocess.run(["python3", "-c", launcher, kind, str(ROOT / "scripts/merge_watch.py")],
+                                        cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+                code = 13 if kind == "interrupt" else 10
+                message = (b"merge outcome unknown; check the forge, do not replay; needs a human\n"
+                           if code == 13 else b"needs a human\n")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (code, b"", message))
+                calls = (self.path / "record.calls").read_text().splitlines()
+                self.assertIn("status", calls)
+                self.assertIn("changed", calls)
+                self.assertNotIn("merge", calls)
+
+    def test_success_output_is_one_write_and_flushed(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        line = "apt-get install x"
+        self.workflow("gate.yml", "|\n          " + line + "\n          python3 ci/check.py\n")
+        launcher = r"""import runpy, sys
+class Stream:
+    def write(self, text):
+        if sys.argv[1] == 'broken': raise BrokenPipeError()
+        with open(sys.argv[2], 'a') as f: f.write('W' + repr(text) + '\n')
+        return len(text)
+    def flush(self):
+        with open(sys.argv[2], 'a') as f: f.write('F\n')
+mode, record, script = sys.argv[1:4]
+sys.stdout = Stream()
+sys.argv = [script, '12', 'a' * 40, '--allow-gate-change', 'a' * 40,
+            '--allow-setup-line', 'a' * 40, 'apt-get install x']
+runpy.run_path(script, run_name='__main__')
+"""
+        # Preserve the mode and record independently of the watcher's argument rewrite.
+        launcher = launcher.replace("if sys.argv[1] == 'broken'", "if mode == 'broken'").replace(
+            "open(sys.argv[2], 'a')", "open(record, 'a')")
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], RECORD=str(self.path / "record"),
+                   FAKE_MODE="raw", RAW_COMMAND="changed", RAW_STATUS=json.dumps(
+                       {"head": HEAD, "changes": [{"status": "modified", "path": "ci/gate.yml"}]}))
+        for mode in ("normal", "broken"):
+            with self.subTest(mode=mode):
+                capture = self.path / "writes"
+                capture.unlink(missing_ok=True)
+                result = subprocess.run(["python3", "-c", launcher, mode, str(capture),
+                                         str(ROOT / "scripts/merge_watch.py")], cwd=self.path, env=env,
+                                        capture_output=True, timeout=5, check=False)
+                if mode == "normal":
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (0, b"", b""))
+                    self.assertEqual(capture.read_text().splitlines(),
+                                     ["W'gate change allowance used\\nsetup line allowance used\\nmerged\\n'", "F", "F"])
+                else:
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (13, b"", b"merge outcome unknown; check the forge, do not replay; needs a human\n"))
+                    self.assertNotIn("W", capture.read_text() if capture.exists() else "")
+
+    def test_merge_failures_are_ambiguous(self):
+        for mode in ("merge_error", "merge_timeout", "merge_empty", "merge_invalid", "merge_utf8", "merge_large"):
+            with self.subTest(mode=mode):
+                (self.path / "record.calls").unlink(missing_ok=True)
+                result = self.invoke(mode)
+                self.assertEqual(result.returncode, 13)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr, b"merge outcome unknown; check the forge, do not replay; needs a human\n")
+                self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), 1)
+                self.assertTrue((self.path / "record").exists())
+
+    def test_hostile_base_exceptions_are_sanitized(self):
+        self.enable_gate()
+        launcher = """import runpy, sys
+sys.path.insert(0, sys.argv[1])
+sys.path.insert(0, str(__import__("pathlib").Path(sys.argv[1]).parent))
+import gate_grammar, subprocess
+kind, where, script = sys.argv[2:5]
+def fail(*args, **kwargs):
+    raise SystemExit('canary') if kind == 'exit' else KeyboardInterrupt('canary')
+if where == 'grammar':
+    gate_grammar.scan_workflow = fail
+else:
+    original = subprocess.Popen
+    def popen(args, *a, **kw):
+        if (where == 'merge' and args[-3] == 'merge') or (where == 'pre' and args[3] == 'status'): fail()
+        return original(args, *a, **kw)
+    subprocess.Popen = popen
+sys.argv = [script, '12', 'a' * 40]
+runpy.run_path(script, run_name='__main__')
+"""
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], RECORD=str(self.path / "record"))
+        for where in ("grammar", "merge", "pre"):
+            for kind in ("exit", "interrupt"):
+                with self.subTest(where=where, kind=kind):
+                    result = subprocess.run(["python3", "-c", launcher, str(ROOT / "scripts"), kind, where,
+                                             str(ROOT / "scripts/merge_watch.py")], cwd=self.path, env=env,
+                                            capture_output=True, timeout=5, check=False)
+                    code = 13 if where == "merge" else 10
+                    message = b"needs a human\n" if code == 10 else b"merge outcome unknown; check the forge, do not replay; needs a human\n"
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (code, b"", message))
+
+    def test_import_failures_are_sanitized(self):
+        scripts = self.path / "scripts"
+        shutil.copytree(ROOT / "scripts", scripts)
+        shutil.copytree(ROOT / "shit", self.path / "shit")
+        for path, content in ((scripts / "gate_grammar.py", 'raise RuntimeError("canary")'),
+                              (scripts / "gate_grammar.py", 'import sys; sys.exit("canary")'),
+                              (self.path / "shit/config.py", 'raise RuntimeError("canary")')):
+            with self.subTest(path=path, content=content):
+                original = path.read_text()
+                path.write_text(content)
+                result = subprocess.run(["python3", str(scripts / "merge_watch.py")], cwd=self.path, capture_output=True, timeout=5, check=False)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (10, b"", b"needs a human\n"))
+                path.write_text(original)
+
     def test_argument_count_guard_refuses_zero_and_one_argument(self):
         for args in ([], ["12"]):
             with self.subTest(args=args):
@@ -158,6 +320,79 @@ elif command == "merge":
     def enable_gate(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text() + 'protect_paths = ["ci/"]\ngate_files = ["ci/gate.yml"]\ngrammar_max_bytes = 1024\ngrammar_max_lines = 10\n')
+
+    def test_exit_contract_matches_documentation(self):
+        spec = importlib.util.spec_from_file_location("merge_watch_contract", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        import re
+        page = (ROOT / "docs/merge-watch.md").read_text()
+        section = page.split("## Exit code contract", 1)[1].split("\n\nThe [grammar design]", 1)[0]
+        rows = re.findall(r"^\| (\d+) \| `([^`]+)` \|", section, re.MULTILINE)
+        self.assertEqual(rows, [(str(code), message) for code, messages in module.EXIT_MESSAGES.items() for message in messages])
+        for notice in module.NOTICE_MESSAGES:
+            self.assertEqual(section.count(f"`{notice}`"), 1)
+        for name in module.REFUSAL_MESSAGES:
+            self.assertEqual(page.lower().count(f"**{name}:**"), 1)
+
+    def test_hostile_output_all_exits_and_merge_counts(self):
+        spec = importlib.util.spec_from_file_location("merge_watch_output", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text().replace('name = "example"', 'name = "canarytoken"') + 'grammar_setup_installers = ["apt-get"]\n')
+        canary = "canarytoken"
+        cases = [("green", 0), ("red", 1), ("thread", 3), ("moved", 4), ("timeout", 5), ("unknown", 10), ("hostile_error", 10)]
+        for mode, code in cases:
+            with self.subTest(code=code):
+                (self.path / "record.calls").unlink(missing_ok=True)
+                result = self.invoke(mode)
+                self.assertEqual(result.returncode, code)
+                self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), int(code == 0))
+                if code == 0:
+                    self.assertEqual(json.loads((self.path / "record").read_text())[-1], HEAD)
+                self.assertNotIn(canary.encode(), result.stdout + result.stderr)
+                self.assertTrue(set(result.stdout.decode().splitlines()) <= {module.EXIT_MESSAGES[0][0], *module.NOTICE_MESSAGES})
+                self.assertTrue(set(result.stderr.decode().splitlines()) <= module.FIXED_MESSAGES - {module.EXIT_MESSAGES[0][0], *module.NOTICE_MESSAGES})
+        cases = {"workflow shape": ("python3 ci/canarytoken.py", "canarytoken: bad\n"),
+                 "expression": ("python3 ci/canarytoken.py", "# ${{ canarytoken }}\n"),
+                 "shell syntax": ("python3 ci/canarytoken.py;canarytoken", ""),
+                 "unprotected script": ("python3 elsewhere/canarytoken.py", ""),
+                 "unsupported command": ("canarytoken ci/check.py", "")}
+        for klass, (command, prefix) in cases.items():
+            with self.subTest(code=12, klass=klass):
+                self.workflow("gate.yml", command, prefix)
+                (self.path / "record.calls").unlink(missing_ok=True)
+                result = self.invoke()
+                self.assertEqual(result.returncode, 12)
+                self.assertEqual(result.stderr.decode().strip(), module.REFUSAL_MESSAGES[klass])
+                self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), 0)
+                self.assertNotIn(canary.encode(), result.stdout + result.stderr)
+                self.assertTrue(set(result.stdout.decode().splitlines()) <= {module.EXIT_MESSAGES[0][0], *module.NOTICE_MESSAGES})
+                self.assertTrue(set(result.stderr.decode().splitlines()) <= module.FIXED_MESSAGES - {module.EXIT_MESSAGES[0][0], *module.NOTICE_MESSAGES})
+        self.workflow("gate.yml", "apt-get install canarytoken", "name: canarytoken\n")
+        gate = self.path / "record.gate.yml"
+        gate.write_text(gate.read_text().replace("- run:", "- name: canarytoken\n        run:"))
+        (self.path / "record.calls").unlink(missing_ok=True)
+        result = self.invoke(setup=[(HEAD, "apt-get install canarytoken")])
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), 1)
+        self.assertEqual(json.loads((self.path / "record").read_text())[-1], HEAD)
+        self.assertNotIn(canary.encode(), result.stdout + result.stderr)
+        self.assertTrue(set(result.stdout.decode().splitlines()) <= {module.EXIT_MESSAGES[0][0], *module.NOTICE_MESSAGES})
+        self.assertTrue(set(result.stderr.decode().splitlines()) <= module.FIXED_MESSAGES - {module.EXIT_MESSAGES[0][0], *module.NOTICE_MESSAGES})
+        for code, kwargs in ((2, {"pr": canary}), (10, {"mode": "raw", "raw": canary}),
+                             (11, {"mode": "raw", "raw_command": "changed", "raw": json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": "ci/gate.yml"}]})})):
+            with self.subTest(code=code):
+                (self.path / "record.calls").unlink(missing_ok=True)
+                result = self.invoke(**kwargs)
+                self.assertEqual(result.returncode, code)
+                calls = self.path / "record.calls"
+                self.assertEqual(calls.read_text().splitlines().count("merge") if calls.exists() else 0, 0)
+                self.assertNotIn(canary.encode(), result.stdout + result.stderr)
+                self.assertTrue(set(result.stdout.decode().splitlines()) <= {module.EXIT_MESSAGES[0][0], *module.NOTICE_MESSAGES})
+                self.assertTrue(set(result.stderr.decode().splitlines()) <= module.FIXED_MESSAGES - {module.EXIT_MESSAGES[0][0], *module.NOTICE_MESSAGES})
 
     def test_setup_allowance_counts(self):
         self.enable_gate()
@@ -335,6 +570,8 @@ elif command == "merge":
         raw = json.dumps({"head": HEAD, "changes": [{"status": "modified", "path": "ci/gate.yml"}]})
         result = self.invoke("raw", raw=raw, raw_command="changed", allowance=HEAD)
         self.assertEqual(result.returncode, 12)
+        self.assertEqual(result.stdout, b"")
+        self.assertEqual(result.stderr, b"gate workflow refused: unprotected script; needs a human\n")
         self.assertFalse((self.path / "record").exists())
 
     def test_grammar_exception_refuses(self):
@@ -357,6 +594,25 @@ elif command == "merge":
         self.assertEqual((caught.exception.code, caught.exception.message),
                          (12, "gate workflow refused: workflow shape; needs a human"))
         self.assertEqual(call.call_count, 4)
+
+    def test_grammar_keyboard_interrupt_becomes_stop(self):
+        self.enable_gate()
+        spec = importlib.util.spec_from_file_location("merge_watch_grammar_interrupt", ROOT / "scripts/merge_watch.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        watch = {"gate": "CI green", "method": "squash", "forge_cli": "fake", "required_checks": ["CI green"],
+                 "wait_seconds": 10, "threads": "refuse", "protect_paths": ["ci/"], "gate_files": ["ci/gate.yml"],
+                 "grammar_interpreters": ["python3"], "grammar_flags": [], "grammar_max_bytes": 1024,
+                 "grammar_max_lines": 10}
+        responses = [{"head": HEAD, "checks": {"CI green": "green"}, "unresolved_threads": 0},
+                     {"head": HEAD}, {"head": HEAD, "changes": []},
+                     {"head": HEAD, "path": "ci/gate.yml", "content": "valid"}]
+        with mock.patch.object(module.config, "read", return_value={"merge_watch": watch, "tracker": {"repository": "example/project"}}), \
+             mock.patch.object(module, "call", side_effect=responses), \
+             mock.patch.object(module.gate_grammar, "scan_workflow", side_effect=KeyboardInterrupt("canary")), \
+             mock.patch.object(module.sys, "argv", ["watch", "12", HEAD]), self.assertRaises(module.Stop) as caught:
+            module.run()
+        self.assertEqual((caught.exception.code, caught.exception.message), (10, "needs a human"))
 
     def test_gatefiles_refusals(self):
         self.enable_gate()
@@ -569,6 +825,139 @@ elif command == "merge":
         time.sleep(2.1)
         self.assertFalse((self.path / "record.child").exists())
 
+    def invoke_instrumented(self, instrumentation, mode="green", raw=None):
+        launcher = """import json, os, runpy, subprocess, sys, time
+mode = sys.argv.pop(1)
+script = sys.argv[1]
+sys.argv = sys.argv[1:]
+real_loads = json.loads
+state = [0, False]
+def loads(*args, **kwargs):
+    if mode == 'exception':
+        raise RuntimeError('CANARY_UNEXPECTED_FAILURE')
+    result = real_loads(*args, **kwargs)
+    state[1] = True
+    return result
+def clock():
+    state[0] += 1
+    if mode == 'before' and state[0] > 1:
+        return 2
+    if mode == 'pending' and state[1]:
+        return 2
+    return 0
+json.loads = loads
+if mode == 'before':
+    real_popen = subprocess.Popen
+    def popen(*args, **kwargs):
+        open(os.environ['RECORD'] + '.started', 'w').close()
+        return real_popen(*args, **kwargs)
+    subprocess.Popen = popen
+if mode == 'surrogate':
+    def trace(frame, event, arg):
+        if event == 'exception' and arg[0] is UnboundLocalError and frame.f_code.co_filename.endswith('merge_watch.py'):
+            open(os.environ['RECORD'] + '.unexpected', 'w').close()
+        return trace
+    sys.settrace(trace)
+if mode in ('before', 'pending'):
+    time.monotonic = clock
+runpy.run_path(script, run_name='__main__')
+"""
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], FAKE_MODE=mode,
+                   RECORD=str(self.path / "record"))
+        if raw is not None:
+            env.update(RAW_STATUS=raw, RAW_COMMAND="gatefiles")
+        return subprocess.run(["python3", "-c", launcher, instrumentation,
+                               str(ROOT / "scripts/merge_watch.py"), "12", HEAD],
+                              cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+
+    def assert_refusal(self, result, code, message, calls):
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (code, b"", message + b"\n"))
+        path = self.path / "record.calls"
+        observed = path.read_text().splitlines() if path.exists() else []
+        self.assertEqual(observed, calls)
+        self.assertEqual(observed.count("merge"), 0)
+
+    def test_call_exception_handler_at_status_and_merge(self):
+        # Observe the Stop at its origin: caller validation otherwise masks a swallowed error.
+        launcher = """import json, os, runpy, subprocess, sys
+kind, target, script = sys.argv[1:4]
+sys.argv = [script, '12', 'a' * 40]
+real_popen, real_loads, real_killpg = subprocess.Popen, json.loads, os.killpg
+current = ['']
+def popen(argv, *args, **kwargs):
+    current[0] = argv[3]
+    process = real_popen(argv, *args, **kwargs)
+    if kind == 'wait' and current[0] == target:
+        real_wait = process.wait
+        def wait(*args, **kwargs):
+            real_wait(*args, **kwargs)
+            raise subprocess.SubprocessError('CANARY')
+        process.wait = wait
+    return process
+def loads(data, *args, **kwargs):
+    if current[0] == target:
+        data = {'json': b'CANARY{', 'utf8': bytes([255]),
+                'recursion': b'[' * 1200 + b'0' + b']' * 1200}.get(kind, data)
+    return real_loads(data, *args, **kwargs)
+def killpg(pid, sig):
+    real_killpg(pid, sig)
+    if kind == 'oserror' and current[0] == target:
+        raise OSError('CANARY')
+def trace(frame, event, arg):
+    if (event == 'exception' and frame.f_code.co_name == 'call'
+            and frame.f_code.co_filename == script and arg[0].__name__ == 'Stop'):
+        open(os.environ['RECORD'] + '.handler', 'w').close()
+    return trace
+subprocess.Popen, json.loads, os.killpg = popen, loads, killpg
+sys.settrace(trace)
+runpy.run_path(script, run_name='__main__')
+"""
+        for target in ("status", "merge"):
+            for kind in ("json", "utf8", "recursion", "oserror", "wait"):
+                with self.subTest(target=target, kind=kind):
+                    for suffix in ("", ".calls", ".handler"):
+                        (self.path / ("record" + suffix)).unlink(missing_ok=True)
+                    env = os.environ.copy()
+                    env.update(PATH=str(self.path) + os.pathsep + env["PATH"],
+                               RECORD=str(self.path / "record"))
+                    result = subprocess.run(
+                        ["python3", "-c", launcher, kind, target, str(ROOT / "scripts/merge_watch.py")],
+                        cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+                    code = 13 if target == "merge" else 10
+                    message = (b"merge outcome unknown; check the forge, do not replay; needs a human\n"
+                               if target == "merge" else b"needs a human\n")
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (code, b"", message))
+                    self.assertNotIn(b"CANARY", result.stdout + result.stderr)
+                    self.assertNotIn(b"Traceback", result.stdout + result.stderr)
+                    calls = (self.path / "record.calls").read_text().splitlines()
+                    self.assertEqual(calls.count("merge"), int(target == "merge"))
+                    if kind != "recursion":
+                        self.assertTrue((self.path / "record.handler").exists())
+
+    def test_deadline_expires_before_first_forge_call(self):
+        self.assert_refusal(self.invoke_instrumented("before"), 5, b"timed out", [])
+        self.assertFalse((self.path / "record.started").exists())
+
+    def test_deadline_expires_after_pending_status(self):
+        self.assert_refusal(self.invoke_instrumented("pending", "pending"), 5, b"timed out", ["status"])
+
+    def test_gate_content_with_lone_surrogate_is_refused(self):
+        self.enable_gate()
+        raw = json.dumps({"head": HEAD, "path": "ci/gate.yml", "content": "\ud800"})
+        self.assert_refusal(self.invoke_instrumented("surrogate", "raw", raw),
+                            10, b"needs a human", ["status", "head", "changed", "gatefiles"])
+        self.assertFalse((self.path / "record.unexpected").exists())
+
+    def test_unexpected_exception_is_sanitized(self):
+        result = self.invoke_instrumented("exception")
+        self.assert_refusal(result, 10, b"needs a human", ["status"])
+        self.assertNotIn(b"CANARY_UNEXPECTED_FAILURE", result.stdout + result.stderr)
+        self.assertNotIn(b"Traceback", result.stdout + result.stderr)
+
+    def test_stop_keeps_its_exit_code_before_catch_all(self):
+        self.assert_refusal(self.invoke("red"), 1, b"check failed", ["status"])
+
     def test_pending_is_reread_before_merge(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text().replace("wait_seconds = 1", "wait_seconds = 4"))
@@ -587,7 +976,7 @@ elif command == "merge":
                                  ("merge", ('{}', '{"merged": 1}', '{"merged": true, "extra": 1}'))):
             for raw in answers:
                 with self.subTest(command=command, raw=raw):
-                    self.assertEqual(self.invoke("raw", raw=raw, raw_command=command).returncode, 10)
+                    self.assertEqual(self.invoke("raw", raw=raw, raw_command=command).returncode, 13 if command == "merge" else 10)
 
     def test_guards(self):
         for mode, code in (("red", 1), ("moved", 4), ("thread", 3), ("unknown", 10), ("timeout", 5)):
@@ -660,8 +1049,9 @@ elif command == "merge":
         spec = importlib.util.spec_from_file_location("merge_watch", ROOT / "scripts/merge_watch.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        env = {**os.environ, "RECORD": str(self.path / "record")}
         with mock.patch.object(module.json, "loads", side_effect=RecursionError), self.assertRaises(module.Stop) as caught:
-            module.call([str(self.path / "fake-forge"), "repo", "12", "status"], os.environ.copy(), time.monotonic() + 1)
+            module.call([str(self.path / "fake-forge"), "repo", "12", "status"], env, time.monotonic() + 1)
         self.assertEqual((caught.exception.code, caught.exception.message), (10, "needs a human"))
 
     def test_head_moves_after_status_before_merge(self):
@@ -698,11 +1088,13 @@ elif command == "merge":
         self.assertEqual(self.invoke("raw", raw=raw).returncode, 10)
 
     def test_atomic_merge_rejects_race(self):
-        self.assertEqual(self.invoke("race").returncode, 10)
+        self.assertEqual(self.invoke("race").returncode, 13)
+        self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), 1)
         self.assertFalse((self.path / "record").exists())
 
     def test_adapter_refuses_changed_forge_rules_at_merge(self):
-        self.assertEqual(self.invoke("rules_changed").returncode, 10)
+        self.assertEqual(self.invoke("rules_changed").returncode, 13)
+        self.assertEqual((self.path / "record.calls").read_text().splitlines().count("merge"), 1)
         self.assertFalse((self.path / "record").exists())
 
     def test_non_executable_adapter(self):

@@ -1,6 +1,12 @@
 # Changelog
 
+- Report ambiguous merge outcomes separately and print allowances only after success.
+
 ## Unreleased
+
+- Distinguish failed merge adapter starts from uncertain outcomes and write success output together.
+
+- Complete stages 1 to 5 of the gate-workflow grammar, including fixed output and end-to-end checks.
 
 - Restrict setup attestations to modeled package managers and preserve grammar refusal precedence.
 

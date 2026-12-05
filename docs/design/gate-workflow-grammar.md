@@ -1,7 +1,7 @@
 # Design: gate workflow grammar
 
 Issue: ChiefGyk3D/Strategic-Herding-of-IT-Tasks#186  
-Status: design only. Nothing here is implemented. Human peer review is required before implementation.
+Status: stages 1 to 5 implemented; this document retains the original design rationale.
 
 ## Problem and scope
 

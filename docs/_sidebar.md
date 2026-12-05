@@ -58,3 +58,4 @@
 - [Merge watcher](merge-watch.md)
 
 - [GitHub merge watcher adapter](merge-watch-github.md)
+
