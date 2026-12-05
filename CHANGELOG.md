@@ -5,6 +5,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Add the transactional v1-to-v2 store migration core; the explicit migration command follows.
 
 - Harden queue provider validation against hostile Python subclasses and clarify that cap enforcement is reserved for a later stage (#181).
 - Validate queue provider instances and caps and expose an immutable fingerprinted policy (#181).
