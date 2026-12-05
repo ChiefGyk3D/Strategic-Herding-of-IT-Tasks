@@ -25,19 +25,27 @@ def main(argv=None):
     project = None
     conn = None
     committed = False
+    write_attempted = False
     path = None
     try:
         root, identity = repo_root_identity(None)
         project = Project.open(root, identity)
         path = os.path.join(project._root, store.DB_NAME)
-        conn = store.connect_for_migration(path, timeout=TIMEOUT)
+        conn = store.connect_for_migration(path, timeout=TIMEOUT, readonly=True)
         version = store_migrate.schema_version(conn)
+        store.close_database(conn)
+        conn = None
         if version > 2:
             print('store: schema is newer than supported', file=sys.stderr)
             return FAILED_CLOSED
         if version == 2:
             print('store: schema is already current', file=sys.stderr)
             return FAILED_CLOSED
+        if version != 1:
+            print(store_migrate.MESSAGES['version'], file=sys.stderr)
+            return FAILED_CLOSED
+        write_attempted = True
+        conn = store.connect_for_migration(path, timeout=TIMEOUT)
         backup = store_backup.make_backup(conn, args[2])
         store_migrate.migrate_v1_to_v2(conn, expect_snapshot_sha256=backup['row_digests_sha256'],
                                        before_commit=lambda: store_backup.verify_backup(backup))
@@ -55,7 +63,7 @@ def main(argv=None):
         print('backup manifest sha256 ' + backup['manifest_sha256'])
         return 0
     except BaseException as exc:  # noqa: BLE001  # fixed messages, including interrupts
-        if not committed and not isinstance(exc, store_migrate.MigrationCommitted) and path is not None:
+        if write_attempted and not committed and not isinstance(exc, store_migrate.MigrationCommitted) and path is not None:
             try:
                 fresh = store.connect_for_migration(path, timeout=TIMEOUT)
                 try:

@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,6 +65,25 @@ class CommandTests(unittest.TestCase):
                          (8, '', 'store: schema is newer than supported\n'))
         self.assertEqual(self.db.read_bytes(), before)
         self.assertFalse(self.backup.exists())
+
+    def test_delete_mode_refusals_do_not_modify_store(self):
+        for version in (2, 3):
+            with self.subTest(version=version):
+                self.db.unlink()
+                with contextlib.closing(sqlite3.connect(self.db)) as conn:
+                    conn.execute('PRAGMA journal_mode = DELETE')
+                    conn.execute(f'PRAGMA application_id = {store.APPLICATION_ID}')
+                    conn.execute(f'PRAGMA user_version = {version}')
+                self.db.chmod(0o600)
+                before = hashlib.sha256(self.db.read_bytes()).digest()
+                entries = sorted(p.name for p in self.db.parent.iterdir())
+                result = self.run_command('migrate', '--backup-dir', str(self.backup))
+                self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), before)
+                self.assertEqual(result, (8, '', 'migrate: migration failed\n'))
+                self.assertEqual(sorted(p.name for p in self.db.parent.iterdir()), entries)
+                with contextlib.closing(sqlite3.connect(self.db)) as conn:
+                    self.assertEqual(conn.execute('PRAGMA journal_mode').fetchone()[0], 'delete')
+                self.assertFalse(self.backup.exists())
 
     def test_cleanup_exception_after_commit(self):
         real = store_migrate.migrate_v1_to_v2

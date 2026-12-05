@@ -458,12 +458,18 @@ class MigrationTests(unittest.TestCase):
                         conn.execute('DROP TRIGGER events_no_update')
                     else:
                         conn.execute('PRAGMA application_id = 0')
+                    statements = []
+                    conn.set_trace_callback(statements.append)
                     with (mock.patch.object(store, 'migration_begin', wraps=store.migration_begin) as begin,
                           mock.patch.object(store, 'migration_foreign_keys', wraps=store.migration_foreign_keys) as foreign_keys,
                           mock.patch.object(store, 'migration_rebuild', wraps=store.migration_rebuild) as rebuild,
                           self.assertRaises(store_migrate.MigrationRefused) as caught):
                         store_migrate.migrate_v1_to_v2(conn)
                     self.assertEqual(str(caught.exception), store_migrate.MESSAGES[key])
+                    forbidden = [sql for sql in statements
+                                 if sql.strip().upper().startswith(('BEGIN', 'COMMIT', 'ROLLBACK', 'PRAGMA'))
+                                 and sql.strip().upper() not in ('PRAGMA USER_VERSION', 'PRAGMA APPLICATION_ID')]
+                    self.assertEqual(forbidden, [])
                     begin.assert_not_called()
                     foreign_keys.assert_not_called()
                     rebuild.assert_not_called()
