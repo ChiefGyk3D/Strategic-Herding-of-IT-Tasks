@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Count setup attestations per occurrence and refuse package action modifiers.
+
 - Add exact-head, exact-line setup attestations to the gate workflow grammar.
 
 - Reject gate grammar flags and interpreter commands that can prevent protected scripts from running (#190).

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -135,7 +136,7 @@ def run():
     installers = watch.get("grammar_setup_installers", [])
     if setup and (not installers or any(gate_grammar.check_setup_line(line, installers) is not None for line in setup)):
         raise Stop(2, "usage or config error")
-    attested = frozenset(setup)
+    attested = Counter(setup)
     env = {name: os.environ[name] for name in (*ENV_ALLOW, *watch.get("env_pass", ())) if name in os.environ}
     deadline = time.monotonic() + watch["wait_seconds"]
     base = [watch["forge_cli"], repo, pr]
@@ -230,15 +231,15 @@ def run():
 
     contents = [read_gate_file(path) for path in watch["gate_files"]]
     scripts = []
-    consumed = set()
+    consumed = Counter()
     pending_refusal = None
     for content in contents:
         try:
             refusal, found, used = gate_grammar.scan_workflow(
                 content, watch["grammar_interpreters"], watch["grammar_flags"],
-                is_protected, is_dir_protected, is_dir_entry, watch["grammar_max_lines"], watch["grammar_max_bytes"], attested, installers)
+                is_protected, is_dir_protected, is_dir_entry, watch["grammar_max_lines"], watch["grammar_max_bytes"], attested - consumed, installers)
         except Exception:  # noqa: BLE001 - an unexpected check failure must refuse
-            refusal, found, used = ("workflow shape", "internal"), [], set()
+            refusal, found, used = ("workflow shape", "internal"), [], Counter()
         consumed.update(used)
         if refusal is not None:
             klass = refusal[0] if refusal[0] in ("workflow shape", "expression", "shell syntax",
@@ -254,8 +255,10 @@ def run():
         raise Stop(2, "usage or config error")
     if pending_refusal is not None:
         raise Stop(12, f"gate workflow refused: {pending_refusal}; needs a human")
-    for _ in setup:
-        print("setup line allowance used")
+    for line in setup:
+        if consumed[line]:
+            print("setup line allowance used")
+            consumed[line] -= 1
     for path in scripts:
         read_gate_file(path)
     result = call(base + ["merge", watch["method"], head], env, deadline)

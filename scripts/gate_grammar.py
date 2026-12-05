@@ -2,6 +2,7 @@
 """Inspect the deliberately restricted gate workflow grammar."""
 import posixpath
 import re
+from collections import Counter
 
 import gate_yaml
 
@@ -21,7 +22,7 @@ DETAILS = (
     'script-dir-unprotected', 'script-is-directory', 'arg-chars', 'too-many-args', 'too-many-scripts',
     'setup-line-length', 'setup-empty-part', 'setup-separator', 'setup-shell-character',
     'setup-sudo', 'setup-installer', 'setup-subcommand', 'setup-flag', 'setup-update-args',
-    'setup-no-packages', 'setup-package-name', 'setup-package-suffix',
+    'setup-no-packages', 'setup-package-name', 'setup-package-modifier', 'setup-package-suffix',
     'setup-too-many-packages', 'setup-too-many-parts',
 )
 
@@ -74,6 +75,8 @@ def check_setup_line(line, installers):
         if len(packages) > 32:
             return 'setup-too-many-packages'
         for package in packages:
+            if package.endswith(('-', '+')):
+                return 'setup-package-modifier'
             if not re.fullmatch(r'[a-z0-9][a-z0-9+.-]{0,63}', package):
                 return 'setup-package-name'
             if package.endswith(('.deb', '.sh', '.py', '.pl', '.rb')):
@@ -246,11 +249,11 @@ def _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_e
             if not lines:
                 raise GateRefusal('workflow shape', 'empty-run')
             for line in lines:
-                if line in attested:
+                if consumed[line] < attested[line]:
                     detail = check_setup_line(line, installers)
                     if detail is not None:
                         raise GateRefusal('unsupported command', detail)
-                    consumed.add(line)
+                    consumed[line] += 1
                     continue
                 path = _line(line, interpreters, flags, is_protected, is_dir_protected, is_dir_entry)
                 if path not in scripts:
@@ -262,15 +265,16 @@ def _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_e
 
 def scan_workflow(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes, attested, installers):
     """Return a content-free refusal and the accepted unique script paths."""
-    consumed = set()
+    consumed = Counter()
+    attested = Counter(attested)
     try:
         scripts, consumed = _inspect(text, interpreters, flags, is_protected, is_dir_protected, is_dir_entry, max_lines, max_bytes, attested, installers, consumed)
     except gate_yaml.ParseError as exc:
-        return ('workflow shape', 'parse-' + exc.reason), [], set()
+        return ('workflow shape', 'parse-' + exc.reason), [], Counter()
     except GateRefusal as exc:
         return (exc.klass, exc.detail), [], consumed
     except Exception:  # noqa: BLE001 - fail closed on unexpected errors
-        return ('workflow shape', 'internal'), [], set()
+        return ('workflow shape', 'internal'), [], Counter()
     return None, scripts, consumed
 
 

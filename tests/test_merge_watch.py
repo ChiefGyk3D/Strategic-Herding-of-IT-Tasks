@@ -159,6 +159,44 @@ elif command == "merge":
         path = self.path / "config.toml"
         path.write_text(path.read_text() + 'protect_paths = ["ci/"]\ngate_files = ["ci/gate.yml"]\ngrammar_max_bytes = 1024\ngrammar_max_lines = 10\n')
 
+    def test_setup_allowance_counts(self):
+        self.enable_gate()
+        config = self.path / 'config.toml'
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        line = 'apt-get install x'
+        for occurrences, allowances, expected in ((2, 1, 12), (2, 2, 0), (1, 2, 2), (1, 1, 0)):
+            with self.subTest(occurrences=occurrences, allowances=allowances):
+                self.workflow('gate.yml', '|\n' + ''.join('          ' + line + '\n' for _ in range(occurrences)))
+                result = self.invoke(setup=[(HEAD, line)] * allowances)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                if expected == 0:
+                    self.assertEqual(result.stdout.count(b'setup line allowance used'), allowances)
+                if expected == 12:
+                    self.assertIn(b'unsupported command', result.stderr)
+        self.workflow('gate.yml', line)
+        path = self.path / 'record.gate.yml'
+        path.write_text(path.read_text() + '  other:\n    steps:\n      - run: ' + line + '\n')
+        self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 12)
+        self.assertEqual(self.invoke(setup=[(HEAD, line)] * 2).returncode, 0)
+        config.write_text(config.read_text().replace('gate_files = ["ci/gate.yml"]', 'gate_files = ["ci/gate.yml", "ci/second.yml"]'))
+        self.workflow('gate.yml', line)
+        self.workflow('second.yml', line)
+        self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 12)
+        self.assertEqual(self.invoke(setup=[(HEAD, line)] * 2).returncode, 0)
+
+    def test_setup_allowance_limit(self):
+        self.enable_gate()
+        config = self.path / 'config.toml'
+        config.write_text(config.read_text().replace('grammar_max_lines = 10', 'grammar_max_lines = 20'))
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        lines = [f'apt-get install package{i}' for i in range(9)]
+        self.workflow('gate.yml', '|\n' + ''.join('          ' + line + '\n' for line in lines[:8]))
+        result = self.invoke(setup=[(HEAD, line) for line in lines[:8]])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count(b'setup line allowance used'), 8)
+        (self.path / 'record.calls').unlink()
+        self.assert_usage_guard_refuses(['12', HEAD] + [item for line in lines for item in ('--allow-setup-line', HEAD, line)])
+
     def test_setup_attestation(self):
         self.enable_gate()
         config = self.path / "config.toml"
