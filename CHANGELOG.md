@@ -1,5 +1,7 @@
 # Changelog
 
+- Report ambiguous merge outcomes separately and print allowances only after success.
+
 ## Unreleased
 
 - Complete stages 1 to 5 of the gate-workflow grammar, including fixed output and end-to-end checks.

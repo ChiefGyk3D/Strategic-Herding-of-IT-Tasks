@@ -1,27 +1,33 @@
 # SPDX-License-Identifier: MIT
 """Watch a pinned pull request through a configured forge adapter; see docs/merge-watch.md."""
-import json
-import os
-import posixpath
-import re
-import resource
-import signal
-import subprocess
-import sys
-import tempfile
-import time
-from collections import Counter
-from pathlib import Path
+try:
+    import json
+    import os
+    import posixpath
+    import re
+    import resource
+    import signal
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    from collections import Counter
+    from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.append(str(Path(__file__).resolve().parent.parent))
-import gate_grammar
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.path.append(str(Path(__file__).resolve().parent.parent))
+    import gate_grammar
 
-from shit import config
-from shit.errors import ShitError
+    from shit import config
+    from shit.errors import ShitError
+except (Exception, SystemExit, KeyboardInterrupt):  # noqa: BLE001
+    import sys
+    print("needs a human", file=sys.stderr)
+    raise SystemExit(10) from None
 
 LIMIT = 65536
 MAX_THREADS = 100000
+merge_started = False
 ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
 
 
@@ -34,6 +40,7 @@ EXIT_MESSAGES = {
     5: ("timed out",),
     10: ("needs a human",),
     11: ("gate files changed, needs a human",),
+    13: ("merge outcome unknown; check the forge, do not replay; needs a human",),
     12: ("gate workflow refused: workflow shape; needs a human",
          "gate workflow refused: expression; needs a human",
          "gate workflow refused: shell syntax; needs a human",
@@ -69,11 +76,14 @@ def limit_output():
 
 
 def call(argv, env, deadline):
+    global merge_started
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise Stop(5, "timed out")
     try:
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            if len(argv) >= 3 and argv[-3] == "merge":
+                merge_started = True
             process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                        shell=False, env=env, preexec_fn=limit_output, start_new_session=True)  # noqa: PLW1509
             timed_out = False
@@ -124,6 +134,7 @@ def valid_change(change):
 def run():
     args = sys.argv[1:]
     allowance = None
+    notices = []
     setup = []
     if len(args) < 2:
         raise Stop(2, "usage or config error")
@@ -225,7 +236,7 @@ def run():
                for path in (change["path"], change.get("previous_path", change["path"]))):
             if allowance is None:
                 raise Stop(11, "gate files changed, needs a human")
-            print("gate change allowance used")
+            notices.append(NOTICE_MESSAGES[0])
     def read_gate_file(path):
         if not config.valid_relative_path(path, 200) or path.endswith("/"):
             raise Stop(10, "needs a human")
@@ -258,8 +269,10 @@ def run():
             refusal, found, used = gate_grammar.scan_workflow(
                 content, watch["grammar_interpreters"], watch["grammar_flags"],
                 is_protected, is_dir_protected, is_dir_entry, watch["grammar_max_lines"], watch["grammar_max_bytes"], attested - consumed, installers)
-        except Exception:  # noqa: BLE001 - an unexpected check failure must refuse
+        except Exception:  # noqa: BLE001 - Unexpected check failures must refuse
             refusal, found, used = ("workflow shape", "internal"), [], Counter()
+        except (SystemExit, KeyboardInterrupt):
+            raise Stop(10, "needs a human") from None
         consumed.update(used)
         if refusal is not None:
             klass = refusal[0] if refusal[0] in ("workflow shape", "expression", "shell syntax",
@@ -277,23 +290,28 @@ def run():
         raise Stop(2, "usage or config error")
     for line in setup:
         if consumed[line]:
-            print("setup line allowance used")
+            notices.append(NOTICE_MESSAGES[1])
             consumed[line] -= 1
     for path in scripts:
         read_gate_file(path)
     result = call(base + ["merge", watch["method"], head], env, deadline)
     if not isinstance(result, dict) or set(result) != {"merged"} or result["merged"] is not True:
         raise Stop(10, "needs a human")
+    for notice in notices:
+        print(notice)
     print("merged")
     return 0
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(run())
-    except Stop as exc:
-        print(exc.message, file=sys.stderr)
-        sys.exit(exc.code)
-    except Exception:  # noqa: BLE001 - Unexpected failures must not expose input or tracebacks.
-        print(EXIT_MESSAGES[10][0], file=sys.stderr)
-        sys.exit(10)
+        run()
+    except (Stop, Exception, SystemExit, KeyboardInterrupt) as exc:  # noqa: BLE001
+        if merge_started:
+            code, message = 13, EXIT_MESSAGES[13][0]
+        elif isinstance(exc, Stop):
+            code, message = exc.code, exc.message
+        else:
+            code, message = 10, EXIT_MESSAGES[10][0]
+        print(message, file=sys.stderr)
+        sys.exit(code)
