@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -40,8 +41,12 @@ if args[:2] == ["pr", "view"]:
         n = len([x for x in (p / "calls").read_text().splitlines() if "headRefOid,baseRefOid" in x])
         key = "view2" if n > 1 and (p / "view2").exists() else "view"
     else: key = "head"
-elif "graphql" in args: key = "threads2" if any(x.startswith("c=") for x in args) else "threads"
-elif "/check-runs?" in args[1]: key = "checks2" if "page=2" in args[1] and (p / "checks2").exists() else "checks"
+elif "graphql" in args:
+    cursor = next((x[2:] for x in args if x.startswith("c=")), None)
+    key = "threads_" + cursor if cursor and (p / ("threads_" + cursor)).exists() else "threads2" if cursor else "threads"
+elif "/check-runs?" in args[1]:
+    page = args[1].split("page=")[-1]
+    key = "checks" + page if (p / ("checks" + page)).exists() else "checks"
 elif "/compare/" in args[1]:
     page = args[1].split("page=")[-1]
     key = "files" + page if (p / ("files" + page)).exists() else "files"
@@ -128,9 +133,7 @@ sys.stdout.buffer.write((p / key).read_bytes())
             self.compare([row])
             self.refuses('changed', HEAD)
         (self.dir / 'calls').unlink(missing_ok=True)
-        self.compare([{'filename': 'x', 'status': 'added'}] * 100)
-        self.refuses('changed', HEAD)
-        self.assertEqual(len((self.dir / 'calls').read_text().splitlines()), 4)
+
 
     def test_compare_binding_and_refusals(self):
         self.answer('changed', HEAD)
@@ -154,8 +157,6 @@ sys.stdout.buffer.write((p / key).read_bytes())
             del data[key]
             self.write('files', data)
             self.refuses('changed', HEAD)
-        self.compare([{'filename': 'x', 'status': 'added'}] * 100)
-        self.refuses('changed', HEAD)
 
     def test_check_pagination(self):
         first = [self.check() for _ in range(100)]
@@ -180,6 +181,76 @@ sys.stdout.buffer.write((p / key).read_bytes())
         self.refuses('merge', 'squash', HEAD)
         calls = [json.loads(x) for x in (self.dir / 'calls').read_text().splitlines()]
         self.assertEqual(sum(call[:2] == ['pr', 'merge'] for call in calls), 3)
+
+    def test_merge_head_pin(self):
+        self.assertEqual(self.answer('merge', 'squash', HEAD), {'merged': True})
+        for head in (BASE, None, 123):
+            self.write('mergeview', {'state': 'MERGED', 'headRefOid': head, 'mergeCommit': {'oid': BASE}})
+            self.refuses('merge', 'squash', HEAD)
+        self.write('mergeview', {'state': 'MERGED', 'mergeCommit': {'oid': BASE}})
+        self.refuses('merge', 'squash', HEAD)
+
+    def test_compare_boundaries_and_mapping(self):
+        row = {'filename': 'x', 'status': 'added'}
+        for count in (101, 299):
+            self.compare([row] * count)
+            self.assertEqual(len(self.answer('changed', HEAD)['changes']), count)
+        for count in (300, 301):
+            self.compare([row] * count)
+            self.refuses('changed', HEAD)
+        (self.dir / 'calls').unlink()
+        for status in ('ahead', 'diverged', 'identical', 'behind'):
+            self.compare([], status=status)
+            self.answer('changed', HEAD)
+        self.compare([], status='other')
+        self.refuses('changed', HEAD)
+        calls = [json.loads(x) for x in (self.dir / 'calls').read_text().splitlines()]
+        compares = [x for x in calls if '/compare/' in ' '.join(x)]
+        self.assertEqual(len(compares), 5)
+        self.assertTrue(all(x == ['api', f'repos/example/project/compare/{BASE}...{HEAD}?per_page=100'] for x in compares))
+        kinds = ('added', 'removed', 'modified', 'changed', 'renamed', 'copied')
+        self.compare([{'filename': k, 'status': k, 'previous_filename': 'old'} for k in kinds])
+        self.assertEqual(self.answer('changed', HEAD)['changes'], [
+            {'status': 'added', 'path': 'added'}, {'status': 'deleted', 'path': 'removed'},
+            {'status': 'modified', 'path': 'modified'}, {'status': 'modified', 'path': 'changed'},
+            {'status': 'renamed', 'path': 'renamed', 'previous_path': 'old'},
+            {'status': 'copied', 'path': 'copied', 'previous_path': 'old'}])
+
+    def test_page_bounds(self):
+        for page in range(1, 21):
+            value = self.threads(more=page < 20)
+            value['data']['repository']['pullRequest']['reviewThreads']['pageInfo']['endCursor'] = str(page)
+            self.write('threads' if page == 1 else 'threads_' + str(page - 1), value)
+        self.answer('status', HEAD)
+        value = self.threads(more=True)
+        value['data']['repository']['pullRequest']['reviewThreads']['pageInfo']['endCursor'] = '20'
+        self.write('threads_19', value)
+        self.write('threads_20', self.threads())
+        self.refuses('status', HEAD)
+        self.write('threads', self.threads())
+        for total in (1000, 1001):
+            for page in range(1, 12):
+                rows = [self.check() for _ in range(min(100, max(0, total - (page - 1) * 100)))]
+                self.write('checks' if page == 1 else 'checks' + str(page), {'total_count': total, 'check_runs': rows})
+            if total == 1000:
+                self.answer('status', HEAD)
+            else:
+                self.refuses('status', HEAD)
+
+    def test_descendant_cleanup(self):
+        spec = importlib.util.spec_from_file_location('gh_adapter', ROOT / 'scripts/gh_adapter.py')
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        fake = self.dir / 'gh'
+        fake.write_text("#!/usr/bin/env python3\nimport os, signal, time\ndef stop(signum, frame):\n open(os.path.join(os.environ['HOME'], 'terminated'), 'w').write('term')\n os._exit(0)\nsignal.signal(signal.SIGTERM, stop)\nif os.fork() == 0:\n if os.path.exists(os.path.join(os.environ['HOME'], 'slow')): signal.signal(signal.SIGTERM, signal.SIG_IGN)\n time.sleep(2)\n open(os.path.join(os.environ['HOME'], 'marker'), 'w').write('alive')\n os._exit(0)\nprint('{}', flush=True)\nif os.path.exists(os.path.join(os.environ['HOME'], 'slow')): time.sleep(10)\n")
+        with patch.dict(os.environ, self.env, clear=True):
+            self.assertEqual(module.gh([]), {})
+            (self.dir / 'slow').touch()
+            with patch.object(module, 'TIMEOUT', 0.1), self.assertRaises(ValueError):
+                module.gh([])
+        self.assertTrue((self.dir / 'terminated').exists())
+        time.sleep(2.1)
+        self.assertFalse((self.dir / 'marker').exists())
 
     def test_credentials(self):
         self.env.pop('GH_TOKEN')

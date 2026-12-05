@@ -34,3 +34,7 @@ Use the exact check run name returned by GitHub, including any workflow prefix. 
 Token permissions (UNVERIFIED): a fine-grained token may require repository Checks: read, Contents: read, and Pull requests: write for these reads and the merge; confirm the minimum permissions for your repository and GitHub deployment before use. GitHub's `--match-head-commit` provides the atomic head comparison; checks and threads can change independently. Keep branch protection enabled to enforce merge requirements at merge time. A timed-out merge may have succeeded: inspect GitHub before retrying.
 
 Merge queues are unsupported: the adapter reports success only after GitHub confirms the pull request is merged.
+
+The compare endpoint is called once with explicit base and head SHAs. GitHub returns files only on the first page and caps them at 300, so the adapter accepts at most 299 files and refuses 300 or more. It accepts `behind`: the head is an ancestor of the base, so the empty diff is safe for `protect_paths`.
+
+Each gh call runs in a separate process group, which is terminated after exit or timeout. A descendant that calls `setsid()` can escape; use a service scope for stronger containment.

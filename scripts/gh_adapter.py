@@ -7,10 +7,13 @@ import json
 import os
 import re
 import resource
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 
+TIMEOUT = 30
 LIMIT = 1048576
 HEAD = re.compile(r"[0-9a-f]{40}")
 REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/(?!-{1}|\.{1,2}$)[A-Za-z0-9._-]{1,100}")
@@ -45,9 +48,29 @@ def limit_file():
 def gh(args, parse=True):
     env = {key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "GH_PROMPT_DISABLED", "GH_NO_UPDATE_NOTIFIER", "GH_NO_EXTENSION_UPDATE_NOTIFIER") if key in os.environ}
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
-        result = subprocess.run(["gh", *args], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
-                                env=env, shell=False, timeout=30, preexec_fn=limit_file, check=False)
-        require(result.returncode == 0 and out.tell() < LIMIT and err.tell() < LIMIT)
+        process = subprocess.Popen(["gh", *args], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                   env=env, shell=False, preexec_fn=limit_file, start_new_session=True)  # noqa: PLW1509
+        deadline = time.monotonic() + TIMEOUT
+        timed_out = False
+        try:
+            while not os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    try:
+                        os.killpg(process.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    time.sleep(0.2)
+                    break
+                time.sleep(min(0.01, remaining))
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=1)
+        require(not timed_out and process.returncode == 0 and out.tell() < LIMIT and err.tell() < LIMIT)
         out.seek(0)
         raw = out.read(LIMIT)
     if not parse:
@@ -124,26 +147,22 @@ def changed(repo, pr, head):
 
     first_head, base = view()
     require(first_head == head)
+    data = gh(["api", f"repos/{repo}/compare/{base}...{head}?per_page=100"])
+    require(isinstance(data, dict) and data.get("status") in ("ahead", "diverged", "identical", "behind") and type(data.get("total_commits")) is int and 0 <= data["total_commits"] <= 250 and isinstance(data.get("files"), list))
+    rows = data["files"]
+    require(len(rows) < 300)
     changes = []
-    for page in range(1, 5):
-        data = gh(["api", f"repos/{repo}/compare/{base}...{head}?per_page=100&page={page}"])
-        require(isinstance(data, dict) and data.get("status") in ("ahead", "diverged", "identical", "behind") and type(data.get("total_commits")) is int and 0 <= data["total_commits"] <= 250 and isinstance(data.get("files"), list))
-        rows = data["files"]
-        require(len(rows) <= 100)
-        for row in rows:
-            require(isinstance(row, dict) and path_ok(row.get("filename"), 300))
-            kind = row.get("status")
-            require(kind in ("added", "removed", "modified", "changed", "renamed", "copied"))
-            item = {"status": {"removed": "deleted", "changed": "modified"}.get(kind, kind), "path": row["filename"]}
-            if kind in ("renamed", "copied"):
-                require(path_ok(row.get("previous_filename"), 300))
-                item["previous_path"] = row["previous_filename"]
-            changes.append(item)
-            require(len(changes) < 300)
-        if len(rows) < 100:
-            require(view() == (first_head, base))
-            return {"head": head, "changes": changes}
-    raise ValueError
+    for row in rows:
+        require(isinstance(row, dict) and path_ok(row.get("filename"), 300))
+        kind = row.get("status")
+        require(kind in ("added", "removed", "modified", "changed", "renamed", "copied"))
+        item = {"status": {"removed": "deleted", "changed": "modified"}.get(kind, kind), "path": row["filename"]}
+        if kind in ("renamed", "copied"):
+            require(path_ok(row.get("previous_filename"), 300))
+            item["previous_path"] = row["previous_filename"]
+        changes.append(item)
+    require(view() == (first_head, base))
+    return {"head": head, "changes": changes}
 
 
 def gatefile(repo, path, head):
@@ -178,7 +197,7 @@ def run(args):
         return gatefile(repo, *rest)
     gh(["pr", "merge", pr, "--repo", repo, "--" + rest[0], "--match-head-commit", rest[1]], parse=False)
     data = gh(["pr", "view", pr, "--repo", repo, "--json", "state,headRefOid,mergeCommit"])
-    require(isinstance(data, dict) and data.get("state") == "MERGED" and isinstance(data.get("mergeCommit"), dict) and valid_head(data["mergeCommit"].get("oid")))
+    require(isinstance(data, dict) and data.get("state") == "MERGED" and data.get("headRefOid") == rest[1] and isinstance(data.get("mergeCommit"), dict) and valid_head(data["mergeCommit"].get("oid")))
     return {"merged": True}
 
 
