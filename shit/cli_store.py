@@ -66,7 +66,7 @@ def main(argv=None):
             if not _export_matches(backup['audit_export'], exported):
                 raise ValueError('export')
         print('store migrated to schema 2')
-        print('backup manifest sha256 ' + backup['manifest_sha256'])
+        print('backup verified after commit, manifest sha256 ' + backup['manifest_sha256'])
         return 0
     except BaseException as exc:  # noqa: BLE001  # fixed messages, including interrupts
         if write_attempted and not committed and not isinstance(exc, store_migrate.MigrationCommitted) and path is not None:

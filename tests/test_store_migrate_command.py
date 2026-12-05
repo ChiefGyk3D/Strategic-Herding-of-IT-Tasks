@@ -134,7 +134,7 @@ class CommandTests(unittest.TestCase):
             code, out, err = self.run_command('migrate', '--backup-dir', str(self.backup))
         spy.assert_called_once()
         digest = hashlib.sha256((self.backup / 'manifest.json').read_bytes()).hexdigest()
-        self.assertEqual((code, out, err), (0, f'store migrated to schema 2\nbackup manifest sha256 {digest}\n', ''))
+        self.assertEqual((code, out, err), (0, f'store migrated to schema 2\nbackup verified after commit, manifest sha256 {digest}\n', ''))
         self.assertEqual({p.name for p in self.backup.iterdir()}, {'store-v1.db', 'audit-export-v1', 'manifest.json'})
         self.assertTrue(verify_v1_fixture(self.backup / 'store-v1.db'))
         with contextlib.closing(store.connect_for_migration(self.db)) as conn:
@@ -162,6 +162,28 @@ class CommandTests(unittest.TestCase):
                              (8, '', cli_store.BACKUP_POST_FAILURE + '\n'))
         with contextlib.closing(store.connect_for_migration(self.db)) as conn:
             self.assertEqual(store_migrate.schema_version(conn), 2)
+
+    def test_backup_removed_after_export_comparison(self):
+        real = cli_store._export_matches
+
+        def compare_then_remove(path, exported):
+            matches = real(path, exported)
+            for entry in self.backup.iterdir():
+                entry.unlink()
+            self.backup.rmdir()
+            return matches
+
+        with mock.patch.object(cli_store, '_export_matches', side_effect=compare_then_remove):
+            code, out, err = self.run_command('migrate', '--backup-dir', str(self.backup))
+        self.assertEqual((code, err), (0, ''))
+        self.assertFalse(self.backup.exists())
+        self.assertIn('backup verified after commit, manifest sha256 ', out)
+        self.assertFalse(any(line.startswith('backup manifest sha256 ') for line in out.splitlines()))
+
+    def test_docs_describe_backup_verification_limit(self):
+        docs = (Path(__file__).resolve().parents[1] / 'docs' / 'store.md').read_text()
+        self.assertIn('The backup is not guaranteed to still exist when the line is read', docs)
+        self.assertIn('any process running as the same user can remove it at any moment', docs)
 
     def _tampered_backup_refused(self, name):
         before = self.db.read_bytes()
