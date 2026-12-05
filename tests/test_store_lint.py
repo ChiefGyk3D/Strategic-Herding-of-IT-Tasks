@@ -40,7 +40,7 @@ def is_read_only(sql):
     return bool(SELECT_ONLY.match(sql))
 EXECUTORS = {"execute", "executemany", "executescript"}
 # Connection and cursor methods that reach the database. Outside the store none may be called.
-DB_METHODS = EXECUTORS | {"cursor", "backup", "iterdump", "create_function", "create_aggregate", "create_collation",
+DB_METHODS = EXECUTORS | {"cursor", "backup", "serialize", "iterdump", "create_function", "create_aggregate", "create_collation",
                           "set_authorizer", "enable_load_extension", "load_extension", "setconfig", "blobopen",
                           "set_progress_handler", "set_trace_callback", "commit", "rollback"}
 DB_NAMES = EXECUTORS | {"cursor"}
@@ -51,7 +51,7 @@ ALLOWED_METHODS = {
     "_open_once": {"execute", "setconfig"}, "_install_schema": {"execute"}, "_check_header": {"execute"},
     "_check_settings": {"execute"}, "fingerprint": {"execute"}, "expected_fingerprint": {"execute"},
     "write_transaction": {"execute"}, "_fail_transaction": {"execute"}, "_verify_unmapped": {"execute"},
-    "_check_json": {"execute"}, "copy_database": {"backup"},
+    "_check_json": {"execute"}, "database_image": {"backup", "serialize"},
     "migration_snapshot": {"execute"}, "migration_application": {"execute"}, "migration_version": {"execute"},
     "migration_foreign_keys": {"execute"}, "migration_begin": {"execute"},
     "migration_foreign_key_check": {"execute"}, "migration_integrity_check": {"execute"},
@@ -86,7 +86,7 @@ ALLOWED_METHODS = {
 IN_TRANSACTION = {"_append_entry", "_lifecycle_step", "_insert_lease", "_renew_lease_row", "_drop_lease", "_take_slot",
                   "_release_slots", "_expire", "_maintain", "_begin"}
 ALLOWED_REFLECTION = {("_open_once", "setconfig")}
-CONNECTORS = {"_open_once", "expected_fingerprint", "copy_database"}
+CONNECTORS = {"_open_once", "expected_fingerprint", "database_image"}
 # The only functions that may assemble SQL text: schema DDL from this code's own vocabulary.
 BUILDERS = {(STORE, name) for name in (
     "schema_statements", "_guard", "_no_pair", "_queue_guards", "_lease_guards", "_chain_guard", "_stamp_check",
@@ -294,15 +294,13 @@ def _reflection_findings(node, function, inside):
 
 
 def _connect_shape_ok(call, function):
-    """`_open_once` opens the URI `_uri(path)` builds; `expected_fingerprint` opens only ':memory:'."""
+    """`_open_once` opens the URI `_uri(path)` builds; `expected_fingerprint` and `database_image` open only ':memory:'."""
     if not call.args:
         return False
     first = call.args[0]
     if function == "_open_once":
         return isinstance(first, ast.Call) and isinstance(first.func, ast.Name) and first.func.id == "_uri"
-    if function == "copy_database":
-        return isinstance(first, ast.Name) and first.id == "dest_path"
-    if function == "expected_fingerprint":
+    if function in ("expected_fingerprint", "database_image"):
         return _text(first) == ":memory:"
     return False
 
@@ -450,7 +448,7 @@ class PackageTests(unittest.TestCase):
             "migration_foreign_key_check", "migration_integrity_check", "migration_queue_providers",
             "migration_lease_providers", "migration_rebuild", "migration_set_version",
             "migration_commit", "migration_rollback")}
-        expected["copy_database"] = {"backup"}
+        expected["database_image"] = {"backup", "serialize"}
         tree = ast.parse((ROOT / STORE).read_text(encoding="utf-8"))
         defined = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
         for name, methods in expected.items():

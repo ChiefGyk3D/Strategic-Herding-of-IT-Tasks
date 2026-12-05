@@ -186,19 +186,49 @@ class BackupTests(unittest.TestCase):
         self.assertFalse((moved / 'backup').exists())
 
     def test_copy_directory_swap_refused(self):
-        real = store.copy_database
+        victim = self.root / 'victim'
+        victim.mkdir()
+        sentinel = victim / 'store-v1.db'
+        with contextlib.closing(sqlite3.connect(sentinel)) as conn:
+            conn.execute('CREATE TABLE sentinel (value TEXT)')
+            conn.execute("INSERT INTO sentinel VALUES ('keep')")
+            conn.commit()
+        original = sentinel.read_bytes()
         moved = self.root / 'moved'
-        def swap(conn, path):
-            self.target.rename(moved)
-            self.target.mkdir(mode=0o700)
-            (self.target / 'store-v1.db').touch(mode=0o600)
-            real(conn, path)
-        with (mock.patch.object(store, 'copy_database', side_effect=swap),
-              mock.patch.object(store_backup, '_open_verified', wraps=store_backup._open_verified) as opened,
-              self.assertRaises(store_backup.BackupRefused)):
+        real_open = os.open
+        swapped = False
+
+        def swap(path, flags, *args, **kwargs):
+            nonlocal swapped
+            fd = real_open(path, flags, *args, **kwargs)
+            if path == self.target.name and flags & os.O_DIRECTORY and not swapped:
+                swapped = True
+                self.target.rename(moved)
+                self.target.symlink_to(victim, target_is_directory=True)
+            return fd
+
+        with mock.patch.object(os, 'open', side_effect=swap):
+            try:
+                store_backup.make_backup(self.conn, self.target)
+            except store_backup.BackupRefused:
+                pass
+        self.assertTrue(swapped)
+        self.assertEqual(sentinel.read_bytes(), original)
+        self.assertEqual({p.name for p in victim.iterdir()}, {'store-v1.db'})
+
+    def test_backup_never_opens_destination_for_writing_with_sqlite(self):
+        real_connect = sqlite3.connect
+        paths = []
+
+        def connect(path, *args, **kwargs):
+            paths.append(str(path))
+            return real_connect(path, *args, **kwargs)
+
+        with mock.patch.object(sqlite3, 'connect', side_effect=connect):
             store_backup.make_backup(self.conn, self.target)
-        opened.assert_not_called()
-        self.assertEqual({p.name for p in self.target.iterdir()}, {'store-v1.db'})
+        self.assertIn(':memory:', paths)
+        self.assertTrue(all(path == ':memory:' or ('mode=ro' in path and 'immutable=1' in path)
+                            for path in paths), paths)
 
     def test_verification_directory_swap_refused(self):
         real = store.connect_for_migration
@@ -400,7 +430,7 @@ class BackupTests(unittest.TestCase):
             store_backup.make_backup(self.conn, self.target)
         self.assertEqual(len(calls), 3)
         self.assertTrue(all(f & os.O_EXCL and f & os.O_NOFOLLOW for f in calls))
-        self.assertGreaterEqual(sync.call_count, 6)
+        self.assertGreaterEqual(sync.call_count, 5)
 
     def test_v2_open(self):
         store_migrate.migrate_v1_to_v2(self.conn)

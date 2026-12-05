@@ -142,6 +142,27 @@ class CommandTests(unittest.TestCase):
             self.assertFalse(store.verify(conn, deep=True) or store.verify_tasks(conn))
             self.assertEqual(audit_export.render(store.audit_chains(conn)), (self.backup / 'audit-export-v1').read_bytes())
 
+    def test_backup_removed_after_precommit_verification(self):
+        real = store_migrate.migrate_v1_to_v2
+
+        def migrate(conn, **kwargs):
+            verify = kwargs['before_commit']
+
+            def remove_after_verify():
+                verify()
+                for path in self.backup.iterdir():
+                    path.unlink()
+                self.backup.rmdir()
+
+            kwargs['before_commit'] = remove_after_verify
+            return real(conn, **kwargs)
+
+        with mock.patch.object(store_migrate, 'migrate_v1_to_v2', side_effect=migrate):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                             (8, '', cli_store.BACKUP_POST_FAILURE + '\n'))
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            self.assertEqual(store_migrate.schema_version(conn), 2)
+
     def _tampered_backup_refused(self, name):
         before = self.db.read_bytes()
         real = store_backup.make_backup

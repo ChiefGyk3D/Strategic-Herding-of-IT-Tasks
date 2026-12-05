@@ -2576,13 +2576,15 @@ def audit_chains(conn):
     return out
 
 
-def copy_database(conn, dest_path):
-    """Copy an open database into an already-created backup file."""
-    dest = sqlite3.connect(dest_path, isolation_level=None)
+def database_image(conn):
+    """Return a consistent database backup as bytes."""
+    dest = sqlite3.connect(':memory:')
     try:
         conn.backup(dest)
+        image = dest.serialize()
     finally:
         dest.close()
+    return bytes(image)
 
 
 def close_database(conn):

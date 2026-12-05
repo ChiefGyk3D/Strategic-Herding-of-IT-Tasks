@@ -118,19 +118,10 @@ def make_backup(conn, backup_dir):
             raise BackupRefused(MESSAGES['failure'])
         db = os.path.join(path, names[0])
         export = os.path.join(path, names[1])
-        _write(backup_fd, names[0], b'')
-        before = os.stat(names[0], dir_fd=backup_fd, follow_symlinks=False)
-        store.copy_database(conn, db)
-        after = os.stat(names[0], dir_fd=backup_fd, follow_symlinks=False)
-        if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino) or after.st_size <= 0:
-            raise BackupRefused(MESSAGES['failure'])
-        fd = os.open(names[0], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=backup_fd)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        _write(backup_fd, names[0], store.database_image(conn))
+        info = os.stat(names[0], dir_fd=backup_fd, follow_symlinks=False)
         _write(backup_fd, names[1], audit_export.render(store.audit_chains(conn)))
-        copy = _open_verified(db, after)
+        copy = _open_verified(db, info)
         try:
             store_migrate.precheck_v1(copy)
             snapshot = store_migrate._snapshot(copy)

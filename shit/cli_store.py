@@ -10,6 +10,7 @@ from .project import Project
 
 TIMEOUT = 5.0
 POST_FAILURE = 'migrate: post-migration verification failed; restore the backup'
+BACKUP_POST_FAILURE = 'migrate: committed, but the backup could not be verified afterwards; copy the store now'
 
 
 def _export_matches(path, exported):
@@ -55,6 +56,11 @@ def main(argv=None):
         with store.read_snapshot(conn):
             if store.verify(conn, deep=True) or store.verify_tasks(conn):
                 raise ValueError('verification')
+            try:
+                store_backup.verify_backup(backup)
+            except BaseException:  # noqa: BLE001
+                print(BACKUP_POST_FAILURE, file=sys.stderr)
+                return FAILED_CLOSED
             exported = audit_export.render(store.audit_chains(conn))
             audit_export.verify_bytes(exported)
             if not _export_matches(backup['audit_export'], exported):
