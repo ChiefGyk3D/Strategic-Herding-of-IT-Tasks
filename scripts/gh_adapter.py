@@ -205,7 +205,6 @@ if __name__ == "__main__":
     try:
         require(sum(bool(os.environ.get(key)) for key in ("GH_TOKEN", "GITHUB_TOKEN")) == 1 and not ("GH_TOKEN" in os.environ and "GITHUB_TOKEN" in os.environ))
         with tempfile.TemporaryDirectory() as config:
-            os.chmod(config, 0o700)
             os.environ.update(GH_CONFIG_DIR=config, GH_PROMPT_DISABLED="1", GH_NO_UPDATE_NOTIFIER="1", GH_NO_EXTENSION_UPDATE_NOTIFIER="1")
             answer = json.dumps(run(sys.argv[1:]), ensure_ascii=True, separators=(",", ":"))
         require(len(answer.encode()) < 65536)
