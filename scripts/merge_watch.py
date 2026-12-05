@@ -152,12 +152,20 @@ def run():
     if latest["head"] != head:
         raise Stop(4, "head moved")
     protected = watch["protect_paths"]
-    normalized = [(posixpath.normpath(item.rstrip("/")), item.endswith("/"))
-                  for item in protected + ["config.toml", "scripts/merge_watch.py"]]
+    def normalize_entries(entries):
+        return [(posixpath.normpath(item.rstrip("/")), item.endswith("/")) for item in entries]
+
+    normalized = normalize_entries(protected)
+    baseline = normalize_entries(["config.toml", "scripts/merge_watch.py"])
 
     def is_protected(path):
         path = posixpath.normpath(path)
         return any(path == item or (directory and (item == "." or path.startswith(item + "/")))
+                   for item, directory in normalized + baseline)
+
+    def is_dir_protected(path):
+        path = posixpath.normpath(path)
+        return any(directory and (item == "." or path == item or path.startswith(item + "/"))
                    for item, directory in normalized)
 
     if protected:
@@ -203,7 +211,7 @@ def run():
         try:
             refusal, found = gate_grammar.scan_workflow(
                 content, watch["grammar_interpreters"], watch["grammar_flags"],
-                is_protected, watch["grammar_max_lines"], watch["grammar_max_bytes"])
+                is_protected, is_dir_protected, watch["grammar_max_lines"], watch["grammar_max_bytes"])
         except Exception:  # noqa: BLE001 - an unexpected check failure must refuse
             refusal, found = ("workflow shape", "internal"), []
         if refusal is not None:

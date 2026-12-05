@@ -206,3 +206,5 @@ Optional standalone watcher settings; the gate, method, forge CLI and required c
 | `grammar_max_bytes` | Integer from 1024 to 262144; when enabled and absent, defaults to 65536. |
 | `grammar_max_lines` | Integer from 10 to 20000; when enabled and absent, defaults to 2000. |
 | `env_pass` | Optional list of up to 32 unique uppercase environment names (maximum 64 characters); names cannot start with a digit, `LD_` or `PYTHON`, or be `PATH` or `HOME`. Only set names are passed. |
+
+A pull request can add a sibling module that shadows an import and exits successfully before a protected Python check runs. Similar sibling files can affect other interpreters, so protecting only the script file is insufficient. List its containing directory as a directory entry such as `scripts/ci/`; a root-level script requires `./` to protect the whole repository.

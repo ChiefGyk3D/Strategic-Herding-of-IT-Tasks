@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Require explicit directory protection for gate scripts to prevent sibling-file shadowing (#190).
+
 - Verify gate workflow scripts are regular files at the pinned head before merging.
 
 - Enforce the configured gate workflow grammar before merge, with content-free refusals (#190).

@@ -291,6 +291,30 @@ elif command == "merge":
         self.assertEqual(caught.exception.code, 10)
         self.assertEqual(call.call_count, 2)
 
+    def test_script_directory_protection(self):
+        path = self.path / "config.toml"
+        base = path.read_text()
+        for script, entries, expected in (
+            ("scripts/check.py", '["ci/gate.yml", "scripts/check.py"]', 12),
+            ("scripts/check.py", '["ci/gate.yml", "scripts", "scripts/check.py"]', 12),
+            ("scripts/check.py", '["ci/gate.yml", "scripts/"]', 0),
+            ("ci/lint/check.sh", '["ci/"]', 0),
+            ("ci/lint/check.sh", '["ci/gate.yml", "ci/lint/check.sh", "ci/other/"]', 12),
+            ("check.py", '["ci/", "check.py"]', 12),
+            ("check.py", '["./"]', 0),
+        ):
+            with self.subTest(script=script, entries=entries):
+                path.write_text(base + f'protect_paths = {entries}\ngate_files = ["ci/gate.yml"]\n')
+                self.workflow("gate.yml", "python3 " + script)
+                (self.path / ("record." + Path(script).name)).write_text("pass")
+                record = self.path / "record"
+                record.unlink(missing_ok=True)
+                result = self.invoke()
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(record.exists(), expected == 0)
+                if expected:
+                    self.assertIn(b"unprotected script", result.stderr + result.stdout)
+
     def test_protected_paths(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text() + 'protect_paths = ["ci/gate.yml", "scripts/"]\n')

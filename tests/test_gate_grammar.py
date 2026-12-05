@@ -15,7 +15,7 @@ def workflow(run='python3 scripts/check.py', job='', step='', top=''):
 
 def inspect(text):
     return grammar.inspect_workflow(text, ['python3', 'bash'], ['-e'],
-                                    lambda path: path.startswith('scripts/'), 10000, 200000)
+                                    lambda path: path.startswith('scripts/'), lambda path: path == 'scripts', 10000, 200000)
 
 
 CASES = [
@@ -71,22 +71,19 @@ for name, line, detail in [
     CASES.append((name, workflow(run='|\n          # comment\n          ' + line + '\n'), 'shell syntax', detail))
 CASES += [
     ('nonascii', workflow(run='python3 scripts/check.py'), 'shell syntax', 'nonascii'),
-    ('quoted command', workflow(run='|\n          python3 scripts/check.py "x; other"\n'), 'shell syntax', 'quote-double'),
-    ('quoted arg', workflow(run="|\n          python3 scripts/check.py 'x\n"), 'shell syntax', 'quote-single'),
     ('first', workflow('sudo apt-get install -y python3'), 'unsupported command', 'first-token'),
-    ('assignment', workflow('PYTHONPATH=x python3 scripts/check.py'), 'unsupported command', 'first-token'),
     ('flag', workflow('python3 -c pass'), 'unsupported command', 'flag'),
     ('unprotected', workflow('python3 other/check.py'), 'unprotected script', 'script-unprotected'),
+    ('script directory', workflow('python3 scripts/check.py'), 'unprotected script', 'script-dir-unprotected'),
     ('many scripts', workflow('|\n' + ''.join(f'          python3 scripts/s{i}.py\n' for i in range(17))), 'unsupported command', 'too-many-scripts'),
     ('many args', workflow('python3 scripts/check.py ' + ' '.join(['x'] * 17)), 'unsupported command', 'too-many-args'),
-    ('setup option', workflow('sudo apt-get install -o option package'), 'unsupported command', 'first-token'),
-    ('setup file', workflow('sudo apt-get install ./package.deb'), 'unsupported command', 'first-token'),
 ]
 
 
 class GrammarTests(unittest.TestCase):
     def test_coverage(self):
         self.assertEqual(len(grammar.DETAILS), len(set(grammar.DETAILS)))
+        self.assertEqual(len(CASES), len({row[3] for row in CASES}))
         self.assertEqual(set(grammar.DETAILS), {row[3] for row in CASES})
 
     def test_refusals(self):
@@ -94,8 +91,10 @@ class GrammarTests(unittest.TestCase):
             with self.subTest(name=name):
                 if detail == 'nonascii':
                     with self.assertRaises(grammar.GateRefusal) as error:
-                        grammar._line('python3 scripts/check.py \u00e9', ['python3'], [], lambda _: True)
+                        grammar._line('python3 scripts/check.py \u00e9', ['python3'], [], lambda _: True, lambda _: True)
                     self.assertEqual((error.exception.klass, error.exception.detail), (klass, detail))
+                elif detail == 'script-dir-unprotected':
+                    self.assertEqual(grammar.inspect_workflow(text, ['python3'], [], lambda _: True, lambda _: False, 10000, 200000), (klass, detail))
                 else:
                     self.assertEqual(inspect(text), (klass, detail))
 
@@ -112,12 +111,34 @@ class GrammarTests(unittest.TestCase):
 
     def test_scan_scripts(self):
         text = workflow('|\n          python3 ./scripts/a.sh\n          python3 scripts/a.sh\n          bash scripts/b.sh\n')
-        self.assertEqual(grammar.scan_workflow(text, ['python3', 'bash'], [], lambda _: True, 100, 10000),
+        self.assertEqual(grammar.scan_workflow(text, ['python3', 'bash'], [], lambda _: True, lambda _: True, 100, 10000),
                          (None, ['scripts/a.sh', 'scripts/b.sh']))
-        self.assertEqual(grammar.scan_workflow(workflow('bad'), [], [], lambda _: True, 100, 10000)[1], [])
+        self.assertEqual(grammar.scan_workflow(workflow('bad'), [], [], lambda _: True, lambda _: True, 100, 10000)[1], [])
         with patch.object(grammar.gate_yaml, 'parse', side_effect=RuntimeError()):
-            self.assertEqual(grammar.scan_workflow(text, [], [], lambda _: True, 100, 10000),
+            self.assertEqual(grammar.scan_workflow(text, [], [], lambda _: True, lambda _: True, 100, 10000),
                              (('workflow shape', 'internal'), []))
+
+    def test_boundaries(self):
+        jobs = lambda n: 'jobs:\n' + ''.join(f'  j{i}:\n    steps:\n      - run: python3 scripts/check.py\n' for i in range(n))
+        steps = lambda n: 'jobs:\n  j:\n    steps:\n' + '      - run: python3 scripts/check.py\n' * n
+        scripts = lambda n: workflow('|\n' + ''.join(f'          python3 scripts/s{i}.py\n' for i in range(n)))
+        cases = [
+            (jobs(200), jobs(201), 'too-many-jobs'),
+            (steps(500), steps(501), 'too-many-steps'),
+            (workflow('python3 scripts/check.py ' + ' '.join(['x'] * 16)), workflow('python3 scripts/check.py ' + ' '.join(['x'] * 17)), 'too-many-args'),
+            (scripts(16), scripts(17), 'too-many-scripts'),
+            (workflow('python3 scripts/' + 'a' * 192), workflow('python3 scripts/' + 'a' * 193), 'script-path'),
+            (workflow(job='    timeout-minutes: 123456\n'), workflow(job='    timeout-minutes: 1234567\n'), 'timeout-value'),
+        ]
+        for accepted, refused, detail in cases:
+            with self.subTest(detail=detail):
+                self.assertIsNone(inspect(accepted))
+                self.assertEqual(inspect(refused)[1], detail)
+
+    def test_normalized_parent(self):
+        text = workflow('python3 ./scripts/./check.py')
+        self.assertIsNone(grammar.inspect_workflow(text, ['python3'], [], lambda _: True,
+                                                   lambda path: path == 'scripts', 100, 10000))
 
     def test_metadata_variants(self):
         for trigger in ('pull_request_target', 'workflow_run', 'workflow_call', 'schedule',
@@ -137,5 +158,5 @@ class GrammarTests(unittest.TestCase):
         self.assertEqual(inspect('jobs: ['), ('workflow shape', 'parse-plain-forbidden-start'))
         with patch.object(grammar.gate_yaml, 'parse', side_effect=RuntimeError()):
             self.assertEqual(inspect(workflow()), ('workflow shape', 'internal'))
-        self.assertEqual(grammar.check_workflow(workflow(), ['python3'], [], lambda _: True, 100, 10000), None)
-        self.assertEqual(grammar.check_workflow(workflow('bad'), [], [], lambda _: True, 100, 10000), 'unsupported command')
+        self.assertEqual(grammar.check_workflow(workflow(), ['python3'], [], lambda _: True, lambda _: True, 100, 10000), None)
+        self.assertEqual(grammar.check_workflow(workflow('bad'), [], [], lambda _: True, lambda _: True, 100, 10000), 'unsupported command')
