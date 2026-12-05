@@ -4,10 +4,13 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from v1_fixture import build_v1_store, verify_v1_fixture
- 
+import _bootstrap
+from v1_fixture import _stamp, build_v1_store, verify_v1_fixture
+
 from shit import store, store_migrate
+from shit.project import Project
 
 
 class MigrationTests(unittest.TestCase):
@@ -30,6 +33,189 @@ class MigrationTests(unittest.TestCase):
         for table in ('leases', 'queue_entries'):
             sql = self.conn.execute('SELECT sql FROM sqlite_master WHERE name=?', (table,)).fetchone()[0]
             self.assertEqual(sql, next(s for s in store.schema_statements() if s.startswith('CREATE TABLE ' + table + ' (')))
+
+    def test_checks_run_before_version_change_and_commit(self):
+        real = store_migrate._checks
+
+        def inspect(conn, before):
+            self.assertTrue(conn.in_transaction)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
+            return real(conn, before)
+
+        with mock.patch.object(store_migrate, '_checks', side_effect=inspect) as check:
+            store_migrate.migrate_v1_to_v2(self.conn)
+        self.assertEqual(check.call_count, 1)
+
+    def test_ordinary_v2_api_after_migration(self):
+        root = Path(self.tmp.name) / 'repo'
+        root.mkdir()
+        _bootstrap.make_git_dir(root / '.git')
+        project = Project.init(root)
+        self.addCleanup(project.close)
+        path = root / '.shit' / store.DB_NAME
+        build_v1_store(path)
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as raw:
+            store_migrate.migrate_v1_to_v2(raw)
+        with contextlib.closing(store.connect(project)) as conn:
+            def presented(task):
+                row = conn.execute('SELECT task_id, lease_id, generation FROM leases WHERE task_id = ?',
+                                   (task,)).fetchone()
+                return dict(zip(('task_id', 'lease_id', 'generation'), row, strict=True))
+            store.queue_renew(conn, presented('release'), _stamp(4050))
+            store.queue_release(conn, presented('live-one'), _stamp(4051))
+            store.queue_claim(conn, {'task_id': 'live-one', 'step': 'draft', 'worker': 'worker',
+                                     'worker_kind': 'ai'}, _stamp(4052))
+            store.queue_maintain(conn, _stamp(9000))
+            self.assertIsNone(conn.execute("SELECT 1 FROM leases WHERE task_id='live-two'").fetchone())
+            self.assertFalse(store.verify(conn, deep=True))
+            self.assertFalse(store.verify_tasks(conn))
+
+    def test_schema_and_rows_match_fresh_v2(self):
+        before = store_migrate._snapshot(self.conn)
+        sequences = self.conn.execute('SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid').fetchall()
+        rowids = {}
+        for name, sql in self.conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'"):
+            if 'WITHOUT ROWID' not in sql.upper():
+                rowids[name] = self.conn.execute('SELECT rowid FROM "' + name + '" ORDER BY rowid').fetchall()
+        store_migrate.migrate_v1_to_v2(self.conn)
+        self.assertEqual(sequences, self.conn.execute(
+            'SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid').fetchall())
+        for name, rows in rowids.items():
+            with self.subTest(table=name):
+                self.assertEqual(rows, self.conn.execute('SELECT rowid FROM "' + name + '" ORDER BY rowid').fetchall())
+        self.assertEqual(before, store_migrate._snapshot(self.conn, {k: v[2] for k, v in before.items()}))
+        for name in ('queue_entries', 'leases'):
+            self.assertEqual(self.conn.execute('SELECT count(*) FROM ' + name + ' WHERE provider IS NOT NULL').fetchone()[0], 0)
+        with contextlib.closing(sqlite3.connect(':memory:', isolation_level=None)) as fresh:
+            for statement in store.schema_statements():
+                fresh.execute(statement)
+            self.assertEqual(store.fingerprint(self.conn), store.fingerprint(fresh))
+            query = 'SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name, sql'
+            self.assertEqual(self.conn.execute(query).fetchall(), fresh.execute(query).fetchall())
+
+    def test_unexpected_errors_are_fixed_and_rollback(self):
+        before = store_migrate._snapshot(self.conn)
+        for error in (RuntimeError('canary-secret'), sqlite3.OperationalError('canary-secret'), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                def fail(index, injected=error):
+                    if index == 3:
+                        raise injected
+                with self.assertRaises(store_migrate.MigrationRefused) as caught:
+                    store_migrate.migrate_v1_to_v2(self.conn, _after_statement=fail)
+                self.assertEqual(str(caught.exception), store_migrate.MESSAGES['unexpected'])
+                self.assertNotIn('canary-secret', str(caught.exception))
+                self.assertEqual(before, store_migrate._snapshot(self.conn))
+                self.assertTrue(verify_v1_fixture(self.path))
+        store_migrate.migrate_v1_to_v2(self.conn)
+
+    def _snapshot_refusal(self, key):
+        before = store_migrate._snapshot(self.conn)
+        real = store_migrate._snapshot
+
+        def altered(conn, columns=None):
+            result = real(conn, columns)
+            if columns is not None:
+                count, digest, names = result['leases']
+                result['leases'] = (count + (key == 'counts'), '0' * 64 if key == 'digests' else digest, names)
+            return result
+
+        with (mock.patch.object(store_migrate, '_snapshot', side_effect=altered),
+              self.assertRaises(store_migrate.MigrationRefused) as caught):
+            store_migrate.migrate_v1_to_v2(self.conn)
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES[key])
+        self.assertEqual(before, real(self.conn))
+        self.assertTrue(verify_v1_fixture(self.path))
+        store_migrate.migrate_v1_to_v2(self.conn)
+
+    def test_counts_check(self):
+        self._snapshot_refusal('counts')
+
+    def test_digests_check(self):
+        self._snapshot_refusal('digests')
+
+    def test_fingerprint_check(self):
+        before = store_migrate._snapshot(self.conn)
+        real = store.fingerprint
+
+        def altered(conn):
+            value = real(conn)
+            return 'invalid' if value == store.PINNED_FINGERPRINT else value
+
+        with (mock.patch.object(store, 'fingerprint', side_effect=altered),
+              self.assertRaises(store_migrate.MigrationRefused) as caught):
+            store_migrate.migrate_v1_to_v2(self.conn)
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES['fingerprint'])
+        self.assertEqual(before, store_migrate._snapshot(self.conn))
+        self.assertTrue(verify_v1_fixture(self.path))
+        store_migrate.migrate_v1_to_v2(self.conn)
+
+    def _pragma_refusal(self, key):
+        before = store_migrate._snapshot(self.conn)
+        real = self.conn
+
+        class ConnectionProxy:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def execute(self, sql, *args):
+                if (key == 'foreign_keys' and sql == 'PRAGMA foreign_key_check'
+                        and store.fingerprint(real) == store.PINNED_FINGERPRINT):
+                    return real.execute('SELECT 1')
+                if key == 'integrity' and sql == 'PRAGMA integrity_check':
+                    return real.execute("SELECT 'invalid'")
+                if key == 'provider' and 'WHERE provider IS NOT NULL' in sql:
+                    return real.execute('SELECT 1')
+                return real.execute(sql, *args)
+
+        with self.assertRaises(store_migrate.MigrationRefused) as caught:
+            store_migrate.migrate_v1_to_v2(ConnectionProxy())
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES[key])
+        self.assertEqual(before, store_migrate._snapshot(self.conn))
+        self.assertTrue(verify_v1_fixture(self.path))
+        store_migrate.migrate_v1_to_v2(self.conn)
+
+    def test_foreign_keys_check(self):
+        self._pragma_refusal('foreign_keys')
+
+    def test_integrity_check(self):
+        self._pragma_refusal('integrity')
+
+    def test_provider_check(self):
+        self._pragma_refusal('provider')
+
+    def test_post_chains_check(self):
+        before = store_migrate._snapshot(self.conn)
+        real = store_migrate.audit_export.verify_bytes
+
+        def altered(data):
+            if store.fingerprint(self.conn) == store.PINNED_FINGERPRINT:
+                raise ValueError('injected')
+            return real(data)
+
+        with (mock.patch.object(store_migrate.audit_export, 'verify_bytes', side_effect=altered),
+              self.assertRaises(store_migrate.MigrationRefused) as caught):
+            store_migrate.migrate_v1_to_v2(self.conn)
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES['chains'])
+        self.assertEqual(before, store_migrate._snapshot(self.conn))
+        self.assertTrue(verify_v1_fixture(self.path))
+        store_migrate.migrate_v1_to_v2(self.conn)
+
+    def test_post_reconciliation_check(self):
+        before = store_migrate._snapshot(self.conn)
+        real = store.verify
+
+        def altered(conn, *args, **kwargs):
+            if store.fingerprint(conn) == store.PINNED_FINGERPRINT:
+                return ['injected']
+            return real(conn, *args, **kwargs)
+
+        with (mock.patch.object(store, 'verify', side_effect=altered),
+              self.assertRaises(store_migrate.MigrationRefused) as caught):
+            store_migrate.migrate_v1_to_v2(self.conn)
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES['reconciliation'])
+        self.assertEqual(before, store_migrate._snapshot(self.conn))
+        self.assertTrue(verify_v1_fixture(self.path))
+        store_migrate.migrate_v1_to_v2(self.conn)
 
     def test_injected_failure_rolls_back(self):
         def fail(_index):

@@ -9,6 +9,7 @@ import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import _bootstrap  # noqa: F401
 from v1_schema import V1_DDL
 
 from shit import audit_export, records, store
