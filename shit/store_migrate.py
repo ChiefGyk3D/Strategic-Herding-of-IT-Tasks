@@ -1,6 +1,7 @@
 """Atomic migration of an already-open version 1 store."""
 
 import hashlib
+import json
 
 from . import audit_export, store
 
@@ -10,7 +11,7 @@ MESSAGES = {key: 'migration: ' + message for key, message in {
     'reconciliation': 'invalid reconciliation', 'foreign_keys': 'foreign key check failed',
     'integrity': 'integrity check failed', 'fingerprint': 'schema check failed',
     'counts': 'row count check failed', 'digests': 'row digest check failed',
-    'provider': 'provider check failed', 'unexpected': 'unexpected failure',
+    'changed': 'store changed since backup', 'provider': 'provider check failed', 'unexpected': 'unexpected failure',
 }.items()}
 
 
@@ -58,6 +59,10 @@ def _snapshot(conn, columns=None):
     return result
 
 
+def snapshot_digest(snapshot):
+    return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
 def _checks(conn, before):
     _require(not conn.execute('PRAGMA foreign_key_check').fetchall(), 'foreign_keys')
     _require(conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'integrity')
@@ -71,7 +76,7 @@ def _checks(conn, before):
     _require(not store.verify(conn) and not store.verify_tasks(conn), 'reconciliation')
 
 
-def migrate_v1_to_v2(conn, *, _after_statement=None):
+def migrate_v1_to_v2(conn, *, expect_snapshot_sha256=None, _after_statement=None):
     """Rebuild changed tables and commit only after all invariants pass."""
     if conn.in_transaction:
         raise MigrationRefused(MESSAGES['transaction'])
@@ -83,6 +88,8 @@ def migrate_v1_to_v2(conn, *, _after_statement=None):
         conn.execute('BEGIN IMMEDIATE')
         _precheck(conn)
         before = _snapshot(conn)
+        if expect_snapshot_sha256 is not None:
+            _require(snapshot_digest(before) == expect_snapshot_sha256, 'changed')
         sequences = conn.execute('SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid').fetchall()
         index = 0
 

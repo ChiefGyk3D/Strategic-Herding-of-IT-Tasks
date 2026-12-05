@@ -87,15 +87,15 @@ def make_backup(conn, backup_dir):
             with open(os.path.join(path, name), 'rb') as stream:
                 data = stream.read()
             files.append({'name': name, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()})
-        canonical = json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()
+        row_digest = store_migrate.snapshot_digest(snapshot)
         manifest = json.dumps({'manifest_version': 1, 'schema_version': 1, 'files': files,
-                               'row_digests_sha256': hashlib.sha256(canonical).hexdigest()},
+                               'row_digests_sha256': row_digest},
                               sort_keys=True, separators=(',', ':')).encode() + b'\n'
         _sync_dir(path)
         _write(os.path.join(path, names[2]), manifest)
         os.rename(os.path.join(path, names[2]), os.path.join(path, names[3]))
         _sync_dir(path)
-        return {'manifest_sha256': hashlib.sha256(manifest).hexdigest(), 'directory': path,
+        return {'row_digests_sha256': row_digest, 'manifest_sha256': hashlib.sha256(manifest).hexdigest(), 'directory': path,
                 'database': db, 'audit_export': export, 'manifest': os.path.join(path, names[3])}
     except BaseException:  # noqa: BLE001
         if created:

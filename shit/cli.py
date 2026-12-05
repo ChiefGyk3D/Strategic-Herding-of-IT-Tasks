@@ -16,6 +16,7 @@ from . import (
     __version__,
     _cli,
     assets,
+    cli_store,
     cli_tasks,
     pace_guard,
     privacy,
@@ -29,6 +30,7 @@ from .errors import OK, USAGE
 # The task parser and `threads` take the command name as their first argument; privacy-scan and
 # yardstick add or need none.
 ROUTES = {
+    "store": (cli_store, False),
     "init": (cli_tasks, True),
     "task": (cli_tasks, True),
     "evidence": (cli_tasks, True),
@@ -49,6 +51,7 @@ ROUTES = {
 }
 
 SUMMARY = {
+    "store": "migrate a verified store",
     "init": "create the .shit store",
     "task": "create, show or move a task",
     "evidence": "add or show an evidence record",

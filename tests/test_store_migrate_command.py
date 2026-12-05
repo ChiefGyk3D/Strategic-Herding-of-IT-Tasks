@@ -1,0 +1,202 @@
+"""End-to-end command and stale backup checks."""
+import contextlib
+import hashlib
+import io
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import _bootstrap  # noqa: F401
+from v1_fixture import build_v1_store, verify_v1_fixture
+
+from shit import audit_export, cli, cli_store, store, store_backup, store_migrate
+
+
+class CommandTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='canary-')
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        (self.root / '.git').mkdir()
+        (self.root / '.git' / 'HEAD').write_text('ref: refs/heads/main\n')
+        (self.root / '.git' / 'objects').mkdir()
+        (self.root / '.git' / 'refs').mkdir()
+        (self.root / '.shit').mkdir(mode=0o700)
+        self.db = self.root / '.shit' / 'store.sqlite3'
+        build_v1_store(self.db)
+        self.backup = self.root / 'backup'
+
+    def run_command(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        old = os.getcwd()
+        try:
+            os.chdir(self.root)
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(['store', *args])
+        finally:
+            os.chdir(old)
+        self.assertNotIn(str(self.root), out.getvalue() + err.getvalue())
+        return code, out.getvalue(), err.getvalue()
+
+    def test_success_and_order(self):
+        real = store_backup.make_backup
+        def backup(conn, path):
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
+            result = real(conn, path)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
+            return result
+        with mock.patch.object(store_backup, 'make_backup', side_effect=backup) as spy:
+            code, out, err = self.run_command('migrate', '--backup-dir', str(self.backup))
+        spy.assert_called_once()
+        digest = hashlib.sha256((self.backup / 'manifest.json').read_bytes()).hexdigest()
+        self.assertEqual((code, out, err), (0, f'store migrated to schema 2\nbackup manifest sha256 {digest}\n', ''))
+        self.assertEqual({p.name for p in self.backup.iterdir()}, {'store-v1.db', 'audit-export-v1', 'manifest.json'})
+        self.assertTrue(verify_v1_fixture(self.backup / 'store-v1.db'))
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertFalse(store.verify(conn, deep=True) or store.verify_tasks(conn))
+            self.assertEqual(audit_export.render(store.audit_chains(conn)), (self.backup / 'audit-export-v1').read_bytes())
+
+    def test_stale_backup(self):
+        real = store_backup.make_backup
+        def backup(conn, path):
+            result = real(conn, path)
+            with contextlib.closing(store.connect_for_migration(self.db)) as other:
+                other.execute("INSERT INTO meta (key, value) VALUES ('new', 'x')")
+            return result
+        with mock.patch.object(store_backup, 'make_backup', side_effect=backup):
+            code, out, err = self.run_command('migrate', '--backup-dir', str(self.backup))
+        self.assertEqual((code, out, err), (8, '', store_migrate.MESSAGES['changed'] + '\n'))
+        self.assertTrue(verify_v1_fixture(self.db))
+        self.assertTrue(self.backup.exists())
+
+    def test_usage(self):
+        for args in ((), ('migrate',), ('migrate', '--backup-dir', ''),
+                     ('migrate', '--backup-dir', 'x', '--backup-dir', 'y'), ('migrate', '--other', 'x')):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_command(*args), (2, '', 'shit: usage error\n'))
+
+    def test_existing_destination(self):
+        self.backup.mkdir()
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                         (2, '', store_backup.MESSAGES['exists'] + '\n'))
+        self.assertTrue(verify_v1_fixture(self.db))
+
+    def test_post_failure(self):
+        with mock.patch.object(store, 'connect', side_effect=ValueError('private canary')):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                             (8, '', 'migrate: post-migration verification failed; restore the backup\n'))
+
+    def test_backup_failure_stops_migration(self):
+        with (mock.patch.object(store_backup, 'make_backup', side_effect=ValueError('private canary')),
+              mock.patch.object(store_migrate, 'migrate_v1_to_v2') as migration):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                             (8, '', 'migrate: migration failed\n'))
+            migration.assert_not_called()
+        self.assertTrue(verify_v1_fixture(self.db))
+
+    def test_matching_digest_and_none(self):
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            digest = store_migrate.snapshot_digest(store_migrate._snapshot(conn))
+            backup = store_backup.make_backup(conn, self.backup)
+            self.assertEqual(digest, backup['row_digests_sha256'])
+            store_migrate.migrate_v1_to_v2(conn, expect_snapshot_sha256=digest)
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 2)
+
+    def test_stale_digest_never_writes(self):
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            digest = store_migrate.snapshot_digest(store_migrate._snapshot(conn))
+            with contextlib.closing(store.connect_for_migration(self.db)) as other:
+                other.execute("INSERT INTO meta (key, value) VALUES ('new', 'x')")
+            hook = mock.Mock()
+            with self.assertRaises(store_migrate.MigrationRefused) as caught:
+                store_migrate.migrate_v1_to_v2(conn, expect_snapshot_sha256=digest, _after_statement=hook)
+            self.assertEqual(str(caught.exception), store_migrate.MESSAGES['changed'])
+            hook.assert_not_called()
+        self.assertTrue(verify_v1_fixture(self.db))
+
+    def test_export_comparison_failure(self):
+        with mock.patch.object(cli_store, '_export_matches', return_value=False):
+            code, out, err = self.run_command('migrate', '--backup-dir', str(self.backup))
+        self.assertEqual((code, out, err), (8, '', 'migrate: post-migration verification failed; restore the backup\n'))
+
+    def test_missing_store(self):
+        self.db.unlink()
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                         (8, '', 'migrate: migration failed\n'))
+        self.assertFalse(self.backup.exists())
+
+    def test_tampered_schema(self):
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            conn.execute('DROP TRIGGER events_no_update')
+        before = self.db.read_bytes()
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup))[0], 8)
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertFalse(self.backup.exists())
+
+    def test_unsupported_versions(self):
+        for version in (0, 3):
+            with self.subTest(version=version):
+                with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+                    conn.execute(f'PRAGMA user_version = {version}')
+                before = self.db.read_bytes()
+                self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup))[0], 8)
+                self.assertEqual(self.db.read_bytes(), before)
+                self.assertFalse(self.backup.exists())
+
+    def test_migration_failure_and_retry(self):
+        real = store_migrate.migrate_v1_to_v2
+        def fail(conn, **kwargs):
+            def interrupt(index):
+                if index == 2:
+                    raise ValueError('private canary')
+            return real(conn, **kwargs, _after_statement=interrupt)
+        with mock.patch.object(store_migrate, 'migrate_v1_to_v2', side_effect=fail):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                             (8, '', store_migrate.MESSAGES['unexpected'] + '\n'))
+        self.assertTrue(verify_v1_fixture(self.db))
+        self.assertTrue(self.backup.exists())
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.root / 'retry'))[0], 0)
+
+    def test_corrupted_backup_refuses(self):
+        with mock.patch.object(store_backup, '_sync_dir', side_effect=ValueError('private')):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup))[0], 8)
+        self.assertFalse(self.backup.exists())
+        self.assertTrue(verify_v1_fixture(self.db))
+
+    def test_current_schema_refused(self):
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            store_migrate.migrate_v1_to_v2(conn)
+        before = self.db.read_bytes()
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                         (8, '', 'store: schema is already current\n'))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertFalse(self.backup.exists())
+
+    def test_existing_file_and_symlink(self):
+        self.backup.touch()
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup))[0], 2)
+        self.backup.unlink()
+        self.backup.symlink_to(self.db)
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup))[0], 2)
+        self.assertTrue(verify_v1_fixture(self.db))
+
+    def test_unsafe_parent(self):
+        parent = self.root / 'unsafe'
+        parent.mkdir(mode=0o777)
+        parent.chmod(0o777)
+        self.assertEqual(self.run_command('migrate', '--backup-dir', str(parent / 'backup')),
+                         (2, '', store_backup.MESSAGES['parent'] + '\n'))
+        self.assertTrue(verify_v1_fixture(self.db))
+
+    def test_lock_refusal(self):
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            try:
+                with mock.patch.object(cli_store, 'TIMEOUT', 0.05):
+                    self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup))[0], 8)
+            finally:
+                conn.execute('ROLLBACK')
+        self.assertTrue(verify_v1_fixture(self.db))
