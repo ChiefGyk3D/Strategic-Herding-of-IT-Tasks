@@ -251,10 +251,10 @@ def run():
                 scripts.append(path)
                 if len(scripts) > 16:
                     raise Stop(12, "gate workflow refused: unsupported command; needs a human")
-    if consumed != attested:
-        raise Stop(2, "usage or config error")
     if pending_refusal is not None:
         raise Stop(12, f"gate workflow refused: {pending_refusal}; needs a human")
+    if consumed != attested:
+        raise Stop(2, "usage or config error")
     for line in setup:
         if consumed[line]:
             print("setup line allowance used")

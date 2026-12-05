@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restrict setup attestations to modeled package managers and preserve grammar refusal precedence.
+
 - Count setup attestations per occurrence and refuse package action modifiers.
 
 - Add exact-head, exact-line setup attestations to the gate workflow grammar.

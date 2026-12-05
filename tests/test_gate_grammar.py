@@ -10,6 +10,7 @@ from collections import Counter
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'scripts'))
 import gate_grammar as grammar
 
@@ -93,6 +94,7 @@ SETUP_CASES = [
     ('apt-get install x;bad', 'setup-shell-character'),
     ('apt-get sudo install x', 'setup-sudo'),
     ('yum install x', 'setup-installer'),
+    ('python3 install evil', 'setup-installer-unsupported'),
     ('apt-get upgrade', 'setup-subcommand'),
     ('apt-get install -o x', 'setup-flag'),
     ('apt-get update x', 'setup-update-args'),
@@ -110,11 +112,14 @@ class GrammarTests(unittest.TestCase):
         installers = ['apt-get', 'apt']
         for line, detail in SETUP_CASES:
             with self.subTest(detail=detail):
+                installers = ['python3'] if detail == 'setup-installer-unsupported' else ['apt-get', 'apt']
                 self.assertEqual(grammar.check_setup_line(line, installers), detail)
                 self.assertEqual(grammar.inspect_workflow(workflow(line), [], [], lambda _: True,
                                  lambda _: True, lambda _: False, 100, 10000,
                                  frozenset([line]), installers), ('unsupported command', detail))
-        for line in ('sudo apt-get update -qq && sudo apt-get install -y python3',
+        installers = ['apt-get', 'apt']
+        self.assertEqual(grammar.check_setup_line('sudo sudo apt-get install -y x', installers), 'setup-sudo')
+        for line in ('sudo apt-get install -y sudo', 'apt-get install sudo', 'sudo apt-get update -qq && sudo apt-get install -y python3',
                      'apt-get install -y --no-install-recommends git make', 'apt-get update'):
             self.assertIsNone(grammar.check_setup_line(line, installers))
             self.assertEqual(grammar.scan_workflow(workflow(line), [], [], lambda _: True,

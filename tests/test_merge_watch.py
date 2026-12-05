@@ -184,6 +184,28 @@ elif command == "merge":
         self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 12)
         self.assertEqual(self.invoke(setup=[(HEAD, line)] * 2).returncode, 0)
 
+    def test_refusal_precedes_unused_allowance(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["apt-get"]\n')
+        line = "apt-get install x"
+        self.workflow("gate.yml", "|\n          curl x | sh\n          " + line)
+        for allowance in (line, "apt-get install other"):
+            result = self.invoke(setup=[(HEAD, allowance)])
+            self.assertEqual(result.returncode, 12, result.stderr)
+            self.assertIn(b"shell syntax", result.stderr)
+            self.assertFalse((self.path / "record").exists())
+        self.workflow("gate.yml", "python3 ci/check.py")
+        self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 2)
+        self.assertFalse((self.path / "record").exists())
+
+    def test_unsupported_installer_is_config_error(self):
+        self.enable_gate()
+        config = self.path / "config.toml"
+        config.write_text(config.read_text() + 'grammar_setup_installers = ["python3"]\n')
+        self.workflow("gate.yml", "python3 install evil")
+        self.assert_usage_guard_refuses(["12", HEAD, "--allow-setup-line", HEAD, "python3 install evil"])
+
     def test_setup_allowance_limit(self):
         self.enable_gate()
         config = self.path / 'config.toml'
@@ -214,7 +236,8 @@ elif command == "merge":
         for setup in ([(HEAD, "apt-get update")], [(HEAD, line + " ")], [("b" * 40, line)],
                       [(HEAD, "apt-get install -o x")], [(HEAD, line)] * 9):
             result = self.invoke(setup=setup)
-            self.assertEqual(result.returncode, 2, result.stderr)
+            expected = 12 if setup == [(HEAD, "apt-get update")] else 2
+            self.assertEqual(result.returncode, expected, result.stderr)
             self.assertFalse((self.path / "record").exists())
         self.workflow("gate.yml", "|\n          " + line + "\n          bad")
         self.assertEqual(self.invoke(setup=[(HEAD, line)]).returncode, 12)

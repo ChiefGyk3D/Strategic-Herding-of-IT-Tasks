@@ -113,6 +113,15 @@ class MergeWatchTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             config.parse(GOOD + WATCH + 'grammar_unknown = []\n')
 
+    def test_setup_installer_closed_set(self):
+        allowed = ("apt", "apt-get", "aptitude", "dnf", "yum", "zypper", "apk")
+        for name in allowed:
+            self.assertEqual(config._check_value("grammar_setup_installers", [name]), [name])
+        for name in ("python3", "bash", "env", "/usr/bin/apt-get", "sudo", "", "pip"):
+            with self.subTest(name=name), self.assertRaises(ContractError) as error:
+                config._check_value("grammar_setup_installers", [name])
+            self.assertIn("apt-get", str(error.exception))
+
     def test_grammar_denied_entries_and_allowed_defaults(self):
         flags = ("-c", "-m", "-s", "-i", "-W", "-X", "-O", "-p", "--command", "--module", "--rcfile", "--init-file",
                  "-n", "-h", "-V", "--help", "--version", "--check", "--dry-run", "--noexec", "--syntax-only",

@@ -5,6 +5,8 @@ import re
 from collections import Counter
 
 import gate_yaml
+ 
+from shit.config import SETUP_INSTALLERS
 
 DETAILS = (
     'expression-marker', 'root', 'top-key', 'metadata', 'permissions-value',
@@ -21,7 +23,7 @@ DETAILS = (
     'nonascii', 'first-token', 'flag', 'script-path', 'script-unprotected',
     'script-dir-unprotected', 'script-is-directory', 'arg-chars', 'too-many-args', 'too-many-scripts',
     'setup-line-length', 'setup-empty-part', 'setup-separator', 'setup-shell-character',
-    'setup-sudo', 'setup-installer', 'setup-subcommand', 'setup-flag', 'setup-update-args',
+    'setup-sudo', 'setup-installer', 'setup-installer-unsupported', 'setup-subcommand', 'setup-flag', 'setup-update-args',
     'setup-no-packages', 'setup-package-name', 'setup-package-modifier', 'setup-package-suffix',
     'setup-too-many-packages', 'setup-too-many-parts',
 )
@@ -56,10 +58,12 @@ def check_setup_line(line, installers):
         words = part.split(' ')
         if words[0] == 'sudo':
             words = words[1:]
-        if 'sudo' in words or not words:
+        if not words or words[0] == 'sudo' or (len(words) > 1 and words[1] == 'sudo'):
             return 'setup-sudo'
         if words[0] not in installers:
             return 'setup-installer'
+        if words[0] not in SETUP_INSTALLERS:
+            return 'setup-installer-unsupported'
         if len(words) < 2 or words[1] not in ('update', 'install'):
             return 'setup-subcommand'
         args = words[2:]
