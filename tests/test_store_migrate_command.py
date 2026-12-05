@@ -122,6 +122,25 @@ class CommandTests(unittest.TestCase):
             self.assertFalse(store.verify(conn, deep=True) or store.verify_tasks(conn))
             self.assertEqual(audit_export.render(store.audit_chains(conn)), (self.backup / 'audit-export-v1').read_bytes())
 
+    def _tampered_backup_refused(self, name):
+        before = self.db.read_bytes()
+        real = store_backup.make_backup
+        def backup(conn, path):
+            result = real(conn, path)
+            (self.backup / name).write_bytes(b'not a sqlite backup')
+            return result
+        with mock.patch.object(store_backup, 'make_backup', side_effect=backup):
+            self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),
+                             (8, '', store_migrate.MESSAGES['unexpected'] + '\n'))
+        self.assertEqual(self.db.read_bytes(), before)
+        self.assertTrue(verify_v1_fixture(self.db))
+
+    def test_backup_database_reverified_before_commit(self):
+        self._tampered_backup_refused('store-v1.db')
+
+    def test_backup_manifest_reverified_before_commit(self):
+        self._tampered_backup_refused('manifest.json')
+
     def test_lease_renew_and_release_after_migration(self):
         self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup))[0], 0)
         root, identity = privacy.repo_root_identity(str(self.root))
@@ -183,8 +202,8 @@ class CommandTests(unittest.TestCase):
 
     def test_corrupt_backup_export_is_removed(self):
         original = store_backup._write
-        def corrupt(path, data):
-            return original(path, b'corrupt' if str(path).endswith('audit-export-v1') else data)
+        def corrupt(fd, name, data):
+            return original(fd, name, b'corrupt' if name == 'audit-export-v1' else data)
         before = hashlib.sha256(self.db.read_bytes()).digest()
         with mock.patch.object(store_backup, '_write', side_effect=corrupt):
             self.assertEqual(self.run_command('migrate', '--backup-dir', str(self.backup)),

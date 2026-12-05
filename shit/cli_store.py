@@ -39,7 +39,8 @@ def main(argv=None):
             print('store: schema is already current', file=sys.stderr)
             return FAILED_CLOSED
         backup = store_backup.make_backup(conn, args[2])
-        store_migrate.migrate_v1_to_v2(conn, expect_snapshot_sha256=backup['row_digests_sha256'])
+        store_migrate.migrate_v1_to_v2(conn, expect_snapshot_sha256=backup['row_digests_sha256'],
+                                       before_commit=lambda: store_backup.verify_backup(backup))
         committed = True
         store.close_database(conn)
         conn = store.connect(project)

@@ -146,6 +146,45 @@ class BackupTests(unittest.TestCase):
             for conn in connections:
                 conn.close()
 
+    def test_parent_swap_does_not_redirect_mkdir(self):
+        parent = self.root / 'parent'
+        parent.mkdir(mode=0o700)
+        other = self.root / 'other'
+        other.mkdir()
+        moved = self.root / 'moved'
+        real_mkdir = os.mkdir
+        def swap(name, mode=0o777, *, dir_fd=None):
+            parent.rename(moved)
+            parent.symlink_to(other, target_is_directory=True)
+            return real_mkdir(name, mode, dir_fd=dir_fd)
+        with mock.patch.object(store_backup.os, 'mkdir', side_effect=swap) as mkdir:
+            try:
+                store_backup.make_backup(self.conn, parent / 'backup')
+            except store_backup.BackupRefused:
+                pass
+        mkdir.assert_called_once()
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_cleanup_does_not_unlink_replacement(self):
+        parent = self.root / 'parent'
+        parent.mkdir(mode=0o700)
+        replacement = self.root / 'replacement'
+        replacement.mkdir()
+        victim = replacement / 'backup'
+        victim.mkdir()
+        (victim / 'store-v1.db').write_bytes(b'keep')
+        moved = self.root / 'moved'
+        def fail(fd):
+            parent.rename(moved)
+            parent.symlink_to(replacement, target_is_directory=True)
+            raise ValueError('forced')
+        with (mock.patch.object(store_backup, '_sync_dir', side_effect=fail) as sync,
+              self.assertRaises(store_backup.BackupRefused)):
+            store_backup.make_backup(self.conn, parent / 'backup')
+        sync.assert_called_once()
+        self.assertEqual((victim / 'store-v1.db').read_bytes(), b'keep')
+        self.assertFalse((moved / 'backup').exists())
+
     def test_backup(self):
         before = hashlib.sha256(self.db.read_bytes()).digest()
         result = store_backup.make_backup(self.conn, self.target)
@@ -324,7 +363,7 @@ class BackupTests(unittest.TestCase):
         real_open = os.open
         calls = []
         def record(path, flags, *args, **kwargs):
-            if str(path).startswith(str(self.target)) and flags & os.O_CREAT:
+            if kwargs.get('dir_fd') is not None and flags & os.O_CREAT:
                 calls.append(flags)
             return real_open(path, flags, *args, **kwargs)
         with (mock.patch.object(store_backup.os, 'open', side_effect=record),
@@ -393,9 +432,9 @@ class BackupTests(unittest.TestCase):
     def test_manifest_written_last(self):
         write = store_backup._write
         names = []
-        def record(path, data):
-            names.append(Path(path).name)
-            return write(path, data)
+        def record(fd, name, data):
+            names.append(name)
+            return write(fd, name, data)
         with mock.patch.object(store_backup, '_write', side_effect=record):
             store_backup.make_backup(self.conn, self.target)
         self.assertEqual(names, ['store-v1.db', 'audit-export-v1', 'manifest.json.tmp'])

@@ -74,7 +74,7 @@ def _checks(conn, before):
     _require(not store.verify(conn) and not store.verify_tasks(conn), 'reconciliation')
 
 
-def migrate_v1_to_v2(conn, *, expect_snapshot_sha256=None, _after_statement=None):
+def migrate_v1_to_v2(conn, *, expect_snapshot_sha256=None, before_commit=None, _after_statement=None):
     """Rebuild changed tables and commit only after all invariants pass."""
     if conn.in_transaction:
         raise MigrationRefused(MESSAGES['transaction'])
@@ -92,6 +92,11 @@ def migrate_v1_to_v2(conn, *, expect_snapshot_sha256=None, _after_statement=None
         index = store.migration_rebuild(conn, _after_statement)
         _checks(conn, before)
         store.migration_set_version(conn, _after_statement, index)
+        if before_commit is not None:
+            try:
+                before_commit()
+            except BaseException:  # noqa: BLE001
+                raise MigrationRefused(MESSAGES['unexpected']) from None
         store.migration_commit(conn)
         committed = True
     except BaseException as exc:
