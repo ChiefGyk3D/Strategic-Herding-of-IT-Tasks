@@ -59,4 +59,3 @@
 
 - [GitHub merge watcher adapter](merge-watch-github.md)
 
-- [Gate workflow grammar](design/gate-workflow-grammar.md) ([setup-line attestation](design/gate-workflow-grammar.md#setup-line-attestation-and-refusal))

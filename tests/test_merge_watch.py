@@ -637,6 +637,82 @@ elif command == "merge":
         time.sleep(2.1)
         self.assertFalse((self.path / "record.child").exists())
 
+    def invoke_instrumented(self, instrumentation, mode="green", raw=None):
+        launcher = """import json, os, runpy, subprocess, sys, time
+mode = sys.argv.pop(1)
+script = sys.argv[1]
+sys.argv = sys.argv[1:]
+real_loads = json.loads
+state = [0, False]
+def loads(*args, **kwargs):
+    if mode == 'exception':
+        raise RuntimeError('CANARY_UNEXPECTED_FAILURE')
+    result = real_loads(*args, **kwargs)
+    state[1] = True
+    return result
+def clock():
+    state[0] += 1
+    if mode == 'before' and state[0] > 1:
+        return 2
+    if mode == 'pending' and state[1]:
+        return 2
+    return 0
+json.loads = loads
+if mode == 'before':
+    real_popen = subprocess.Popen
+    def popen(*args, **kwargs):
+        open(os.environ['RECORD'] + '.started', 'w').close()
+        return real_popen(*args, **kwargs)
+    subprocess.Popen = popen
+if mode == 'surrogate':
+    def trace(frame, event, arg):
+        if event == 'exception' and arg[0] is UnboundLocalError and frame.f_code.co_filename.endswith('merge_watch.py'):
+            open(os.environ['RECORD'] + '.unexpected', 'w').close()
+        return trace
+    sys.settrace(trace)
+if mode in ('before', 'pending'):
+    time.monotonic = clock
+runpy.run_path(script, run_name='__main__')
+"""
+        env = os.environ.copy()
+        env.update(PATH=str(self.path) + os.pathsep + env["PATH"], FAKE_MODE=mode,
+                   RECORD=str(self.path / "record"))
+        if raw is not None:
+            env.update(RAW_STATUS=raw, RAW_COMMAND="gatefiles")
+        return subprocess.run(["python3", "-c", launcher, instrumentation,
+                               str(ROOT / "scripts/merge_watch.py"), "12", HEAD],
+                              cwd=self.path, env=env, capture_output=True, timeout=5, check=False)
+
+    def assert_refusal(self, result, code, message, calls):
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (code, b"", message + b"\n"))
+        path = self.path / "record.calls"
+        observed = path.read_text().splitlines() if path.exists() else []
+        self.assertEqual(observed, calls)
+        self.assertEqual(observed.count("merge"), 0)
+
+    def test_deadline_expires_before_first_forge_call(self):
+        self.assert_refusal(self.invoke_instrumented("before"), 5, b"timed out", [])
+        self.assertFalse((self.path / "record.started").exists())
+
+    def test_deadline_expires_after_pending_status(self):
+        self.assert_refusal(self.invoke_instrumented("pending", "pending"), 5, b"timed out", ["status"])
+
+    def test_gate_content_with_lone_surrogate_is_refused(self):
+        self.enable_gate()
+        raw = json.dumps({"head": HEAD, "path": "ci/gate.yml", "content": "\ud800"})
+        self.assert_refusal(self.invoke_instrumented("surrogate", "raw", raw),
+                            10, b"needs a human", ["status", "head", "changed", "gatefiles"])
+        self.assertFalse((self.path / "record.unexpected").exists())
+
+    def test_unexpected_exception_is_sanitized(self):
+        result = self.invoke_instrumented("exception")
+        self.assert_refusal(result, 10, b"needs a human", ["status"])
+        self.assertNotIn(b"CANARY_UNEXPECTED_FAILURE", result.stdout + result.stderr)
+        self.assertNotIn(b"Traceback", result.stdout + result.stderr)
+
+    def test_stop_keeps_its_exit_code_before_catch_all(self):
+        self.assert_refusal(self.invoke("red"), 1, b"check failed", ["status"])
+
     def test_pending_is_reread_before_merge(self):
         path = self.path / "config.toml"
         path.write_text(path.read_text().replace("wait_seconds = 1", "wait_seconds = 4"))
