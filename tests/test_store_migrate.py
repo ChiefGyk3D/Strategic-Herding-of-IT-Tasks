@@ -371,6 +371,103 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(store_migrate._snapshot(self.conn), before)
         self.assertTrue(verify_v1_fixture(self.path))
 
+    def test_second_precheck_under_write_lock(self):
+        normal_path = Path(self.tmp.name) / 'normal.db'
+        build_v1_store(normal_path)
+        with contextlib.closing(sqlite3.connect(normal_path, isolation_level=None)) as normal:
+            order = []
+            real_precheck = store_migrate._precheck
+            real_begin = store.migration_begin
+
+            def precheck(conn):
+                order.append(('precheck', conn.in_transaction))
+                return real_precheck(conn)
+
+            def begin(conn):
+                real_begin(conn)
+                order.append(('begin', conn.in_transaction))
+
+            with (mock.patch.object(store_migrate, '_precheck', side_effect=precheck) as spy,
+                  mock.patch.object(store, 'migration_begin', side_effect=begin)):
+                store_migrate.migrate_v1_to_v2(normal)
+            self.assertEqual(spy.call_count, 2)
+            self.assertEqual(order, [('precheck', False), ('begin', True), ('precheck', True)])
+
+        real_begin = store.migration_begin
+        left = {}
+
+        def change_before_begin(conn):
+            with contextlib.closing(sqlite3.connect(self.path, isolation_level=None)) as other:
+                other.execute('PRAGMA user_version = 3')
+                left['snapshot'] = store_migrate._snapshot(other)
+                left['fingerprint'] = store.fingerprint(other)
+            real_begin(conn)
+
+        writes = mock.Mock()
+        with (mock.patch.object(store, 'migration_begin', side_effect=change_before_begin),
+              mock.patch.object(store, 'migration_rebuild', wraps=store.migration_rebuild) as rebuild,
+              self.assertRaises(store_migrate.MigrationRefused) as caught):
+            store_migrate.migrate_v1_to_v2(self.conn, _after_statement=writes)
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES['version'])
+        writes.assert_not_called()
+        rebuild.assert_not_called()
+        self.assertEqual(store_migrate._snapshot(self.conn), left['snapshot'])
+        self.assertEqual(store.fingerprint(self.conn), left['fingerprint'])
+        self.assertEqual(store.migration_version(self.conn), 3)
+
+    def test_provider_check_queue_only(self):
+        before = store_migrate._snapshot(self.conn)
+        real = self.conn
+
+        class ConnectionProxy:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def execute(self, sql, *args):
+                if sql.startswith('INSERT INTO queue_entries (rowid, '):
+                    sql = sql.replace(') SELECT _rid, ', ', provider) SELECT _rid, ', 1)
+                    sql = sql.replace(' FROM queue_entries_v1save',
+                                      ", CASE WHEN kind = 'claimed' THEN 'injected' END FROM queue_entries_v1save", 1)
+                return real.execute(sql, *args)
+
+        real_check = store.migration_queue_providers
+
+        def inspect(conn):
+            self.assertGreater(real.execute('SELECT count(*) FROM queue_entries WHERE provider IS NOT NULL').fetchone()[0], 0)
+            self.assertEqual(real.execute('SELECT count(*) FROM leases WHERE provider IS NOT NULL').fetchone()[0], 0)
+            return real_check(conn)
+
+        with (mock.patch.object(store, 'migration_queue_providers', side_effect=inspect),
+              self.assertRaises(store_migrate.MigrationRefused) as caught):
+            store_migrate.migrate_v1_to_v2(ConnectionProxy())
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES['provider'])
+        self.assertEqual(store.migration_version(self.conn), 1)
+        self.assertEqual(store.fingerprint(self.conn), store.PINNED_FINGERPRINT_V1)
+        self.assertEqual(store_migrate._snapshot(self.conn), before)
+        self.assertTrue(verify_v1_fixture(self.path))
+
+    def test_precheck_refusal_takes_no_lock_or_pragma_change(self):
+        for key in ('version', 'schema', 'application'):
+            with self.subTest(key=key), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'store.db'
+                build_v1_store(path)
+                with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+                    if key == 'version':
+                        conn.execute('PRAGMA user_version = 3')
+                    elif key == 'schema':
+                        conn.execute('DROP TRIGGER events_no_update')
+                    else:
+                        conn.execute('PRAGMA application_id = 0')
+                    with (mock.patch.object(store, 'migration_begin', wraps=store.migration_begin) as begin,
+                          mock.patch.object(store, 'migration_foreign_keys', wraps=store.migration_foreign_keys) as foreign_keys,
+                          mock.patch.object(store, 'migration_rebuild', wraps=store.migration_rebuild) as rebuild,
+                          self.assertRaises(store_migrate.MigrationRefused) as caught):
+                        store_migrate.migrate_v1_to_v2(conn)
+                    self.assertEqual(str(caught.exception), store_migrate.MESSAGES[key])
+                    begin.assert_not_called()
+                    foreign_keys.assert_not_called()
+                    rebuild.assert_not_called()
+
     def test_snapshot_queries_cover_v1_columns(self):
         tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         snapshot = store.migration_snapshot(self.conn)
