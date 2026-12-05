@@ -36,12 +36,12 @@ def _chains(conn):
 
 
 def schema_version(conn):
-    return conn.execute('PRAGMA user_version').fetchone()[0]
+    return store.migration_version(conn)
 
 
 def precheck_v1(conn):
-    _require(conn.execute('PRAGMA application_id').fetchone()[0] == store.APPLICATION_ID, 'application')
-    _require(conn.execute('PRAGMA user_version').fetchone()[0] == 1, 'version')
+    _require(store.migration_application(conn) == store.APPLICATION_ID, 'application')
+    _require(store.migration_version(conn) == 1, 'version')
     _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT_V1, 'schema')
     _chains(conn)
     _require(not store.verify(conn) and not store.verify_tasks(conn), 'reconciliation')
@@ -50,26 +50,9 @@ def precheck_v1(conn):
 _precheck = precheck_v1
 
 
-SNAPSHOT_QUERIES = (
-    ('apply_slots', 'SELECT target, task_id, lease_id, generation, acquired_at FROM apply_slots ORDER BY target'),
-    ('edges', 'SELECT task_id, needs_id, type FROM edges ORDER BY task_id, needs_id, type'),
-    ('events', 'SELECT seq, id, task_id, timestamp, actor, event, message, record_id, from_state, to_state, exit_code, prev_hash, hash FROM events ORDER BY rowid'),
-    ('leases', 'SELECT task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals FROM leases ORDER BY rowid'),
-    ('meta', 'SELECT key, value FROM meta ORDER BY key'),
-    ('queue_entries', 'SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, prev_hash, hash FROM queue_entries ORDER BY rowid'),
-    ('records', 'SELECT kind, record_id, task_id, sha256, size, created_at FROM records ORDER BY kind, record_id'),
-    ('sqlite_sequence', 'SELECT name, seq FROM sqlite_sequence ORDER BY rowid'),
-    ('task_history', 'SELECT id, task_id, from_state, to_state, actor, at, reason FROM task_history ORDER BY rowid'),
-    ('tasks', 'SELECT id, state, owner, created_at, updated_at, blocked_reason, blocking_item FROM tasks ORDER BY rowid'),
-)
-
-
 def _snapshot(conn, columns=None):
     result = {}
-    for name, sql in SNAPSHOT_QUERIES:
-        cursor = conn.execute(sql)
-        names = [item[0] for item in cursor.description]
-        rows = cursor.fetchall()
+    for name, (rows, names) in store.migration_snapshot(conn).items():
         digest = hashlib.sha256(repr([tuple(row) for row in rows]).encode('utf-8')).hexdigest()
         result[name] = (len(rows), digest, names)
     return result
@@ -80,14 +63,13 @@ def snapshot_digest(snapshot):
 
 
 def _checks(conn, before):
-    _require(not conn.execute('PRAGMA foreign_key_check').fetchall(), 'foreign_keys')
-    _require(conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'integrity')
+    _require(not store.migration_foreign_key_check(conn), 'foreign_keys')
+    _require(store.migration_integrity_check(conn) == [('ok',)], 'integrity')
     _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT, 'fingerprint')
     after = _snapshot(conn, {name: item[2] for name, item in before.items()})
     _require({k: v[0] for k, v in before.items()} == {k: v[0] for k, v in after.items()}, 'counts')
     _require({k: v[1] for k, v in before.items()} == {k: v[1] for k, v in after.items()}, 'digests')
-    _require(conn.execute('SELECT count(*) FROM queue_entries WHERE provider IS NOT NULL').fetchone()[0] == 0
-             and conn.execute('SELECT count(*) FROM leases WHERE provider IS NOT NULL').fetchone()[0] == 0, 'provider')
+    _require(store.migration_queue_providers(conn) == 0 and store.migration_lease_providers(conn) == 0, 'provider')
     _chains(conn)
     _require(not store.verify(conn) and not store.verify_tasks(conn), 'reconciliation')
 
@@ -100,53 +82,22 @@ def migrate_v1_to_v2(conn, *, expect_snapshot_sha256=None, _after_statement=None
     committed = False
     try:
         _precheck(conn)
-        foreign_keys = conn.execute('PRAGMA foreign_keys').fetchone()[0]
-        conn.execute('PRAGMA foreign_keys = OFF')
-        conn.execute('BEGIN IMMEDIATE')
+        foreign_keys = store.migration_foreign_keys(conn)
+        store.migration_foreign_keys(conn, False)
+        store.migration_begin(conn)
         _precheck(conn)
         before = _snapshot(conn)
         if expect_snapshot_sha256 is not None:
             _require(snapshot_digest(before) == expect_snapshot_sha256, 'changed')
-        sequences = conn.execute('SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid').fetchall()
-        index = 0
-
-        def write(sql, params=()):
-            nonlocal index
-            conn.execute(sql, params)
-            index += 1
-            if _after_statement is not None:
-                _after_statement(index)
-
-        ddl = store.schema_statements()
-        write('CREATE TABLE queue_entries_v1save AS SELECT rowid AS _rid, * FROM queue_entries ORDER BY rowid')
-        write('DROP TABLE queue_entries')
-        for sql in ddl:
-            if sql.startswith('CREATE TABLE queue_entries ('):
-                write(sql)
-        write('INSERT INTO queue_entries (rowid, seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, prev_hash, hash) SELECT _rid, seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, prev_hash, hash FROM queue_entries_v1save ORDER BY _rid')
-        write('CREATE TABLE leases_v1save AS SELECT rowid AS _rid, * FROM leases ORDER BY rowid')
-        write('DROP TABLE leases')
-        for sql in ddl:
-            if sql.startswith('CREATE TABLE leases ('):
-                write(sql)
-        write('INSERT INTO leases (rowid, task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals) SELECT _rid, task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals FROM leases_v1save ORDER BY _rid')
-        for sql in ddl:
-            if (sql.startswith(('CREATE TRIGGER ', 'CREATE INDEX '))
-                    and (' ON queue_entries ' in sql or ' ON leases ' in sql)):
-                write(sql)
-        write('DROP TABLE queue_entries_v1save')
-        write('DROP TABLE leases_v1save')
-        write('DELETE FROM sqlite_sequence')
-        for row in sequences:
-            write('INSERT INTO sqlite_sequence (rowid, name, seq) VALUES (?, ?, ?)', row)
+        index = store.migration_rebuild(conn, _after_statement)
         _checks(conn, before)
-        write('PRAGMA user_version = 2')
-        conn.execute('COMMIT')
+        store.migration_set_version(conn, _after_statement, index)
+        store.migration_commit(conn)
         committed = True
     except BaseException as exc:
         if conn.in_transaction:
             try:
-                conn.execute('ROLLBACK')
+                store.migration_rollback(conn)
             except BaseException:  # noqa: BLE001, S110
                 pass
         if isinstance(exc, MigrationRefused):
@@ -155,10 +106,7 @@ def migrate_v1_to_v2(conn, *, expect_snapshot_sha256=None, _after_statement=None
     finally:
         if foreign_keys is not None:
             try:
-                if foreign_keys:
-                    conn.execute('PRAGMA foreign_keys = ON')
-                else:
-                    conn.execute('PRAGMA foreign_keys = OFF')
+                store.migration_foreign_keys(conn, bool(foreign_keys))
             except BaseException:
                 if committed:
                     raise MigrationCommitted(MESSAGES['committed']) from None

@@ -41,7 +41,7 @@ def main(argv=None):
         backup = store_backup.make_backup(conn, args[2])
         store_migrate.migrate_v1_to_v2(conn, expect_snapshot_sha256=backup['row_digests_sha256'])
         committed = True
-        conn.close()
+        store.close_database(conn)
         conn = store.connect(project)
         with store.read_snapshot(conn):
             if store.verify(conn, deep=True) or store.verify_tasks(conn):
@@ -60,7 +60,7 @@ def main(argv=None):
                 try:
                     committed = store_migrate.schema_version(fresh) == 2
                 finally:
-                    fresh.close()
+                    store.close_database(fresh)
             except BaseException:  # noqa: BLE001, S110
                 pass
         if committed or isinstance(exc, store_migrate.MigrationCommitted):
@@ -76,6 +76,6 @@ def main(argv=None):
         return code
     finally:
         if conn is not None:
-            conn.close()
+            store.close_database(conn)
         if project is not None:
             project.close()

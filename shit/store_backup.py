@@ -1,4 +1,4 @@
-"""Verified, private pre-migration SQLite backup."""
+"""Verified, private pre-migration database backup."""
 
 import hashlib
 import json
@@ -68,14 +68,14 @@ def make_backup(conn, backup_dir):
         finally:
             os.close(fd)
         _write(export, audit_export.render(store.audit_chains(conn)))
-        copy = store.connect_for_migration(db)
+        copy = store.connect_for_migration(db, readonly=True, immutable=True)
         try:
             store_migrate.precheck_v1(copy)
             snapshot = store_migrate._snapshot(copy)
             if snapshot != store_migrate._snapshot(conn):
                 raise BackupRefused(MESSAGES['failure'])
         finally:
-            copy.close()
+            store.close_database(copy)
         with open(export, 'rb') as stream:
             audit_export.verify_bytes(stream.read())
         files = []

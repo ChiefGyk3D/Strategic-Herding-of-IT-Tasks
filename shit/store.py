@@ -704,9 +704,9 @@ def _verify_opened(path, before):
         raise ShitError(CONFINEMENT)
 
 
-def _uri(path):
-    """A file URI for `path` that opens an existing file only (mode=rw never creates). Only % ? # need escaping."""
-    return "file:" + path.replace("%", "%25").replace("?", "%3f").replace("#", "%23") + "?mode=rw"
+def _uri(path, readonly=False, immutable=False):
+    """Open an existing file by URI; escape the characters that have URI meaning."""
+    return "file:" + path.replace("%", "%25").replace("?", "%3f").replace("#", "%23") + ("?mode=ro&immutable=1" if immutable else "?mode=ro" if readonly else "?mode=rw")
 
 
 _SIDECARS = ("-wal", "-shm", "-journal")
@@ -748,7 +748,7 @@ def _open(project, busy_timeout_ms, initialize):
     return _open_once(project, timeout, initialize)
 
 
-def _open_once(project, timeout, initialize, *, migration_name=None):
+def _open_once(project, timeout, initialize, *, migration_name=None, readonly=False, immutable=False):
     _check_directory(project)
     path = _db_path(project) if migration_name is None else os.path.join(project._root, migration_name)
     before = _lstat(path, required=True)
@@ -756,7 +756,7 @@ def _open_once(project, timeout, initialize, *, migration_name=None):
     conn = None
     try:
         # (ms + 0.5) / 1000 so the conversion to whole milliseconds inside sqlite3 never rounds down.
-        conn = sqlite3.connect(_uri(path), uri=True, timeout=(timeout + 0.5) / 1000, isolation_level=None)
+        conn = sqlite3.connect(_uri(path, readonly, immutable), uri=True, timeout=(timeout + 0.5) / 1000, isolation_level=None)
         _verify_opened(path, before)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA trusted_schema = OFF")
@@ -772,7 +772,12 @@ def _open_once(project, timeout, initialize, *, migration_name=None):
                 raise ShitError(FAILED_CLOSED)
         elif conn.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
             raise ShitError(FAILED_CLOSED)
-        _require_wal(conn.execute("PRAGMA journal_mode = WAL").fetchone())
+        if immutable:
+            pass  # The completed backup has no concurrent writer or WAL to replay.
+        elif readonly:
+            _require_wal(conn.execute("PRAGMA journal_mode").fetchone())
+        else:
+            _require_wal(conn.execute("PRAGMA journal_mode = WAL").fetchone())
         conn.execute("PRAGMA synchronous = FULL")
         _check_settings(conn, timeout)
         _verify_sidecars(project, migration_name or DB_NAME)
@@ -933,7 +938,7 @@ def connect(project, busy_timeout_ms=None, *, allow_file_protocol_state=False):
 
 
 
-def connect_for_migration(path, *, timeout=5.0):
+def connect_for_migration(path, *, timeout=5.0, readonly=False, immutable=False):
     """Open an existing store without requiring a particular schema version."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_BUSY_TIMEOUT_MS / 1000:
         raise ShitError(USAGE)
@@ -952,7 +957,7 @@ def connect_for_migration(path, *, timeout=5.0):
             _root = parent
             _fd = fd
 
-        return _open_once(MigrationDirectory(), milliseconds, False, migration_name=name)
+        return _open_once(MigrationDirectory(), milliseconds, False, migration_name=name, readonly=readonly, immutable=immutable)
     finally:
         os.close(fd)
 
@@ -2578,3 +2583,151 @@ def copy_database(conn, dest_path):
         conn.backup(dest)
     finally:
         dest.close()
+
+
+def close_database(conn):
+    """Close a store connection."""
+    conn.close()
+
+
+def migration_snapshot(conn):
+    """Read ordered migration rows and their column names."""
+    result = {}
+    cursor = conn.execute('SELECT target, task_id, lease_id, generation, acquired_at FROM apply_slots ORDER BY target')
+    result['apply_slots'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT task_id, needs_id, type FROM edges ORDER BY task_id, needs_id, type')
+    result['edges'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT seq, id, task_id, timestamp, actor, event, message, record_id, from_state, to_state, exit_code, prev_hash, hash FROM events ORDER BY rowid')
+    result['events'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals FROM leases ORDER BY rowid')
+    result['leases'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT key, value FROM meta ORDER BY key')
+    result['meta'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, prev_hash, hash FROM queue_entries ORDER BY rowid')
+    result['queue_entries'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT kind, record_id, task_id, sha256, size, created_at FROM records ORDER BY kind, record_id')
+    result['records'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT name, seq FROM sqlite_sequence ORDER BY rowid')
+    result['sqlite_sequence'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT id, task_id, from_state, to_state, actor, at, reason FROM task_history ORDER BY rowid')
+    result['task_history'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT id, state, owner, created_at, updated_at, blocked_reason, blocking_item FROM tasks ORDER BY rowid')
+    result['tasks'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    return result
+
+
+def migration_application(conn):
+    return conn.execute('PRAGMA application_id').fetchone()[0]
+
+
+def migration_version(conn):
+    return conn.execute('PRAGMA user_version').fetchone()[0]
+
+
+def migration_foreign_keys(conn, enabled=None):
+    if enabled is None:
+        return conn.execute('PRAGMA foreign_keys').fetchone()[0]
+    if enabled:
+        conn.execute('PRAGMA foreign_keys = ON')
+    else:
+        conn.execute('PRAGMA foreign_keys = OFF')
+
+
+def migration_begin(conn):
+    conn.execute('BEGIN IMMEDIATE')
+
+
+def migration_foreign_key_check(conn):
+    return conn.execute('PRAGMA foreign_key_check').fetchall()
+
+
+def migration_integrity_check(conn):
+    return conn.execute('PRAGMA integrity_check').fetchall()
+
+
+def migration_queue_providers(conn):
+    return conn.execute('SELECT count(*) FROM queue_entries WHERE provider IS NOT NULL').fetchone()[0]
+
+
+def migration_lease_providers(conn):
+    return conn.execute('SELECT count(*) FROM leases WHERE provider IS NOT NULL').fetchone()[0]
+
+
+def migration_rebuild(conn, after_statement):
+    sequences = conn.execute('SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid').fetchall()
+    index = 0
+    conn.execute('CREATE TABLE queue_entries_v1save AS SELECT rowid AS _rid, * FROM queue_entries ORDER BY rowid')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('DROP TABLE queue_entries')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    for sql in schema_statements():
+        if sql.startswith('CREATE TABLE queue_entries ('):
+            conn.execute(sql)
+            index += 1
+            if after_statement is not None:
+                after_statement(index)
+    conn.execute('INSERT INTO queue_entries (rowid, seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, prev_hash, hash) SELECT _rid, seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, prev_hash, hash FROM queue_entries_v1save ORDER BY _rid')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('CREATE TABLE leases_v1save AS SELECT rowid AS _rid, * FROM leases ORDER BY rowid')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('DROP TABLE leases')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    for sql in schema_statements():
+        if sql.startswith('CREATE TABLE leases ('):
+            conn.execute(sql)
+            index += 1
+            if after_statement is not None:
+                after_statement(index)
+    conn.execute('INSERT INTO leases (rowid, task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals) SELECT _rid, task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals FROM leases_v1save ORDER BY _rid')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    for sql in schema_statements():
+        if (sql.startswith(('CREATE TRIGGER ', 'CREATE INDEX '))
+                and (' ON queue_entries ' in sql or ' ON leases ' in sql)):
+            conn.execute(sql)
+            index += 1
+            if after_statement is not None:
+                after_statement(index)
+    conn.execute('DROP TABLE queue_entries_v1save')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('DROP TABLE leases_v1save')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('DELETE FROM sqlite_sequence')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    for row in sequences:
+        conn.execute('INSERT INTO sqlite_sequence (rowid, name, seq) VALUES (?, ?, ?)', row)
+        index += 1
+        if after_statement is not None:
+            after_statement(index)
+    return index
+
+
+def migration_set_version(conn, after_statement, index):
+    conn.execute('PRAGMA user_version = 2')
+    if after_statement is not None:
+        after_statement(index + 1)
+
+
+def migration_commit(conn):
+    conn.execute('COMMIT')
+
+
+def migration_rollback(conn):
+    conn.execute('ROLLBACK')

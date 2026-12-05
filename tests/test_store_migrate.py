@@ -288,6 +288,23 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(store.fingerprint(self.conn), store.PINNED_FINGERPRINT_V1)
         self.assertEqual(store_migrate._snapshot(self.conn), before)
 
+    def test_cleanup_failure_after_commit_marks_committed(self):
+        real = store.migration_foreign_keys
+        calls = 0
+
+        def fail_restore(conn, enabled=None):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise ValueError('cleanup failed')
+            return real(conn, enabled)
+
+        with (mock.patch.object(store, 'migration_foreign_keys', side_effect=fail_restore),
+              self.assertRaises(store_migrate.MigrationCommitted) as caught):
+            store_migrate.migrate_v1_to_v2(self.conn)
+        self.assertEqual(str(caught.exception), store_migrate.MESSAGES['committed'])
+        self.assertEqual(store_migrate.schema_version(self.conn), 2)
+
     def test_foreign_keys_restored_after_success(self):
         self.conn.execute('PRAGMA foreign_keys = ON')
         store_migrate.migrate_v1_to_v2(self.conn)
@@ -356,10 +373,9 @@ class MigrationTests(unittest.TestCase):
 
     def test_snapshot_queries_cover_v1_columns(self):
         tables = {row[0] for row in self.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        self.assertEqual({name for name, _ in store_migrate.SNAPSHOT_QUERIES}, tables)
-        for name, sql in store_migrate.SNAPSHOT_QUERIES:
-            cursor = self.conn.execute(sql)
-            actual = [column[0] for column in cursor.description]
+        snapshot = store.migration_snapshot(self.conn)
+        self.assertEqual(set(snapshot), tables)
+        for name, (_, actual) in snapshot.items():
             expected = [row[1] for row in self.conn.execute('PRAGMA table_info("' + name + '")')]
             self.assertEqual(actual, expected, name)
 

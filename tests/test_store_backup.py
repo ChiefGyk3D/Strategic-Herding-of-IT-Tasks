@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +26,12 @@ class BackupTests(unittest.TestCase):
         self.conn = store.connect_for_migration(self.db)
         self.addCleanup(self.conn.close)
         self.target = self.root / 'canary-backup'
+
+    def test_readonly_migration_open_refuses_writes(self):
+        with contextlib.closing(store.connect_for_migration(self.db, readonly=True)) as conn:
+            self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute('DELETE FROM meta')
 
     def test_migration_bool_timeout_refused_before_open(self):
         for timeout in (True, False):

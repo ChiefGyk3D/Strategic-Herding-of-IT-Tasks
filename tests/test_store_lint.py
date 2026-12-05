@@ -52,6 +52,12 @@ ALLOWED_METHODS = {
     "_check_settings": {"execute"}, "fingerprint": {"execute"}, "expected_fingerprint": {"execute"},
     "write_transaction": {"execute"}, "_fail_transaction": {"execute"}, "_verify_unmapped": {"execute"},
     "_check_json": {"execute"}, "copy_database": {"backup"},
+    "migration_snapshot": {"execute"}, "migration_application": {"execute"}, "migration_version": {"execute"},
+    "migration_foreign_keys": {"execute"}, "migration_begin": {"execute"},
+    "migration_foreign_key_check": {"execute"}, "migration_integrity_check": {"execute"},
+    "migration_queue_providers": {"execute"}, "migration_lease_providers": {"execute"},
+    "migration_rebuild": {"execute"}, "migration_set_version": {"execute"},
+    "migration_commit": {"execute"}, "migration_rollback": {"execute"},
     # C3 (issue 61): reads, the snapshot owner and the three write helpers. Every statement in a write helper is a
     # literal; the writes sit lexically inside `with write_transaction(conn)`.
     "read_snapshot": {"execute"}, "_task_row": {"execute"}, "_history_rows": {"execute"}, "get_record": {"execute"},
@@ -87,9 +93,10 @@ BUILDERS = {(STORE, name) for name in (
     "_slug_check", "_hex_check", "_text_check", "_seconds", "_pair_rows", "_kind_rules")}
 # Functions of the store that run their own BEGIN IMMEDIATE / pragmas / scratch in-memory database.
 TXN_OWNERS = {"_open_once", "_install_schema", "write_transaction", "_fail_transaction", "expected_fingerprint",
-              "read_snapshot"}
+              "read_snapshot", "migration_foreign_keys", "migration_begin", "migration_rebuild",
+              "migration_set_version", "migration_commit", "migration_rollback"}
 # A variable may be passed to execute only as the loop variable over `schema_statements()` in these two functions.
-SCHEMA_CONSUMERS = {"_install_schema", "expected_fingerprint"}
+SCHEMA_CONSUMERS = {"_install_schema", "expected_fingerprint", "migration_rebuild"}
 
 
 def _leaves(node):
@@ -436,6 +443,20 @@ class PackageTests(unittest.TestCase):
             if rel != STORE:
                 with self.subTest(module=rel):
                     self.assertEqual(access_findings(source, rel), [])
+
+    def test_migration_store_functions_are_registered(self):
+        expected = {name: {"execute"} for name in (
+            "migration_snapshot", "migration_application", "migration_version", "migration_foreign_keys", "migration_begin",
+            "migration_foreign_key_check", "migration_integrity_check", "migration_queue_providers",
+            "migration_lease_providers", "migration_rebuild", "migration_set_version",
+            "migration_commit", "migration_rollback")}
+        expected["copy_database"] = {"backup"}
+        tree = ast.parse((ROOT / STORE).read_text(encoding="utf-8"))
+        defined = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+        for name, methods in expected.items():
+            with self.subTest(function=name):
+                self.assertEqual(ALLOWED_METHODS.get(name), methods)
+                self.assertIn(name, defined)
 
     def test_store_executes_literals_and_writes_only_in_transactions(self):
         source = (ROOT / STORE).read_text(encoding="utf-8")
