@@ -810,12 +810,12 @@ OS_ALLOWED_ATTRS = frozenset({
     "O_APPEND", "O_CLOEXEC", "O_CREAT", "O_DIRECTORY", "O_EXCL", "O_NOFOLLOW", "O_NONBLOCK", "O_PATH", "O_RDONLY", "O_RDWR",
     "O_WRONLY", "close", "dup", "environ", "fchmod", "fdopen", "fspath", "fstat", "fsync", "getcwd", "geteuid",
     "getuid", "link", "listdir", "lstat", "mkdir", "open", "path", "read", "readlink", "rename", "scandir", "sep", "stat",
-    "umask", "unlink", "write",
+    "umask", "unlink", "write", "rmdir",
 })
 
 # `os.path` is a module (it re-exports `os` and `sys`), so it is never a safe value itself: it may only be the base
 # of a call to one of these path functions, all used by the package and none able to reach another module.
-OS_PATH_ALLOWED = frozenset({"abspath", "commonpath", "isabs", "join", "normpath", "realpath"})
+OS_PATH_ALLOWED = frozenset({"abspath", "commonpath", "dirname", "isabs", "join", "lexists", "normpath", "realpath", "split"})
 # Modules that re-export `os` (posixpath.os, genericpath.os, ntpath.os): never imported inside the package.
 OS_REEXPORT_MODULES = {"posixpath", "genericpath", "ntpath", "macpath"}
 

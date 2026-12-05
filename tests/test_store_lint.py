@@ -40,7 +40,7 @@ def is_read_only(sql):
     return bool(SELECT_ONLY.match(sql))
 EXECUTORS = {"execute", "executemany", "executescript"}
 # Connection and cursor methods that reach the database. Outside the store none may be called.
-DB_METHODS = EXECUTORS | {"cursor", "backup", "iterdump", "create_function", "create_aggregate", "create_collation",
+DB_METHODS = EXECUTORS | {"cursor", "backup", "serialize", "iterdump", "create_function", "create_aggregate", "create_collation",
                           "set_authorizer", "enable_load_extension", "load_extension", "setconfig", "blobopen",
                           "set_progress_handler", "set_trace_callback", "commit", "rollback"}
 DB_NAMES = EXECUTORS | {"cursor"}
@@ -51,7 +51,13 @@ ALLOWED_METHODS = {
     "_open_once": {"execute", "setconfig"}, "_install_schema": {"execute"}, "_check_header": {"execute"},
     "_check_settings": {"execute"}, "fingerprint": {"execute"}, "expected_fingerprint": {"execute"},
     "write_transaction": {"execute"}, "_fail_transaction": {"execute"}, "_verify_unmapped": {"execute"},
-    "_check_json": {"execute"},
+    "_check_json": {"execute"}, "database_image": {"backup", "serialize"},
+    "migration_snapshot": {"execute"}, "migration_application": {"execute"}, "migration_version": {"execute"},
+    "migration_foreign_keys": {"execute"}, "migration_begin": {"execute"},
+    "migration_foreign_key_check": {"execute"}, "migration_integrity_check": {"execute"},
+    "migration_queue_providers": {"execute"}, "migration_lease_providers": {"execute"},
+    "migration_rebuild": {"execute"}, "migration_set_version": {"execute"},
+    "migration_commit": {"execute"}, "migration_rollback": {"execute"},
     # C3 (issue 61): reads, the snapshot owner and the three write helpers. Every statement in a write helper is a
     # literal; the writes sit lexically inside `with write_transaction(conn)`.
     "read_snapshot": {"execute"}, "_task_row": {"execute"}, "_history_rows": {"execute"}, "get_record": {"execute"},
@@ -80,16 +86,17 @@ ALLOWED_METHODS = {
 IN_TRANSACTION = {"_append_entry", "_lifecycle_step", "_insert_lease", "_renew_lease_row", "_drop_lease", "_take_slot",
                   "_release_slots", "_expire", "_maintain", "_begin"}
 ALLOWED_REFLECTION = {("_open_once", "setconfig")}
-CONNECTORS = {"_open_once", "expected_fingerprint"}
+CONNECTORS = {"_open_once", "expected_fingerprint", "database_image"}
 # The only functions that may assemble SQL text: schema DDL from this code's own vocabulary.
 BUILDERS = {(STORE, name) for name in (
     "schema_statements", "_guard", "_no_pair", "_queue_guards", "_lease_guards", "_chain_guard", "_stamp_check",
     "_slug_check", "_hex_check", "_text_check", "_seconds", "_pair_rows", "_kind_rules")}
 # Functions of the store that run their own BEGIN IMMEDIATE / pragmas / scratch in-memory database.
 TXN_OWNERS = {"_open_once", "_install_schema", "write_transaction", "_fail_transaction", "expected_fingerprint",
-              "read_snapshot"}
+              "read_snapshot", "migration_foreign_keys", "migration_begin", "migration_rebuild",
+              "migration_set_version", "migration_commit", "migration_rollback"}
 # A variable may be passed to execute only as the loop variable over `schema_statements()` in these two functions.
-SCHEMA_CONSUMERS = {"_install_schema", "expected_fingerprint"}
+SCHEMA_CONSUMERS = {"_install_schema", "expected_fingerprint", "migration_rebuild"}
 
 
 def _leaves(node):
@@ -287,13 +294,13 @@ def _reflection_findings(node, function, inside):
 
 
 def _connect_shape_ok(call, function):
-    """`_open_once` opens the URI `_uri(path)` builds; `expected_fingerprint` opens only ':memory:'."""
+    """`_open_once` opens the URI `_uri(path)` builds; `expected_fingerprint` and `database_image` open only ':memory:'."""
     if not call.args:
         return False
     first = call.args[0]
     if function == "_open_once":
         return isinstance(first, ast.Call) and isinstance(first.func, ast.Name) and first.func.id == "_uri"
-    if function == "expected_fingerprint":
+    if function in ("expected_fingerprint", "database_image"):
         return _text(first) == ":memory:"
     return False
 
@@ -434,6 +441,20 @@ class PackageTests(unittest.TestCase):
             if rel != STORE:
                 with self.subTest(module=rel):
                     self.assertEqual(access_findings(source, rel), [])
+
+    def test_migration_store_functions_are_registered(self):
+        expected = {name: {"execute"} for name in (
+            "migration_snapshot", "migration_application", "migration_version", "migration_foreign_keys", "migration_begin",
+            "migration_foreign_key_check", "migration_integrity_check", "migration_queue_providers",
+            "migration_lease_providers", "migration_rebuild", "migration_set_version",
+            "migration_commit", "migration_rollback")}
+        expected["database_image"] = {"backup", "serialize"}
+        tree = ast.parse((ROOT / STORE).read_text(encoding="utf-8"))
+        defined = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+        for name, methods in expected.items():
+            with self.subTest(function=name):
+                self.assertEqual(ALLOWED_METHODS.get(name), methods)
+                self.assertIn(name, defined)
 
     def test_store_executes_literals_and_writes_only_in_transactions(self):
         source = (ROOT / STORE).read_text(encoding="utf-8")

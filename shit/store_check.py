@@ -95,6 +95,8 @@ def diagnose(project, now=None, *, conn=None, audit_files=None):
         footer, exported = audit_files if audit_files is not None else _audit_files(project)
         if owned:
             conn = store.connect(project, allow_file_protocol_state=True)
+    except store.SchemaVersionError as exc:
+        return [(exc.code, exc.message.removeprefix("store: "))], lines, warnings
     except ShitError as exc:
         return [(exc.code, "cannot be opened or its audit export cannot be read")], lines, warnings
     try:

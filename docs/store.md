@@ -12,7 +12,7 @@ The database is `.shit/store.sqlite3`. Bodies written by the store adapter remai
 
 Verified by `tests.test_store_tasks.AddRecordTests.test_each_kind_writes_the_index_row_and_its_event_together` and `tests.test_store_check.FailureTests.test_an_altered_indexed_body_is_named_and_the_check_is_read_only`.
 
-Schema version 1 has these tables:
+Schema version 2 has these tables:
 
 | Table | Purpose |
 |---|---|
@@ -70,4 +70,34 @@ The database is authoritative. After adapter writes, `.shit/audit-export.txt` is
 
 Verified by `tests.test_store_check.ReportTests.test_a_consistent_store_reports_its_queue_and_its_export`, `tests.test_store_check.FailureTests.test_a_broken_invariant_is_named`, and `tests.test_store_check.FailureTests.test_an_altered_indexed_body_is_named_and_the_check_is_read_only`.
 
-The project supplies no backup command, restore command, snapshot selection, or backup reconciliation. A usable backup must keep `store.sqlite3`, the body directories, and `audit-export.txt` from one coordinated stopped-writer point. After an operator restores that set, `shit check` and `shit audit verify --database` can verify what was restored. They cannot prove freshness if the database and export were rolled back together. The coordinated backup procedure and stopped-writer requirement are not covered by a test.
+## Migrating a v1 store
+
+Run the explicit command from the project, with writers stopped and a new destination under a private, user-owned parent directory:
+
+```sh
+shit store migrate --backup-dir /path/to/private/backup
+```
+
+The command requires a verified v1 database, intact chains and reconciled leases. It refuses an existing destination or an unsafe parent. It creates `store-v1.db`, `audit-export-v1`, and `manifest.json`: the manifest contains file sizes and SHA-256 digests and a digest of the row snapshot. The printed manifest SHA-256 lets you independently check the manifest. SQLite's backup API copies a live WAL database consistently. Stop writers to avoid a migration refusal and coordinate backup of the indexed body files separately.
+
+Migration reserves the writer, checks that the current snapshot matches the backup, and performs the schema changes in one transaction. Database access for the migration and backup is confined to the store module. A changed store is refused with `migration: store changed since backup`; the backup remains available. After commit the command opens the store normally, verifies both chains and lease reconciliation, and compares the exported bytes with the backup. A post-migration failure means the migration has already committed: restore the backup before continuing.
+
+The success output says the backup was verified after the commit. The backup is not guaranteed to still exist when the line is read: any process running as the same user can remove it at any moment, before or after the command ends. When that matters, keep the backup somewhere that user cannot reach. The manifest digest identifies the verified image.
+
+To roll back, restore **both** the pre-migration database copy and its matching export together, along with any corresponding body files. Restoring only one is detected as older or divergent. There is no safe downgrade preserving provider-bearing history with the previous schema. Coordinated rollback of both database and export is not detected without an external trusted copy; protect and verify backups.
+
+| Exit | Fixed message | Meaning |
+|---|---|---|
+| 0 | `store migrated to schema 2` and `backup verified after commit, manifest sha256 <hex>` | Migration and post-check succeeded. |
+| 2 | `shit: usage error` | Invalid command arguments. |
+| 2 | `backup: destination already exists` or `backup: unsafe parent directory` | Choose a new destination under a safe parent. |
+| 8 | `store: schema is already current` | No migration was performed. |
+| 8 | `migrate: migration failed` | Opening or backup failed; no migration committed. |
+| 8 | `migration: store changed since backup` | The snapshot changed; use a fresh backup destination. |
+| 8 | `migration: unexpected failure` | An unexpected error caused rollback. |
+| 8 | `migration: connection already in a transaction`, `migration: invalid application`, `migration: unsupported version`, `migration: invalid schema`, `migration: invalid chains`, or `migration: invalid reconciliation` | A migration precondition failed. |
+| 8 | `migration: foreign key check failed`, `migration: integrity check failed`, `migration: schema check failed`, `migration: row count check failed`, `migration: row digest check failed`, or `migration: provider check failed` | An in-transaction check failed and the migration rolled back. |
+| 8 | `migrate: committed, but the backup could not be verified afterwards; copy the store now` | Migration committed, but the backup failed its final verification. |
+| 8 | `migrate: post-migration verification failed; restore the backup` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
+
+`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Provider identity is not yet recorded on claims (stage 3), and caps are not yet enforced (stage 4).

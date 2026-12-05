@@ -1,8 +1,11 @@
 # Changelog
 
+- Define store schema v2 provider guards and version diagnostics.
+
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Add explicit backed-up transactional v1-to-v2 store migration with post-migration verification and a committed-state failure message; keep database access in the store module.
 
 - Harden queue provider validation against hostile Python subclasses and clarify that cap enforcement is reserved for a later stage (#181).
 - Validate queue provider instances and caps and expose an immutable fingerprinted policy (#181).

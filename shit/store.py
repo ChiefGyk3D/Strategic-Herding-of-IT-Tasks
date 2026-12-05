@@ -50,7 +50,7 @@ _PRIVATE_FILE = stat.S_IRUSR | stat.S_IWUSR
 _PRIVATE_DIR = stat.S_IRWXU
 # ASCII "SHIT". A different application id in the header means this is not our database.
 APPLICATION_ID = 0x53484954
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_BUSY_TIMEOUT_MS = 60000
 MAX_BUSY_TIMEOUT_MS = 600000
 MIN_SQLITE = (3, 37, 0)  # STRICT tables
@@ -400,6 +400,10 @@ def _lease_guards():
     claim = ("(SELECT q.seq FROM queue_entries q WHERE q.task_id = NEW.task_id AND q.kind = 'claimed' "
              "ORDER BY q.seq DESC LIMIT 1)")
     return [
+        _guard("leases_provider_matches_claim", "BEFORE INSERT", "leases",
+               "NEW.provider IS NOT " + _claim("provider"), "E13"),
+        _guard("leases_provider_immutable", "BEFORE UPDATE", "leases",
+               "NEW.provider IS NOT OLD.provider", "E14"),
         _guard("leases_match_claim", "BEFORE INSERT", "leases",
                "NOT EXISTS (SELECT 1 FROM queue_entries q WHERE q.seq = " + claim
                + " AND q.lease_id = NEW.lease_id AND q.generation = NEW.generation AND q.step = NEW.step "
@@ -502,6 +506,7 @@ def schema_statements():
         "generation INTEGER CHECK (generation IS NULL OR generation >= 1), "
         "worker TEXT CHECK (worker IS NULL OR (" + _slug_check("worker") + ")), "
         "worker_kind TEXT CHECK (worker_kind IS NULL OR worker_kind IN (" + worker_kinds + ")), "
+        "provider TEXT CHECK (provider IS NULL OR (" + _slug_check("provider") + ")), "
         "step TEXT CHECK (step IS NULL OR step IN (" + steps + ")), "
         "hold_kind TEXT CHECK (hold_kind IS NULL OR hold_kind IN (" + _literal_list(queue_records.HOLD_KINDS) + ")), "
         "not_before TEXT CHECK (not_before IS NULL OR (" + _stamp_check("not_before") + ")), "
@@ -513,6 +518,7 @@ def schema_statements():
         + str(MAX_RECORD_BYTES) + ")), "
         "prev_hash TEXT NOT NULL CHECK (" + _hex_check("prev_hash", 64) + "), "
         "hash TEXT NOT NULL UNIQUE CHECK (" + _hex_check("hash", 64) + "), "
+        "CHECK (provider IS NULL OR kind = 'claimed'), "
         "CHECK (" + _kind_rules() + "), "
         "CHECK (kind NOT IN ('failed', 'held') OR ((lease_id IS NULL) = (generation IS NULL))), "
         "CHECK (kind <> 'held' OR state_after = 'hold-' || hold_kind), "
@@ -525,6 +531,7 @@ def schema_statements():
         "step TEXT NOT NULL CHECK (step IN (" + steps + ")), "
         "worker TEXT NOT NULL CHECK (" + _slug_check("worker") + "), "
         "worker_kind TEXT NOT NULL CHECK (worker_kind IN (" + worker_kinds + ")), "
+        "provider TEXT CHECK (provider IS NULL OR (" + _slug_check("provider") + ")), "
         "claimed_at TEXT NOT NULL CHECK (" + _stamp_check("claimed_at") + "), "
         "expires_at TEXT NOT NULL CHECK (" + _stamp_check("expires_at") + " AND expires_at > claimed_at AND "
         + _seconds("expires_at") + " - " + _seconds("claimed_at") + " <= " + str(queue_records.MAX_LIFETIME) + "), "
@@ -592,7 +599,9 @@ def fingerprint(conn):
 # The reviewed fingerprint of schema version 1, written out so that the value checked at open does not depend on the
 # builders above. A change to the DDL changes the generated value; `tests/test_store.py` fails until this literal is
 # updated on purpose, in the same change and with the schema review.
-PINNED_FINGERPRINT = "63962044ba8ad8c8fa97a8e7119b0382aa1dd11a4572b5c6d81191ee3dbbb7ca"
+PINNED_FINGERPRINT_V1 = "63962044ba8ad8c8fa97a8e7119b0382aa1dd11a4572b5c6d81191ee3dbbb7ca"
+# Reviewed schema version 2 fingerprint.
+PINNED_FINGERPRINT = "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
 
 
 @functools.lru_cache(maxsize=1)
@@ -695,9 +704,9 @@ def _verify_opened(path, before):
         raise ShitError(CONFINEMENT)
 
 
-def _uri(path):
-    """A file URI for `path` that opens an existing file only (mode=rw never creates). Only % ? # need escaping."""
-    return "file:" + path.replace("%", "%25").replace("?", "%3f").replace("#", "%23") + "?mode=rw"
+def _uri(path, readonly=False, immutable=False):
+    """Open an existing file by URI; escape the characters that have URI meaning."""
+    return "file:" + path.replace("%", "%25").replace("?", "%3f").replace("#", "%23") + ("?mode=ro&immutable=1" if immutable else "?mode=ro" if readonly else "?mode=rw")
 
 
 _SIDECARS = ("-wal", "-shm", "-journal")
@@ -707,10 +716,10 @@ except AttributeError:  # non-Linux fallback: O_NONBLOCK keeps special files fro
     _SIDECAR_OPEN = os.O_RDONLY | os.O_NONBLOCK
 
 
-def _verify_sidecars(project):
+def _verify_sidecars(project, db_name=DB_NAME):
     """Refuse an unsafe SQLite sidecar, while accepting its normal create/remove transitions."""
     for suffix in _SIDECARS:
-        name = DB_NAME + suffix
+        name = db_name + suffix
         try:
             named = os.stat(name, dir_fd=project._fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -739,15 +748,15 @@ def _open(project, busy_timeout_ms, initialize):
     return _open_once(project, timeout, initialize)
 
 
-def _open_once(project, timeout, initialize):
+def _open_once(project, timeout, initialize, *, migration_name=None, readonly=False, immutable=False):
     _check_directory(project)
-    path = _db_path(project)
+    path = _db_path(project) if migration_name is None else os.path.join(project._root, migration_name)
     before = _lstat(path, required=True)
-    _verify_sidecars(project)
+    _verify_sidecars(project, migration_name or DB_NAME)
     conn = None
     try:
         # (ms + 0.5) / 1000 so the conversion to whole milliseconds inside sqlite3 never rounds down.
-        conn = sqlite3.connect(_uri(path), uri=True, timeout=(timeout + 0.5) / 1000, isolation_level=None)
+        conn = sqlite3.connect(_uri(path, readonly, immutable), uri=True, timeout=(timeout + 0.5) / 1000, isolation_level=None)
         _verify_opened(path, before)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA trusted_schema = OFF")
@@ -757,13 +766,21 @@ def _open_once(project, timeout, initialize):
         _check_json(conn)
         if initialize:
             _install_schema(conn)
-        _check_header(conn)
-        _require_wal(conn.execute("PRAGMA journal_mode = WAL").fetchone())
+        if migration_name is None:
+            _check_header(conn)
+            if fingerprint(conn) != PINNED_FINGERPRINT:
+                raise ShitError(FAILED_CLOSED)
+        elif conn.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
+            raise ShitError(FAILED_CLOSED)
+        if immutable:
+            pass  # The completed backup has no concurrent writer or WAL to replay.
+        elif readonly:
+            _require_wal(conn.execute("PRAGMA journal_mode").fetchone())
+        else:
+            _require_wal(conn.execute("PRAGMA journal_mode = WAL").fetchone())
         conn.execute("PRAGMA synchronous = FULL")
         _check_settings(conn, timeout)
-        if fingerprint(conn) != PINNED_FINGERPRINT:
-            raise ShitError(FAILED_CLOSED)
-        _verify_sidecars(project)
+        _verify_sidecars(project, migration_name or DB_NAME)
         _check_directory(project)
         return conn
     except BaseException as exc:
@@ -793,10 +810,25 @@ def _check_json(conn):
         raise ShitError(FAILED_CLOSED)
 
 
+class SchemaVersionError(ShitError):
+    """Fixed, content-free version diagnostic."""
+
+    def __init__(self, message):
+        super().__init__(FAILED_CLOSED)
+        self.message = "store: " + message
+        self.args = (self.message,)
+
+
 def _check_header(conn):
     app = conn.execute("PRAGMA application_id").fetchone()[0]
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if app != APPLICATION_ID or version != SCHEMA_VERSION:
+    if app != APPLICATION_ID:
+        raise ShitError(FAILED_CLOSED)
+    if version == 1 and fingerprint(conn) == PINNED_FINGERPRINT_V1:
+        raise SchemaVersionError("schema 1 is older; migration required")
+    if version > SCHEMA_VERSION:
+        raise SchemaVersionError("schema is newer than supported")
+    if version != SCHEMA_VERSION:
         raise ShitError(FAILED_CLOSED)
 
 
@@ -904,6 +936,30 @@ def connect(project, busy_timeout_ms=None, *, allow_file_protocol_state=False):
         _refuse_file_protocol_state(project)
     return _open(project, busy_timeout_ms, initialize=False)
 
+
+
+def connect_for_migration(path, *, timeout=5.0, readonly=False, immutable=False):
+    """Open an existing store without requiring a particular schema version."""
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_BUSY_TIMEOUT_MS / 1000:
+        raise ShitError(USAGE)
+    milliseconds = int(timeout * 1000)
+    path = os.path.abspath(os.fspath(path))
+    parent, name = os.path.split(path)
+    if os.path.realpath(parent) != parent:
+        raise ShitError(CONFINEMENT)
+    try:
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        raise _os_error(exc) from None
+    try:
+        _check_floor()
+        class MigrationDirectory:
+            _root = parent
+            _fd = fd
+
+        return _open_once(MigrationDirectory(), milliseconds, False, migration_name=name, readonly=readonly, immutable=immutable)
+    finally:
+        os.close(fd)
 
 class AmbiguousCommit(ShitError):
     """COMMIT raised and the connection is no longer in a transaction, so the write may or may not be durable.
@@ -2518,3 +2574,162 @@ def audit_chains(conn):
             previous = digest
         out[chain] = items
     return out
+
+
+def database_image(conn):
+    """Return a consistent database backup as bytes."""
+    dest = sqlite3.connect(':memory:')
+    try:
+        conn.backup(dest)
+        image = dest.serialize()
+    finally:
+        dest.close()
+    return bytes(image)
+
+
+def close_database(conn):
+    """Close a store connection."""
+    conn.close()
+
+
+def migration_snapshot(conn):
+    """Read ordered migration rows and their column names."""
+    result = {}
+    cursor = conn.execute('SELECT target, task_id, lease_id, generation, acquired_at FROM apply_slots ORDER BY target')
+    result['apply_slots'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT task_id, needs_id, type FROM edges ORDER BY task_id, needs_id, type')
+    result['edges'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT seq, id, task_id, timestamp, actor, event, message, record_id, from_state, to_state, exit_code, prev_hash, hash FROM events ORDER BY rowid')
+    result['events'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals FROM leases ORDER BY rowid')
+    result['leases'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT key, value FROM meta ORDER BY key')
+    result['meta'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, prev_hash, hash FROM queue_entries ORDER BY rowid')
+    result['queue_entries'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT kind, record_id, task_id, sha256, size, created_at FROM records ORDER BY kind, record_id')
+    result['records'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT name, seq FROM sqlite_sequence ORDER BY rowid')
+    result['sqlite_sequence'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT id, task_id, from_state, to_state, actor, at, reason FROM task_history ORDER BY rowid')
+    result['task_history'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    cursor = conn.execute('SELECT id, state, owner, created_at, updated_at, blocked_reason, blocking_item FROM tasks ORDER BY rowid')
+    result['tasks'] = (cursor.fetchall(), [item[0] for item in cursor.description])
+    return result
+
+
+def migration_application(conn):
+    return conn.execute('PRAGMA application_id').fetchone()[0]
+
+
+def migration_version(conn):
+    return conn.execute('PRAGMA user_version').fetchone()[0]
+
+
+def migration_foreign_keys(conn, enabled=None):
+    if enabled is None:
+        return conn.execute('PRAGMA foreign_keys').fetchone()[0]
+    if enabled:
+        conn.execute('PRAGMA foreign_keys = ON')
+    else:
+        conn.execute('PRAGMA foreign_keys = OFF')
+
+
+def migration_begin(conn):
+    conn.execute('BEGIN IMMEDIATE')
+
+
+def migration_foreign_key_check(conn):
+    return conn.execute('PRAGMA foreign_key_check').fetchall()
+
+
+def migration_integrity_check(conn):
+    return conn.execute('PRAGMA integrity_check').fetchall()
+
+
+def migration_queue_providers(conn):
+    return conn.execute('SELECT count(*) FROM queue_entries WHERE provider IS NOT NULL').fetchone()[0]
+
+
+def migration_lease_providers(conn):
+    return conn.execute('SELECT count(*) FROM leases WHERE provider IS NOT NULL').fetchone()[0]
+
+
+def migration_rebuild(conn, after_statement):
+    sequences = conn.execute('SELECT rowid, name, seq FROM sqlite_sequence ORDER BY rowid').fetchall()
+    index = 0
+    conn.execute('CREATE TABLE queue_entries_v1save AS SELECT rowid AS _rid, * FROM queue_entries ORDER BY rowid')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('DROP TABLE queue_entries')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    for sql in schema_statements():
+        if sql.startswith('CREATE TABLE queue_entries ('):
+            conn.execute(sql)
+            index += 1
+            if after_statement is not None:
+                after_statement(index)
+    conn.execute('INSERT INTO queue_entries (rowid, seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, prev_hash, hash) SELECT _rid, seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, prev_hash, hash FROM queue_entries_v1save ORDER BY _rid')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('CREATE TABLE leases_v1save AS SELECT rowid AS _rid, * FROM leases ORDER BY rowid')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('DROP TABLE leases')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    for sql in schema_statements():
+        if sql.startswith('CREATE TABLE leases ('):
+            conn.execute(sql)
+            index += 1
+            if after_statement is not None:
+                after_statement(index)
+    conn.execute('INSERT INTO leases (rowid, task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals) SELECT _rid, task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals FROM leases_v1save ORDER BY _rid')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    for sql in schema_statements():
+        if (sql.startswith(('CREATE TRIGGER ', 'CREATE INDEX '))
+                and (' ON queue_entries ' in sql or ' ON leases ' in sql)):
+            conn.execute(sql)
+            index += 1
+            if after_statement is not None:
+                after_statement(index)
+    conn.execute('DROP TABLE queue_entries_v1save')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('DROP TABLE leases_v1save')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    conn.execute('DELETE FROM sqlite_sequence')
+    index += 1
+    if after_statement is not None:
+        after_statement(index)
+    for row in sequences:
+        conn.execute('INSERT INTO sqlite_sequence (rowid, name, seq) VALUES (?, ?, ?)', row)
+        index += 1
+        if after_statement is not None:
+            after_statement(index)
+    return index
+
+
+def migration_set_version(conn, after_statement, index):
+    conn.execute('PRAGMA user_version = 2')
+    if after_statement is not None:
+        after_statement(index + 1)
+
+
+def migration_commit(conn):
+    conn.execute('COMMIT')
+
+
+def migration_rollback(conn):
+    conn.execute('ROLLBACK')
