@@ -17,7 +17,7 @@ The whole file is checked on every command that reads settings, by `shit/config.
 | Key | Default | Effect |
 |---|---|---|
 | `instances` | none | Up to 64 unique instance names, each a lowercase ASCII slug of 1–64 characters (`[a-z0-9][a-z0-9-]{0,63}`). Order is preserved; names are not normalized. |
-| `caps` | none | Optional table mapping configured instance names to integer caps from 0 to 1000. Zero always refuses; an instance without a cap is unlimited. |
+| `caps` | none | Optional table mapping configured instance names to integer caps from 0 to 1000. Reserved meaning: once claim enforcement exists (a later stage), a cap of zero will refuse every new claim and an instance without a cap will be unlimited. This stage only validates and records the policy; it changes no claim. |
 
 For example, `[queue_providers]` may contain `instances = ["worker-a"]`, followed by
 `[queue_providers.caps]` and `worker-a = 2`. An absent section defines no instances or caps.

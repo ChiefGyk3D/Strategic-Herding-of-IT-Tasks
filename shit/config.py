@@ -24,7 +24,7 @@ from dataclasses import dataclass
 
 from shit import backend_name, routing
 from shit._text import check_size, check_text, decode, has_placeholder, read_bounded
-from shit.errors import rejected
+from shit.errors import ContractError, rejected
 
 SETUP_INSTALLERS = frozenset({"apt", "apt-get", "aptitude", "dnf", "yum", "zypper", "apk"})
 
@@ -560,23 +560,41 @@ class QueueProviderPolicy:
 
 
 def _check_queue_providers(value):
-    if not isinstance(value, dict) or set(value) - {"instances", "caps"}:
-        raise rejected("queue_providers: invalid table or keys")
-    instances = value.get("instances", [])
-    if not isinstance(instances, list) or len(instances) > 64:
-        raise rejected("queue_providers: invalid instance list")
-    if any(not isinstance(item, str) or not _SLUG.fullmatch(item) for item in instances):
-        raise rejected("queue_providers: invalid instance slug")
-    if len(set(instances)) != len(instances):
-        raise rejected("queue_providers: duplicate instance")
-    caps = value.get("caps", {})
-    if not isinstance(caps, dict):
-        raise rejected("queue_providers: caps must be a table")
-    if any(key not in instances for key in caps):
-        raise rejected("queue_providers: unknown capped instance")
-    if any(type(cap) is not int or not 0 <= cap <= 1000 for cap in caps.values()):
-        raise rejected("queue_providers: invalid cap")
-    return {"instances": list(instances), "caps": dict(caps)}
+    try:
+        if (type(value) is not dict or any(type(key) is not str for key in value)
+                or set(value) - {"instances", "caps"}):
+            raise rejected("queue_providers: invalid table or keys")
+        instances = value.get("instances", [])
+        if type(instances) is not list or len(instances) > 64:
+            raise rejected("queue_providers: invalid instance list")
+        if any(type(item) is not str or not _SLUG.fullmatch(item) for item in instances):
+            raise rejected("queue_providers: invalid instance slug")
+        if len(set(instances)) != len(instances):
+            raise rejected("queue_providers: duplicate instance")
+        caps = value.get("caps", {})
+        if type(caps) is not dict:
+            raise rejected("queue_providers: caps must be a table")
+        if any(type(key) is not str or key not in instances for key in caps):
+            raise rejected("queue_providers: unknown capped instance")
+        if any(type(cap) is not int or not 0 <= cap <= 1000 for cap in caps.values()):
+            raise rejected("queue_providers: invalid cap")
+        return {"instances": list(instances), "caps": dict(caps)}
+    except ContractError as error:
+        if (type(error) is ContractError and type(error.code) is int and error.code == 3
+                and len(error.args) == 1 and type(error.args[0]) is str
+                and error.args[0] in {
+                    "queue_providers: invalid table or keys",
+                    "queue_providers: invalid instance list",
+                    "queue_providers: invalid instance slug",
+                    "queue_providers: duplicate instance",
+                    "queue_providers: caps must be a table",
+                    "queue_providers: unknown capped instance",
+                    "queue_providers: invalid cap",
+                }):
+            raise error from None
+        raise rejected("queue_providers: invalid table or keys") from None
+    except BaseException:  # noqa: BLE001 - boundary must hide unexpected exception details
+        raise rejected("queue_providers: invalid table or keys") from None
 
 
 def queue_providers(cfg):

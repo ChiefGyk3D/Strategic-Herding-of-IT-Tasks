@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Harden queue provider validation against hostile Python subclasses and clarify that cap enforcement is reserved for a later stage (#181).
 - Validate queue provider instances and caps and expose an immutable fingerprinted policy (#181).
 
 - Distinguish failed merge adapter starts from uncertain outcomes and write success output together.

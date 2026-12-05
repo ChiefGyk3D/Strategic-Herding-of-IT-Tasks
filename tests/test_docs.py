@@ -171,3 +171,11 @@ class Negative(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class QueueProviderDocs(unittest.TestCase):
+    def test_caps_are_reserved(self):
+        page = (DOCS / "config.md").read_text()
+        section = page.split("## `[queue_providers]`", 1)[1].split("\n## ", 1)[0]
+        self.assertIn("Reserved meaning: once claim enforcement exists", section)
+        self.assertNotIn("Zero always refuses", section)
