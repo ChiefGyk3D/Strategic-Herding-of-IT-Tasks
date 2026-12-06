@@ -774,11 +774,23 @@ class DeletionSyncError(OSError):
     """Directory removal durability could not be verified."""
 
 
-def _sync_deletion_directory(fd):
+class DeletionIncomplete(ValueError):
+    def __init__(self, names, prefix):
+        self.list_size = len(names)
+        self.first_unexpected_entry = (
+            _escape(os.path.join(prefix, min(names))) if names else None
+        )
+        super().__init__("project contents changed or unexpected entry found")
+
+
+def _sync_deletion_directory(fd, directory, store_root_removed=False):
     try:
         os.fsync(fd)
     except OSError as exc:
-        raise DeletionSyncError(str(exc)) from exc
+        error = DeletionSyncError(str(exc))
+        error.failed_directory = directory
+        error.store_root_removed = store_root_removed
+        raise error from exc
 
 
 def delete_project(proj, entries, manifest, before_first_removal=None, marker=None):
@@ -854,7 +866,7 @@ def delete_project(proj, entries, manifest, before_first_removal=None, marker=No
                 _check_marker(marker, directory)
                 names.discard(MARKER)
             if names != set(expected_children):
-                raise ValueError("project contents changed or unexpected entry found")
+                raise DeletionIncomplete(names - set(expected_children), prefix)
             for leaf, entry in sorted(expected_children.items(), reverse=True):
                 budget()
                 _check_mounts(os.path.dirname(pinned_path), pinned_path)
@@ -908,8 +920,8 @@ def delete_project(proj, entries, manifest, before_first_removal=None, marker=No
                 _check_marker(marker, directory)
                 names.discard(MARKER)
             if names:
-                raise ValueError("unexpected entry found")
-            _sync_deletion_directory(directory)
+                raise DeletionIncomplete(names, prefix)
+            _sync_deletion_directory(directory, _escape(prefix or "."))
 
         remove_directory(fd, "")
         info = os.stat(project.STORE_NAME, dir_fd=proj._root_fd, follow_symlinks=False)
@@ -921,7 +933,7 @@ def delete_project(proj, entries, manifest, before_first_removal=None, marker=No
         if marker is not None:
             _remove_marker(marker, fd)
         os.rmdir(project.STORE_NAME, dir_fd=proj._root_fd)
-        _sync_deletion_directory(proj._root_fd)
+        _sync_deletion_directory(proj._root_fd, "<project root>", True)
     finally:
         os.close(fd)
 
@@ -1027,8 +1039,16 @@ def main(argv=None, *, cwd=None):
                         delete_project(
                             proj, entries, manifest, verify_before_removal, marker
                         )
-                    except DeletionSyncError:
-                        record["outcome"] = "deleted-unsynced"
+                    except DeletionSyncError as exc:
+                        record["outcome"] = "deletion-sync-failed"
+                        record["store_root_removed"] = exc.store_root_removed
+                        record["failed_directory"] = exc.failed_directory
+                        append_audit(state, record)
+                        raise
+                    except DeletionIncomplete as exc:
+                        record["outcome"] = "deletion-incomplete"
+                        record["list_size"] = exc.list_size
+                        record["first_unexpected_entry"] = exc.first_unexpected_entry
                         append_audit(state, record)
                         raise
                     record["outcome"] = "deleted"

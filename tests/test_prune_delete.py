@@ -248,6 +248,17 @@ finally:
             self.assertNotEqual(prune.main(self.args, cwd=self.root), 0)
         self.assertTrue((self.root / ".shit/intruder").exists())
         self.assertIn("unexpected", err.getvalue())
+        records = [
+            json.loads(line)
+            for line in (self.state / "shit/prune/prune-audit.log")
+            .read_text()
+            .splitlines()
+        ]
+        self.assertEqual(records[-1]["outcome"], "deletion-incomplete")
+        self.assertEqual(records[-1]["list_size"], 1)
+        self.assertEqual(
+            records[-1]["first_unexpected_entry"], prune._escape("intruder")
+        )
 
     def test_deletion_operation_budget_stops_honestly(self):
         (self.root / ".shit/zz_first").write_text("x")
@@ -428,7 +439,31 @@ sys.exit(0 if result != 0 else 1)
             events.index(("sync", self.root)), events.index(("audit", "deleted"))
         )
 
-    def test_deletion_sync_failure_records_unsynced(self):
+    def test_nested_deletion_sync_failure_records_remaining_store(self):
+        nested = self.root / ".shit/nested\nname"
+        nested.mkdir()
+        (nested / "item").write_text("data")
+        real_sync = os.fsync
+
+        def sync(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")) == nested:
+                raise OSError("directory sync failed")
+            return real_sync(fd)
+
+        with patch.object(prune.os, "fsync", side_effect=sync):
+            self.assertNotEqual(self.run_prune(), 0)
+        records = [
+            json.loads(line)
+            for line in (self.state / "shit/prune/prune-audit.log")
+            .read_text()
+            .splitlines()
+        ]
+        self.assertEqual(records[-1]["outcome"], "deletion-sync-failed")
+        self.assertFalse(records[-1]["store_root_removed"])
+        self.assertEqual(records[-1]["failed_directory"], prune._escape("nested\nname"))
+        self.assertTrue((self.root / ".shit").exists())
+
+    def test_final_project_root_sync_failure_records_removed(self):
         real_sync = os.fsync
 
         def sync(fd):
@@ -444,7 +479,10 @@ sys.exit(0 if result != 0 else 1)
             .read_text()
             .splitlines()
         ]
-        self.assertEqual(records[-1]["outcome"], "deleted-unsynced")
+        self.assertEqual(records[-1]["outcome"], "deletion-sync-failed")
+        self.assertTrue(records[-1]["store_root_removed"])
+        self.assertEqual(records[-1]["failed_directory"], "<project root>")
+        self.assertFalse((self.root / ".shit").exists())
 
     def test_saved_path_and_errors_escape_control_characters(self):
         odd_state = self.state / "state\n\x1bname"

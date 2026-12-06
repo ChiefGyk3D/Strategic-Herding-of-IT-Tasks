@@ -1,5 +1,7 @@
 # Changelog
 
+- Record phase-specific prune deletion failures and recovery details.
+
 - Keep prune database reads in the store and fail closed on SQLite errors.
 
 - Refuse store and migration opens while the prune marker exists.
