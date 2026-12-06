@@ -30,6 +30,7 @@ from . import (
     check,
     commands,
     file_backend_state,
+    hooks,
     idle,
     store,
 )
@@ -63,6 +64,16 @@ def register(subparsers):
     """Add the task commands to an argparse subparsers object; each sets `func`."""
     p = _add_sub(subparsers, "init", help="create the .shit store")
     p.add_argument("--backend", default=None)
+    p.add_argument(
+        "--hooks",
+        action="store_true",
+        help="install the repository privacy pre-commit hook",
+    )
+    p.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="remove the managed hook (requires --hooks)",
+    )
     p.set_defaults(func=_init)
 
     p = _add_sub(subparsers, "task", help="create, show or move a task")
@@ -161,6 +172,14 @@ def _open(ns):
 
 
 def _init(ns):
+    if ns.hooks:
+        if ns.backend is not None:
+            raise ShitError(USAGE)
+        root, identity = _root(ns)
+        hooks.manage(root, identity, ns.uninstall)
+        return {"hooks": "uninstalled" if ns.uninstall else "installed"}
+    if ns.uninstall:
+        raise ShitError(USAGE)
     if ns.backend == "files":
         error = ShitError(USAGE)
         error.message = "file protocol was removed; start a new store"
@@ -328,7 +347,10 @@ _ADD_RUN = {
 
 def _show(ns):
     return _with_project(
-        ns, lambda p, selected: selected.records.show(p, ns.kind, ns.id, **_timeout(selected))
+        ns,
+        lambda p, selected: selected.records.show(
+            p, ns.kind, ns.id, **_timeout(selected)
+        ),
     )
 
 

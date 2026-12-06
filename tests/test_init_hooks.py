@@ -1,0 +1,117 @@
+import io
+import os
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from shit import cli_tasks
+
+
+class HookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=".proof-230")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        git = self.root / ".git"
+        git.mkdir()
+        (git / "HEAD").write_text("ref: refs/heads/main\n")
+        (git / "objects").mkdir()
+        (git / "refs").mkdir()
+        self.hook = git / "hooks" / "pre-commit"
+
+    def run_init(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        code = cli_tasks.main(
+            ["init", "--hooks", *args], cwd=str(self.root), stdout=out, stderr=err
+        )
+        return code, err.getvalue()
+
+    def test_install_and_idempotence(self):
+        self.assertEqual(self.run_init()[0], 0)
+        data = self.hook.read_bytes()
+        self.assertIn(b"# managed by shit init --hooks", data)
+        self.assertEqual(stat.S_IMODE(self.hook.stat().st_mode), 0o755)
+        self.assertEqual(self.run_init()[0], 0)
+        self.assertEqual(self.hook.read_bytes(), data)
+
+    def test_foreign_and_uninstall(self):
+        self.hook.parent.mkdir()
+        self.hook.write_text("foreign\n")
+        self.assertNotEqual(self.run_init()[0], 0)
+        self.assertIn("shit privacy-scan", self.run_init()[1])
+        self.assertNotEqual(self.run_init("--uninstall")[0], 0)
+        self.assertEqual(self.hook.read_text(), "foreign\n")
+
+    def test_uninstall_managed(self):
+        self.assertEqual(self.run_init()[0], 0)
+        self.assertEqual(self.run_init("--uninstall")[0], 0)
+        self.assertFalse(self.hook.exists())
+
+    def test_symlinks_refused(self):
+        self.hook.parent.symlink_to(self.root, target_is_directory=True)
+        self.assertNotEqual(self.run_init()[0], 0)
+        self.hook.parent.unlink()
+        self.hook.parent.mkdir()
+        self.hook.symlink_to(self.root / "target")
+        self.assertNotEqual(self.run_init()[0], 0)
+
+    def test_outside_hookspath_refused(self):
+        (self.root / ".git" / "config").write_text("[core]\n hooksPath = ../outside\n")
+        self.assertNotEqual(self.run_init()[0], 0)
+
+    def test_global_config_not_read(self):
+        home = self.root / "home"
+        home.mkdir()
+        sentinel = home / "sentinel"
+        sentinel.write_text("untouched")
+        (home / ".gitconfig").write_text("[core]\n hooksPath = " + str(home) + "\n")
+        with mock.patch.dict(
+            os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home)}
+        ):
+            self.assertEqual(self.run_init()[0], 0)
+        self.assertEqual(sentinel.read_text(), "untouched")
+
+    def test_hook_execution_and_missing_scanner(self):
+        import shutil
+        import subprocess
+        import sys
+
+        shell = shutil.which("sh")
+        if not shell:
+            self.skipTest("sh unavailable")
+        self.assertEqual(self.run_init()[0], 0)
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        launcher = bindir / "shit"
+        source = Path(__file__).resolve().parent.parent
+        launcher.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(source)!r})\nfrom shit.cli import main\nraise SystemExit(main())\n"
+        )
+        launcher.chmod(0o755)
+        env = {"PATH": str(bindir), "HOME": str(self.root)}
+
+        def run():
+            return subprocess.run(
+                [shell, str(self.hook)],
+                cwd=self.root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+
+        self.assertEqual(run().returncode, 0)
+        finding = self.root / "finding.txt"
+        finding.write_text("gh" + "p_" + "a1B2c3D4e5" * 4)
+        result = run()
+        self.assertEqual(result.returncode, 6)
+        self.assertNotIn(finding.read_text(), result.stdout + result.stderr)
+        launcher.unlink()
+        result = run()
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("unavailable", result.stderr)
+        env["SHIT_HOOK_STRICT"] = "1"
+        self.assertNotEqual(run().returncode, 0)
