@@ -2,14 +2,39 @@
 import sqlite3
 
 import _bootstrap  # noqa: F401
+from test_config import GOOD
 from test_store_queue import Base, code_of
+from test_store_queue_adapter import AdapterCase
 
-from shit import audit_export, config, errors, queue_records, store
+from shit import audit_export, config, errors, queue_records, store, store_queue
 from shit.errors import ShitError
 
 
 def policy():
     return config.queue_providers({"queue_providers": {"instances": ["alpha", "beta"], "caps": {}}})
+
+
+class ProviderAdapter(AdapterCase):
+    def test_adapter_loads_provider_caps_and_preserves_legacy_default(self):
+        path = self.repo / "config.toml"
+        path.write_text(GOOD + '\n[queue_providers]\ninstances = ["alpha", "beta"]\n'
+                        '[queue_providers.caps]\nalpha = 1\n', encoding="utf-8")
+        for name in ("first", "second", "uncapped", "missing", "legacy-one", "legacy-two"):
+            self.task(name)
+        request = {"task_id": "first", "step": "draft", "worker": "w", "worker_kind": "ai", "provider": "alpha"}
+        lease = store_queue.claim(self.proj, request, now=self.tick())
+        self.assertEqual(lease["provider"], "alpha")
+        self.assertEqual(code_of(store_queue.claim, self.proj, {**request, "task_id": "second"}, now=self.tick()),
+                         errors.ILLEGAL_TRANSITION)
+        lease = store_queue.claim(self.proj, {**request, "task_id": "uncapped", "provider": "beta"}, now=self.tick())
+        self.assertEqual(lease["provider"], "beta")
+        missing = {k: v for k, v in {**request, "task_id": "missing"}.items() if k != "provider"}
+        self.assertEqual(code_of(store_queue.claim, self.proj, missing, now=self.tick()), errors.USAGE)
+        path.write_text(GOOD, encoding="utf-8")
+        for name in ("legacy-one", "legacy-two"):
+            lease = store_queue.claim(self.proj, {**missing, "task_id": name}, now=self.tick())
+            self.assertNotIn("provider", lease)
+        self.consistent()
 
 
 class ProviderIdentity(Base):
