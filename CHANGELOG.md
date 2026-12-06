@@ -6,6 +6,9 @@
 
 ## Unreleased
 - Enforce configured per-provider claim caps atomically (#184).
+- Design an optional hardware-key approval gate and explicit weaker no-key acknowledgement (#214).
+- Record the optional TUI framework decision and CLI parity requirement (#139).
+
 - Add explicit backed-up transactional v1-to-v2 store migration with post-migration verification and a committed-state failure message; keep database access in the store module.
 
 - Harden queue provider validation against hostile Python subclasses and clarify that cap enforcement is reserved for a later stage (#181).
