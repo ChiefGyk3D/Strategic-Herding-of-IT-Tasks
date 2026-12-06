@@ -12,6 +12,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Report preserved hook paths relative to the pinned repository root (#236).
 - Add an optional repository-local privacy pre-commit hook with owner-only permissions (#230).
 - Restore the original idempotent, scriptable init behavior (#236).
 - Document the queue command and its actions in the command reference and README (#232).

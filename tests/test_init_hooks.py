@@ -332,7 +332,8 @@ class HookTests(unittest.TestCase):
         self.assertNotEqual(code, 0)
         preserved = list(self.hook.parent.glob(".shit-removing-*"))
         self.assertEqual(len(preserved), 1)
-        self.assertIn(str(preserved[0]), error)
+        self.assertIn(f".git/hooks/{preserved[0].name}", error)
+        self.assertNotIn(str(self.root), error)
         self.assertEqual(preserved[0].read_bytes(), foreign)
         self.assertEqual(self.hook.read_bytes(), b"new hook\n")
 

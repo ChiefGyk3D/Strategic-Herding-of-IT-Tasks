@@ -114,7 +114,7 @@ def _remove_managed(fd, original, directory):
                 )
             except OSError:
                 _refuse(
-                    f"hook changed during inspection; preserved at {os.path.join(directory, name)}"
+                    f"hook changed during inspection; preserved at {directory + '/' + name!a}"
                 )
             os.unlink(name, dir_fd=fd)
             _refuse("hook changed during inspection; foreign hook preserved")
@@ -174,7 +174,7 @@ def manage(root, identity, uninstall=False):
             )
         if uninstall:
             if existing is not None:
-                _remove_managed(current, original, os.path.join(root, *parts))
+                _remove_managed(current, original, "/".join(parts))
             return
         if existing == SCRIPT and stat.S_IMODE(original.st_mode) == 0o700:
             return
@@ -213,7 +213,7 @@ def manage(root, identity, uninstall=False):
                         PRECONDITION,
                     )
             else:
-                _remove_managed(current, original, os.path.join(root, *parts))
+                _remove_managed(current, original, "/".join(parts))
                 try:
                     os.link(name, "pre-commit", src_dir_fd=current, dst_dir_fd=current)
                 except FileExistsError:
