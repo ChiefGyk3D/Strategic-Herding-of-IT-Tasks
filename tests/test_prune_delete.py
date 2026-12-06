@@ -54,7 +54,7 @@ class PruneDeletionTests(unittest.TestCase):
         ]
         self.assertEqual([r["outcome"] for r in records], ["saved", "deleted"])
         saved = next(p for p in state.iterdir() if p.is_dir())
-        self.assertEqual((saved / "extra").read_text(), "data")
+        self.assertEqual((saved / "payload" / "extra").read_text(), "data")
 
     def test_state_directory_syncs_after_save_and_each_audit(self):
         events = []

@@ -54,15 +54,39 @@ class SaveTests(unittest.TestCase):
         saved = self.save()
         self.assertTrue(prune.verify_save(saved))
         self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o700)
-        self.assertEqual(stat.S_IMODE((saved / "record").stat().st_mode), 0o600)
-        with sqlite3.connect(saved / "store.sqlite3") as conn:
+        self.assertEqual(
+            stat.S_IMODE((saved / "payload" / "record").stat().st_mode), 0o600
+        )
+        with sqlite3.connect(saved / "payload" / "store.sqlite3") as conn:
             self.assertEqual(
                 conn.execute("SELECT value FROM item").fetchone()[0], "saved"
             )
 
+    def assert_manifest_payload(self, is_directory):
+        source = self.root / "manifest.json"
+        if is_directory:
+            source.mkdir()
+            (source / "nested").write_text("directory payload")
+        else:
+            source.write_text("file payload")
+        saved = self.save()
+        self.assertTrue(prune.verify_save(saved))
+        copy = saved / "payload" / "manifest.json"
+        self.assertEqual(
+            (copy / "nested").read_text() if is_directory else copy.read_text(),
+            "directory payload" if is_directory else "file payload",
+        )
+        self.assertIsInstance(json.loads((saved / "manifest.json").read_text()), list)
+
+    def test_manifest_named_payload_file(self):
+        self.assert_manifest_payload(False)
+
+    def test_manifest_named_payload_directory(self):
+        self.assert_manifest_payload(True)
+
     def test_tamper(self):
         saved = self.save()
-        (saved / "record").write_text("altered")
+        (saved / "payload" / "record").write_text("altered")
         with self.assertRaises(ValueError):
             prune.verify_save(saved)
 

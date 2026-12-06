@@ -304,82 +304,91 @@ def save_project(plan, state_dir):
         os.mkdir(name, 0o700, dir_fd=state_fd)
         saved_fd = _open_save_dir(state_fd, name)
         try:
+            os.mkdir("payload", 0o700, dir_fd=saved_fd)
+            payload_fd = _open_save_dir(saved_fd, "payload")
             manifest = []
-            for entry in plan:
-                parent, leaf = _save_parent(saved_fd, entry.path)
-                try:
-                    if entry.directory:
-                        os.mkdir(leaf, 0o700, dir_fd=parent)
-                        child = _open_save_dir(parent, leaf)
-                        os.close(child)
-                        os.fsync(parent)
-                        continue
-                    if entry.size > MAX_FILE_BYTES:
-                        raise ValueError("file exceeds save limit")
-                    source = _open_entry(plan.root_fd, entry)
+            try:
+                for entry in plan:
+                    parent, leaf = _save_parent(payload_fd, entry.path)
                     try:
-                        before = os.fstat(source)
-                        if (
-                            entry.path == store.DB_NAME
-                            and _sqlite_size(source) > MAX_FILE_BYTES
-                        ):
-                            raise ValueError("snapshot exceeds save limit")
-                        dest = _save_file(
-                            parent, leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL
-                        )
+                        if entry.directory:
+                            os.mkdir(leaf, 0o700, dir_fd=parent)
+                            child = _open_save_dir(parent, leaf)
+                            os.close(child)
+                            os.fsync(parent)
+                            continue
+                        if entry.size > MAX_FILE_BYTES:
+                            raise ValueError("file exceeds save limit")
+                        source = _open_entry(plan.root_fd, entry)
                         try:
-                            if entry.path == store.DB_NAME:
-                                source_db = sqlite3.connect(
-                                    f"file:/proc/self/fd/{source}?mode=ro&immutable=1",
-                                    uri=True,
-                                )
-                                try:
-                                    dest_db = sqlite3.connect(f"/proc/self/fd/{dest}")
-                                    try:
-                                        source_db.backup(dest_db)
-                                    finally:
-                                        dest_db.close()
-                                finally:
-                                    source_db.close()
-                                if (
-                                    snapshot_bytes - entry.size + os.fstat(dest).st_size
-                                    > MAX_SNAPSHOT_BYTES
-                                ):
-                                    raise ValueError(
-                                        "snapshot exceeds total byte limit"
-                                    )
-                                if os.fstat(dest).st_size > MAX_FILE_BYTES:
-                                    raise ValueError("snapshot exceeds save limit")
-                                os.fsync(dest)
-                                os.ftruncate(dest, 0)
-                                os.lseek(dest, 0, os.SEEK_SET)
-                                os.lseek(source, 0, os.SEEK_SET)
-                                source_digest = _copy_file(source, dest)
-                            else:
-                                source_digest = _copy_file(source, dest)
-                            size, digest = _digest(dest)
-                            after = os.fstat(source)
-                            fields = lambda st: (
-                                st.st_size,
-                                st.st_mtime_ns,
-                                st.st_ctime_ns,
-                                st.st_ino,
-                            )
-                            if fields(before) != fields(after) or source_digest != (
-                                size,
-                                digest,
+                            before = os.fstat(source)
+                            if (
+                                entry.path == store.DB_NAME
+                                and _sqlite_size(source) > MAX_FILE_BYTES
                             ):
-                                raise ValueError("source changed during save")
+                                raise ValueError("snapshot exceeds save limit")
+                            dest = _save_file(
+                                parent, leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL
+                            )
+                            try:
+                                if entry.path == store.DB_NAME:
+                                    source_db = sqlite3.connect(
+                                        f"file:/proc/self/fd/{source}?mode=ro&immutable=1",
+                                        uri=True,
+                                    )
+                                    try:
+                                        dest_db = sqlite3.connect(
+                                            f"/proc/self/fd/{dest}"
+                                        )
+                                        try:
+                                            source_db.backup(dest_db)
+                                        finally:
+                                            dest_db.close()
+                                    finally:
+                                        source_db.close()
+                                    if (
+                                        snapshot_bytes
+                                        - entry.size
+                                        + os.fstat(dest).st_size
+                                        > MAX_SNAPSHOT_BYTES
+                                    ):
+                                        raise ValueError(
+                                            "snapshot exceeds total byte limit"
+                                        )
+                                    if os.fstat(dest).st_size > MAX_FILE_BYTES:
+                                        raise ValueError("snapshot exceeds save limit")
+                                    os.fsync(dest)
+                                    os.ftruncate(dest, 0)
+                                    os.lseek(dest, 0, os.SEEK_SET)
+                                    os.lseek(source, 0, os.SEEK_SET)
+                                    source_digest = _copy_file(source, dest)
+                                else:
+                                    source_digest = _copy_file(source, dest)
+                                size, digest = _digest(dest)
+                                after = os.fstat(source)
+                                fields = lambda st: (
+                                    st.st_size,
+                                    st.st_mtime_ns,
+                                    st.st_ctime_ns,
+                                    st.st_ino,
+                                )
+                                if fields(before) != fields(after) or source_digest != (
+                                    size,
+                                    digest,
+                                ):
+                                    raise ValueError("source changed during save")
+                            finally:
+                                os.close(dest)
                         finally:
-                            os.close(dest)
+                            os.close(source)
+                        manifest.append(
+                            {"path": entry.path, "size": size, "sha256": digest}
+                        )
+                        os.fsync(parent)
                     finally:
-                        os.close(source)
-                    manifest.append(
-                        {"path": entry.path, "size": size, "sha256": digest}
-                    )
-                    os.fsync(parent)
-                finally:
-                    os.close(parent)
+                        os.close(parent)
+            finally:
+                os.close(payload_fd)
             data = json.dumps(manifest, sort_keys=True).encode() + b"\n"
             fd = _save_file(
                 saved_fd, "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -412,17 +421,21 @@ def _verify_save_fd(saved_fd):
             manifest = json.load(stream)
     finally:
         os.close(fd)
-    for entry in manifest:
-        parent, leaf = _save_parent(saved_fd, entry["path"])
-        try:
-            fd = _save_file(parent, leaf, os.O_RDONLY)
+    payload_fd = _open_save_dir(saved_fd, "payload")
+    try:
+        for entry in manifest:
+            parent, leaf = _save_parent(payload_fd, entry["path"])
             try:
-                if _digest(fd) != (entry["size"], entry["sha256"]):
-                    raise ValueError("save verification failed")
+                fd = _save_file(parent, leaf, os.O_RDONLY)
+                try:
+                    if _digest(fd) != (entry["size"], entry["sha256"]):
+                        raise ValueError("save verification failed")
+                finally:
+                    os.close(fd)
             finally:
-                os.close(fd)
-        finally:
-            os.close(parent)
+                os.close(parent)
+    finally:
+        os.close(payload_fd)
     return True
 
 
