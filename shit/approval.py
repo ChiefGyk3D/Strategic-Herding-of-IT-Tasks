@@ -4,6 +4,7 @@ import contextlib
 import datetime as dt
 import fcntl
 import hashlib
+import io
 import json
 import os
 import stat
@@ -216,7 +217,7 @@ def _append(directory, now, kind, *, identity=None, hook=None, **fields):
                 with os.fdopen(fd, "r+b", buffering=0) as stream:
                     if original != verified:
                         stream.truncate(len(verified))
-                    stream.seek(0, os.SEEK_END)
+                    stream.seek(0, io.SEEK_END)
                     stream.write(data + b"\n")
                     os.fsync(stream.fileno())
                 os.fsync(dfd)
