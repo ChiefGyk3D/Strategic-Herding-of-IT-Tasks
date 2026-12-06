@@ -26,3 +26,5 @@ Deletion requires `/proc/self/fd` to verify open directory identities and locati
 Prune refuses a save if a source changes during copying or its bytes differ from the saved copy. Before each file removal it hashes the source again and stops if it differs from the manifest. Changes after that check and before removal remain a race.
 
 Inventory refuses more than 200,000 entries, depth greater than 64, or more than 8 GiB of source bytes. Saved file and SQLite snapshot bytes are limited to 8 GiB total. Before saving, prune requires available state-filesystem space for that total plus a 64 MiB margin; concurrent writes can still consume space. Resource exhaustion is reported as a refusal.
+
+Prune escapes control characters in displayed paths and error messages.

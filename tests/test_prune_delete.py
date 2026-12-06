@@ -56,6 +56,38 @@ class PruneDeletionTests(unittest.TestCase):
         saved = next(p for p in state.iterdir() if p.is_dir())
         self.assertEqual((saved / "payload" / "extra").read_text(), "data")
 
+    def test_saved_path_and_errors_escape_control_characters(self):
+        odd_state = self.root / "state\n\x1bname"
+        odd_state.mkdir(mode=0o700)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, {"XDG_STATE_HOME": str(odd_state)}),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(prune.main(self.args, cwd=self.root), 0)
+        self.assertIn("state\\n\\u001bname", stdout.getvalue())
+        self.assertNotIn("state\n\x1bname", stdout.getvalue() + stderr.getvalue())
+
+    def test_failure_escapes_exception_and_saved_path(self):
+        odd_state = self.root / "state\n\x1bname"
+        odd_state.mkdir(mode=0o700)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, {"XDG_STATE_HOME": str(odd_state)}),
+            patch.object(
+                prune, "delete_project", side_effect=OSError("bad\n\x1bmessage")
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertNotEqual(prune.main(self.args, cwd=self.root), 0)
+        output = stdout.getvalue() + stderr.getvalue()
+        self.assertIn("bad\\n\\u001bmessage", output)
+        self.assertIn("state\\n\\u001bname", output)
+        self.assertNotIn("\x1b", output)
+        self.assertNotIn("bad\n", output)
+
     def test_state_directory_syncs_after_save_and_each_audit(self):
         events = []
         real_fsync = os.fsync

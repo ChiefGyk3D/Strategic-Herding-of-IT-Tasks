@@ -1,5 +1,7 @@
 # Changelog
 
+- Escape control characters in prune paths and error messages.
+
 - Store prune payloads under `payload/` so project entries named `manifest.json` do not collide with the save manifest.
 
 - Refuse prune saves when source files change during copying, and stop deletion when source bytes differ from the saved manifest.

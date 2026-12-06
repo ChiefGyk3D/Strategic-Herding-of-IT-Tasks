@@ -104,6 +104,10 @@ class Plan(list):
         self.root_fd = root_fd
 
 
+def _escape(value):
+    return json.dumps(str(value), ensure_ascii=True)
+
+
 def state_directory():
     return (
         Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
@@ -658,7 +662,7 @@ def main(argv=None, *, cwd=None):
                 args, os.path.basename(os.path.dirname(proj._root)), entries
             )
             if error:
-                print(f"shit: {error}", file=sys.stderr)
+                print(f"shit: {_escape(error)}", file=sys.stderr)
                 return HUMAN_APPROVAL
             state = state_directory()
             saved = save_project(entries, state)
@@ -681,23 +685,23 @@ def main(argv=None, *, cwd=None):
             delete_project(proj, entries, manifest)
             record["outcome"] = "deleted"
             append_audit(state, record)
-            print(f"Saved copy: {saved}")
+            print(f"Saved copy: {_escape(saved)}")
             return 0
         print("Dry run: no files will be deleted")
         for entry in entries[:PRINT_LIMIT]:
-            print(f"{json.dumps(entry.path, ensure_ascii=True)} {entry.size}")
+            print(f"{_escape(entry.path)} {entry.size}")
         print(f"{len(entries)} entries, {sum(e.size for e in entries)} bytes")
         if len(entries) > PRINT_LIMIT:
             print(f"listing limited to {PRINT_LIMIT} entries")
         return 0
     except UnsafeEntry as exc:
         print(
-            f"shit: unsafe entry {json.dumps(str(exc), ensure_ascii=True)}",
+            f"shit: unsafe entry {_escape(exc)}",
             file=sys.stderr,
         )
         return CONFINEMENT
     except ShitError as exc:
-        print(f"shit: {exc.message}", file=sys.stderr)
+        print(f"shit: {_escape(exc.message)}", file=sys.stderr)
         return exc.code
     except (
         OSError,
@@ -707,10 +711,10 @@ def main(argv=None, *, cwd=None):
         MemoryError,
         RecursionError,
     ) as exc:
-        print(f"shit: prune failed: {exc}", file=sys.stderr)
+        print(f"shit: prune failed: {_escape(exc)}", file=sys.stderr)
         if saved is not None:
             print(
-                f"shit: saved copy: {saved}; deletion {'may be partial' if deleting else 'has not started'}",
+                f"shit: saved copy: {_escape(saved)}; deletion {'may be partial' if deleting else 'has not started'}",
                 file=sys.stderr,
             )
         return INTERNAL
