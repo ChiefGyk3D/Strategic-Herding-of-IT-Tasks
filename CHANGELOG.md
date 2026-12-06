@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Add an export-only adapter plan command with a recommended timeout.
 - Require cleanup evidence in task reports before closing tasks with a cleanup duty.
 
 
@@ -10,6 +12,8 @@
 
 ## Unreleased
 - Add an optional repository-local privacy pre-commit hook with owner-only permissions (#230).
+- Document the queue command and its actions in the command reference and README (#232).
+- Add queue inspection, owner hold, and retry commands (#232).
 - Add read-only local readiness diagnostics with `shit doctor` (#229).
 - Derive self-review notes from the report model and optional reviewer tool (#227).
 - Enforce configured per-provider claim caps atomically (#184).

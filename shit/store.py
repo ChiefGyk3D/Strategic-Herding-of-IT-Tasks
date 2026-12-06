@@ -2340,7 +2340,37 @@ def queue_hold(conn, presented, hold_kind, blocked_reason, blocking_item, now, *
         _drop_lease(conn, task_id)
 
 
-def queue_reopen(conn, task_id, actor, reason, now, *, config=None, met=None, key=None, decided=None):
+def queue_hold_task(conn, task_id, reason, now, *, config=None, met=None, key=None):
+    """Hold an eligible task under the same transaction and lease rules as worker holds."""
+    _slug_or_reject(task_id)
+    _clean(reason)
+    if len(reason.encode("utf-8")) > queue_records.MAX_MESSAGE or "\n" in reason:
+        raise ShitError(REJECTED)
+    config, key = _options(now, config, key)
+    with write_transaction(conn):
+        if _keyed(conn, key, task_id, ("held",)) is not None:
+            return
+        _begin(conn, now, met)
+        queued = _queued(conn, task_id)
+        if queued is None:
+            raise ShitError(PRECONDITION)
+        before = queued["state"]
+        if before not in ("dispatched", "running", "review"):
+            raise ShitError(ILLEGAL_TRANSITION)
+        lease = queued["lease"]
+        actor = "wrapper" if before == "running" else "human"
+        fields = {"task_id": task_id, "actor": actor, "kind": "held", "state_after": "hold-owner"}
+        if lease is not None:
+            fields.update({"lease_id": lease["lease_id"], "generation": lease["generation"]})
+        fields["hold_kind"] = "owner"
+        _append_entry(conn, fields, now, key)
+        frm = {"dispatched": "open", "running": "running", "review": "review"}[before]
+        _lifecycle_step(conn, task_id, frm, "blocked", actor, "owner hold", now, reason, "owner")
+        if lease is not None:
+            _drop_lease(conn, task_id)
+
+
+def queue_reopen(conn, task_id, actor, reason, now, *, config=None, met=None, key=None, decided=None, retry_only=False):
     """Human only: review, a hold or failed back to ready (or waiting when an edge is unmet).
 
     A failed task at its attempt limit needs `decided(last_failure)` to say an accepted human decision was recorded
@@ -2356,7 +2386,7 @@ def queue_reopen(conn, task_id, actor, reason, now, *, config=None, met=None, ke
         if queued is None:
             raise ShitError(PRECONDITION)
         before = queued["state"]
-        if before not in ("review", "failed", *queue_records.HOLDS):
+        if before not in (("failed", *queue_records.HOLDS) if retry_only else ("review", "failed", *queue_records.HOLDS)):
             raise ShitError(ILLEGAL_TRANSITION)
         frm = {"review": "review", "failed": "failed"}.get(before, "blocked")
         lifecycle.check_transition(frm, "open", actor)

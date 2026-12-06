@@ -15,7 +15,7 @@ pipx install git+https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
 shit --help
 ```
 
-`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `doctor`, `approval`, `store`, `init`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `ready`, `idle`, `pace-guard`, `quota`, `privacy-scan`, `threads`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
+`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `doctor`, `queue`, `approval`, `store`, `init`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `ready`, `idle`, `pace-guard`, `quota`, `privacy-scan`, `threads`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
 
 For a coworker pilot, see the [team testing guide](docs/team-testing.md).
 
@@ -39,6 +39,8 @@ The optional idle policy (`shit ready`, `shit idle check`) reports ready work wh
 The confined SQLite store, schema, fingerprint, error mapping, and operations are described in [docs/store.md](docs/store.md). Its hash-chained audit export, the offline verifier (`shit audit verify`) and the queue section of `shit check` are described in [docs/audit-export.md](docs/audit-export.md).
 
 The [threat model](docs/threat-model.md) states the same-user boundary and residual risks. [Bounded work](docs/bounded-work.md), the [task lifecycle](docs/lifecycle.md), and [exit codes](docs/exit-codes.md) complete the store documentation set.
+
+The [`run` command](docs/run.md) exports an adapter plan for a launcher you control.
 
 ## Review threads
 
@@ -72,3 +74,4 @@ See the [gate workflow grammar design](docs/design/gate-workflow-grammar.md) and
 
 Install the optional [repository privacy hook](docs/hooks.md) with `shit init --hooks`.
 Check local readiness with [doctor](docs/doctor.md).
+

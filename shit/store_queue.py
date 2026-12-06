@@ -224,3 +224,14 @@ __all__ = [
     "status",
     "submit",
 ]
+
+
+def hold_task(project, task_id, reason, *, now=None, busy_timeout_ms=None):
+    return _run(project, lambda conn, at, key, met: store.queue_hold_task(
+        conn, task_id, reason, at, met=met, key=key), now, None, busy_timeout_ms)
+
+
+def retry_task(project, task_id, *, now=None, busy_timeout_ms=None):
+    return _run(project, lambda conn, at, key, met: store.queue_reopen(
+        conn, task_id, "human", "retry requested", at, met=met, key=key,
+        decided=_decided_after(project, conn, task_id), retry_only=True), now, None, busy_timeout_ms)
