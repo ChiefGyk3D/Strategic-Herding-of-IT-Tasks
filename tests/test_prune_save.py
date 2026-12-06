@@ -1,0 +1,92 @@
+import json
+import os
+import sqlite3
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import _bootstrap  # noqa: F401
+
+from shit import prune
+
+
+class SaveTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix=".proof-", dir=".")
+        self.base = Path(self.tmp.name).resolve()
+        self.root = self.base / "project"
+        self.root.mkdir(mode=0o700)
+        with sqlite3.connect(self.root / "store.sqlite3") as conn:
+            conn.execute("CREATE TABLE item (value TEXT)")
+            conn.execute("INSERT INTO item VALUES ('saved')")
+        (self.root / "record").write_text("record")
+        self.fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        self.state = self.base / "state"
+
+    def tearDown(self):
+        os.close(self.fd)
+        self.tmp.cleanup()
+
+    def save(self):
+        return prune.save_project(prune.plan(self.fd), self.state)
+
+    def test_save_and_verify(self):
+        saved = self.save()
+        self.assertTrue(prune.verify_save(saved))
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((saved / "record").stat().st_mode), 0o600)
+        with sqlite3.connect(saved / "store.sqlite3") as conn:
+            self.assertEqual(
+                conn.execute("SELECT value FROM item").fetchone()[0], "saved"
+            )
+
+    def test_tamper(self):
+        saved = self.save()
+        (saved / "record").write_text("altered")
+        with self.assertRaises(ValueError):
+            prune.verify_save(saved)
+
+    def test_failed_copy_preserves_source(self):
+        before = (self.root / "record").read_bytes()
+        with (
+            mock.patch("shit.prune._copy_file", side_effect=OSError("copy failed")),
+            self.assertRaisesRegex(OSError, "copy failed"),
+        ):
+            self.save()
+        self.assertEqual((self.root / "record").read_bytes(), before)
+        self.assertTrue((self.root / "store.sqlite3").exists())
+
+    def test_loose_state_refused(self):
+        self.state.mkdir(mode=0o755)
+        self.state.chmod(0o755)
+        with self.assertRaises(ValueError):
+            self.save()
+
+    def test_audit_appends(self):
+        prune.append_audit(self.state, {"outcome": "saved"})
+        prune.append_audit(self.state, {"outcome": "deleted"})
+        path = self.state / "prune-audit.log"
+        self.assertEqual(
+            [json.loads(line)["outcome"] for line in path.read_text().splitlines()],
+            ["saved", "deleted"],
+        )
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_unique_names(self):
+        self.assertNotEqual(self.save(), self.save())
+
+    def test_no_symlinks(self):
+        saved = self.save()
+        self.assertTrue(all(not p.is_symlink() for p in saved.rglob("*")))
+        (self.root / "link").symlink_to("record")
+        with self.assertRaises(prune.UnsafeEntry):
+            self.save()
+
+    def test_cap(self):
+        with (
+            mock.patch.object(prune, "MAX_FILE_BYTES", 2),
+            self.assertRaises(ValueError),
+        ):
+            self.save()

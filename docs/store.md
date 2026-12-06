@@ -101,3 +101,7 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 | 8 | `migrate: post-migration verification failed; restore the backup` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
 
 `shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Claims may carry a configured provider identity when the caller supplies a validated provider policy; caps are not yet enforced (stage 4).
+
+## Prune save support
+
+Prune saves use a 1 GiB per-file limit, including the SQLite snapshot. The save and audit directory must be owner-only. Saves are verified against SHA-256 manifest entries before use. This support does not delete project data.

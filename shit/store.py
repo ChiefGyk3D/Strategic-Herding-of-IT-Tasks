@@ -2806,3 +2806,16 @@ def migration_commit(conn):
 
 def migration_rollback(conn):
     conn.execute('ROLLBACK')
+
+
+def backup_for_prune(source_path, destination_path):
+    """Create a consistent SQLite snapshot for a prune save."""
+    source = sqlite3.connect(f"file:{source_path}?mode=ro", uri=True)
+    try:
+        destination = sqlite3.connect(destination_path)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+    finally:
+        source.close()
