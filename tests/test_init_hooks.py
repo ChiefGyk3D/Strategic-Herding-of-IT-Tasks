@@ -11,7 +11,7 @@ from shit import cli_tasks
 
 class HookTests(unittest.TestCase):
     def setUp(self):
-        scratch = Path(__file__).resolve().parent.parent / ".proof-230"
+        scratch = Path(__file__).resolve().parent.parent / ".proof-230c"
         scratch.mkdir(exist_ok=True)
         self.tmp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.tmp.cleanup)
@@ -149,6 +149,56 @@ class HookTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("finding.txt", result.stdout)
         self.assertIn("findings:", result.stdout)
+
+    def test_fresh_install_race_preserves_foreign_hook(self):
+        from shit import hooks
+
+        link = os.link
+
+        def race(src, dst, **kwargs):
+            self.hook.write_text("foreign race\n")
+            return link(src, dst, **kwargs)
+
+        with (
+            mock.patch.object(hooks.os, "link", side_effect=race),
+            mock.patch.object(
+                hooks.os,
+                "replace",
+                side_effect=AssertionError("fresh install used replace"),
+            ),
+        ):
+            code, error = self.run_init()
+        self.assertNotEqual(code, 0)
+        self.assertIn("foreign", error)
+        self.assertEqual(self.hook.read_text(), "foreign race\n")
+        self.assertEqual(list(self.hook.parent.iterdir()), [self.hook])
+
+    def test_old_managed_hook_updates_and_refuses_inode_swap(self):
+        from shit import hooks
+
+        self.hook.parent.mkdir()
+        old = hooks.SCRIPT.replace(b"# version 1", b"# version 0")
+        self.hook.write_bytes(old)
+        original = hooks.os.stat
+
+        def swapped(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
+            if path == "pre-commit" and kwargs.get("follow_symlinks") is False:
+                swapped.calls += 1
+                if swapped.calls == 2:
+                    values = list(result)
+                    values[1] += 1
+                    return os.stat_result(values)
+            return result
+
+        swapped.calls = 0
+        with mock.patch.object(hooks.os, "stat", side_effect=swapped):
+            self.assertNotEqual(self.run_init()[0], 0)
+        self.assertEqual(self.hook.read_bytes(), old)
+        with mock.patch.object(hooks.os, "replace", wraps=os.replace) as replace:
+            self.assertEqual(self.run_init()[0], 0)
+            replace.assert_called_once()
+        self.assertEqual(self.hook.read_bytes(), hooks.SCRIPT)
 
     def test_uninstall_refuses_inode_swap(self):
         from shit import hooks

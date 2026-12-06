@@ -2,6 +2,7 @@
 
 import configparser
 import os
+import re
 import secrets
 import stat
 
@@ -120,13 +121,15 @@ def manage(root, identity, uninstall=False):
             if existing is not None:
                 os.unlink("pre-commit", dir_fd=current)
             return
+        if existing == SCRIPT:
+            return
         if existing is not None:
-            if existing != SCRIPT:
+            versions = re.findall(rb"(?m)^# version ([0-9]+)$", existing)
+            if len(versions) != 1 or versions[0] != b"0":
                 _refuse(
                     "managed hook has unexpected content; remove it manually first",
                     PRECONDITION,
                 )
-            return
         name = ".shit-hook-" + secrets.token_hex(12)
         fd = os.open(
             name,
@@ -141,13 +144,29 @@ def manage(root, identity, uninstall=False):
                 stream.write(SCRIPT)
                 stream.flush()
                 os.fsync(stream.fileno())
-            try:
-                os.stat("pre-commit", dir_fd=current, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
+            if existing is None:
+                try:
+                    os.link(name, "pre-commit", src_dir_fd=current, dst_dir_fd=current)
+                except FileExistsError:
+                    _refuse(
+                        "foreign pre-commit hook appeared during installation",
+                        PRECONDITION,
+                    )
             else:
-                _refuse("hook appeared during installation")
-            os.replace(name, "pre-commit", src_dir_fd=current, dst_dir_fd=current)
+                checked = _read_file(current, "pre-commit", with_stat=True)
+                if checked is None:
+                    _refuse("hook changed during inspection")
+                data, opened = checked
+                now = os.stat("pre-commit", dir_fd=current, follow_symlinks=False)
+                if (
+                    data != existing
+                    or MARKER not in data.splitlines(keepends=True)
+                    or (opened.st_dev, opened.st_ino)
+                    != (original.st_dev, original.st_ino)
+                    or (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino)
+                ):
+                    _refuse("hook changed during inspection")
+                os.replace(name, "pre-commit", src_dir_fd=current, dst_dir_fd=current)
             installed = os.stat("pre-commit", dir_fd=current, follow_symlinks=False)
             if not stat.S_ISREG(installed.st_mode) or (
                 installed.st_dev,
