@@ -2,6 +2,7 @@
 
 
 - Add `shit attach` for explicit work attachment choices (#236).
+- Add an export-only adapter plan command with a recommended timeout.
 - Require cleanup evidence in task reports before closing tasks with a cleanup duty.
 
 

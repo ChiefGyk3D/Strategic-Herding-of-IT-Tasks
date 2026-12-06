@@ -4,6 +4,7 @@
 
 | Command | What it does | Page |
 |---|---|---|
+| `shit run` | export a task plan through an adapter | [run.md](run.md) |
 | `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
 | `shit queue` | inspect the queue, hold tasks or retry failed tasks | [queue.md](queue.md) |
 | `shit queue status` | show queue state and failure counts | [queue.md](queue.md) |

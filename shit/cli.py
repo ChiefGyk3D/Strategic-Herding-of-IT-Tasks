@@ -25,6 +25,7 @@ from . import (
     pace_guard,
     privacy,
     quota,
+    run,
     threads,
     yardstick,
 )
@@ -34,6 +35,7 @@ from .errors import OK, USAGE
 # The task parser and `threads` take the command name as their first argument; privacy-scan and
 # yardstick add or need none.
 ROUTES = {
+    "run": (run, False),
     "doctor": (cli_doctor, False),
     "queue": (cli_queue, False),
     "approval": (cli_approval, False),
@@ -59,6 +61,7 @@ ROUTES = {
 }
 
 SUMMARY = {
+    "run": "export a task plan through an adapter",
     "doctor": "check local project readiness",
     "queue": "inspect the queue, hold tasks or retry failed tasks",
     "approval": "record or inspect the approval tier",
