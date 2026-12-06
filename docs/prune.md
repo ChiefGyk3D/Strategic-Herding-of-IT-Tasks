@@ -28,3 +28,5 @@ Prune refuses a save if a source changes during copying or its bytes differ from
 Inventory refuses more than 200,000 entries, depth greater than 64, or more than 8 GiB of source bytes. Saved file and SQLite snapshot bytes are limited to 8 GiB total. Before saving, prune requires available state-filesystem space for that total plus a 64 MiB margin; concurrent writes can still consume space. Resource exhaustion is reported as a refusal.
 
 Prune escapes control characters in displayed paths and error messages.
+
+Manifest entries store relative path bytes as `path_hex` and an escaped display string. If a Unicode error interrupts a save, prune removes only its own pinned save entries; if cleanup is unsafe or incomplete, it leaves the remainder and reports its path.

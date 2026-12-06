@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -65,6 +66,27 @@ class PruneCliTests(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertIn("odd\\nname", output.getvalue())
             self.assertEqual((root / ".shit" / "odd\nname").read_bytes(), before)
+
+    def test_dry_run_escapes_byte_filename(self):
+        with tempfile.TemporaryDirectory(prefix=".proof-235r1", dir=".") as tmp:
+            root = Path(tmp).resolve()
+            (root / ".git").mkdir()
+            (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+            (root / ".git" / "objects").mkdir()
+            (root / ".git" / "refs").mkdir()
+            self.assertEqual(
+                cli_tasks.main(["init"], cwd=root, stdout=io.StringIO()), 0
+            )
+            fd = os.open(
+                os.fsencode(root / ".shit") + b"/odd-\xff",
+                os.O_CREAT | os.O_WRONLY,
+                0o600,
+            )
+            os.close(fd)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(prune.main([], cwd=root), 0)
+            self.assertIn("odd-\\udcff", output.getvalue())
 
     def test_destructive_option_fails_closed(self):
         with tempfile.TemporaryDirectory(prefix=".proof-", dir=".") as tmp:

@@ -14,7 +14,7 @@ from shit import prune
 
 class SaveTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix=".proof-", dir=".")
+        self.tmp = tempfile.TemporaryDirectory(prefix=".proof-235r1", dir=".")
         self.base = Path(self.tmp.name).resolve()
         self.root = self.base / "project"
         self.root.mkdir(mode=0o700)
@@ -61,6 +61,53 @@ class SaveTests(unittest.TestCase):
             self.assertEqual(
                 conn.execute("SELECT value FROM item").fetchone()[0], "saved"
             )
+
+    def test_byte_path_save_verify_and_unicode_cleanup(self):
+        raw = b"odd-\xff"
+        fd = os.open(
+            os.fsencode(self.root) + b"/" + raw, os.O_WRONLY | os.O_CREAT, 0o600
+        )
+        os.write(fd, b"bytes")
+        os.close(fd)
+        saved = self.save()
+        self.assertTrue(prune.verify_save(saved))
+        manifest = json.loads((saved / "manifest.json").read_text())
+        entry = next(e for e in manifest if e["path_hex"] == raw.hex())
+        self.assertIn("\\udcff", entry["display"])
+        with open(os.fsencode(saved / "payload") + b"/" + raw, "rb") as copy:
+            self.assertEqual(copy.read(), b"bytes")
+        original = prune.json.dumps
+
+        def fail_manifest(value, **kwargs):
+            if isinstance(value, list):
+                raise UnicodeError("forced")
+            return original(value, **kwargs)
+
+        with (
+            mock.patch.object(prune.json, "dumps", side_effect=fail_manifest),
+            self.assertRaisesRegex(ValueError, "Unicode error"),
+        ):
+            self.save()
+        self.assertEqual(list(self.state.iterdir()), [saved])
+
+    def test_unicode_cleanup_preserves_unexpected_file_and_reports_path(self):
+        original = prune.json.dumps
+
+        def fail_with_foreign(value, **kwargs):
+            if not isinstance(value, list):
+                return original(value, **kwargs)
+            partial = next(self.state.iterdir())
+            (partial / "foreign").write_text("keep")
+            raise UnicodeError("forced")
+
+        with (
+            mock.patch.object(prune.json, "dumps", side_effect=fail_with_foreign),
+            self.assertRaises(ValueError) as caught,
+        ):
+            self.save()
+        partial = next(self.state.iterdir())
+        self.assertEqual((partial / "foreign").read_text(), "keep")
+        self.assertIn(str(partial), str(caught.exception))
 
     def assert_manifest_payload(self, is_directory):
         source = self.root / "manifest.json"

@@ -280,6 +280,50 @@ def _sqlite_size(source):
         connection.close()
 
 
+def _manifest_path(entry):
+    return os.fsdecode(bytes.fromhex(entry["path_hex"]))
+
+
+def _cleanup_unicode_save(state_fd, name, saved_fd, created):
+    """Remove only pinned objects created by this save."""
+    try:
+        current = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
+        pinned = os.fstat(saved_fd)
+        if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
+            return False
+        directories = {"": (pinned.st_dev, pinned.st_ino)}
+        directories.update(
+            {path: identity for path, identity, is_dir in created if is_dir}
+        )
+
+        def check(fd, path):
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != directories.get(path):
+                raise ValueError("save directory changed")
+
+        for path, identity, is_dir in reversed(created):
+            parent, leaf = _save_parent(saved_fd, path, check)
+            try:
+                info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                if (info.st_dev, info.st_ino) != identity:
+                    return False
+                if is_dir:
+                    os.rmdir(leaf, dir_fd=parent)
+                else:
+                    os.unlink(leaf, dir_fd=parent)
+            finally:
+                os.close(parent)
+        os.rmdir(name, dir_fd=state_fd)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _remember_created(created, parent, name, path, directory):
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    created.append((path, (info.st_dev, info.st_ino), directory))
+
+
 def save_project(plan, state_dir):
     """Save an inventory outside its source, then verify the manifest."""
     state = Path(state_dir).absolute()
@@ -307,8 +351,10 @@ def save_project(plan, state_dir):
         name = f"{source_path.name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(16)}"
         os.mkdir(name, 0o700, dir_fd=state_fd)
         saved_fd = _open_save_dir(state_fd, name)
+        created = []
         try:
             os.mkdir("payload", 0o700, dir_fd=saved_fd)
+            _remember_created(created, saved_fd, "payload", "payload", True)
             payload_fd = _open_save_dir(saved_fd, "payload")
             manifest = []
             try:
@@ -317,6 +363,9 @@ def save_project(plan, state_dir):
                     try:
                         if entry.directory:
                             os.mkdir(leaf, 0o700, dir_fd=parent)
+                            _remember_created(
+                                created, parent, leaf, "payload/" + entry.path, True
+                            )
                             child = _open_save_dir(parent, leaf)
                             os.close(child)
                             os.fsync(parent)
@@ -333,6 +382,9 @@ def save_project(plan, state_dir):
                                 raise ValueError("snapshot exceeds save limit")
                             dest = _save_file(
                                 parent, leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL
+                            )
+                            _remember_created(
+                                created, parent, leaf, "payload/" + entry.path, False
                             )
                             try:
                                 if entry.path == store.DB_NAME:
@@ -386,7 +438,12 @@ def save_project(plan, state_dir):
                         finally:
                             os.close(source)
                         manifest.append(
-                            {"path": entry.path, "size": size, "sha256": digest}
+                            {
+                                "path_hex": os.fsencode(entry.path).hex(),
+                                "display": _escape(entry.path),
+                                "size": size,
+                                "sha256": digest,
+                            }
                         )
                         os.fsync(parent)
                     finally:
@@ -396,6 +453,9 @@ def save_project(plan, state_dir):
             data = json.dumps(manifest, sort_keys=True).encode() + b"\n"
             fd = _save_file(
                 saved_fd, "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            )
+            _remember_created(
+                created, saved_fd, "manifest.json", "manifest.json", False
             )
             try:
                 with os.fdopen(fd, "wb", closefd=False) as out:
@@ -411,6 +471,11 @@ def save_project(plan, state_dir):
             pinned = os.fstat(saved_fd)
             if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
                 raise ValueError("save directory changed")
+        except UnicodeError as exc:
+            clean = _cleanup_unicode_save(state_fd, name, saved_fd, created)
+            created = []
+            suffix = "" if clean else f"; partial save: {_escape(state / name)}"
+            raise ValueError(f"Unicode error during save{suffix}") from exc
         finally:
             os.close(saved_fd)
         return state / name
@@ -428,7 +493,7 @@ def _verify_save_fd(saved_fd):
     payload_fd = _open_save_dir(saved_fd, "payload")
     try:
         for entry in manifest:
-            parent, leaf = _save_parent(payload_fd, entry["path"])
+            parent, leaf = _save_parent(payload_fd, _manifest_path(entry))
             try:
                 fd = _save_file(parent, leaf, os.O_RDONLY)
                 try:
@@ -543,7 +608,7 @@ def delete_project(proj, entries, manifest):
     pinned = os.fstat(proj._fd)
     root_pin = os.fstat(proj._root_fd)
     pinned_path = os.path.abspath(proj._root)
-    digests = {e["path"]: (e["size"], e["sha256"]) for e in manifest}
+    digests = {_manifest_path(e): (e["size"], e["sha256"]) for e in manifest}
     identities = {e.path: (e.device, e.inode) for e in entries if e.directory}
     identities[""] = (pinned.st_dev, pinned.st_ino)
 
@@ -705,6 +770,7 @@ def main(argv=None, *, cwd=None):
         return exc.code
     except (
         OSError,
+        UnicodeError,
         ValueError,
         sqlite3.Error,
         StopIteration,
