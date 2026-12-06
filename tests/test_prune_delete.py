@@ -716,6 +716,23 @@ finally:
         ):
             prune._check_mounts(root, store)
 
+    def test_dry_run_refuses_nested_mount_or_unavailable_mountinfo(self):
+        mountinfo = self.root / "mountinfo"
+        base = "1 0 0:1 / / rw - rootfs rootfs rw\n"
+        nested = f"2 1 0:1 / {self.root}/.shit/nested rw - ext4 /dev/test rw\n"
+        for contents in (base + nested, "invalid\n", None):
+            with self.subTest(contents=contents):
+                if contents is not None:
+                    mountinfo.write_text(contents)
+                path = mountinfo if contents is not None else self.root / "missing"
+                with (
+                    patch.object(prune, "MOUNTINFO_PATH", str(path)),
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    self.assertNotEqual(prune.main([], cwd=self.root), 0)
+                self.assertTrue((self.root / ".shit").is_dir())
+
     def test_real_bind_mount_refuses(self):
         try:
             probe = subprocess.run(

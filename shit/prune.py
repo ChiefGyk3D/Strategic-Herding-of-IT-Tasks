@@ -1149,8 +1149,8 @@ def main(argv=None, *, cwd=None):
         ):
             entries = plan(proj._fd, deadline=proj.check_deadline, exclude_marker=True)
             entries.deadline = proj.check_deadline
+            _check_mounts(os.path.dirname(proj._root), proj._root)
             if destructive:
-                _check_mounts(os.path.dirname(proj._root), proj._root)
                 error = _confirmation_error(args, Path(proj._root).parent.name, entries)
                 if error:
                     print(f"shit: {_escape(error)}", file=sys.stderr)
