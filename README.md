@@ -15,9 +15,9 @@ pipx install git+https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
 shit --help
 ```
 
+`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `doctor`, `queue`, `approval`, `store`, `init`, `attach`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `ready`, `idle`, `pace-guard`, `quota`, `privacy-scan`, `prune`, `run`, `threads`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
 
 Use [attach](docs/attach.md) to record an explicit work attachment.
-`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `doctor`, `queue`, `approval`, `store`, `init`, `attach`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `ready`, `idle`, `pace-guard`, `quota`, `privacy-scan`, `threads`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
 
 For a coworker pilot, see the [team testing guide](docs/team-testing.md).
 
@@ -31,6 +31,8 @@ The code-built [untrusted model-path registry](docs/untrusted-model-paths.md) re
 
 The shared [model-output validator](docs/model-output-validation.md) strictly parses bounded JSON and rejects
 unsafe labels and text. It is ready for future adapters; this edition has no model-output caller yet.
+
+[Prune](docs/prune.md) previews the project store and can save and delete it after confirmation.
 
 ## SQLite store and queue
 

@@ -28,7 +28,9 @@ def missing_from_table(commands_page, routes):
     return [
         name
         for name in routes
-        if not re.search(rf"^\| `shit {re.escape(name)}[ `]", commands_page, re.MULTILINE)
+        if not re.search(
+            rf"^\| `shit {re.escape(name)}[ `]", commands_page, re.MULTILINE
+        )
     ]
 
 
@@ -92,6 +94,12 @@ class Coverage(unittest.TestCase):
     def test_readme_lists_every_route(self):
         self.assertEqual(missing_from_readme(self.readme, self.routes), [])
 
+    def test_readme_has_one_complete_install_command_list(self):
+        install = self.readme.split("## Install\n", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(install.count("The commands are "), 1)
+        command_list = install.split("The commands are ", 1)[1].split(";", 1)[0]
+        self.assertEqual(missing_from_readme(command_list, self.routes), [])
+
     def test_command_reference_has_a_row_for_every_route(self):
         self.assertEqual(missing_from_table(self.commands, self.routes), [])
 
@@ -121,10 +129,14 @@ class Coverage(unittest.TestCase):
     def test_every_docs_page_links_only_to_files_that_exist(self):
         pages = sorted(DOCS.rglob("*.md"))
         self.assertGreater(len(pages), 10)
-        self.assertTrue(any(p.parent != DOCS for p in pages), "no page below docs/ was collected")
+        self.assertTrue(
+            any(p.parent != DOCS for p in pages), "no page below docs/ was collected"
+        )
         bad = []
         for page in pages:
-            bad += broken_links(page.relative_to(DOCS).as_posix(), page.read_text(encoding="utf-8"))
+            bad += broken_links(
+                page.relative_to(DOCS).as_posix(), page.read_text(encoding="utf-8")
+            )
         self.assertEqual(bad, [])
 
     def test_faq_exists_and_is_linked_from_the_reference(self):
@@ -136,17 +148,24 @@ class Negative(unittest.TestCase):
     """Each guard must fail on a deliberately broken input."""
 
     def test_readme_check_bites(self):
-        self.assertEqual(missing_from_readme("`init` and `task`", ["init", "task", "assets"]), ["assets"])
+        self.assertEqual(
+            missing_from_readme("`init` and `task`", ["init", "task", "assets"]),
+            ["assets"],
+        )
 
     def test_table_check_bites(self):
         page = "| `shit init` | x |\n| `shit task create` | y |\n"
         self.assertEqual(missing_from_table(page, ["init", "task", "close"]), ["close"])
 
     def test_table_check_wants_the_row_start(self):
-        self.assertEqual(missing_from_table("see `shit close` here", ["close"]), ["close"])
+        self.assertEqual(
+            missing_from_table("see `shit close` here", ["close"]), ["close"]
+        )
 
     def test_unknown_word_check_bites(self):
-        self.assertEqual(unknown_command_words("run `shit frobnicate` now", ["init"]), ["frobnicate"])
+        self.assertEqual(
+            unknown_command_words("run `shit frobnicate` now", ["init"]), ["frobnicate"]
+        )
         self.assertEqual(unknown_command_words("run `shit init` now", ["init"]), [])
 
     def test_config_check_bites(self):
@@ -156,10 +175,16 @@ class Negative(unittest.TestCase):
         self.assertEqual(missing_config_keys("`schema_version`", schema), ["[idle]"])
 
     def test_link_check_bites(self):
-        self.assertEqual(broken_links("x.md", "[a](no-such-page.md)"), ["x.md: no-such-page.md"])
-        self.assertEqual(broken_links("x.md", "[a](https://example.org/z.md) [b](faq.md)"), [])
+        self.assertEqual(
+            broken_links("x.md", "[a](no-such-page.md)"), ["x.md: no-such-page.md"]
+        )
+        self.assertEqual(
+            broken_links("x.md", "[a](https://example.org/z.md) [b](faq.md)"), []
+        )
         # a link written for the docs folder is broken from a page one level down
-        self.assertEqual(broken_links("design/x.md", "[b](faq.md)"), ["design/x.md: faq.md"])
+        self.assertEqual(
+            broken_links("design/x.md", "[b](faq.md)"), ["design/x.md: faq.md"]
+        )
         self.assertEqual(broken_links("design/x.md", "[b](../faq.md)"), [])
 
     def test_routing_key_check_bites(self):
@@ -177,8 +202,10 @@ class QueueProviderDocs(unittest.TestCase):
     def test_caps_are_enforced(self):
         page = (DOCS / "config.md").read_text()
         section = page.split("## `[queue_providers]`", 1)[1].split("\n## ", 1)[0]
-        for sentence in ("Caps are enforced from stage 4.",
-                         "A missing cap means unlimited; leave it out for unlimited.",
-                         "A cap of 0 refuses every new claim for that instance.",
-                         "Once any cap is set, a claim without a provider is refused for AI and script workers."):
+        for sentence in (
+            "Caps are enforced from stage 4.",
+            "A missing cap means unlimited; leave it out for unlimited.",
+            "A cap of 0 refuses every new claim for that instance.",
+            "Once any cap is set, a claim without a provider is refused for AI and script workers.",
+        ):
             self.assertIn(sentence, section)

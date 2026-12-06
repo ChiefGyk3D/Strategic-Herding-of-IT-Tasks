@@ -42,7 +42,7 @@ from .errors import (
     ShitError,
 )
 from .log import GENESIS, chain_hash
-from .project import _os_error
+from .project import _os_error, refuse_prune_marker
 
 DB_NAME = "store.sqlite3"
 DB_MODE = stat.S_IRUSR | stat.S_IWUSR  # 0600
@@ -742,25 +742,78 @@ def _verify_sidecars(project, db_name=DB_NAME):
             os.close(fd)
 
 
-def _open(project, busy_timeout_ms, initialize):
+def _open(project, busy_timeout_ms, initialize, *, _allow_prune_marker=False):
     _check_floor()
     timeout = _timeout(busy_timeout_ms)
-    return _open_once(project, timeout, initialize)
+    return _open_once(
+        project, timeout, initialize, _allow_prune_marker=_allow_prune_marker
+    )
 
 
-def _open_once(project, timeout, initialize, *, migration_name=None, readonly=False, immutable=False):
+class _StoreConnection(sqlite3.Connection):
+    def __del__(self):
+        fd = getattr(self, "_prune_fd", None)
+        if fd is not None:
+            self._prune_fd = None
+            os.close(fd)
+        finalizer = getattr(super(), "__del__", None)
+        if finalizer is not None:
+            finalizer()
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            fd = getattr(self, "_prune_fd", None)
+            if fd is not None:
+                self._prune_fd = None
+                os.close(fd)
+
+
+def _guard_connection(conn):
+    fd = getattr(conn, "_prune_fd", None)
+    if fd is not None:
+        refuse_prune_marker(fd, conn._prune_root, allow=conn._allow_prune_marker)
+
+
+def _open_once(
+    project,
+    timeout,
+    initialize,
+    *,
+    migration_name=None,
+    readonly=False,
+    immutable=False,
+    _allow_prune_marker=False,
+):
     _check_directory(project)
-    path = _db_path(project) if migration_name is None else os.path.join(project._root, migration_name)
+    refuse_prune_marker(project._fd, project._root, allow=_allow_prune_marker)
+    path = (
+        _db_path(project)
+        if migration_name is None
+        else os.path.join(project._root, migration_name)
+    )
     before = _lstat(path, required=True)
     _verify_sidecars(project, migration_name or DB_NAME)
     conn = None
     try:
         # (ms + 0.5) / 1000 so the conversion to whole milliseconds inside sqlite3 never rounds down.
-        conn = sqlite3.connect(_uri(path, readonly, immutable), uri=True, timeout=(timeout + 0.5) / 1000, isolation_level=None)
+        conn = sqlite3.connect(
+            _uri(path, readonly, immutable),
+            uri=True,
+            timeout=(timeout + 0.5) / 1000,
+            isolation_level=None,
+            factory=_StoreConnection,
+        )
+        conn._prune_fd = os.dup(project._fd)
+        conn._prune_root = project._root
+        conn._allow_prune_marker = _allow_prune_marker
         _verify_opened(path, before)
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA trusted_schema = OFF")
-        conn.execute("PRAGMA recursive_triggers = ON")  # so that INSERT OR REPLACE fires the delete triggers
+        conn.execute(
+            "PRAGMA recursive_triggers = ON"
+        )  # so that INSERT OR REPLACE fires the delete triggers
         if hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_DEFENSIVE"):
             conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
         _check_json(conn)
@@ -851,6 +904,7 @@ def _install_schema(conn):
         if empty:
             for sql in schema_statements():
                 conn.execute(sql)
+        _guard_connection(conn)
         conn.execute("COMMIT")
     except BaseException:
         with contextlib.suppress(sqlite3.Error):
@@ -872,6 +926,7 @@ def init_store(project, busy_timeout_ms=None, adopt_empty=False):
     _check_floor()
     _timeout(busy_timeout_ms)  # an invalid argument must fail before any file exists
     _check_directory(project)
+    refuse_prune_marker(project._fd, project._root)
     _refuse_file_protocol_state(project)
     old = os.umask(stat.S_IRWXG | stat.S_IRWXO)
     created = None
@@ -930,15 +985,27 @@ def _refuse_file_protocol_state(project):
         raise error
 
 
-def connect(project, busy_timeout_ms=None, *, allow_file_protocol_state=False):
+def connect(
+    project,
+    busy_timeout_ms=None,
+    *,
+    allow_file_protocol_state=False,
+    _allow_prune_marker=False,
+):
     """Open the project's store. Ordinary opens refuse removed file-protocol state."""
     if not allow_file_protocol_state:
         _refuse_file_protocol_state(project)
-    return _open(project, busy_timeout_ms, initialize=False)
+    return _open(
+        project,
+        busy_timeout_ms,
+        initialize=False,
+        _allow_prune_marker=_allow_prune_marker,
+    )
 
 
-
-def connect_for_migration(path, *, timeout=5.0, readonly=False, immutable=False):
+def connect_for_migration(
+    path, *, timeout=5.0, readonly=False, immutable=False, _allow_prune_marker=False
+):
     """Open an existing store without requiring a particular schema version."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_BUSY_TIMEOUT_MS / 1000:
         raise ShitError(USAGE)
@@ -953,13 +1020,23 @@ def connect_for_migration(path, *, timeout=5.0, readonly=False, immutable=False)
         raise _os_error(exc) from None
     try:
         _check_floor()
+
         class MigrationDirectory:
             _root = parent
             _fd = fd
 
-        return _open_once(MigrationDirectory(), milliseconds, False, migration_name=name, readonly=readonly, immutable=immutable)
+        return _open_once(
+            MigrationDirectory(),
+            milliseconds,
+            False,
+            migration_name=name,
+            readonly=readonly,
+            immutable=immutable,
+            _allow_prune_marker=_allow_prune_marker,
+        )
     finally:
         os.close(fd)
+
 
 class AmbiguousCommit(ShitError):
     """COMMIT raised and the connection is no longer in a transaction, so the write may or may not be durable.
@@ -1025,6 +1102,7 @@ def write_transaction(conn):
     - If COMMIT raises and the connection is no longer in a transaction, or cannot say, the outcome is unknown (the
       write may have landed). The connection is closed and `AmbiguousCommit` (exit 8) is raised.
     """
+    _guard_connection(conn)
     try:
         conn.execute("BEGIN IMMEDIATE")
     except sqlite3.Error as exc:
@@ -1035,6 +1113,7 @@ def write_transaction(conn):
         _fail_transaction(conn, exc)  # always raises
         raise
     try:
+        _guard_connection(conn)
         conn.execute("COMMIT")
     except BaseException as exc:
         if _in_transaction(conn) is True:
@@ -2686,6 +2765,81 @@ def audit_chains(conn):
     return out
 
 
+def backup_database_fd(source_fd, dest_fd, check):
+    """Back up between already verified file descriptors."""
+    try:
+        source_db = sqlite3.connect(
+            f"file:/proc/self/fd/{source_fd}?mode=ro&immutable=1",
+            uri=True,
+        )
+        try:
+            dest_db = sqlite3.connect(f"/proc/self/fd/{dest_fd}")
+            try:
+                source_db.backup(
+                    dest_db,
+                    pages=128,
+                    progress=lambda *_: check() if check else None,
+                )
+            finally:
+                dest_db.close()
+        finally:
+            source_db.close()
+
+    except sqlite3.Error:
+        raise ShitError(FAILED_CLOSED) from None
+
+
+def _prune_read_fd(fd, operation):
+    """Read an already verified descriptor through an immutable SQLite connection."""
+    pinned_fd = os.dup(fd)
+    try:
+        conn = sqlite3.connect(
+            f"file:/proc/self/fd/{pinned_fd}?mode=ro&immutable=1", uri=True
+        )
+        try:
+            return operation(conn)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        raise ShitError(FAILED_CLOSED) from None
+    finally:
+        os.close(pinned_fd)
+
+
+def _prune_size_query(conn):
+    pages = conn.execute("PRAGMA page_count").fetchone()[0]
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    return pages * page_size
+
+
+def prune_database_size(fd):
+    """Return the database page footprint for prune's space limit."""
+    return _prune_read_fd(fd, _prune_size_query)
+
+
+def _prune_version_query(conn):
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def prune_user_version(fd):
+    """Return the pinned database schema version for prune identity checks."""
+    return _prune_read_fd(fd, _prune_version_query)
+
+
+def _prune_tasks_query(conn):
+    return (
+        conn.execute(
+            "SELECT 1 FROM tasks WHERE state IS NULL OR state != 'closed' LIMIT 1"
+        ).fetchone()
+        is not None
+    )
+
+
+def prune_has_open_tasks(fd):
+    """Check whether the pinned database contains a non-closed task."""
+    return _prune_read_fd(fd, _prune_tasks_query)
+
+
 def database_image(conn):
     """Return a consistent database backup as bytes."""
     dest = sqlite3.connect(':memory:')
@@ -2746,6 +2900,7 @@ def migration_foreign_keys(conn, enabled=None):
 
 
 def migration_begin(conn):
+    _guard_connection(conn)
     conn.execute('BEGIN IMMEDIATE')
 
 
@@ -2838,6 +2993,11 @@ def migration_set_version(conn, after_statement, index):
 
 
 def migration_commit(conn):
+    try:
+        _guard_connection(conn)
+    except BaseException as exc:
+        _fail_transaction(conn, exc)
+        raise
     conn.execute('COMMIT')
 
 

@@ -1,5 +1,58 @@
 # Changelog
 
+- Refuse overlapping prune state paths before creating directories in the project.
+
+- Refuse FIFO entries in prune saves without blocking verification.
+
+- Create missing owner-only state-home components for prune saves under an owner-controlled parent.
+
+- Verify the saved manifest and payload before clearing a stale prune marker with a recorded save.
+- Refuse a project lock if the pinned store was removed or replaced while the caller waited.
+- Clarify that prune uses descriptor-confined store helpers rather than the internal marker bypass.
+- Consolidate the README install command list and include every route.
+- Refuse and roll back migration and schema initialization commits when a prune marker appears during the transaction.
+- Recognize retained partial prune markers and require explicit confirmation after showing the saved copy path before clearing them.
+- Refuse and roll back store transactions that see a prune marker immediately before commit.
+- Preserve completed prune deletion when the lock deadline expires after the final sync.
+- Attempt a fallback audit record and report completed deletion when the final prune audit append fails.
+- Record caught post-intent deletion failures with a bounded reason and removal state.
+- Retain the prune marker after partial deletion and give recovery guidance.
+
+- Classify prune markers and provide locked recovery for valid stale markers.
+
+- Exercise the prune marker across process boundaries and document its writer limitations and recovery.
+
+- Record phase-specific prune deletion failures and recovery details.
+
+- Keep prune database reads in the store and fail closed on SQLite errors.
+
+- Refuse store and migration opens while the prune marker exists.
+
+- List prune in the README and align its command reference with CLI help.
+
+- Keep prune filesystem operations within the reviewed OS surface.
+
+- Sync removed directories before recording prune completion and report sync failures.
+
+- Record a durable deletion intent identifying the verified save and manifest before prune removes anything.
+- Create and sync a pinned writer-exclusion marker throughout prune, removing it only after data deletion or refusal.
+- Keep descriptor-confined prune SQLite backups in the store module.
+- Record the raw saved directory basename in prune audit `save_id` for recovery.
+- Bound deletion operations and check each directory twice instead of repeatedly inventorying the whole tree.
+- Refuse prune state directories that overlap the project directory.
+- Preserve SQLite backup snapshots and recheck source database identity before prune deletion.
+
+- Pin and recheck the saved manifest and payload immediately before prune starts removing entries.
+- Hold the project lock throughout prune and stop on a configurable deadline.
+
+
+- Refuse prune dry runs and deletion when mount information is unavailable or the project store contains a mount.
+- Escape control characters in prune paths and error messages.
+
+- Store prune payloads under `payload/` so project entries named `manifest.json` do not collide with the save manifest.
+
+- Refuse prune saves when source files change during copying, and stop deletion when source bytes differ from the saved manifest.
+
 
 - Add `shit attach` for explicit work attachment choices (#236).
 - Add an export-only adapter plan command with a recommended timeout.
@@ -12,6 +65,23 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+
+- Save prune manifest paths as filesystem-byte hex with escaped display names; clean up safely after Unicode errors or report the remaining partial save.
+
+- Bound prune inventory and snapshot totals, use iterative traversal, and check state filesystem free space.
+
+- Require the project directory name for prune confirmation and refuse `.shit`.
+
+- Sync the prune state directory after saving and each audit record, before deletion proceeds.
+
+- Document prune deletion, confirmations, saved copies and audit records.
+- Delete confirmed stores only after a verified snapshot and saved audit, stopping on changed entries or moved directories; deletion requires `/proc/self/fd`.
+- Add prune confirmation gates while deletion remains unavailable.
+- Label the registered prune command's inventory as a dry run and document it in the command reference.
+- Check SQLite snapshot size before and after prune backup.
+- Add verified, owner-only prune snapshots and append-only audit support.
+- Confine prune snapshot creation to verified directory descriptors.
+- Add a read-only prune inventory command; deletion is not yet available.
 - Report preserved hook paths relative to the pinned repository root (#236).
 - Add an optional repository-local privacy pre-commit hook with owner-only permissions (#230).
 - Restore the original idempotent, scriptable init behavior (#236).
@@ -89,3 +159,5 @@
 
 
 - Add a chained library for recording no-key approval acknowledgements.
+
+- Refuse project mutations and store write transactions while a prune marker exists.

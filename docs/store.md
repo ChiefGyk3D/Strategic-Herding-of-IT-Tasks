@@ -34,6 +34,10 @@ Verified by `tests.test_store.FingerprintTests.test_untouched_store_verifies_and
 
 The store requires Python 3.11 or later and SQLite 3.37 or later. The `.shit` directory, database, and any `-wal`, `-shm`, or `-journal` sidecar must be owned by the effective user, must not be a symlink or multiply linked file, and must have only permitted owner bits. Opened file identities are checked against the paths. Sidecar replacement during open is retried once because SQLite can legitimately remove and recreate a sidecar; a second mismatch is exit code 5.
 
+Store and migration opens refuse any `.prune-in-progress` entry in the store directory by default. An internal prune-only bypass is available for controlled use; the prune command uses descriptor-confined store helpers instead. This check does not stop an already-open connection, a concurrent open between the check and marker creation, or direct file writers. Writers taking the project lock are separately excluded. Stop all existing connections and file writers before prune; external programs ignoring the contract can change bytes between the final check and deletion. A crash can leave the marker and a partial deletion; stale and hostile entry handling and recovery are described in [prune.md](prune.md). Verified by `tests.test_prune_delete.PruneDeletionTests.test_store_connect_refuses_prune_marker` and `tests.test_prune_delete.PruneDeletionTests.test_migration_open_refuses_prune_marker_and_internal_bypass`.
+
+After acquiring the project lock, callers refuse a store directory that was removed or replaced while they waited. Verified by `tests.test_prune_delete.PruneDeletionTests.test_waiting_lock_refuses_detached_or_replaced_store`.
+
 Every connection enables foreign keys, WAL mode, full synchronous writes, the configured busy timeout, disabled trusted schema, recursive triggers, and autocommit mode. The defensive database flag is enabled when the Python runtime exposes it.
 
 Verified by `tests.test_store.ConnectSettingsTests.test_settings_read_back`, `tests.test_store.ConnectSettingsTests.test_defensive_flag_is_set_when_available`, `tests.test_store.ConfinementTests.test_sidecars_may_disappear_or_appear_between_lstat_and_open`, and `tests.test_store.ConfinementTests.test_wide_or_hard_linked_sidecar_is_refused`.
@@ -61,6 +65,8 @@ Verified by `tests.test_store_tasks.OneTransactionTests.test_a_fault_at_any_stag
 An apply slot coordinates cooperating callers only. It does not retain a descriptor for the later write and does not stop a process from writing an undeclared target or replacing a checked component after acquisition. This point-in-time limitation is not covered by a test as a complete adversarial guarantee.
 
 Verified by `tests.test_store_queue_adapter.FlowTests.test_apply_targets_refuse_existing_symlinks_and_hard_links`, `tests.test_store_queue_adapter.FlowTests.test_same_physical_target_aliases_cannot_take_two_apply_slots`, and `tests.test_store_queue_safety.WriteOrderTests.test_an_apply_slot_is_taken_after_the_marker_and_released_by_the_finish`.
+
+Prune snapshots use the store backup helper with verified source and destination file descriptors; SQLite errors fail closed.
 
 ## Audit, check, backup, and restore
 
@@ -101,3 +107,15 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 | 8 | `migrate: post-migration verification failed; restore the backup` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
 
 `shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Claims may carry a configured provider identity when the caller supplies a validated provider policy; caps are not yet enforced (stage 4).
+
+## Prune save support
+
+Prune saves use a 1 GiB per-file limit, including the SQLite snapshot. The save and audit directory must be owner-only. Saves are verified against SHA-256 manifest entries before use. This support does not delete project data.
+
+Save directories, copied files, and manifests are opened relative to verified directory descriptors without following symbolic links. A replaced save directory causes the save to fail.
+
+Prune reads SQLite size, schema version and open-task state through descriptor-confined store helpers; SQLite errors fail closed.
+
+A valid stale prune marker can be cleared with `shit prune --clear-marker` under the store lock. Unknown or hostile markers require manual inspection and removal; store opens refuse all marker states.
+
+Write transactions check the pinned store directory for a prune marker before beginning and before committing. Schema initialization and migration also check before committing; a marker refusal rolls back their transaction. Verified by `tests.test_prune_delete.PruneDeletionTests.test_migration_started_before_marker_rolls_back_at_commit`.

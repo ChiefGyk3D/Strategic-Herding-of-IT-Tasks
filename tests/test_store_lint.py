@@ -22,7 +22,7 @@ SQL_START = re.compile(r"\s*(select|insert|update|delete|create|drop|alter|pragm
                        r"|replace|vacuum|attach|detach|savepoint|release)\b", re.IGNORECASE)
 # Read-only statements are SELECT and these exact PRAGMA reads (no value, no argument list).
 READ_PRAGMAS = {"application_id", "user_version", "foreign_keys", "synchronous", "trusted_schema", "busy_timeout",
-                "recursive_triggers", "foreign_key_check", "integrity_check"}
+                "recursive_triggers", "foreign_key_check", "integrity_check", "page_count", "page_size"}
 PRAGMA_READ = re.compile(r"\s*pragma\s+([a-z_]+)\s*$", re.IGNORECASE)
 SELECT_ONLY = re.compile(r"\s*select\b", re.IGNORECASE)
 # Modules that open a path around the checks, names that run text as code, and attributes that reach any attribute.
@@ -52,6 +52,9 @@ ALLOWED_METHODS = {
     "_check_settings": {"execute"}, "fingerprint": {"execute"}, "expected_fingerprint": {"execute"},
     "write_transaction": {"execute"}, "_fail_transaction": {"execute"}, "_verify_unmapped": {"execute"},
     "_check_json": {"execute"}, "database_image": {"backup", "serialize"},
+    # Prune snapshots only through its verified source and destination descriptors.
+    "backup_database_fd": {"backup"},
+    "_prune_size_query": {"execute"}, "_prune_version_query": {"execute"}, "_prune_tasks_query": {"execute"},
     "migration_snapshot": {"execute"}, "migration_application": {"execute"}, "migration_version": {"execute"},
     "migration_foreign_keys": {"execute"}, "migration_begin": {"execute"},
     "migration_foreign_key_check": {"execute"}, "migration_integrity_check": {"execute"},
@@ -89,7 +92,7 @@ ALLOWED_METHODS = {
 IN_TRANSACTION = {"_append_entry", "_lifecycle_step", "_insert_lease", "_renew_lease_row", "_drop_lease", "_take_slot",
                   "_release_slots", "_expire", "_maintain", "_begin"}
 ALLOWED_REFLECTION = {("_open_once", "setconfig")}
-CONNECTORS = {"_open_once", "expected_fingerprint", "database_image"}
+CONNECTORS = {"_open_once", "expected_fingerprint", "database_image", "backup_database_fd", "_prune_read_fd"}
 # The only functions that may assemble SQL text: schema DDL from this code's own vocabulary.
 BUILDERS = {(STORE, name) for name in (
     "schema_statements", "_guard", "_no_pair", "_queue_guards", "_lease_guards", "_chain_guard", "_stamp_check",
@@ -301,6 +304,19 @@ def _connect_shape_ok(call, function):
     if not call.args:
         return False
     first = call.args[0]
+    # Descriptor-confined opens avoid path races.
+    if function in CONNECTORS and isinstance(first, ast.JoinedStr):
+        parts = first.values
+        if (len(parts) in (2, 3) and isinstance(parts[0], ast.Constant)
+                and isinstance(parts[1], ast.FormattedValue) and isinstance(parts[1].value, ast.Name)
+                and parts[1].conversion == -1 and parts[1].format_spec is None):
+            if parts[0].value == "/proc/self/fd/" and len(parts) == 2:
+                return True
+            if (parts[0].value == "file:/proc/self/fd/" and len(parts) == 3
+                    and isinstance(parts[2], ast.Constant) and parts[2].value in ("?mode=ro&immutable=1", "?mode=ro")
+                    and any(k.arg == "uri" and isinstance(k.value, ast.Constant) and k.value.value is True
+                            for k in call.keywords)):
+                return True
     if function == "_open_once":
         return isinstance(first, ast.Call) and isinstance(first.func, ast.Name) and first.func.id == "_uri"
     if function in ("expected_fingerprint", "database_image"):
@@ -474,6 +490,22 @@ FUTURE = {**ALLOWED_METHODS, "f": {"execute"}}
 
 
 class BiteTests(unittest.TestCase):
+    def test_descriptor_connect_shapes_are_allowed(self):
+        for arg in ('f"/proc/self/fd/{fd}"', 'f"file:/proc/self/fd/{fd}?mode=ro", uri=True',
+                    'f"file:/proc/self/fd/{fd}?mode=ro&immutable=1", uri=True'):
+            with self.subTest(arg=arg):
+                source = f"def _open_once(fd):\n    return sqlite3.connect({arg})"
+                self.assertEqual(access_findings(source, STORE), [])
+
+    def test_descriptor_connect_rejects_other_shapes(self):
+        for arg in ('path', 'f"/tmp/{x}"', 'f"/proc/self/fd/{x.y}"',
+                    'f"/proc/self/fd/{x}/../etc"', '"/proc/self/fd/" + str(x)',
+                    'f"file:/proc/self/fd/{x}?mode=rw", uri=True',
+                    'f"file:/proc/self/fd/{x}?mode=ro"', 'f"/proc/self/fd/{x!r}"'):
+            with self.subTest(arg=arg):
+                source = f"def _open_once(x):\n    return sqlite3.connect({arg})"
+                self.assertTrue(access_findings(source, STORE), source)
+
     def test_sql_text_building_is_caught(self):
         bad = (
             'conn.execute(f"SELECT * FROM t WHERE a = {x}")', 'q = f"DELETE FROM t WHERE a = {x}"',
