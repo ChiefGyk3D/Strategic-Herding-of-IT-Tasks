@@ -157,8 +157,7 @@ def _open_entry(root_fd, entry):
 
 
 def _copy_file(source, dest):
-    with os.fdopen(os.dup(source), "rb") as src, open(dest, "xb") as out:
-        os.chmod(dest, 0o600)
+    with os.fdopen(os.dup(source), "rb") as src, os.fdopen(os.dup(dest), "wb") as out:
         count = 0
         while chunk := src.read(1024 * 1024):
             count += len(chunk)
@@ -169,16 +168,60 @@ def _copy_file(source, dest):
         os.fsync(out.fileno())
 
 
-def _digest(path):
+def _digest(fd):
     digest = hashlib.sha256()
     size = 0
-    with open(path, "rb") as stream:
+    os.lseek(fd, 0, os.SEEK_SET)
+    with os.fdopen(os.dup(fd), "rb") as stream:
         while chunk := stream.read(1024 * 1024):
             size += len(chunk)
             if size > MAX_FILE_BYTES:
                 raise ValueError("file exceeds save limit")
             digest.update(chunk)
     return size, digest.hexdigest()
+
+
+def _open_save_dir(parent, name):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+    ):
+        os.close(fd)
+        raise ValueError("unsafe save directory")
+    return fd
+
+
+def _save_parent(root, path):
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("unsafe save path")
+    fd = os.dup(root)
+    try:
+        for part in parts[:-1]:
+            child = _open_save_dir(fd, part)
+            os.close(fd)
+            fd = child
+        return fd, parts[-1]
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _save_file(parent, name, flags):
+    fd = os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+    info = os.fstat(fd)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.getuid()
+        or info.st_mode & 0o077
+        or info.st_nlink != 1
+    ):
+        os.close(fd)
+        raise ValueError("unsafe save file")
+    return fd
 
 
 def _sqlite_size(source):
@@ -193,82 +236,115 @@ def _sqlite_size(source):
 
 def save_project(plan, state_dir):
     """Save an inventory outside its source, then verify the manifest."""
-    state = _state(state_dir)
-    source_path = Path(os.path.realpath(f"/proc/self/fd/{plan.root_fd}"))
-    if os.path.commonpath((source_path, state.resolve())) == str(source_path):
-        raise ValueError("state directory inside project")
-    name = f"{source_path.name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(16)}"
-    saved = state / name
-    saved.mkdir(mode=0o700)
-    manifest = []
-    for entry in plan:
-        target = saved / entry.path
-        if entry.directory:
-            target.mkdir(mode=0o700)
-            continue
-        if entry.size > MAX_FILE_BYTES:
-            raise ValueError("file exceeds save limit")
-        source = _open_entry(plan.root_fd, entry)
-        try:
-            if entry.path == store.DB_NAME:
-                if _sqlite_size(source) > MAX_FILE_BYTES:
-                    raise ValueError("snapshot exceeds save limit")
-                # The open descriptor pins the database identity while SQLite snapshots it.
-                target_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                os.close(target_fd)
-                store.backup_for_prune(f"/proc/self/fd/{source}", str(target))
-                os.chmod(target, 0o600)
-                with open(target, "rb") as output:
-                    os.fsync(output.fileno())
-            else:
-                _copy_file(source, target)
-        finally:
-            os.close(source)
-        size, digest = _digest(target)
-        manifest.append({"path": entry.path, "size": size, "sha256": digest})
-    data = json.dumps(manifest, sort_keys=True).encode() + b"\n"
-    with open(saved / "manifest.json", "xb") as out:
-        os.chmod(saved / "manifest.json", 0o600)
-        out.write(data)
-        out.flush()
-        os.fsync(out.fileno())
-    for directory, _, _ in os.walk(saved, topdown=False):
-        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-    fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    state = Path(state_dir).absolute()
+    state_fd = _state_fd(state)
     try:
-        os.fsync(fd)
+        source_path = Path(os.path.realpath(f"/proc/self/fd/{plan.root_fd}"))
+        state_path = Path(os.path.realpath(f"/proc/self/fd/{state_fd}"))
+        if os.path.commonpath((source_path, state_path)) == str(source_path):
+            raise ValueError("state directory inside project")
+        name = f"{source_path.name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(16)}"
+        os.mkdir(name, 0o700, dir_fd=state_fd)
+        saved_fd = _open_save_dir(state_fd, name)
+        try:
+            manifest = []
+            for entry in plan:
+                parent, leaf = _save_parent(saved_fd, entry.path)
+                try:
+                    if entry.directory:
+                        os.mkdir(leaf, 0o700, dir_fd=parent)
+                        child = _open_save_dir(parent, leaf)
+                        os.close(child)
+                        os.fsync(parent)
+                        continue
+                    if entry.size > MAX_FILE_BYTES:
+                        raise ValueError("file exceeds save limit")
+                    source = _open_entry(plan.root_fd, entry)
+                    try:
+                        if (
+                            entry.path == store.DB_NAME
+                            and _sqlite_size(source) > MAX_FILE_BYTES
+                        ):
+                            raise ValueError("snapshot exceeds save limit")
+                        dest = _save_file(
+                            parent, leaf, os.O_RDWR | os.O_CREAT | os.O_EXCL
+                        )
+                        try:
+                            if entry.path == store.DB_NAME:
+                                store.backup_for_prune(
+                                    f"/proc/self/fd/{source}", f"/proc/self/fd/{dest}"
+                                )
+                                os.fsync(dest)
+                            else:
+                                _copy_file(source, dest)
+                            size, digest = _digest(dest)
+                        finally:
+                            os.close(dest)
+                    finally:
+                        os.close(source)
+                    manifest.append(
+                        {"path": entry.path, "size": size, "sha256": digest}
+                    )
+                    os.fsync(parent)
+                finally:
+                    os.close(parent)
+            data = json.dumps(manifest, sort_keys=True).encode() + b"\n"
+            fd = _save_file(
+                saved_fd, "manifest.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL
+            )
+            try:
+                with os.fdopen(fd, "wb", closefd=False) as out:
+                    out.write(data)
+                    out.flush()
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.fsync(saved_fd)
+            os.fsync(state_fd)
+            _verify_save_fd(saved_fd)
+            current = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
+            pinned = os.fstat(saved_fd)
+            if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
+                raise ValueError("save directory changed")
+        finally:
+            os.close(saved_fd)
+        return state / name
+    finally:
+        os.close(state_fd)
+
+
+def _verify_save_fd(saved_fd):
+    fd = _save_file(saved_fd, "manifest.json", os.O_RDONLY)
+    try:
+        with os.fdopen(fd, "r", closefd=False) as stream:
+            manifest = json.load(stream)
     finally:
         os.close(fd)
-    verify_save(saved)
-    return saved
+    for entry in manifest:
+        parent, leaf = _save_parent(saved_fd, entry["path"])
+        try:
+            fd = _save_file(parent, leaf, os.O_RDONLY)
+            try:
+                if _digest(fd) != (entry["size"], entry["sha256"]):
+                    raise ValueError("save verification failed")
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent)
+    return True
 
 
 def verify_save(save_dir):
-    saved = Path(save_dir)
-    for directory, dirs, files in os.walk(saved, followlinks=False):
-        for name in dirs + files:
-            if (Path(directory) / name).is_symlink():
-                raise ValueError("symlink in save")
-    manifest = json.loads((saved / "manifest.json").read_text())
-    for entry in manifest:
-        path = Path(entry["path"])
-        if (
-            path.is_absolute()
-            or not path.parts
-            or ".." in path.parts
-            or any(
-                (saved / Path(*path.parts[:i])).is_symlink()
-                for i in range(1, len(path.parts) + 1)
-            )
-        ):
-            raise ValueError("unsafe manifest path")
-        if _digest(saved / path) != (entry["size"], entry["sha256"]):
-            raise ValueError("save verification failed")
-    return True
+    saved = Path(save_dir).absolute()
+    state_fd = _state_fd(saved.parent)
+    try:
+        fd = _open_save_dir(state_fd, saved.name)
+        try:
+            return _verify_save_fd(fd)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(state_fd)
 
 
 def append_audit(state_dir, record):

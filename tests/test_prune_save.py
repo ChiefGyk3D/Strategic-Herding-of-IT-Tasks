@@ -170,6 +170,25 @@ class SaveTests(unittest.TestCase):
         self.assertFalse((self.base / "target").exists())
         self.assertEqual((self.root / "record").read_text(), "record")
 
+    def test_save_directory_swap_cannot_redirect_copies(self):
+        original = prune._open_save_dir
+        outside = self.base / "outside"
+        outside.mkdir(mode=0o700)
+
+        def swap(state_fd, name):
+            fd = original(state_fd, name)
+            os.rename(name, name + "-moved", src_dir_fd=state_fd, dst_dir_fd=state_fd)
+            os.symlink(outside, name, dir_fd=state_fd)
+            return fd
+
+        with (
+            mock.patch("shit.prune._open_save_dir", side_effect=swap),
+            self.assertRaises((OSError, ValueError)),
+        ):
+            self.save()
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual((self.root / "record").read_text(), "record")
+
     def test_state_handle_stays_pinned_after_path_swap(self):
         original = prune._state_fd
         moved = self.state.with_name("moved")

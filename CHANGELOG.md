@@ -10,6 +10,7 @@
 
 ## Unreleased
 - Add verified, owner-only prune snapshots and append-only audit support.
+- Confine prune snapshot creation to verified directory descriptors.
 - Add a read-only prune inventory command; deletion is not yet available.
 - Add read-only local readiness diagnostics with `shit doctor` (#229).
 - Derive self-review notes from the report model and optional reviewer tool (#227).
