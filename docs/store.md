@@ -100,4 +100,4 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 | 8 | `migrate: committed, but the backup could not be verified afterwards; copy the store now` | Migration committed, but the backup failed its final verification. |
 | 8 | `migrate: post-migration verification failed; restore the backup` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
 
-`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Provider identity is not yet recorded on claims (stage 3), and caps are not yet enforced (stage 4).
+`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Claims may carry a configured provider identity when the caller supplies a validated provider policy; caps are not yet enforced (stage 4).

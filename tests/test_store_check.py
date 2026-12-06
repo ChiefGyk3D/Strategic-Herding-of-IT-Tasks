@@ -8,6 +8,7 @@ import os
 import sqlite3
 import unittest
 
+import _bootstrap  # noqa: F401
 from _helpers import BRIEF, CLEANUP, REPORT
 from test_audit_export import Flow, code_of
 

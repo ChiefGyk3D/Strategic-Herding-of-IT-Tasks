@@ -93,9 +93,9 @@ def enqueue(project, task_id, actor, *, now=None, config=None, busy_timeout_ms=N
                 now, config, busy_timeout_ms)
 
 
-def claim(project, request, *, now=None, config=None, busy_timeout_ms=None):
+def claim(project, request, *, now=None, config=None, busy_timeout_ms=None, provider_policy=None):
     return _run(project, lambda conn, at, key, met: store.queue_claim(conn, request, at, config=config, met=met,
-                                                                       key=key), now, config, busy_timeout_ms)
+                                                                       key=key, provider_policy=provider_policy), now, config, busy_timeout_ms)
 
 
 def start(project, presented, *, now=None, config=None, busy_timeout_ms=None):
