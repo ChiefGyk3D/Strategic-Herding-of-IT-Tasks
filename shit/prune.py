@@ -7,6 +7,7 @@ import re
 import secrets
 import sqlite3
 import stat
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -97,7 +98,11 @@ def _check_mounts(root, store_path):
             data = stream.read(MAX_MOUNTINFO_BYTES + 1)
         if len(data) > MAX_MOUNTINFO_BYTES:
             raise ValueError("mountinfo exceeds limit")
-        _check_mountinfo(os.fsdecode(data), root, store_path)
+        _check_mountinfo(
+            data.decode(sys.getfilesystemencoding(), sys.getfilesystemencodeerrors()),
+            root,
+            store_path,
+        )
     finally:
         os.close(fd)
 
@@ -396,7 +401,9 @@ def _sqlite_identity(fd):
 
 
 def _manifest_path(entry):
-    return os.fsdecode(bytes.fromhex(entry["path_hex"]))
+    return bytes.fromhex(entry["path_hex"]).decode(
+        sys.getfilesystemencoding(), sys.getfilesystemencodeerrors()
+    )
 
 
 def _cleanup_unicode_save(state_fd, name, saved_fd, created):
@@ -561,7 +568,10 @@ def save_project(plan, state_dir):
                             os.close(source)
                         manifest.append(
                             {
-                                "path_hex": os.fsencode(entry.path).hex(),
+                                "path_hex": entry.path.encode(
+                                    sys.getfilesystemencoding(),
+                                    sys.getfilesystemencodeerrors(),
+                                ).hex(),
                                 "display": _escape(entry.path),
                                 "size": size,
                                 "sha256": digest,
@@ -941,9 +951,7 @@ def main(argv=None, *, cwd=None):
             entries.deadline = proj.check_deadline
             if destructive:
                 _check_mounts(os.path.dirname(proj._root), proj._root)
-                error = _confirmation_error(
-                    args, os.path.basename(os.path.dirname(proj._root)), entries
-                )
+                error = _confirmation_error(args, Path(proj._root).parent.name, entries)
                 if error:
                     print(f"shit: {_escape(error)}", file=sys.stderr)
                     return HUMAN_APPROVAL

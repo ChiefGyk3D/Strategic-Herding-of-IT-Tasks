@@ -5,11 +5,16 @@ from pathlib import Path
 from unittest import mock
 
 import _bootstrap  # noqa: F401
+from test_hostile import os_surface_findings
 
 from shit import prune
 
 
 class PlanTests(unittest.TestCase):
+    def test_prune_os_surface_is_allowlisted(self):
+        source = Path(prune.__file__).read_text()
+        self.assertEqual(os_surface_findings(source), set())
+
     def test_plan_lists_files_and_directories_without_modifying_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

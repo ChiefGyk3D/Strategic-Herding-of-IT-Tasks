@@ -1,5 +1,7 @@
 # Changelog
 
+- Keep prune filesystem operations within the reviewed OS surface.
+
 - Sync removed directories before recording prune completion and report sync failures.
 
 - Record a durable deletion intent identifying the verified save and manifest before prune removes anything.

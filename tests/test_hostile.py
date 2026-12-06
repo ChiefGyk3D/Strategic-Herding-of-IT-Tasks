@@ -811,6 +811,8 @@ OS_ALLOWED_ATTRS = frozenset({
     "O_WRONLY", "close", "dup", "environ", "fchmod", "fdopen", "fspath", "fstat", "fsync", "getcwd", "geteuid",
     "getuid", "link", "listdir", "lstat", "mkdir", "open", "path", "read", "readlink", "rename", "scandir", "sep", "stat",
     "umask", "unlink", "write", "rmdir",
+    # Descriptor rewind, offset-preserving SQLite header read, and free-space preflight.
+    "lseek", "SEEK_SET", "pread", "statvfs",
 })
 
 # `os.path` is a module (it re-exports `os` and `sys`), so it is never a safe value itself: it may only be the base

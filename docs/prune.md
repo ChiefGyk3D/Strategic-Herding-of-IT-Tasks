@@ -25,7 +25,7 @@ Deletion requires `/proc/self/fd` to verify open directory identities and locati
 
 Prune retains and hashes the SQLite backup output as the saved database. Under the project lock, its manifest records the source database device, inode, size, SQLite header change counter, user version and source hash. Prune checks the source hash and rechecks that identity immediately before unlinking the database; a changed counter stops deletion. For other files, prune refuses a save if the source changes during copying or differs from the saved copy, and hashes the source again before removal. Changes after the final checks and before removal remain a race.
 
-Inventory refuses more than 200,000 entries, depth greater than 64, or more than 8 GiB of source bytes. Saved file and SQLite snapshot bytes are limited to 8 GiB total. Before saving, prune requires available state-filesystem space for that total plus a 64 MiB margin; concurrent writes can still consume space. Resource exhaustion is reported as a refusal.
+Inventory refuses more than 200,000 entries, depth greater than 64, or more than 8 GiB of source bytes. Saved file and SQLite snapshot bytes are limited to 8 GiB total. Before saving, prune requires available state-filesystem space for that total plus a 64 MiB margin; concurrent writes can still consume space. Resource exhaustion is reported as a refusal. The space preflight uses the state directory descriptor.
 
 Prune escapes control characters in displayed paths and error messages.
 
