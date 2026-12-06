@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -31,6 +32,73 @@ MAX_DEPTH = 64
 MAX_SOURCE_BYTES = 8 * 1024**3
 MAX_SNAPSHOT_BYTES = 8 * 1024**3
 SPACE_MARGIN = 64 * 1024**2
+
+
+MOUNTINFO_PATH = "/proc/self/mountinfo"
+MAX_MOUNTINFO_BYTES = 8 * 1024 * 1024
+
+
+def _check_mountinfo(text, root, store_path):
+    """Refuse nested mounts and changes in mount identity below the root."""
+    mounts = []
+    ids = set()
+    for line in text.splitlines():
+        fields = line.split(" ")
+        if len(fields) < 10 or "-" not in fields[6:]:
+            raise ValueError("invalid mountinfo")
+        separator = fields.index("-", 6)
+        if (
+            separator + 3 >= len(fields)
+            or not fields[0].isdigit()
+            or not fields[1].isdigit()
+        ):
+            raise ValueError("invalid mountinfo")
+        if fields[0] in ids or not re.fullmatch(r"[0-9]+:[0-9]+", fields[2]):
+            raise ValueError("invalid mountinfo")
+        ids.add(fields[0])
+
+        def decode(value):
+            if re.search(r"\\(?![0-7]{3})", value):
+                raise ValueError("invalid mountinfo escape")
+            return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
+
+        mount = decode(fields[4])
+        if not mount.startswith("/") or os.path.normpath(mount) != mount:
+            raise ValueError("invalid mount point")
+        mounts.append((fields[0], mount))
+    if not mounts:
+        raise ValueError("empty mountinfo")
+
+    def covering(path):
+        candidates = [
+            (len(point), mid)
+            for mid, point in mounts
+            if path == point or path.startswith(point.rstrip("/") + "/")
+        ]
+        if not candidates:
+            raise ValueError("mountinfo does not cover project")
+        return max(candidates)[1]
+
+    if any(
+        point == store_path or point.startswith(store_path + "/") for _, point in mounts
+    ):
+        raise ValueError("mount in project store")
+    if covering(root) != covering(store_path):
+        raise ValueError("store mount differs from project root")
+
+
+def _check_mounts(root, store_path):
+    fd = os.open(MOUNTINFO_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("mountinfo is not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            data = stream.read(MAX_MOUNTINFO_BYTES + 1)
+        if len(data) > MAX_MOUNTINFO_BYTES:
+            raise ValueError("mountinfo exceeds limit")
+        _check_mountinfo(os.fsdecode(data), root, store_path)
+    finally:
+        os.close(fd)
 
 
 def plan(root_fd, check=None):
@@ -632,6 +700,7 @@ def delete_project(proj, entries, manifest):
             raise ValueError("project parent moved or changed")
 
     check_root()
+    _check_mounts(os.path.dirname(pinned_path), pinned_path)
     check(proj._fd, "")
     fd = os.open(
         project.STORE_NAME,
@@ -646,6 +715,7 @@ def delete_project(proj, entries, manifest):
         for entry in sorted(
             entries, key=lambda e: (e.path.count("/"), e.path), reverse=True
         ):
+            _check_mounts(os.path.dirname(pinned_path), pinned_path)
             observed = plan(fd, check)
             if {e.path: e for e in observed} != remaining:
                 raise ValueError("project contents changed or unexpected entry found")
@@ -723,6 +793,7 @@ def main(argv=None, *, cwd=None):
         proj = project.Project.open(root, identity)
         entries = plan(proj._fd)
         if destructive:
+            _check_mounts(os.path.dirname(proj._root), proj._root)
             error = _confirmation_error(
                 args, os.path.basename(os.path.dirname(proj._root)), entries
             )

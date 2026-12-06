@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Refuse prune deletion when mount information is unavailable or the project store contains a mount.
 - Escape control characters in prune paths and error messages.
 
 - Store prune payloads under `payload/` so project entries named `manifest.json` do not collide with the save manifest.

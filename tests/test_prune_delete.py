@@ -2,6 +2,8 @@ import contextlib
 import io
 import json
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,6 +44,71 @@ class PruneDeletionTests(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()),
         ):
             return prune.main(self.args, cwd=self.root)
+
+    def test_mountinfo_parser_and_refusal(self):
+        root = str(self.root)
+        store = root + "/.shit"
+        base = "1 0 0:1 / / rw - rootfs rootfs rw\n"
+        prune._check_mountinfo(base, root, store)
+        for mount in (store, store + r"/space\040and\134slash"):
+            with self.subTest(mount=mount):
+                text = base + f"2 1 0:1 / {mount} rw - ext4 /dev/test rw\n"
+                with self.assertRaises(ValueError):
+                    prune._check_mountinfo(text, root, store)
+        with self.assertRaises(ValueError):
+            prune._check_mountinfo("invalid\n", root, store)
+        with (
+            patch.object(prune, "MOUNTINFO_PATH", "/nonexistent/mountinfo"),
+            self.assertRaises(OSError),
+        ):
+            prune._check_mounts(root, store)
+
+    def test_real_bind_mount_refuses(self):
+        external = self.root / "external"
+        external.mkdir()
+        (external / "victim").write_text("keep")
+        (self.root / ".shit/mounted").mkdir()
+        script = """
+import subprocess, sys
+from shit import prune
+root = sys.argv[1]
+result = subprocess.run(['mount', '--bind', root + '/external', root + '/.shit/mounted'], capture_output=True)
+if result.returncode:
+    sys.exit(77)
+result = prune.main(['--yes-prune', '--non-interactive', '--confirm-name', root.rsplit('/', 1)[-1]], cwd=root)
+sys.exit(0 if result != 0 else 1)
+"""
+        try:
+            result = subprocess.run(
+                ["unshare", "-Urm", sys.executable, "-c", script, str(self.root)],
+                cwd=Path(__file__).resolve().parent.parent,
+                capture_output=True,
+                check=False,
+                timeout=20,
+            )
+        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+            self.skipTest(f"mount namespace unavailable: {exc}")
+        if result.returncode in (1, 77) and (
+            b"unshare failed" in result.stderr or result.returncode == 77
+        ):
+            self.skipTest("user/mount namespace or bind mount unavailable")
+        self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
+        self.assertEqual((external / "victim").read_text(), "keep")
+
+    def test_mount_appearing_before_deletion_refuses(self):
+        original = prune.append_audit
+
+        def inject(state, record):
+            original(state, record)
+            if record["outcome"] == "saved":
+                mount_guard.side_effect = ValueError("mount appeared")
+
+        with (
+            patch.object(prune, "_check_mounts", create=True) as mount_guard,
+            patch.object(prune, "append_audit", side_effect=inject),
+        ):
+            self.assertNotEqual(self.run_prune(), 0)
+        self.assertTrue((self.root / ".shit/store.sqlite3").exists())
 
     def test_success_saves_and_audits_before_and_after_deletion(self):
         (self.root / ".shit/extra").write_text("data")

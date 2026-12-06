@@ -30,3 +30,5 @@ Inventory refuses more than 200,000 entries, depth greater than 64, or more than
 Prune escapes control characters in displayed paths and error messages.
 
 Manifest entries store relative path bytes as `path_hex` and an escaped display string. If a Unicode error interrupts a save, prune removes only its own pinned save entries; if cleanup is unsafe or incomplete, it leaves the remainder and reports its path.
+
+Deletion also requires a readable, valid `/proc/self/mountinfo` within the size limit. It refuses mounts at or beneath the store and rechecks mount boundaries before and during deletion, including same-filesystem bind mounts.
