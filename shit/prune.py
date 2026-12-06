@@ -417,6 +417,7 @@ def _append_audit_fd(state_fd, record):
             output.write(data)
             output.flush()
         os.fsync(fd)
+        os.fsync(state_fd)
     finally:
         os.close(fd)
 

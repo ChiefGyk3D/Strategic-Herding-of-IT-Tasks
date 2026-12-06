@@ -51,6 +51,41 @@ class PruneDeletionTests(unittest.TestCase):
         saved = next(p for p in state.iterdir() if p.is_dir())
         self.assertEqual((saved / "extra").read_text(), "data")
 
+    def test_state_directory_syncs_after_save_and_each_audit(self):
+        events = []
+        real_fsync = os.fsync
+        real_unlink = os.unlink
+        state = self.state / "shit/prune"
+
+        def sync(fd):
+            path = Path(os.readlink(f"/proc/self/fd/{fd}"))
+            events.append(("sync", path))
+            return real_fsync(fd)
+
+        def unlink(path, *, dir_fd=None):
+            events.append(("unlink", None))
+            return real_unlink(path, dir_fd=dir_fd)
+
+        with (
+            patch.object(prune.os, "fsync", side_effect=sync),
+            patch.object(prune.os, "unlink", side_effect=unlink),
+        ):
+            self.assertEqual(self.run_prune(), 0)
+
+        first_unlink = events.index(("unlink", None))
+        audit = state / "prune-audit.log"
+        audit_syncs = [i for i, event in enumerate(events) if event == ("sync", audit)]
+        state_syncs = [i for i, event in enumerate(events) if event == ("sync", state)]
+        manifest_sync = next(
+            i
+            for i, (kind, path) in enumerate(events)
+            if kind == "sync" and path.name == "manifest.json"
+        )
+        self.assertEqual(len(audit_syncs), 2)
+        self.assertTrue(any(manifest_sync < i < audit_syncs[0] for i in state_syncs))
+        self.assertTrue(any(audit_syncs[0] < i < first_unlink for i in state_syncs))
+        self.assertTrue(any(audit_syncs[1] < i for i in state_syncs))
+
     def test_unexpected_entry_stops_deletion(self):
         original = prune.append_audit
 

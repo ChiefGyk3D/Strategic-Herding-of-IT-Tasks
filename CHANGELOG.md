@@ -12,6 +12,8 @@
 
 ## Unreleased
 
+- Sync the prune state directory after saving and each audit record, before deletion proceeds.
+
 - Document prune deletion, confirmations, saved copies and audit records.
 - Delete confirmed stores only after a verified snapshot and saved audit, stopping on changed entries or moved directories; deletion requires `/proc/self/fd`.
 - Add prune confirmation gates while deletion remains unavailable.

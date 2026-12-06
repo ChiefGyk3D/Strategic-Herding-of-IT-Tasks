@@ -16,7 +16,7 @@ shit prune --yes-prune --non-interactive --confirm-name PROJECT_NAME
 
 Replace `PROJECT_NAME` with the actual base name. Add `--force --force` if tasks remain open. A database with a pending journal or WAL is refused.
 
-Before deletion, prune creates an owner-only saved copy and verifies its manifest. Copies and the append-only `prune-audit.log` live outside the project store in `$XDG_STATE_HOME/shit/prune/`, or `~/.local/state/shit/prune/` when `XDG_STATE_HOME` is unset. The audit records a saved outcome before deletion and a deleted outcome afterward. If deletion encounters changed or unexpected entries, it stops and reports the saved copy; deletion may be partial. A failure writing the final audit entry can likewise occur after deletion.
+Before deletion, prune creates an owner-only saved copy and verifies its manifest. Copies and the append-only `prune-audit.log` live outside the project store in `$XDG_STATE_HOME/shit/prune/`, or `~/.local/state/shit/prune/` when `XDG_STATE_HOME` is unset. The audit records a saved outcome before deletion and a deleted outcome afterward. Prune syncs the state directory after creating the save and manifest and after each audit record; a sync failure before deletion stops removal. If deletion encounters changed or unexpected entries, it stops and reports the saved copy; deletion may be partial. A failure writing the final audit entry can likewise occur after deletion.
 
 Only the inventoried `.shit` store is removed. Project files outside that store, the saved copy and the audit log are not deleted. SQLite snapshots and other saved files are limited to 1 GiB each; SQLite size is checked before and after backup.
 
