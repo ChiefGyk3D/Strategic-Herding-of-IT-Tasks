@@ -54,6 +54,24 @@ class PruneDeletionTests(unittest.TestCase):
         ):
             return prune.main(self.args, cwd=self.root)
 
+    def test_post_intent_failure_gets_completion(self):
+        with patch.object(
+            prune, "delete_project", side_effect=ValueError("source changed since save")
+        ):
+            self.assertNotEqual(self.run_prune(), 0)
+        records = [
+            json.loads(line)
+            for line in (self.state / "shit/prune/prune-audit.log")
+            .read_text()
+            .splitlines()
+        ]
+        self.assertEqual(
+            [r["outcome"] for r in records], ["saved", "intent", "deletion-failed"]
+        )
+        self.assertEqual(records[-1]["reason"], "hash-mismatch")
+        self.assertFalse(records[-1]["may_be_partial"])
+        self.assertTrue(records[-1]["store_present"])
+
     def test_store_connect_refuses_prune_marker(self):
         marker = self.root / ".shit/.prune-in-progress"
         marker.write_text("123 2026-01-01T00:00:00Z\n")
@@ -438,7 +456,7 @@ finally:
             .read_text()
             .splitlines()
         ]
-        self.assertEqual(records[-1]["outcome"], "deletion-incomplete")
+        self.assertEqual(records[-1]["outcome"], "deletion-failed")
         self.assertEqual(records[-1]["list_size"], 1)
         self.assertEqual(
             records[-1]["first_unexpected_entry"], prune._escape("intruder")
@@ -642,7 +660,7 @@ sys.exit(0 if result != 0 else 1)
             .read_text()
             .splitlines()
         ]
-        self.assertEqual(records[-1]["outcome"], "deletion-sync-failed")
+        self.assertEqual(records[-1]["outcome"], "deletion-failed")
         self.assertFalse(records[-1]["store_root_removed"])
         self.assertEqual(records[-1]["failed_directory"], prune._escape("nested\nname"))
         self.assertTrue((self.root / ".shit").exists())
@@ -663,7 +681,7 @@ sys.exit(0 if result != 0 else 1)
             .read_text()
             .splitlines()
         ]
-        self.assertEqual(records[-1]["outcome"], "deletion-sync-failed")
+        self.assertEqual(records[-1]["outcome"], "deletion-failed")
         self.assertTrue(records[-1]["store_root_removed"])
         self.assertEqual(records[-1]["failed_directory"], "<project root>")
         self.assertFalse((self.root / ".shit").exists())

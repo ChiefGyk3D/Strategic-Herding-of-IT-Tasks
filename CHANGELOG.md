@@ -1,5 +1,6 @@
 - Refuse and roll back store transactions that see a prune marker immediately before commit.
 # Changelog
+- Record caught post-intent deletion failures with a bounded reason and removal state.
 - Retain the prune marker after partial deletion and give recovery guidance.
 
 - Classify prune markers and provide locked recovery for valid stale markers.

@@ -49,6 +49,7 @@ def _prune_marker(directory):
         "fd": fd,
         "present": True,
         "deletion_started": False,
+        "removal_succeeded": False,
         "store_removed": False,
     }
     try:
@@ -802,6 +803,31 @@ class DeletionIncomplete(ValueError):
         super().__init__("project contents changed or unexpected entry found")
 
 
+def _deletion_failure_reason(exc):
+    """Return a bounded audit reason without including exception text."""
+    if isinstance(exc, DeletionSyncError):
+        return "sync"
+    if isinstance(exc, DeletionIncomplete):
+        return "incomplete"
+    message = str(exc)
+    reasons = {
+        "source changed since save": "hash-mismatch",
+        "database changed since save": "database-identity",
+        "project directory moved or changed": "directory-moved",
+        "project parent moved or changed": "directory-moved",
+        "project directory deleted": "directory-moved",
+        "deletion operation budget exceeded": "budget",
+        "prune marker changed": "marker",
+    }
+    if message in reasons:
+        return reasons[message]
+    if "mount" in message:
+        return "mount"
+    if getattr(exc, "code", None) == 7:
+        return "deadline-or-limit"
+    return "other"
+
+
 def _sync_deletion_directory(fd, directory, store_root_removed=False):
     try:
         os.fsync(fd)
@@ -907,6 +933,8 @@ def delete_project(proj, entries, manifest, before_first_removal=None, marker=No
                         if marker is not None:
                             marker["deletion_started"] = True
                         os.rmdir(leaf, dir_fd=directory)
+                        if marker is not None:
+                            marker["removal_succeeded"] = True
                     finally:
                         os.close(child)
                 else:
@@ -933,6 +961,8 @@ def delete_project(proj, entries, manifest, before_first_removal=None, marker=No
                         if marker is not None:
                             marker["deletion_started"] = True
                         os.unlink(leaf, dir_fd=directory)
+                        if marker is not None:
+                            marker["removal_succeeded"] = True
                     finally:
                         os.close(source)
             budget()
@@ -973,6 +1003,7 @@ def delete_project(proj, entries, manifest, before_first_removal=None, marker=No
             raise
         if marker is not None:
             marker["store_removed"] = True
+            marker["removal_succeeded"] = True
         _sync_deletion_directory(proj._root_fd, "<project root>", True)
     finally:
         os.close(fd)
@@ -1100,20 +1131,29 @@ def main(argv=None, *, cwd=None):
                         delete_project(
                             proj, entries, manifest, verify_before_removal, marker
                         )
-                    except DeletionSyncError as exc:
-                        record["outcome"] = "deletion-sync-failed"
-                        record["store_root_removed"] = exc.store_root_removed
-                        record["failed_directory"] = exc.failed_directory
-                        append_audit(state, record)
-                        raise
-                    except DeletionIncomplete as exc:
-                        record["outcome"] = "deletion-incomplete"
-                        record["list_size"] = exc.list_size
-                        record["first_unexpected_entry"] = exc.first_unexpected_entry
-                        append_audit(state, record)
+                        proj.check_deadline()
+                    except Exception as exc:
+                        record["outcome"] = "deletion-failed"
+                        record["reason"] = _deletion_failure_reason(exc)
+                        record["may_be_partial"] = marker["removal_succeeded"]
+                        record["store_present"] = not marker["store_removed"]
+                        if isinstance(exc, DeletionSyncError):
+                            record["store_root_removed"] = exc.store_root_removed
+                            record["failed_directory"] = exc.failed_directory
+                        if isinstance(exc, DeletionIncomplete):
+                            record["list_size"] = exc.list_size
+                            record["first_unexpected_entry"] = (
+                                exc.first_unexpected_entry
+                            )
+                        try:
+                            append_audit(state, record)
+                        except Exception:  # noqa: BLE001 - preserve the deletion error
+                            print(
+                                "shit: failed to append deletion failure audit record",
+                                file=sys.stderr,
+                            )
                         raise
                     record["outcome"] = "deleted"
-                    proj.check_deadline()
                     append_audit(state, record)
                 finally:
                     os.close(saved_fd)
