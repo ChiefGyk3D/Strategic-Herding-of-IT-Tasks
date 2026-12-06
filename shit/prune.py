@@ -1087,6 +1087,28 @@ def main(argv=None, *, cwd=None):
                 if not args.yes_clear:
                     print("shit: --yes-clear required to clear marker", file=sys.stderr)
                     return HUMAN_APPROVAL
+                if "save_id" in body:
+                    if "manifest_sha256" not in body:
+                        raise ValueError("saved copy has no pinned manifest hash")
+                    state_fd = _state_fd(state_directory())
+                    try:
+                        saved_fd = _open_save_dir(state_fd, body["save_id"])
+                        try:
+                            manifest_bytes = _manifest_bytes(saved_fd)
+                            if (
+                                hashlib.sha256(manifest_bytes).hexdigest()
+                                != body["manifest_sha256"]
+                            ):
+                                raise ValueError("saved manifest hash mismatch")
+                            _verify_save_fd(
+                                saved_fd,
+                                proj.check_deadline,
+                                json.loads(manifest_bytes),
+                            )
+                        finally:
+                            os.close(saved_fd)
+                    finally:
+                        os.close(state_fd)
                 current = os.stat(MARKER, dir_fd=proj._fd, follow_symlinks=False)
                 if (current.st_dev, current.st_ino) != identity:
                     raise project.prune_marker_refusal("unknown", proj._root)
@@ -1124,6 +1146,8 @@ def main(argv=None, *, cwd=None):
                     manifest_bytes = _manifest_bytes(saved_fd)
                     manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
                     manifest = json.loads(manifest_bytes)
+                    marker["body"]["manifest_sha256"] = manifest_hash
+                    _write_marker(marker, proj._fd)
                     info = os.fstat(proj._fd)
                     record = {
                         "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

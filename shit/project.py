@@ -46,7 +46,14 @@ def valid_prune_marker(body):
     """Validate the complete marker format shared by its reader and writer."""
     if not isinstance(body, dict) or not {"pid", "start_utc"} <= body.keys():
         return False
-    if body.keys() - {"pid", "start_utc", "boot_id", "save_id", "outcome"}:
+    if body.keys() - {
+        "pid",
+        "start_utc",
+        "boot_id",
+        "save_id",
+        "outcome",
+        "manifest_sha256",
+    }:
         return False
     if type(body["pid"]) is not int or body["pid"] <= 0:
         return False
@@ -59,6 +66,13 @@ def valid_prune_marker(body):
         or body["save_id"] in (".", "..")
         or "/" in body["save_id"]
         or "\x00" in body["save_id"]
+    ):
+        return False
+    if "manifest_sha256" in body and (
+        "save_id" not in body
+        or not isinstance(body["manifest_sha256"], str)
+        or len(body["manifest_sha256"]) != 64
+        or any(c not in "0123456789abcdef" for c in body["manifest_sha256"])
     ):
         return False
     return "outcome" not in body or (body["outcome"] == "partial" and "save_id" in body)

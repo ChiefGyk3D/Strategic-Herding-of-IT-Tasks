@@ -575,6 +575,35 @@ finally:
             self.assertIn(str(saved), out.getvalue() + err.getvalue())
             self.assertEqual(marker.exists(), not expected)
 
+    def test_recovery_refuses_missing_or_corrupt_saved_copy(self):
+        self.assert_partial_marker("deadline")
+        marker = self.root / ".shit/.prune-in-progress"
+        body = json.loads(marker.read_text())
+        saved = self.state / "shit/prune" / body["save_id"]
+        with (
+            tempfile.TemporaryDirectory(prefix=".proof-235r1", dir=".") as other,
+            patch.dict(os.environ, {"XDG_STATE_HOME": str(Path(other).resolve())}),
+        ):
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertNotEqual(
+                    prune.main(["--clear-marker", "--yes-clear"], cwd=self.root), 0
+                )
+            self.assertTrue(marker.exists())
+        manifest = json.loads((saved / "manifest.json").read_text())
+        payload = saved / "payload" / bytes.fromhex(manifest[0]["path_hex"]).decode()
+        payload.write_bytes(b"corrupted")
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertNotEqual(
+                prune.main(["--clear-marker", "--yes-clear"], cwd=self.root), 0
+            )
+        self.assertTrue(marker.exists())
+
     def test_partial_marker_unknown_shapes_refused(self):
         marker = self.root / ".shit/.prune-in-progress"
         base = {
