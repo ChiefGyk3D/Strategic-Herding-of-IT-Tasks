@@ -169,3 +169,18 @@ class SaveTests(unittest.TestCase):
         self.assertFalse((self.base / "temporary").exists())
         self.assertFalse((self.base / "target").exists())
         self.assertEqual((self.root / "record").read_text(), "record")
+
+    def test_state_handle_stays_pinned_after_path_swap(self):
+        original = prune._state_fd
+        moved = self.state.with_name("moved")
+
+        def swap(path):
+            fd = original(path)
+            self.state.rename(moved)
+            self.state.symlink_to(self.base, target_is_directory=True)
+            return fd
+
+        with mock.patch("shit.prune._state_fd", side_effect=swap):
+            prune.append_audit(self.state, {"outcome": "saved"})
+        self.assertTrue((moved / "prune-audit.log").is_file())
+        self.assertFalse((self.base / "prune-audit.log").exists())

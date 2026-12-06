@@ -80,7 +80,7 @@ def state_directory():
     )
 
 
-def _state(path):
+def _state_fd(path):
     path = Path(path).absolute()
     home = Path(
         os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
@@ -117,9 +117,16 @@ def _state(path):
             info = os.fstat(fd)
             if info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise ValueError("unsafe state directory")
-    finally:
+    except BaseException:
         os.close(fd)
-    return path
+        raise
+    return fd
+
+
+def _state(path):
+    fd = _state_fd(path)
+    os.close(fd)
+    return Path(path).absolute()
 
 
 def _open_entry(root_fd, entry):
@@ -265,12 +272,20 @@ def verify_save(save_dir):
 
 
 def append_audit(state_dir, record):
-    state = _state(state_dir)
+    state_fd = _state_fd(state_dir)
+    try:
+        _append_audit_fd(state_fd, record)
+    finally:
+        os.close(state_fd)
+
+
+def _append_audit_fd(state_fd, record):
     data = (json.dumps(record, sort_keys=True) + "\n").encode()
     fd = os.open(
-        state / "prune-audit.log",
+        "prune-audit.log",
         os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
         0o600,
+        dir_fd=state_fd,
     )
     try:
         info = os.fstat(fd)
