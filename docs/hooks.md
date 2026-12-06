@@ -2,7 +2,7 @@
 
 Run `shit init --hooks` from a repository to install a pre-commit hook. It runs `shit privacy-scan` on the whole working tree, since that scanner does not accept staged paths. Findings block the commit and report counts and locations, not matched text. The scanner may also report a failure rather than a clean result.
 
-The installed hook is readable and executable only by its owner. Running the installer again restores those permissions if they have changed.
+The installed hook is readable and executable only by its owner. Running the installer again replaces a managed hook whose permissions have changed. New hook directories and files are created with owner-only permissions; installation refuses if the umask removes an owner permission needed to run the hook.
 
 If the scanner is unavailable or fails for a reason other than findings, the hook warns and permits the commit. Set `SHIT_HOOK_STRICT=1` to block on those failures. The executable must be on `PATH` when Git runs the hook.
 

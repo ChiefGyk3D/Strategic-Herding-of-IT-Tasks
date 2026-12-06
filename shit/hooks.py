@@ -102,8 +102,24 @@ def manage(root, identity, uninstall=False):
                 if uninstall:
                     return
                 os.mkdir(part, 0o700, dir_fd=current)
-                child = os.open(part, FLAGS, dir_fd=current)
-                os.fchmod(child, 0o700)
+                try:
+                    child = os.open(part, FLAGS, dir_fd=current)
+                except OSError:
+                    _refuse(
+                        "created hook directory is inaccessible; owner cannot run the hook"
+                    )
+                fds.append(child)
+                created = os.fstat(child)
+                if (
+                    not stat.S_ISDIR(created.st_mode)
+                    or created.st_uid != os.geteuid()
+                    or stat.S_IMODE(created.st_mode) != 0o700
+                ):
+                    _refuse(
+                        "unsafe hook directory permissions; owner cannot run the hook"
+                    )
+                current = child
+                continue
             fds.append(child)
             current = child
         result = _read_file(current, "pre-commit", with_stat=True)
@@ -138,9 +154,14 @@ def manage(root, identity, uninstall=False):
             dir_fd=current,
         )
         try:
-            os.fchmod(fd, 0o700)
-            temp_stat = os.fstat(fd)
             with os.fdopen(fd, "wb") as stream:
+                temp_stat = os.fstat(stream.fileno())
+                if (
+                    not stat.S_ISREG(temp_stat.st_mode)
+                    or temp_stat.st_uid != os.geteuid()
+                    or stat.S_IMODE(temp_stat.st_mode) != 0o700
+                ):
+                    _refuse("unsafe hook permissions; owner cannot run the hook")
                 stream.write(SCRIPT)
                 stream.flush()
                 os.fsync(stream.fileno())

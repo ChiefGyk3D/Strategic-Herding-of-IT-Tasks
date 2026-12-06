@@ -37,10 +37,56 @@ class HookTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.hook.stat().st_mode), 0o700)
         self.assertEqual(self.hook.stat().st_mode & 0o077, 0)
         self.hook.chmod(0o755)
+        old_inode = self.hook.stat().st_ino
         self.assertEqual(self.run_init()[0], 0)
+        self.assertNotEqual(self.hook.stat().st_ino, old_inode)
         self.assertEqual(self.hook.read_bytes(), data)
         self.assertEqual(stat.S_IMODE(self.hook.stat().st_mode), 0o700)
         self.assertEqual(self.hook.stat().st_mode & 0o077, 0)
+
+    def test_creation_modes_and_restrictive_umask(self):
+        from shit import hooks
+
+        mkdir, open_file = os.mkdir, os.open
+        with (
+            mock.patch.object(hooks.os, "mkdir", wraps=mkdir) as made,
+            mock.patch.object(hooks.os, "open", wraps=open_file) as opened,
+        ):
+            self.assertEqual(self.run_init()[0], 0)
+        self.assertTrue(
+            any(call.args[:2] == ("hooks", 0o700) for call in made.call_args_list)
+        )
+        self.assertTrue(
+            any(
+                len(call.args) >= 3
+                and str(call.args[0]).startswith(".shit-hook-")
+                and call.args[2] == 0o700
+                for call in opened.call_args_list
+            )
+        )
+        self.assertEqual(stat.S_IMODE(self.hook.parent.stat().st_mode), 0o700)
+
+        self.hook.unlink()
+        old_mask = os.umask(0o177)
+        try:
+            code, error = self.run_init()
+        finally:
+            os.umask(old_mask)
+        self.assertNotEqual(code, 0)
+        self.assertIn("owner cannot run the hook", error)
+        self.assertEqual(list(self.hook.parent.iterdir()), [])
+
+    def test_restrictive_umask_refuses_new_directory(self):
+        old_mask = os.umask(0o177)
+        try:
+            code, error = self.run_init()
+        finally:
+            os.umask(old_mask)
+        self.assertNotEqual(code, 0)
+        self.assertIn("owner cannot run the hook", error)
+        self.assertEqual(stat.S_IMODE(self.hook.parent.stat().st_mode), 0o600)
+        self.hook.parent.chmod(0o700)
+        self.assertFalse(self.hook.exists())
 
     def test_foreign_and_uninstall(self):
         self.hook.parent.mkdir()
