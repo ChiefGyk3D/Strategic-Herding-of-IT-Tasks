@@ -408,6 +408,7 @@ def main(argv=None, *, cwd=None):
         root, identity = project.discover_root_identity(cwd or os.getcwd())
         proj = project.Project.open(root, identity)
         entries = plan(proj._fd)
+        print("Dry run: no files will be deleted")
         for entry in entries[:PRINT_LIMIT]:
             print(f"{json.dumps(entry.path, ensure_ascii=True)} {entry.size}")
         print(f"{len(entries)} entries, {sum(e.size for e in entries)} bytes")
