@@ -1,26 +1,42 @@
 """Explicitly record the work a project start attaches to."""
 
-import argparse
 import json
 import os
 import sys
 
-from . import commands, project, records, store, store_tasks
+from . import _cli, commands, project, records, store, store_tasks
 from .errors import (
     FAILED_CLOSED,
     INTERNAL,
     OK,
     PRECONDITION,
+    REJECTED,
     USAGE,
     ShitError,
 )
+
+
+def _attachment(line):
+    try:
+        row = records.parse(line)
+        if set(row) != {"kind", "task_id", "time"} or row["kind"] != "attach":
+            raise ShitError(REJECTED)
+        task_id = row["task_id"]
+        if task_id is not None and (
+            not isinstance(task_id, str) or not records.SLUG.fullmatch(task_id)
+        ):
+            raise ShitError(REJECTED)
+        records._stamp(row, "time")
+        return row
+    except ShitError:
+        raise ShitError(REJECTED) from None
 
 
 def main(argv=None, *, cwd=None, stdin=None, stdout=None, stderr=None):
     inp = stdin if stdin is not None else sys.stdin
     out = stdout if stdout is not None else sys.stdout
     err = stderr if stderr is not None else sys.stderr
-    parser = argparse.ArgumentParser(prog="shit attach", allow_abbrev=False)
+    parser = _cli.SafeParser(prog="shit attach", allow_abbrev=False)
     parser.add_argument("--to", help="new or existing:TASK_ID")
     try:
         args = parser.parse_args(argv)
@@ -92,7 +108,7 @@ def main(argv=None, *, cwd=None, stdin=None, stdout=None, stderr=None):
             with proj.locked():
                 path = "attachments.jsonl"
                 data = proj.read(path, limit=1048576) if proj.exists(path) else b""
-                existing = [json.loads(line) for line in data.splitlines()]
+                existing = [_attachment(line) for line in data.splitlines()]
                 if not any(
                     row.get("kind") == "attach" and row.get("task_id") == task_id
                     for row in existing
