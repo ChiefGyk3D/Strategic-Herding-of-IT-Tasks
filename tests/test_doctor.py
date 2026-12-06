@@ -96,12 +96,68 @@ class DoctorTests(unittest.TestCase):
         with mock.patch.object(cli_doctor.shutil, "which", return_value=None):
             code, output = self.run_doctor()
         self.assertEqual(code, 0)
-        self.assertIn("missing", output)
+        self.assertIn("optional", output)
 
     def test_wal_refused(self):
         self.init_store()
-        (self.repo / ".shit" / (cli_doctor.store.DB_NAME + "-wal")).touch()
+        (self.repo / ".shit" / (cli_doctor.store.DB_NAME + "-wal")).write_bytes(b"x")
         self.assertEqual(self.run_doctor()[0], 8)
+
+    def test_full_directory_mode(self):
+        self.init_store()
+        for mode in (0o701, 0o2700):
+            with self.subTest(mode=mode):
+                (self.repo / ".shit").chmod(mode)
+                code, output = self.run_doctor()
+                self.assertEqual(code, 8)
+                self.assertIn("store folder: too open", output)
+
+    def test_unreadable_head_keeps_store_diagnostics(self):
+        self.init_store()
+        with mock.patch.object(cli_doctor, "_branch", side_effect=OSError):
+            code, output = self.run_doctor()
+        self.assertEqual(code, 0, output)
+        self.assertIn("store: readable", output)
+
+    def test_branch_refname_rules(self):
+        head = self.repo / ".git" / "HEAD"
+        for name, valid in (("feature/foo+bar", True), ("foo..bar", False),
+                            ("foo/.bar", False), ("foo/bar.lock", False),
+                            ("foo@{bar", False), ("@", False), ("foo//bar", False)):
+            with self.subTest(name=name):
+                head.write_text(f"ref: refs/heads/{name}\n")
+                output = self.run_doctor()[1]
+                self.assertIn("branch " + name if valid else "git: unavailable", output)
+
+    def test_configured_prompt_only(self):
+        (self.repo / "config.toml").write_text('[providers.manual]\nadapter = "prompt"\n')
+        with mock.patch.object(cli_doctor.shutil, "which", return_value=None):
+            code, output = self.run_doctor()
+        self.assertEqual(code, 0, output)
+        self.assertIn("adapter prompt:", output)
+        self.assertNotIn("missing", output)
+
+    def test_parent_swap_during_open_refused(self):
+        self.init_store()
+        original = cli_doctor.store.connect_for_migration
+        def swap(*args, **kwargs):
+            folder = self.repo / ".shit"
+            folder.rename(self.repo / ".old-shit")
+            import shutil
+            shutil.copytree(self.repo / ".old-shit", folder)
+            return original(*args, **kwargs)
+        with mock.patch.object(cli_doctor.store, "connect_for_migration", side_effect=swap):
+            self.assertEqual(self.run_doctor()[0], 8)
+
+    def test_wal_appearing_during_open_refused(self):
+        self.init_store()
+        original = cli_doctor.store.connect_for_migration
+        def appear(*args, **kwargs):
+            conn = original(*args, **kwargs)
+            (self.repo / ".shit" / (cli_doctor.store.DB_NAME + "-wal")).write_bytes(b"x")
+            return conn
+        with mock.patch.object(cli_doctor.store, "connect_for_migration", side_effect=appear):
+            self.assertEqual(self.run_doctor()[0], 8)
 
     def test_usage(self):
         with contextlib.redirect_stderr(io.StringIO()):
