@@ -2359,10 +2359,10 @@ def queue_hold_task(conn, task_id, reason, now, *, config=None, met=None, key=No
             raise ShitError(ILLEGAL_TRANSITION)
         lease = queued["lease"]
         actor = "wrapper" if before == "running" else "human"
-        fields = {"task_id": task_id, "actor": actor, "kind": "held", "state_after": "hold-owner",
-                  "hold_kind": "owner"}
+        fields = {"task_id": task_id, "actor": actor, "kind": "held", "state_after": "hold-owner"}
         if lease is not None:
             fields.update({"lease_id": lease["lease_id"], "generation": lease["generation"]})
+        fields["hold_kind"] = "owner"
         _append_entry(conn, fields, now, key)
         frm = {"dispatched": "open", "running": "running", "review": "review"}[before]
         _lifecycle_step(conn, task_id, frm, "blocked", actor, "owner hold", now, reason, "owner")

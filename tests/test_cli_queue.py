@@ -6,7 +6,7 @@ from unittest import mock
 import _bootstrap  # noqa: F401
 from test_store_queue import Base, code_of
 
-from shit import cli_queue, errors, queue_records, store
+from shit import audit_export, cli_queue, errors, queue_records, store
 
 
 class QueueCliTests(unittest.TestCase):
@@ -116,6 +116,34 @@ class RealQueueCliTests(Base):
         out, err = io.StringIO(), io.StringIO()
         code = cli_queue.main(list(args), cwd=str(self.repo), stdout=out, stderr=err)
         return code, out.getvalue(), err.getvalue()
+
+    def test_cli_hold_retry_and_refusals(self):
+        self.task("held")
+        self.claim("held")
+        audit_export.sync(self.proj, self.conn, accept=True)
+        with mock.patch.object(
+            cli_queue.store_queue, "_now", side_effect=lambda: self.tick()
+        ):
+            self.assertEqual(self.command("hold", "held", "--reason", "waiting")[0], 0)
+            self.assertEqual(self.state("held")["state"], "hold-owner")
+            self.assertEqual(self.command("retry", "held")[0], 0)
+            self.assertEqual(self.state("held")["state"], "ready")
+            self.assertEqual(
+                self.command("retry", "held")[0], errors.ILLEGAL_TRANSITION
+            )
+            self.assertEqual(
+                self.command("hold", "held", "--reason", "waiting")[0],
+                errors.ILLEGAL_TRANSITION,
+            )
+
+    def test_text_list_and_status(self):
+        self.task("alpha")
+        code, out, _ = self.command("list")
+        self.assertEqual(code, 0)
+        self.assertEqual(out, "alpha  ready\n")
+        code, out, _ = self.command("status")
+        self.assertEqual(code, 0)
+        self.assertIn("ready: 1\n", out)
 
     def test_mixed_real_store_and_read_only_commands(self):
         for name in (

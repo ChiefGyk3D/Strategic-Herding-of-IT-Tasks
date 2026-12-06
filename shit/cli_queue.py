@@ -102,6 +102,15 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
                     f"{_safe(edge['task_id'])}\n  -> {_safe(edge['needs_id'])} ({_safe(edge['type'])})",
                     file=out,
                 )
+        elif args.action == "list":
+            for task in result["tasks"]:
+                print(f"{_safe(task['task_id'])}  {_safe(task['state'])}", file=out)
+        elif args.action == "status":
+            for state, count in result["counts"].items():
+                print(f"{_safe(state)}: {count}", file=out)
+            print(f"failures: {result['failure_counts']['total']}", file=out)
+            for task, count in result["failure_counts"]["by_task"].items():
+                print(f"  {_safe(task)}: {count}", file=out)
         else:
             print(json.dumps(result, ensure_ascii=True, sort_keys=True), file=out)
         return OK
