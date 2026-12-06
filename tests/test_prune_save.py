@@ -10,6 +10,7 @@ from unittest import mock
 import _bootstrap  # noqa: F401
 
 from shit import prune
+from shit.errors import FAILED_CLOSED, ShitError
 
 
 class SaveTests(unittest.TestCase):
@@ -258,12 +259,25 @@ class SaveTests(unittest.TestCase):
         with self.assertRaises(prune.UnsafeEntry):
             self.save()
 
+    def test_backup_sqlite_error_fails_closed(self):
+        with (
+            mock.patch.object(
+                prune.store.sqlite3,
+                "connect",
+                side_effect=sqlite3.OperationalError("private"),
+            ),
+            self.assertRaises(ShitError) as caught,
+        ):
+            prune.store.backup_database_fd(self.fd, self.fd, None)
+        self.assertEqual(caught.exception.code, FAILED_CLOSED)
+        self.assertNotIn("private", str(caught.exception))
+
     def test_snapshot_cap_checked_before_backup(self):
         with (
             mock.patch(
                 "shit.prune._sqlite_size", return_value=prune.MAX_FILE_BYTES + 1
             ),
-            mock.patch.object(prune, "_backup_sqlite") as backup,
+            mock.patch.object(prune.store, "backup_database_fd") as backup,
             self.assertRaisesRegex(ValueError, "snapshot exceeds"),
         ):
             self.save()
@@ -277,7 +291,9 @@ class SaveTests(unittest.TestCase):
         with (
             mock.patch.object(prune, "MAX_FILE_BYTES", 8),
             mock.patch("shit.prune._sqlite_size", return_value=8),
-            mock.patch.object(prune, "_backup_sqlite", side_effect=oversized) as backup,
+            mock.patch.object(
+                prune.store, "backup_database_fd", side_effect=oversized
+            ) as backup,
             self.assertRaisesRegex(ValueError, "snapshot exceeds save limit"),
         ):
             entries = prune.plan(self.fd)

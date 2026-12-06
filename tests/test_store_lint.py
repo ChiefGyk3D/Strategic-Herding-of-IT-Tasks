@@ -52,6 +52,8 @@ ALLOWED_METHODS = {
     "_check_settings": {"execute"}, "fingerprint": {"execute"}, "expected_fingerprint": {"execute"},
     "write_transaction": {"execute"}, "_fail_transaction": {"execute"}, "_verify_unmapped": {"execute"},
     "_check_json": {"execute"}, "database_image": {"backup", "serialize"},
+    # Prune snapshots only through its verified source and destination descriptors.
+    "backup_database_fd": {"backup"},
     "migration_snapshot": {"execute"}, "migration_application": {"execute"}, "migration_version": {"execute"},
     "migration_foreign_keys": {"execute"}, "migration_begin": {"execute"},
     "migration_foreign_key_check": {"execute"}, "migration_integrity_check": {"execute"},
@@ -87,7 +89,7 @@ ALLOWED_METHODS = {
 IN_TRANSACTION = {"_append_entry", "_lifecycle_step", "_insert_lease", "_renew_lease_row", "_drop_lease", "_take_slot",
                   "_release_slots", "_expire", "_maintain", "_begin"}
 ALLOWED_REFLECTION = {("_open_once", "setconfig")}
-CONNECTORS = {"_open_once", "expected_fingerprint", "database_image"}
+CONNECTORS = {"_open_once", "expected_fingerprint", "database_image", "backup_database_fd"}
 # The only functions that may assemble SQL text: schema DDL from this code's own vocabulary.
 BUILDERS = {(STORE, name) for name in (
     "schema_statements", "_guard", "_no_pair", "_queue_guards", "_lease_guards", "_chain_guard", "_stamp_check",

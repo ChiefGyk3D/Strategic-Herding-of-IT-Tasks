@@ -269,25 +269,6 @@ def _open_entry(root_fd, entry):
         os.close(fd)
 
 
-def _backup_sqlite(source, dest, check):
-    source_db = sqlite3.connect(
-        f"file:/proc/self/fd/{source}?mode=ro&immutable=1",
-        uri=True,
-    )
-    try:
-        dest_db = sqlite3.connect(f"/proc/self/fd/{dest}")
-        try:
-            source_db.backup(
-                dest_db,
-                pages=128,
-                progress=lambda *_: check() if check else None,
-            )
-        finally:
-            dest_db.close()
-    finally:
-        source_db.close()
-
-
 def _copy_file(source, dest, check=None):
     with os.fdopen(os.dup(source), "rb") as src, os.fdopen(os.dup(dest), "wb") as out:
         count = 0
@@ -522,7 +503,7 @@ def save_project(plan, state_dir):
                             )
                             try:
                                 if entry.path == store.DB_NAME:
-                                    _backup_sqlite(source, dest, check)
+                                    store.backup_database_fd(source, dest, check)
                                     if (
                                         snapshot_bytes
                                         - entry.size

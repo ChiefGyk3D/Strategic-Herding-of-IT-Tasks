@@ -2660,6 +2660,30 @@ def audit_chains(conn):
     return out
 
 
+def backup_database_fd(source_fd, dest_fd, check):
+    """Back up between already verified file descriptors."""
+    try:
+        source_db = sqlite3.connect(
+            f"file:/proc/self/fd/{source_fd}?mode=ro&immutable=1",
+            uri=True,
+        )
+        try:
+            dest_db = sqlite3.connect(f"/proc/self/fd/{dest_fd}")
+            try:
+                source_db.backup(
+                    dest_db,
+                    pages=128,
+                    progress=lambda *_: check() if check else None,
+                )
+            finally:
+                dest_db.close()
+        finally:
+            source_db.close()
+
+    except sqlite3.Error:
+        raise ShitError(FAILED_CLOSED) from None
+
+
 def database_image(conn):
     """Return a consistent database backup as bytes."""
     dest = sqlite3.connect(':memory:')

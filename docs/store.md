@@ -64,6 +64,8 @@ An apply slot coordinates cooperating callers only. It does not retain a descrip
 
 Verified by `tests.test_store_queue_adapter.FlowTests.test_apply_targets_refuse_existing_symlinks_and_hard_links`, `tests.test_store_queue_adapter.FlowTests.test_same_physical_target_aliases_cannot_take_two_apply_slots`, and `tests.test_store_queue_safety.WriteOrderTests.test_an_apply_slot_is_taken_after_the_marker_and_released_by_the_finish`.
 
+Prune snapshots use the store backup helper with verified source and destination file descriptors; SQLite errors fail closed.
+
 ## Audit, check, backup, and restore
 
 The database is authoritative. After adapter writes, `.shit/audit-export.txt` is refreshed as a deterministic copy of the event and queue chains. Writers first compare a fully verified export with the database. A database older than or divergent from the export is refused with exit code 8. See [audit-export.md](audit-export.md).
