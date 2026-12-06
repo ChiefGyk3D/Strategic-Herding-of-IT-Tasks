@@ -21,8 +21,8 @@ class InitAttach(unittest.TestCase):
             with patch("sys.stdin", io.StringIO("")):
                 code = cli_tasks.main(["init"], cwd=str(root), stdout=out, stderr=err)
             self.assertEqual(code, 0, err.getvalue())
-            self.assertIn("attach: new (no existing work)", out.getvalue())
-            self.assertIn('"attach": "new"', out.getvalue())
+            self.assertEqual(json.loads(out.getvalue()), {"initialized": True})
+            self.assertEqual(err.getvalue(), "")
             self.assertTrue((root / ".shit" / "store.sqlite3").exists())
 
     def test_flag_new_initializes_without_prompt(self):
@@ -35,7 +35,8 @@ class InitAttach(unittest.TestCase):
                     ["init", "--attach", "new"], cwd=str(root), stdout=out, stderr=err
                 )
             self.assertEqual(code, 0, err.getvalue())
-            self.assertIn('"attach": "new"', out.getvalue())
+            self.assertEqual(json.loads(out.getvalue()), {"initialized": True})
+            self.assertEqual(err.getvalue(), "")
 
     def test_invalid_flag_refuses_before_creating_store(self):
         with tempfile.TemporaryDirectory() as tmp:

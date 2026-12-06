@@ -8,15 +8,14 @@ Creates the `.shit` store in the current project. Run it once, from inside the p
 
 When a store already exists, on a terminal choose `n` for new work or select a numbered existing task, or `q` to cancel. The list shows up to 20 newest tasks by ID and title. EOF, interruption, or three invalid answers cancel without initializing. Input is limited to 64 characters per line.
 
-For a fresh project, init chooses new work without a prompt and prints `attach: new (no existing work)`. `--attach new` also works; `--attach existing:TASK_ID` is refused because there is no store. For an existing store, unattended use requires `--attach new` or `--attach existing:TASK_ID`; without a terminal or this flag, init refuses with exit 8. An existing task must already be in this project's initialized store. Attaching writes an idempotent record under `.shit/attachments/` with the task ID and UTC time; the chosen value is printed in the result.
+For a fresh project, init chooses new work without a prompt or additional output. `--attach new` also works; `--attach existing:TASK_ID` is refused because there is no store. For an existing store, unattended use requires `--attach new` or `--attach existing:TASK_ID`; without a terminal or this flag, init refuses with exit 8. An existing task must already be in this project's initialized store. Attaching writes an idempotent record under `.shit/attachments/` with the task ID and UTC time; the chosen value is printed in the result.
 
 Real output in a new repository:
 
 ```text
 $ shit init --attach new
 {
-  "initialized": true,
-  "attach": "new"
+  "initialized": true
 }
 [exit 0]
 ```

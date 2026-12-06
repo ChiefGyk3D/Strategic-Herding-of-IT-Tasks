@@ -10,7 +10,7 @@
 
 ## Unreleased
 - Check for removed file-protocol state before asking for an attachment choice.
-- Choose new work automatically for a fresh store; require an explicit or prompted attachment choice for an existing store (#236).
+- Choose new work automatically for a fresh store without extra output; require an explicit or prompted attachment choice for an existing store (#236).
 - Add read-only local readiness diagnostics with `shit doctor` (#229).
 - Derive self-review notes from the report model and optional reviewer tool (#227).
 - Enforce configured per-provider claim caps atomically (#184).

@@ -251,7 +251,6 @@ def _init(ns):
                 )
         has_store = existing is not None and existing.exists(store.DB_NAME)
         if ns.attach is None and not has_store:
-            ns.output.write("attach: new (no existing work)\n")
             choice = "new"
         elif ns.attach is None:
             if not _terminal():
@@ -315,7 +314,9 @@ def _init(ns):
         store.init_store(proj, configured.busy_timeout_ms)
     finally:
         proj.close()
-    return {"initialized": True, "attach": "new"}
+    if has_store:
+        return {"initialized": True, "attach": "new"}
+    return {"initialized": True}
 
 
 def _with_project(ns, fn):
