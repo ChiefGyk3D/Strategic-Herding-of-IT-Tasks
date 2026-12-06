@@ -1,4 +1,5 @@
 # Changelog
+- Clarify that prune uses descriptor-confined store helpers rather than the internal marker bypass.
 - Consolidate the README install command list and include every route.
 - Refuse and roll back migration and schema initialization commits when a prune marker appears during the transaction.
 - Recognize retained partial prune markers and require explicit confirmation after showing the saved copy path before clearing them.
