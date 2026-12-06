@@ -54,6 +54,40 @@ class PruneDeletionTests(unittest.TestCase):
         ):
             return prune.main(self.args, cwd=self.root)
 
+    def test_waiting_lock_refuses_detached_or_replaced_store(self):
+        flock = project.fcntl.flock
+        for create in (False, True):
+            for replace in (False, True):
+                with self.subTest(create=create, replace=replace):
+                    opened = project.Project.open(self.root)
+                    store_path = self.root / ".shit"
+                    moved = self.root / "detached-store"
+
+                    def detach(
+                        fd,
+                        operation,
+                        store_path=store_path,
+                        moved=moved,
+                        replace=replace,
+                    ):
+                        store_path.rename(moved)
+                        if replace:
+                            store_path.mkdir()
+                        return flock(fd, operation)
+
+                    try:
+                        with (
+                            patch.object(project.fcntl, "flock", side_effect=detach),
+                            self.assertRaises(ShitError),
+                            opened.locked(create=create),
+                        ):
+                            self.fail("detached store was locked")
+                    finally:
+                        opened.close()
+                        if replace:
+                            store_path.rmdir()
+                        moved.rename(store_path)
+
     def test_post_intent_failure_gets_completion(self):
         with patch.object(
             prune, "delete_project", side_effect=ValueError("source changed since save")

@@ -1,4 +1,5 @@
 # Changelog
+- Refuse a project lock if the pinned store was removed or replaced while the caller waited.
 - Clarify that prune uses descriptor-confined store helpers rather than the internal marker bypass.
 - Consolidate the README install command list and include every route.
 - Refuse and roll back migration and schema initialization commits when a prune marker appears during the transaction.
