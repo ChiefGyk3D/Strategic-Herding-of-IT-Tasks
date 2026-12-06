@@ -1151,9 +1151,9 @@ def main(argv=None, *, cwd=None):
                         delete_project(
                             proj, entries, manifest, verify_before_removal, marker
                         )
-                        proj.check_deadline()
                         deletion_completed = True
                         record["outcome"] = "deleted"
+                        record["store_present"] = False
                         append_audit(state, record)
                     except Exception as exc:
                         if record["outcome"] == "deleted":

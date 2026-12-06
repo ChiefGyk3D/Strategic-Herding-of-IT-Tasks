@@ -72,6 +72,53 @@ class PruneDeletionTests(unittest.TestCase):
         self.assertFalse(records[-1]["may_be_partial"])
         self.assertTrue(records[-1]["store_present"])
 
+    def test_deadline_expiring_after_deletion_keeps_success(self):
+        self._deadline_after_deletion(audit_failure=False)
+
+    def test_deadline_expiring_after_deletion_keeps_audit_failure(self):
+        self._deadline_after_deletion(audit_failure=True)
+
+    def _deadline_after_deletion(self, audit_failure):
+        delete = prune.delete_project
+        check = project.Project.check_deadline
+        append = prune.append_audit
+        completed = False
+
+        def delete_then_expire(*args, **kwargs):
+            nonlocal completed
+            result = delete(*args, **kwargs)
+            completed = True
+            return result
+
+        def deadline(proj):
+            if completed:
+                raise TimeoutError("deadline expired")
+            return check(proj)
+
+        def audit(state, record):
+            if audit_failure and record["outcome"] == "deleted":
+                raise OSError("completion audit failed")
+            return append(state, record)
+
+        with (
+            patch.object(prune, "delete_project", side_effect=delete_then_expire),
+            patch.object(project.Project, "check_deadline", deadline),
+            patch.object(prune, "append_audit", side_effect=audit),
+        ):
+            result = self.run_prune()
+        records = [
+            json.loads(line)
+            for line in (self.state / "shit/prune/prune-audit.log")
+            .read_text()
+            .splitlines()
+        ]
+        self.assertEqual(result == 0, not audit_failure)
+        self.assertEqual(
+            records[-1]["outcome"],
+            "deleted-audit-failed" if audit_failure else "deleted",
+        )
+        self.assertFalse((self.root / ".shit").exists())
+
     def test_deleted_audit_failure_attempts_completion(self):
         original = prune.append_audit
 
