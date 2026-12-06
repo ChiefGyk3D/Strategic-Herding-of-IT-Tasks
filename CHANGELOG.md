@@ -1,5 +1,7 @@
 # Changelog
 
+- List prune in the README and align its command reference with CLI help.
+
 - Keep prune filesystem operations within the reviewed OS surface.
 
 - Sync removed directories before recording prune completion and report sync failures.

@@ -74,7 +74,7 @@ SUMMARY = {
     "pace-guard": "advise on dispatch pace",
     "quota": "read weekly quota pace",
     "privacy-scan": "scan the working tree for secrets and private terms",
-    "prune": "preview or save and delete the project store",
+    "prune": "preview the project store, or save and delete it",
     "threads": "print the request plan for pull request review threads",
     "yardstick": "print measured counts and labeled estimates for the project",
     "assets": "list or copy the packaged role, pack, prompt and template files",
