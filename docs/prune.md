@@ -3,3 +3,5 @@
 `shit prune` lists the current project's `.shit` store without changing it. Names are JSON-escaped, and the output includes the total number of entries and bytes. At most 1,000 names are printed; the totals cover the full inventory. Symbolic links, special files, hard-linked files, and entries on another filesystem cause a refusal.
 
 Prune deletion and confirmations are not available yet. Options intended for deletion currently refuse without changing the store.
+
+Saved SQLite snapshots are limited to 1 GiB: SQLite page count times page size is checked before backup, and the resulting file size is checked afterward. Other saved files have the same per-file limit.

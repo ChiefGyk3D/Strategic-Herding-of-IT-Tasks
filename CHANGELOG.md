@@ -9,6 +9,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Check SQLite snapshot size before and after prune backup.
 - Add verified, owner-only prune snapshots and append-only audit support.
 - Confine prune snapshot creation to verified directory descriptors.
 - Add a read-only prune inventory command; deletion is not yet available.

@@ -126,7 +126,7 @@ class SaveTests(unittest.TestCase):
             mock.patch.object(prune, "MAX_FILE_BYTES", 8),
             mock.patch("shit.prune._sqlite_size", return_value=8),
             mock.patch("shit.store.backup_for_prune", side_effect=oversized),
-            self.assertRaises(ValueError),
+            self.assertRaisesRegex(ValueError, "snapshot exceeds save limit"),
         ):
             entries = prune.plan(self.fd)
             entries[:] = [

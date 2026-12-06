@@ -274,6 +274,8 @@ def save_project(plan, state_dir):
                                 store.backup_for_prune(
                                     f"/proc/self/fd/{source}", f"/proc/self/fd/{dest}"
                                 )
+                                if os.fstat(dest).st_size > MAX_FILE_BYTES:
+                                    raise ValueError("snapshot exceeds save limit")
                                 os.fsync(dest)
                             else:
                                 _copy_file(source, dest)
