@@ -274,6 +274,18 @@ def _load(project, conn, kind, record_id, task_id=None):
     return record
 
 
+def _review_result(project, conn, review):
+    report = _load(project, conn, "report", review["report_id"], review["task_id"])
+    author, reviewer = report.get("model"), review.get("reviewer_tool")
+    if not author or not reviewer or not author.strip() or not reviewer.strip():
+        note = "UNKNOWN: author or reviewer tool is unknown"
+    elif author.strip().casefold() == reviewer.strip().casefold():
+        note = "SELF-REVIEW"
+    else:
+        note = "different tool names reported"
+    return {**review, "review_note": note}
+
+
 def show(project, kind, record_id, *, busy_timeout_ms=None):
     if kind not in commands.DIRS:
         raise ShitError(USAGE)
@@ -283,7 +295,8 @@ def show(project, kind, record_id, *, busy_timeout_ms=None):
         conn = _connect(project, False, busy_timeout_ms)
         try:
             with store.read_snapshot(conn):
-                return _load(project, conn, kind, record_id)
+                record = _load(project, conn, kind, record_id)
+                return _review_result(project, conn, record) if kind == "review" else record
         finally:
             conn.close()
 
@@ -315,7 +328,7 @@ def _add(project, kind, record, check, busy_timeout_ms):
             audit_export.after_commit(project, conn)
             _fault("committed")
             _check_published(project, conn, kind, record_id)
-            return current
+            return _review_result(project, conn, current) if kind == "review" else current
         finally:
             conn.close()
 
@@ -362,9 +375,11 @@ def add_report(project, *, task_id, report_id, outcome, summary, evidence_ids, a
     return _add(project, "report", record, check, busy_timeout_ms)
 
 
-def add_review(project, *, task_id, review_id, report_id, verdict, summary, actor, now=None, busy_timeout_ms=None):
+def add_review(project, *, task_id, review_id, report_id, verdict, summary, actor, reviewer_tool=None, now=None,
+               busy_timeout_ms=None):
+    extra = {} if reviewer_tool is None else {"reviewer_tool": reviewer_tool}
     record = commands._base("review", review_id, task_id, actor, now, report_id=report_id, verdict=verdict,
-                            summary=summary)
+                            summary=summary, **extra)
 
     def check(conn, task, rec):
         if task["state"] != "review":
