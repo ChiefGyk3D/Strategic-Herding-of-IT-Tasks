@@ -8,6 +8,7 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [Records](records.md): add evidence, reports, reviews and decisions, including review tool labels.
 - [Getting started](getting-started.md): install the command and the role files.
 - [Team testing](team-testing.md): run a small coworker pilot and report feedback.
+- [Doctor](doctor.md): check local readiness without writing.
 - [Command reference](commands.md): every `shit` command.
 - [Configuration](config.md): every setting, its default and its effect.
 - [FAQ](faq.md): common questions and errors.

@@ -4,6 +4,7 @@
 
 | Command | What it does | Page |
 |---|---|---|
+| `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
 | `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |
 | `shit init` | create the .shit store or manage the privacy hook | [init.md](init.md) |
@@ -36,3 +37,7 @@ Settings for every command live in [config.md](config.md).
 6. `shit privacy-scan` before you publish anything.
 
 `tests/test_docs.py` also checks that no document names a `shit` command that is not routed.
+
+## Doctor
+
+Run `shit doctor` for read-only readiness checks; see [doctor](doctor.md).
