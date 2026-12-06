@@ -12,6 +12,8 @@
 
 ## Unreleased
 - Restore the original idempotent, scriptable init behavior (#236).
+- Document the queue command and its actions in the command reference and README (#232).
+- Add queue inspection, owner hold, and retry commands (#232).
 - Add read-only local readiness diagnostics with `shit doctor` (#229).
 - Derive self-review notes from the report model and optional reviewer tool (#227).
 - Enforce configured per-provider claim caps atomically (#184).

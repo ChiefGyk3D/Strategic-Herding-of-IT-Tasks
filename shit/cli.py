@@ -19,6 +19,7 @@ from . import (
     cli_approval,
     cli_attach,
     cli_doctor,
+    cli_queue,
     cli_store,
     cli_tasks,
     pace_guard,
@@ -34,6 +35,7 @@ from .errors import OK, USAGE
 # yardstick add or need none.
 ROUTES = {
     "doctor": (cli_doctor, False),
+    "queue": (cli_queue, False),
     "approval": (cli_approval, False),
     "store": (cli_store, False),
     "init": (cli_tasks, True),
@@ -58,6 +60,7 @@ ROUTES = {
 
 SUMMARY = {
     "doctor": "check local project readiness",
+    "queue": "inspect the queue, hold tasks or retry failed tasks",
     "approval": "record or inspect the approval tier",
     "store": "migrate a verified store",
     "init": "create the .shit store",

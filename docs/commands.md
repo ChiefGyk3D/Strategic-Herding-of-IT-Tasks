@@ -5,6 +5,12 @@
 | Command | What it does | Page |
 |---|---|---|
 | `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
+| `shit queue` | inspect the queue, hold tasks or retry failed tasks | [queue.md](queue.md) |
+| `shit queue status` | show queue state and failure counts | [queue.md](queue.md) |
+| `shit queue graph` | show task dependencies | [queue.md](queue.md) |
+| `shit queue list` | list tasks, optionally filtered by state | [queue.md](queue.md) |
+| `shit queue hold` | place a task on owner hold | [queue.md](queue.md) |
+| `shit queue retry` | retry a failed task | [queue.md](queue.md) |
 | `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |
 | `shit attach` | record a work attachment | [attach.md](attach.md) |
