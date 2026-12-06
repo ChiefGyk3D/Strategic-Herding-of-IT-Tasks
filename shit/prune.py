@@ -48,7 +48,7 @@ def _prune_marker(directory):
     marker = {"fd": fd, "present": True}
     try:
         body = {
-            "pid": os.getpid(),
+            "pid": int(os.readlink("/proc/self")),
             "start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         try:

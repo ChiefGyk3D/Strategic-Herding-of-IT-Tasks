@@ -813,6 +813,8 @@ OS_ALLOWED_ATTRS = frozenset({
     "umask", "unlink", "write", "rmdir",
     # Descriptor rewind, offset-preserving SQLite header read, and free-space preflight.
     "lseek", "SEEK_SET", "pread", "statvfs",
+    # Truncate the pinned prune marker before rewriting its contents.
+    "ftruncate",
 })
 
 # `os.path` is a module (it re-exports `os` and `sys`), so it is never a safe value itself: it may only be the base
