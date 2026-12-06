@@ -10,7 +10,8 @@ import time
 from dataclasses import dataclass
 from typing import Protocol
 
-from . import _cli, adapters, backend, project
+from . import _cli, adapters, backend, brief, project
+from ._text import decode
 from .errors import OK, USAGE, ContractError, ShitError
 
 DEFAULT_MAX_OUTPUT = 1024 * 1024
@@ -36,20 +37,18 @@ def resolve_plan(project, task_id, adapter, overrides):
     if any(flag not in worker.safe_extra_args for flag in overrides):
         raise ContractError(USAGE, "unknown override")
     selected = backend.resolve(project)
-    task = selected.tasks.get_task(
-        project, task_id, busy_timeout_ms=selected.busy_timeout_ms
-    )
-    prompt = task["title"] + "\n" + task["summary"]
-    argv, stdin = worker.command({}, prompt, tuple(overrides))
+    selected.tasks.get_task(project, task_id, busy_timeout_ms=selected.busy_timeout_ms)
+    text = decode(project.read(f"briefs/{task_id}.md", limit=brief.MAX_BYTES))
+    plan = worker.prepare(text, config={"extra_args": list(overrides)})
     return adapters.Plan(
-        worker.name,
-        prompt,
-        argv,
-        stdin,
-        worker.default_permissions,
-        (),
-        tuple(name for name in worker_env(worker) if name not in BASE_ENV),
-        600,
+        plan.adapter,
+        plan.prompt,
+        plan.argv,
+        plan.stdin,
+        plan.permissions,
+        plan.files,
+        plan.env_allow,
+        plan.timeout,
         tuple(overrides),
     )
 
@@ -180,9 +179,7 @@ def _handle(ns):
             "overrides": list(plan.overrides),
         }
         return (
-            OK
-            if result.exit_code == 0 and not result.timed_out
-            else _cli.TOOL_UNAVAILABLE,
+            _cli.TOOL_UNAVAILABLE if result.timed_out else result.exit_code,
             [json.dumps(info) if ns.json else str(info)],
         )
     finally:
