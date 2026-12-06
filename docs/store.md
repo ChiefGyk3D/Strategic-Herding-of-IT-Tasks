@@ -116,4 +116,4 @@ Prune reads SQLite size, schema version and open-task state through descriptor-c
 
 A valid stale prune marker can be cleared with `shit prune --clear-marker` under the store lock. Unknown or hostile markers require manual inspection and removal; store opens refuse all marker states.
 
-Write transactions check the pinned store directory for a prune marker before beginning.
+Write transactions check the pinned store directory for a prune marker before beginning and before committing. Schema initialization and migration also check before committing; a marker refusal rolls back their transaction. Verified by `tests.test_prune_delete.PruneDeletionTests.test_migration_started_before_marker_rolls_back_at_commit`.

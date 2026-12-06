@@ -1384,6 +1384,7 @@ def _install_schema(conn):
         if empty:
             for sql in schema_statements():
                 conn.execute(sql)
+        _guard_connection(conn)
         conn.execute("COMMIT")
     except BaseException:
         with contextlib.suppress(sqlite3.Error):
@@ -4237,6 +4238,11 @@ def migration_set_version(conn, after_statement, index):
 
 
 def migration_commit(conn):
+    try:
+        _guard_connection(conn)
+    except BaseException as exc:
+        _fail_transaction(conn, exc)
+        raise
     conn.execute("COMMIT")
 
 

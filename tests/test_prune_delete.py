@@ -228,6 +228,18 @@ class PruneDeletionTests(unittest.TestCase):
         self.assertFalse(conn.in_transaction)
         self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], original)
 
+    def test_migration_started_before_marker_rolls_back_at_commit(self):
+        conn = store.connect_for_migration(self.root / ".shit/store.sqlite3")
+        self.addCleanup(conn.close)
+        original = conn.execute("PRAGMA user_version").fetchone()[0]
+        store.migration_begin(conn)
+        conn.execute(f"PRAGMA user_version = {original + 1}")
+        (self.root / ".shit/.prune-in-progress").write_text("in progress\n")
+        with self.assertRaises(ShitError):
+            store.migration_commit(conn)
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], original)
+
     def test_migration_open_refuses_prune_marker_and_internal_bypass(self):
         marker = self.root / ".shit/.prune-in-progress"
         marker.write_text("in progress\n")
