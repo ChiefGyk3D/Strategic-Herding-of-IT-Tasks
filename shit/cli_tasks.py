@@ -129,6 +129,7 @@ def _report_args(a):
 
 
 def _review_args(a):
+    a.add_argument("--reviewer-tool")
     a.add_argument("--report", required=True)
     a.add_argument("--verdict", required=True, choices=artifacts.VERDICTS)
     a.add_argument("--summary", required=True)
@@ -290,6 +291,7 @@ def _review_run(ns):
             task_id=ns.task,
             review_id=ns.id,
             report_id=ns.report,
+            reviewer_tool=ns.reviewer_tool,
             verdict=ns.verdict,
             summary=ns.summary,
             actor=ns.actor,

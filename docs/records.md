@@ -5,7 +5,7 @@ Four record kinds attach to a task. Each command has `add` and `show`:
 ```text
 shit evidence add TASK ID --actor ACTOR --path PATH --description TEXT
 shit report   add TASK ID --actor ACTOR --outcome {informational,success,blocked,failed} --summary TEXT [--evidence ID ...]
-shit review   add TASK ID --actor ACTOR --report REPORT_ID --verdict {pass,changes,fail} --summary TEXT
+shit review   add TASK ID --actor ACTOR --report REPORT_ID --verdict {pass,changes,fail} --summary TEXT [--reviewer-tool NAME]
 shit decision add TASK ID --actor ACTOR --status {proposed,accepted,rejected,superseded} --question TEXT --choice TEXT --rationale TEXT [--supersedes ID]
 shit KIND show ID
 ```
@@ -55,7 +55,7 @@ $ shit report add t-1 r-1 --actor wrapper --outcome success --summary "Login for
 
 ## Review
 
-A reviewer's verdict on one report. `shit close` needs the latest review to be a `pass` recorded by a human on a successful report (see [close.md](close.md)).
+A reviewer's verdict on one report. Optionally supply `--reviewer-tool NAME` (up to 500 characters) and the report author with `--model NAME`. The add and show output derives `SELF-REVIEW` when both names match after trimming and case folding; a missing name yields an `UNKNOWN` note. `shit check` notes each task with a matching review without changing its exit code. The stored review contains the reviewer name, not the derived note; the audit event remains unchanged. `shit close` needs the latest review to be a `pass` recorded by a human on a successful report (see [close.md](close.md)).
 
 ```text
 $ shit review add t-1 v-1 --actor human --report r-1 --verdict pass --summary "Looks right"
@@ -68,7 +68,8 @@ $ shit review add t-1 v-1 --actor human --report r-1 --verdict pass --summary "L
   "actor": "human",
   "report_id": "r-1",
   "verdict": "pass",
-  "summary": "Looks right"
+  "summary": "Looks right",
+  "review_note": "UNKNOWN: author or reviewer tool is unknown"
 }
 ```
 
