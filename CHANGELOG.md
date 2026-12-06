@@ -1,5 +1,7 @@
 # Changelog
 
+- Exercise the prune marker across process boundaries and document its writer limitations and recovery.
+
 - Record phase-specific prune deletion failures and recovery details.
 
 - Keep prune database reads in the store and fail closed on SQLite errors.

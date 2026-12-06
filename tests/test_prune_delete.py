@@ -149,8 +149,7 @@ class PruneDeletionTests(unittest.TestCase):
         with patch.object(prune, "_has_open_tasks", side_effect=check):
             self.assertEqual(self.run_prune(), 0)
 
-    def test_prune_marker_blocks_other_process_writer(self):
-        original = prune._has_open_tasks
+    def test_prune_marker_blocks_other_process_writer_at_each_stage(self):
         script = """
 import sys
 from shit import project, store
@@ -160,17 +159,21 @@ opened = project.Project.open(root, identity)
 try:
     try:
         conn = store.connect(opened)
-        conn.execute("INSERT INTO meta (key, value) VALUES ('proof', 'written')")
-        conn.commit()
+        conn.execute("CREATE TABLE prune_writer_proof (value TEXT)")
+        conn.execute("INSERT INTO prune_writer_proof VALUES ('written')")
         conn.close()
-    except ShitError:
-        sys.exit(0)
+    except ShitError as exc:
+        sys.exit(0 if 'prune in progress' in exc.message else 2)
     sys.exit(1)
 finally:
     opened.close()
 """
+        stages = []
+        marker = self.root / ".shit/.prune-in-progress"
 
-        def check(entries):
+        def probe(stage):
+            self.assertTrue(marker.is_file(), stage)
+            stages.append(stage)
             result = subprocess.run(
                 [sys.executable, "-c", script, str(self.root)],
                 cwd=Path(__file__).resolve().parent.parent,
@@ -179,10 +182,45 @@ finally:
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr.decode())
-            return original(entries)
 
-        with patch.object(prune, "_has_open_tasks", side_effect=check):
+        plan, check, save, delete = (
+            prune.plan,
+            prune._has_open_tasks,
+            prune.save_project,
+            prune.delete_project,
+        )
+
+        def inventory(*args, **kwargs):
+            probe("inventory")
+            return plan(*args, **kwargs)
+
+        def tasks(*args, **kwargs):
+            probe("tasks")
+            return check(*args, **kwargs)
+
+        def saving(*args, **kwargs):
+            probe("save")
+            return save(*args, **kwargs)
+
+        def deleting(*args, **kwargs):
+            probe("deletion")
+            return delete(*args, **kwargs)
+
+        with (
+            patch.object(prune, "plan", side_effect=inventory),
+            patch.object(prune, "_has_open_tasks", side_effect=tasks),
+            patch.object(prune, "save_project", side_effect=saving),
+            patch.object(prune, "delete_project", side_effect=deleting),
+        ):
             self.assertEqual(self.run_prune(), 0)
+        self.assertEqual(stages, ["inventory", "tasks", "save", "deletion"])
+        self.assertFalse(marker.exists())
+
+    def test_marker_removed_after_refusal(self):
+        marker = self.root / ".shit/.prune-in-progress"
+        with patch.object(prune, "_has_open_tasks", return_value=True):
+            self.assertNotEqual(self.run_prune(), 0)
+        self.assertFalse(marker.exists())
 
     def test_deadline_mid_deletion_reports_partial(self):
         (self.root / ".shit/zz_one").write_text("one")
