@@ -71,7 +71,7 @@ ALLOWED_METHODS = {
     # queue operations (issue 61, C4): reads, the in-transaction writers, and the operations that hold a transaction.
     "queue_entries": {"execute"}, "_task_entries": {"execute"}, "_latest_queue_state": {"execute"},
     "_queue_tip": {"execute"}, "_task_edges": {"execute"}, "_keyed": {"execute"}, "queue_entry_for_key": {"execute"},
-    "_check_population": {"execute"}, "_due_leases": {"execute"}, "_waiting": {"execute"},
+    "_check_population": {"execute"}, "_due_leases": {"execute"}, "_provider_capacity": {"execute"}, "_waiting": {"execute"},
     "queue_snapshot": {"execute"}, "queue_apply_start": {"execute"}, "queue_add_edges": {"execute"},
     "queue_remove_edge": {"execute"},
     "_append_entry": {"execute"}, "_lifecycle_step": {"execute"}, "_insert_lease": {"execute"},

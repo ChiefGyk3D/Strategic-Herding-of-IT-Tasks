@@ -1708,7 +1708,7 @@ def _stamp_or_reject(now):
     if not isinstance(now, str) or not records.TIMESTAMP.fullmatch(now):
         raise ShitError(REJECTED)
     try:
-        datetime.strptime(now, _STAMP_FORMAT)
+        datetime.strptime(now, _STAMP_FORMAT).replace(tzinfo=UTC)
     except ValueError:
         raise ShitError(REJECTED) from None
     return now
@@ -1981,6 +1981,14 @@ def _due_leases(conn, now):
     return [task_id for task_id, expires in rows if expires is None or now >= expires]
 
 
+def _provider_capacity(conn, provider):
+    """Read unidentified leases and the provider's live lease count."""
+    unidentified = conn.execute(
+        "SELECT 1 FROM leases WHERE provider IS NULL AND worker_kind != 'human' LIMIT 1").fetchone()
+    count = conn.execute("SELECT COUNT(*) FROM leases WHERE provider = ?", (provider,)).fetchone()[0]
+    return unidentified, count
+
+
 def _waiting(conn):
     return [row[0] for row in conn.execute(
         "SELECT q.task_id FROM queue_entries q WHERE q.seq = (SELECT max(m.seq) FROM queue_entries m WHERE m.task_id = "
@@ -2201,6 +2209,15 @@ def queue_claim(conn, request, now, *, config=None, met=None, key=None, provider
         if step == "apply":
             for pre in dependencies.apply_prerequisites(_task_edges(conn, task_id), task_id):
                 if not _apply_finished(conn, pre):
+                    raise ShitError(ILLEGAL_TRANSITION)
+        if provider_policy is not None and provider_policy.caps_enabled:
+            if kind != "human" and "provider" not in request:
+                raise ShitError(USAGE)
+            if kind != "human" and "provider" in request and request["provider"] in provider_policy.caps:
+                unidentified, count = _provider_capacity(conn, request["provider"])
+                if unidentified:
+                    raise ShitError(ILLEGAL_TRANSITION)
+                if count >= provider_policy.caps[request["provider"]]:
                     raise ShitError(ILLEGAL_TRANSITION)
         lease = {"schema": "lease", "schema_version": 1, "task_id": task_id, "step": step, "worker": worker,
                  "worker_kind": kind, "lease_id": _new_lease_id(), "generation": queued["generation"] + 1,
