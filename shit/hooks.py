@@ -75,6 +75,10 @@ def _path(gitfd):
         _refuse("cannot safely read repository hook configuration")
     if value is None:
         return [".git", "hooks"]
+    if any(char in value for char in ('"', "'", "\\", ";", "#", "\n", "\r")):
+        _refuse(
+            "unsupported core.hooksPath form: quotes, escapes and comments are not supported"
+        )
     if (
         not value
         or os.path.isabs(value)
@@ -82,6 +86,41 @@ def _path(gitfd):
     ):
         _refuse("core.hooksPath must be a relative path inside the repository")
     return value.split("/")
+
+
+def _remove_managed(fd, original, directory):
+    """Move the inspected hook aside and verify the moved inode before removal."""
+    name = ".shit-removing-" + secrets.token_hex(12)
+    os.rename("pre-commit", name, src_dir_fd=fd, dst_dir_fd=fd)
+    try:
+        try:
+            moved = _read_file(fd, name, with_stat=True)
+            valid = (
+                moved is not None
+                and MARKER in moved[0].splitlines(keepends=True)
+                and (moved[1].st_dev, moved[1].st_ino)
+                == (original.st_dev, original.st_ino)
+            )
+        except (OSError, ShitError):
+            valid = False
+        if not valid:
+            try:
+                os.link(
+                    name,
+                    "pre-commit",
+                    src_dir_fd=fd,
+                    dst_dir_fd=fd,
+                    follow_symlinks=False,
+                )
+            except OSError:
+                _refuse(
+                    f"hook changed during inspection; preserved at {os.path.join(directory, name)}"
+                )
+            os.unlink(name, dir_fd=fd)
+            _refuse("hook changed during inspection; foreign hook preserved")
+        os.unlink(name, dir_fd=fd)
+    except FileNotFoundError:
+        _refuse("hook changed during inspection")
 
 
 def manage(root, identity, uninstall=False):
@@ -135,7 +174,7 @@ def manage(root, identity, uninstall=False):
             )
         if uninstall:
             if existing is not None:
-                os.unlink("pre-commit", dir_fd=current)
+                _remove_managed(current, original, os.path.join(root, *parts))
             return
         if existing == SCRIPT and stat.S_IMODE(original.st_mode) == 0o700:
             return
@@ -174,20 +213,14 @@ def manage(root, identity, uninstall=False):
                         PRECONDITION,
                     )
             else:
-                checked = _read_file(current, "pre-commit", with_stat=True)
-                if checked is None:
-                    _refuse("hook changed during inspection")
-                data, opened = checked
-                now = os.stat("pre-commit", dir_fd=current, follow_symlinks=False)
-                if (
-                    data != existing
-                    or MARKER not in data.splitlines(keepends=True)
-                    or (opened.st_dev, opened.st_ino)
-                    != (original.st_dev, original.st_ino)
-                    or (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino)
-                ):
-                    _refuse("hook changed during inspection")
-                os.rename(name, "pre-commit", src_dir_fd=current, dst_dir_fd=current)
+                _remove_managed(current, original, os.path.join(root, *parts))
+                try:
+                    os.link(name, "pre-commit", src_dir_fd=current, dst_dir_fd=current)
+                except FileExistsError:
+                    _refuse(
+                        "foreign pre-commit hook appeared during installation",
+                        PRECONDITION,
+                    )
             installed = os.stat("pre-commit", dir_fd=current, follow_symlinks=False)
             if not stat.S_ISREG(installed.st_mode) or (
                 installed.st_dev,

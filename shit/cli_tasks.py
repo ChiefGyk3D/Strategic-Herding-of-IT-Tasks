@@ -177,7 +177,12 @@ def _init(ns):
             raise ShitError(USAGE)
         root, identity = _root(ns)
         hooks.manage(root, identity, ns.uninstall)
-        return {"hooks": "uninstalled" if ns.uninstall else "installed"}
+        if ns.uninstall:
+            return {"hooks": "uninstalled"}
+        return {
+            "hooks": "installed",
+            "verify": "Run git config --show-origin --get core.hooksPath; no output means Git uses the repository hooks directory. Any output means Git uses another directory and this hook will not run until that setting is changed or the hook is installed there.",
+        }
     if ns.uninstall:
         raise ShitError(USAGE)
     if ns.backend == "files":

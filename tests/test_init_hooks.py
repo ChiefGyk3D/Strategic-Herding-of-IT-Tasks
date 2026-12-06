@@ -235,7 +235,7 @@ class HookTests(unittest.TestCase):
             result = original(path, *args, **kwargs)
             if path == "pre-commit" and kwargs.get("follow_symlinks") is False:
                 swapped.calls += 1
-                if swapped.calls == 2:
+                if swapped.calls == 1:
                     values = list(result)
                     values[1] += 1
                     return os.stat_result(values)
@@ -251,6 +251,90 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.hook.read_bytes(), hooks.SCRIPT)
         self.assertEqual(stat.S_IMODE(self.hook.stat().st_mode), 0o700)
         self.assertEqual(self.hook.stat().st_mode & 0o077, 0)
+
+    def test_unsupported_hookspath_forms(self):
+        config = self.root / ".git" / "config"
+        for value in (
+            '"custom-hooks"',
+            r"custom\-hooks",
+            "custom # comment",
+            "custom ; comment",
+        ):
+            with self.subTest(value=value):
+                config.write_text(f"[core]\n hooksPath = {value}\n")
+                code, error = self.run_init()
+                self.assertNotEqual(code, 0)
+                self.assertIn("unsupported core.hooksPath form", error)
+                self.assertFalse(self.hook.exists())
+
+    def test_install_prints_verification(self):
+        out, err = io.StringIO(), io.StringIO()
+        code = cli_tasks.main(
+            ["init", "--hooks"], cwd=str(self.root), stdout=out, stderr=err
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("git config --show-origin --get core.hooksPath", out.getvalue())
+        self.assertIn("no output means", out.getvalue())
+        self.assertIn("another directory", out.getvalue())
+
+    def test_move_race_preserves_foreign_hook(self):
+        from shit import hooks
+
+        for uninstall in (True, False):
+            with self.subTest(uninstall=uninstall):
+                if not self.hook.parent.exists():
+                    self.hook.parent.mkdir()
+                self.hook.write_bytes(
+                    hooks.SCRIPT.replace(b"# version 1", b"# version 0")
+                )
+                original_rename = os.rename
+                foreign = b"foreign hook\x00contents\n"
+
+                def race(
+                    src,
+                    dst,
+                    *,
+                    foreign=foreign,
+                    original_rename=original_rename,
+                    **kwargs,
+                ):
+                    self.hook.unlink()
+                    self.hook.write_bytes(foreign)
+                    return original_rename(src, dst, **kwargs)
+
+                with mock.patch.object(hooks.os, "rename", side_effect=race):
+                    code, error = self.run_init(*(["--uninstall"] if uninstall else []))
+                self.assertNotEqual(code, 0)
+                self.assertIn("preserved", error)
+                self.assertEqual(self.hook.read_bytes(), foreign)
+
+    def test_move_race_preserves_foreign_hook_when_restore_blocked(self):
+        from shit import hooks
+
+        self.assertEqual(self.run_init()[0], 0)
+        original_rename, original_link = os.rename, os.link
+        foreign = b"foreign race\n"
+
+        def race(src, dst, **kwargs):
+            self.hook.unlink()
+            self.hook.write_bytes(foreign)
+            return original_rename(src, dst, **kwargs)
+
+        def block(src, dst, **kwargs):
+            self.hook.write_bytes(b"new hook\n")
+            return original_link(src, dst, **kwargs)
+
+        with (
+            mock.patch.object(hooks.os, "rename", side_effect=race),
+            mock.patch.object(hooks.os, "link", side_effect=block),
+        ):
+            code, error = self.run_init("--uninstall")
+        self.assertNotEqual(code, 0)
+        preserved = list(self.hook.parent.glob(".shit-removing-*"))
+        self.assertEqual(len(preserved), 1)
+        self.assertIn(str(preserved[0]), error)
+        self.assertEqual(preserved[0].read_bytes(), foreign)
+        self.assertEqual(self.hook.read_bytes(), b"new hook\n")
 
     def test_uninstall_refuses_inode_swap(self):
         from shit import hooks
