@@ -45,7 +45,12 @@ def _prune_marker(directory):
         0o600,
         dir_fd=directory,
     )
-    marker = {"fd": fd, "present": True}
+    marker = {
+        "fd": fd,
+        "present": True,
+        "deletion_started": False,
+        "store_removed": False,
+    }
     try:
         body = {
             "pid": int(os.readlink("/proc/self")),
@@ -61,9 +66,23 @@ def _prune_marker(directory):
         yield marker
     finally:
         try:
-            _remove_marker(marker, directory)
+            if marker["deletion_started"] and not marker["store_removed"]:
+                if marker["present"]:
+                    try:
+                        _check_marker(marker, directory)
+                        marker["body"]["outcome"] = "partial"
+                        _write_marker(marker, directory)
+                    except (OSError, ValueError):
+                        pass
+                print(
+                    f"shit: saved copy: {_escape(marker.get('saved', 'unknown'))}; "
+                    "inspect the remainder before running shit prune --clear-marker",
+                    file=sys.stderr,
+                )
+            else:
+                _remove_marker(marker, directory)
         finally:
-            os.close(fd)
+            os.close(marker["fd"])
 
 
 def _write_marker(marker, directory):
@@ -885,6 +904,8 @@ def delete_project(proj, entries, manifest, before_first_removal=None, marker=No
                         check(child, entry.path)
                         check(directory, prefix)
                         verify_before_removal()
+                        if marker is not None:
+                            marker["deletion_started"] = True
                         os.rmdir(leaf, dir_fd=directory)
                     finally:
                         os.close(child)
@@ -909,6 +930,8 @@ def delete_project(proj, entries, manifest, before_first_removal=None, marker=No
                             and _sqlite_identity(source) != db_entry["source_identity"]
                         ):
                             raise ValueError("database changed since save")
+                        if marker is not None:
+                            marker["deletion_started"] = True
                         os.unlink(leaf, dir_fd=directory)
                     finally:
                         os.close(source)
@@ -931,8 +954,25 @@ def delete_project(proj, entries, manifest, before_first_removal=None, marker=No
         check_root()
         verify_before_removal()
         if marker is not None:
-            _remove_marker(marker, fd)
-        os.rmdir(project.STORE_NAME, dir_fd=proj._root_fd)
+            marker["deletion_started"] = True
+        try:
+            if marker is not None:
+                _remove_marker(marker, fd)
+            os.rmdir(project.STORE_NAME, dir_fd=proj._root_fd)
+        except BaseException:
+            if marker is not None and not marker["present"]:
+                new_fd = os.open(
+                    MARKER,
+                    os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=fd,
+                )
+                os.close(marker["fd"])
+                marker["fd"] = new_fd
+                marker["present"] = True
+            raise
+        if marker is not None:
+            marker["store_removed"] = True
         _sync_deletion_directory(proj._root_fd, "<project root>", True)
     finally:
         os.close(fd)
@@ -1020,6 +1060,7 @@ def main(argv=None, *, cwd=None):
                     return HUMAN_APPROVAL
                 state = state_directory()
                 saved = save_project(entries, state)
+                marker["saved"] = saved
                 marker["body"]["save_id"] = saved.name
                 _write_marker(marker, proj._fd)
                 state_fd = _state_fd(saved.parent)

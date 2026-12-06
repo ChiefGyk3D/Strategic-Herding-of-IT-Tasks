@@ -327,6 +327,63 @@ finally:
         self.assertTrue((self.root / ".shit").exists())
         self.assertIn("deletion may be partial", err.getvalue())
 
+    def assert_partial_marker(self, failure):
+        (self.root / ".shit/zz_one").write_text("one")
+        (self.root / ".shit/zz_two").write_text("two")
+        original = os.unlink
+        removed = []
+        digest = prune._digest
+        check = project.Project.check_deadline
+
+        def unlink(path, *, dir_fd=None):
+            original(path, dir_fd=dir_fd)
+            removed.append(path)
+            if failure == "exception":
+                raise OSError("injected failure")
+
+        def deadline(obj):
+            if removed and failure == "deadline":
+                raise ShitError(INTERNAL)
+            return check(obj)
+
+        def changed_digest(*args, **kwargs):
+            result = digest(*args, **kwargs)
+            if removed and failure == "hash":
+                return (-1, "changed")
+            return result
+
+        err = io.StringIO()
+        with (
+            patch.object(prune.os, "unlink", side_effect=unlink),
+            patch.object(project.Project, "check_deadline", deadline),
+            patch.object(prune, "_digest", side_effect=changed_digest),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertNotEqual(prune.main(self.args, cwd=self.root), 0)
+        self.assertTrue(removed)
+        marker = self.root / ".shit/.prune-in-progress"
+        self.assertTrue(marker.exists())
+        self.assertEqual(json.loads(marker.read_text())["outcome"], "partial")
+        self.assertIn("shit prune --clear-marker", err.getvalue())
+        self.assertIn("saved copy:", err.getvalue())
+        root, identity = project.discover_root_identity(self.root)
+        opened = project.Project.open(root, identity)
+        try:
+            with self.assertRaises(ShitError):
+                store.connect(opened)
+        finally:
+            opened.close()
+
+    def test_partial_marker_after_deadline(self):
+        self.assert_partial_marker("deadline")
+
+    def test_partial_marker_after_hash_mismatch(self):
+        self.assert_partial_marker("hash")
+
+    def test_partial_marker_after_exception(self):
+        self.assert_partial_marker("exception")
+
     def test_deletion_directory_listings_are_linear(self):
         for i in range(40):
             (self.root / ".shit" / f"item{i}").write_text("x")

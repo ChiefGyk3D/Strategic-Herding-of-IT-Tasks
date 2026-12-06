@@ -46,3 +46,5 @@ Deletion checks each directory against the saved inventory before processing it 
 A valid marker is active while the store lock is held and stale when it is free. Store opens refuse active, stale, and unknown markers. After inspecting the saved copy and audit, run `shit prune --clear-marker` to remove a valid stale marker under the exclusive store lock. The command refuses unknown or hostile entries; inspect and remove those manually. It never removes a marker automatically.
 
 A prune marker also blocks mutations through project handles and write transactions opened before the marker appeared.
+
+If deletion starts but does not remove the store, prune retains the marker and reports the saved copy. Inspect the remainder and saved copy before the owner runs `shit prune --clear-marker`. The marker records a partial outcome when it can be synced.

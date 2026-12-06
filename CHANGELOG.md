@@ -1,4 +1,5 @@
 # Changelog
+- Retain the prune marker after partial deletion and give recovery guidance.
 
 - Classify prune markers and provide locked recovery for valid stale markers.
 
