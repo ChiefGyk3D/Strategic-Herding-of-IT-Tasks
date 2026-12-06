@@ -40,6 +40,8 @@ The confined SQLite store, schema, fingerprint, error mapping, and operations ar
 
 The [threat model](docs/threat-model.md) states the same-user boundary and residual risks. [Bounded work](docs/bounded-work.md), the [task lifecycle](docs/lifecycle.md), and [exit codes](docs/exit-codes.md) complete the store documentation set.
 
+The [run command](docs/run.md) previews and launches a task using an adapter.
+
 ## Review threads
 
 `shit threads` validates a strict dispositions file and prints the exact `gh api` request plan for listing, replying to and resolving the review threads of any pull request; it never starts a process. A small launcher, `scripts/threads_run.py`, sits outside the package and runs the plan with the GitHub CLI when you run it yourself. See [docs/threads.md](docs/threads.md).

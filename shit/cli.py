@@ -22,6 +22,7 @@ from . import (
     pace_guard,
     privacy,
     quota,
+    run,
     threads,
     yardstick,
 )
@@ -31,6 +32,7 @@ from .errors import OK, USAGE
 # The task parser and `threads` take the command name as their first argument; privacy-scan and
 # yardstick add or need none.
 ROUTES = {
+    "run": (run, False),
     "approval": (cli_approval, False),
     "store": (cli_store, False),
     "init": (cli_tasks, True),
@@ -53,6 +55,7 @@ ROUTES = {
 }
 
 SUMMARY = {
+    "run": "run a task through an adapter",
     "approval": "record or inspect the approval tier",
     "store": "migrate a verified store",
     "init": "create the .shit store",

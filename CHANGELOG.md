@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Add a bounded adapter run command with a dry-run preview.
 - Require cleanup evidence in task reports before closing tasks with a cleanup duty.
 
 
