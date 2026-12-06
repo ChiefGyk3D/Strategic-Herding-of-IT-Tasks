@@ -1604,6 +1604,7 @@ def write_transaction(conn):
         _fail_transaction(conn, exc)  # always raises
         raise
     try:
+        _guard_connection(conn)
         conn.execute("COMMIT")
     except BaseException as exc:
         if _in_transaction(conn) is True:

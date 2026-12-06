@@ -143,6 +143,19 @@ class PruneDeletionTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ShitError):
                 operation()
 
+    def test_transaction_started_before_marker_rolls_back_at_commit(self):
+        root, identity = project.discover_root_identity(self.root)
+        opened = project.Project.open(root, identity)
+        self.addCleanup(opened.close)
+        conn = store.connect(opened)
+        self.addCleanup(conn.close)
+        original = conn.execute("PRAGMA user_version").fetchone()[0]
+        with self.assertRaises(ShitError), store.write_transaction(conn):
+            conn.execute(f"PRAGMA user_version = {original + 1}")
+            (self.root / ".shit/.prune-in-progress").write_text("in progress\n")
+        self.assertFalse(conn.in_transaction)
+        self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], original)
+
     def test_migration_open_refuses_prune_marker_and_internal_bypass(self):
         marker = self.root / ".shit/.prune-in-progress"
         marker.write_text("in progress\n")

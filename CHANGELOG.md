@@ -1,3 +1,4 @@
+- Refuse and roll back store transactions that see a prune marker immediately before commit.
 # Changelog
 - Retain the prune marker after partial deletion and give recovery guidance.
 
