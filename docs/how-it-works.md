@@ -36,7 +36,7 @@ shit task move rename review --reason "work ready for review" --actor wrapper
 
 Evidence records a project-relative file's SHA-256 and size. The report references evidence and records an outcome. The review transition is reserved for `wrapper` from `running`. A missing task or file exits 9; unsafe paths exit 5, rejected records exit 3, and illegal moves exit 4. These checks make later changes to the evidence detectable; a hash does not prove the test was appropriate or that the report is true. See [records](records.md) and [exit codes](exit-codes.md).
 
-If an assistant does the edit, give it a bounded task and inspect both the diff and tests yourself. The optional [adapters](adapters.md) prepare a plan or paste-in prompt; they do not launch a process or call a model. Their vendor command flags have not been run in this repository. A fresh-session review by the same tool should be labeled `SELF-REVIEW` by the team; SHIT does not detect that label.
+If an assistant does the edit, give it a bounded task and inspect both the diff and tests yourself. The optional [adapters](adapters.md) prepare a plan or paste-in prompt; they do not launch a process or call a model. Their vendor command flags have not been run in this repository. Record the work tool with the report model field and the reviewer with the optional reviewer tool flag. SHIT derives `SELF-REVIEW` when both names match, ignoring case and surrounding whitespace; missing names produce an `UNKNOWN` note. These operator-supplied names do not establish identity.
 
 ## 3. Review, decide, and close
 
