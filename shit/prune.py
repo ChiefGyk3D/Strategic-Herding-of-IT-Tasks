@@ -32,6 +32,7 @@ MAX_DEPTH = 64
 MAX_SOURCE_BYTES = 8 * 1024**3
 MAX_SNAPSHOT_BYTES = 8 * 1024**3
 SPACE_MARGIN = 64 * 1024**2
+MAX_DELETE_OPERATIONS = 3 * MAX_ENTRIES + 2
 
 
 MOUNTINFO_PATH = "/proc/self/mountinfo"
@@ -792,24 +793,46 @@ def delete_project(proj, entries, manifest, before_first_removal=None):
         current = os.fstat(fd)
         if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
             raise ValueError("project directory changed")
-        remaining = {entry.path: entry for entry in entries}
-        for entry in sorted(
-            entries, key=lambda e: (e.path.count("/"), e.path), reverse=True
-        ):
+        children = {}
+        for entry in entries:
+            parent_path, _, leaf = entry.path.rpartition("/")
+            children.setdefault(parent_path, {})[leaf] = entry
+        operations = 0
+
+        def budget():
+            nonlocal operations
             proj.check_deadline()
-            _check_mounts(os.path.dirname(pinned_path), pinned_path)
-            observed = plan(fd, check, proj.check_deadline)
-            if {e.path: e for e in observed} != remaining:
+            operations += 1
+            if operations > MAX_DELETE_OPERATIONS:
+                raise ValueError("deletion operation budget exceeded")
+
+        def remove_directory(directory, prefix):
+            budget()
+            check(directory, prefix)
+            expected_children = children.get(prefix, {})
+            if set(project.bounded_names(directory)) != set(expected_children):
                 raise ValueError("project contents changed or unexpected entry found")
-            parent, leaf = _save_parent(fd, entry.path, check)
-            try:
-                info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+            for leaf, entry in sorted(expected_children.items(), reverse=True):
+                budget()
+                _check_mounts(os.path.dirname(pinned_path), pinned_path)
+                check(directory, prefix)
+                info = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
                 if (info.st_dev, info.st_ino) != (entry.device, entry.inode):
                     raise ValueError("project entry changed")
-                check(parent, entry.path.rpartition("/")[0])
                 if entry.directory:
-                    verify_before_removal()
-                    os.rmdir(leaf, dir_fd=parent)
+                    child = os.open(
+                        leaf,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                        dir_fd=directory,
+                    )
+                    try:
+                        remove_directory(child, entry.path)
+                        check(child, entry.path)
+                        check(directory, prefix)
+                        verify_before_removal()
+                        os.rmdir(leaf, dir_fd=directory)
+                    finally:
+                        os.close(child)
                 else:
                     source = _open_entry(fd, entry)
                     try:
@@ -824,21 +847,23 @@ def delete_project(proj, entries, manifest, before_first_removal=None):
                         )
                         if _digest(source, proj.check_deadline) != expected:
                             raise ValueError("source changed since save")
-                        check(parent, entry.path.rpartition("/")[0])
+                        check(directory, prefix)
                         verify_before_removal()
                         if (
                             db_entry
                             and _sqlite_identity(source) != db_entry["source_identity"]
                         ):
                             raise ValueError("database changed since save")
-                        os.unlink(leaf, dir_fd=parent)
+                        os.unlink(leaf, dir_fd=directory)
                     finally:
                         os.close(source)
-            finally:
-                os.close(parent)
-            del remaining[entry.path]
-        if plan(fd, check, proj.check_deadline):
-            raise ValueError("unexpected entry found")
+            budget()
+            check(directory, prefix)
+            os.lseek(directory, 0, os.SEEK_SET)
+            if project.bounded_names(directory):
+                raise ValueError("unexpected entry found")
+
+        remove_directory(fd, "")
         info = os.stat(project.STORE_NAME, dir_fd=proj._root_fd, follow_symlinks=False)
         if (info.st_dev, info.st_ino) != (pinned.st_dev, pinned.st_ino):
             raise ValueError("project directory changed")

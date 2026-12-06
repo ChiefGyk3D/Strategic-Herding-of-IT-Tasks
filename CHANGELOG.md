@@ -1,5 +1,6 @@
 # Changelog
 
+- Bound deletion operations and check each directory twice instead of repeatedly inventorying the whole tree.
 - Refuse prune state directories that overlap the project directory.
 - Preserve SQLite backup snapshots and recheck source database identity before prune deletion.
 

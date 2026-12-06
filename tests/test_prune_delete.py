@@ -155,6 +155,54 @@ class PruneDeletionTests(unittest.TestCase):
         self.assertTrue((self.root / ".shit").exists())
         self.assertIn("deletion may be partial", err.getvalue())
 
+    def test_deletion_directory_listings_are_linear(self):
+        for i in range(40):
+            (self.root / ".shit" / f"item{i}").write_text("x")
+        original = project.bounded_names
+        calls = []
+
+        def listing(fd):
+            calls.append(fd)
+            return original(fd)
+
+        with patch.object(project, "bounded_names", side_effect=listing):
+            self.assertEqual(self.run_prune(), 0)
+        self.assertLessEqual(len(calls), 8)
+
+    def test_unexpected_child_during_deletion_is_reported(self):
+        (self.root / ".shit/zz_first").write_text("x")
+        original = os.unlink
+        injected = False
+
+        def unlink(path, *, dir_fd=None):
+            nonlocal injected
+            original(path, dir_fd=dir_fd)
+            if not injected:
+                (self.root / ".shit/intruder").write_text("foreign")
+                injected = True
+
+        err = io.StringIO()
+        with (
+            patch.object(prune.os, "unlink", side_effect=unlink),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertNotEqual(prune.main(self.args, cwd=self.root), 0)
+        self.assertTrue((self.root / ".shit/intruder").exists())
+        self.assertIn("unexpected", err.getvalue())
+
+    def test_deletion_operation_budget_stops_honestly(self):
+        (self.root / ".shit/zz_first").write_text("x")
+        err = io.StringIO()
+        with (
+            patch.object(prune, "MAX_DELETE_OPERATIONS", 1, create=True),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertNotEqual(prune.main(self.args, cwd=self.root), 0)
+        self.assertTrue((self.root / ".shit").exists())
+        self.assertIn("deletion may be partial", err.getvalue())
+
     def test_mountinfo_parser_and_refusal(self):
         root = str(self.root)
         store = root + "/.shit"
@@ -372,28 +420,27 @@ sys.exit(0 if result != 0 else 1)
                     "inner": nested,
                 }[ancestor]
                 destination = self.root.parent / (self.root.name + "-moved")
-                original = prune._save_parent
+                original = prune._open_entry
                 moved = False
 
                 def move_after_open(
                     fd,
                     path,
-                    check=None,
                     *,
                     original=original,
                     source=source,
                     destination=destination,
                 ):
                     nonlocal moved
-                    result = original(fd, path, check)
-                    if check is not None and path == "zz_outer/inner/victim":
+                    result = original(fd, path)
+                    if path.path == "zz_outer/inner/victim":
                         source.rename(destination)
                         moved = True
                     return result
 
                 try:
                     with patch.object(
-                        prune, "_save_parent", side_effect=move_after_open
+                        prune, "_open_entry", side_effect=move_after_open
                     ):
                         self.assertNotEqual(self.run_prune(), 0)
                     self.assertTrue(moved)
