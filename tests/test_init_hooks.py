@@ -6,14 +6,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import _bootstrap  # noqa: F401
+
 from shit import cli_tasks
 
 
 class HookTests(unittest.TestCase):
     def setUp(self):
-        scratch = Path(__file__).resolve().parent.parent / ".proof-230c"
-        scratch.mkdir(exist_ok=True)
-        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         git = self.root / ".git"
