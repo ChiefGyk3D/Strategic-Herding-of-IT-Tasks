@@ -42,7 +42,7 @@ from .errors import (
     ShitError,
 )
 from .log import GENESIS, chain_hash
-from .project import _os_error
+from .project import _os_error, prune_marker_refusal, prune_marker_status
 
 DB_NAME = "store.sqlite3"
 DB_MODE = stat.S_IRUSR | stat.S_IWUSR  # 0600
@@ -751,16 +751,9 @@ def _open(project, busy_timeout_ms, initialize, *, _allow_prune_marker=False):
 def _open_once(project, timeout, initialize, *, migration_name=None, readonly=False, immutable=False, _allow_prune_marker=False):
     _check_directory(project)
     if not _allow_prune_marker:
-        try:
-            os.stat(".prune-in-progress", dir_fd=project._fd, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            raise _os_error(exc) from None
-        else:
-            error = ShitError(PRECONDITION)
-            error.message = f"prune in progress: {os.path.join(project._root, '.prune-in-progress')}"
-            raise error
+        status, _ = prune_marker_status(project._fd)
+        if status != "absent":
+            raise prune_marker_refusal(status, project._root)
     path = _db_path(project) if migration_name is None else os.path.join(project._root, migration_name)
     before = _lstat(path, required=True)
     _verify_sidecars(project, migration_name or DB_NAME)

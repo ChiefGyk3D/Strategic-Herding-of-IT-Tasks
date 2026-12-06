@@ -953,6 +953,9 @@ def main(argv=None, *, cwd=None):
         description="Preview the project store in a dry run, or save and delete it.",
         epilog="Open tasks require --force --force.",
     )
+    parser.add_argument(
+        "--clear-marker", action="store_true", help="clear a valid stale prune marker"
+    )
     parser.add_argument("--yes-prune", action="store_true", help="confirm deletion")
     parser.add_argument(
         "--non-interactive",
@@ -980,12 +983,29 @@ def main(argv=None, *, cwd=None):
         or args.confirm_name is not None
         or args.force
     )
+    if args.clear_marker and destructive:
+        parser.error("--clear-marker cannot be combined with deletion options")
     proj = None
     saved = None
     deleting = False
     try:
         root, identity = project.discover_root_identity(cwd or os.getcwd())
         proj = project.Project.open(root, identity)
+        if args.clear_marker:
+            with proj.locked(hold=args.lock_hold_seconds):
+                status, identity = project.prune_marker_status(proj._fd, locked=True)
+                if status != "stale":
+                    raise project.prune_marker_refusal(status, proj._root)
+                current = os.stat(MARKER, dir_fd=proj._fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino) != identity:
+                    raise project.prune_marker_refusal("unknown", proj._root)
+                os.unlink(MARKER, dir_fd=proj._fd)
+                os.fsync(proj._fd)
+                print("Cleared stale prune marker")
+                return 0
+        status, _ = project.prune_marker_status(proj._fd)
+        if status != "absent":
+            raise project.prune_marker_refusal(status, proj._root)
         with (
             proj.locked(hold=args.lock_hold_seconds),
             _prune_marker(proj._fd) as marker,

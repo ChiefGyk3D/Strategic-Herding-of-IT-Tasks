@@ -67,6 +67,58 @@ class PruneDeletionTests(unittest.TestCase):
         finally:
             opened.close()
 
+    def test_marker_classification_and_clear(self):
+        marker = self.root / ".shit/.prune-in-progress"
+        root, identity = project.discover_root_identity(self.root)
+        opened = project.Project.open(root, identity)
+        self.addCleanup(opened.close)
+        valid = json.dumps({"pid": 123, "start_utc": "2026-01-01T00:00:00Z"})
+        for kind in ("stale", "garbage", "symlink", "directory", "foreign"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    marker.symlink_to("missing")
+                elif kind == "directory":
+                    marker.mkdir()
+                else:
+                    marker.write_text(valid if kind != "garbage" else "bad")
+                owner_patch = (
+                    patch("shit.project.os.getuid", return_value=-1)
+                    if kind == "foreign"
+                    else contextlib.nullcontext()
+                )
+                with owner_patch:
+                    with self.assertRaises(ShitError) as refusal:
+                        store.connect(opened)
+                    self.assertIn(str(marker), refusal.exception.message)
+                    self.assertIn(
+                        "stale" if kind == "stale" else "unknown",
+                        refusal.exception.message,
+                    )
+                    self.assertIn(
+                        "shit prune --clear-marker", refusal.exception.message
+                    )
+                    with (
+                        contextlib.redirect_stdout(io.StringIO()),
+                        contextlib.redirect_stderr(io.StringIO()),
+                    ):
+                        result = prune.main(["--clear-marker"], cwd=self.root)
+                    self.assertEqual(result == 0, kind == "stale")
+                if marker.is_dir():
+                    marker.rmdir()
+                elif marker.is_symlink() or marker.exists():
+                    marker.unlink()
+        marker.write_text(valid)
+        with opened.locked():
+            with self.assertRaises(ShitError) as refusal:
+                store.connect(opened)
+            self.assertIn("active", refusal.exception.message)
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertNotEqual(prune.main(["--clear-marker"], cwd=self.root), 0)
+            self.assertTrue(marker.exists())
+
     def test_open_connection_and_project_mutations_refuse_marker(self):
         root, identity = project.discover_root_identity(self.root)
         opened = project.Project.open(root, identity)

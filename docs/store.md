@@ -113,3 +113,5 @@ Prune saves use a 1 GiB per-file limit, including the SQLite snapshot. The save 
 Save directories, copied files, and manifests are opened relative to verified directory descriptors without following symbolic links. A replaced save directory causes the save to fail.
 
 Prune reads SQLite size, schema version and open-task state through descriptor-confined store helpers; SQLite errors fail closed.
+
+A valid stale prune marker can be cleared with `shit prune --clear-marker` under the store lock. Unknown or hostile markers require manual inspection and removal; store opens refuse all marker states.

@@ -8,6 +8,7 @@ device is refused with exit code 5. Writes replace the file atomically in the sa
 import contextlib
 import errno
 import fcntl
+import json
 import os
 import secrets
 import stat
@@ -36,6 +37,102 @@ MAX_HOLD_SECONDS = 60.0
 
 _NOFOLLOW = os.O_NOFOLLOW
 _CLOEXEC = os.O_CLOEXEC
+
+
+PRUNE_MARKER = ".prune-in-progress"
+
+
+def prune_marker_status(directory, *, locked=False):
+    """Return the marker classification and its pinned identity, without following links."""
+    try:
+        named = os.stat(PRUNE_MARKER, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return "absent", None
+    if (
+        not stat.S_ISREG(named.st_mode)
+        or named.st_uid != os.getuid()
+        or named.st_nlink != 1
+        or named.st_size > 4096
+    ):
+        return "unknown", None
+    try:
+        fd = os.open(
+            PRUNE_MARKER,
+            os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW | _CLOEXEC,
+            dir_fd=directory,
+        )
+        try:
+            info = os.fstat(fd)
+            if (info.st_dev, info.st_ino, info.st_uid, info.st_nlink) != (
+                named.st_dev,
+                named.st_ino,
+                os.getuid(),
+                1,
+            ) or not stat.S_ISREG(info.st_mode):
+                return "unknown", None
+            data = os.read(fd, 4097)
+        finally:
+            os.close(fd)
+        if len(data) > 4096:
+            return "unknown", None
+
+        def pairs(items):
+            result = {}
+            for key, value in items:
+                if key in result:
+                    raise ValueError("duplicate key")
+                result[key] = value
+            return result
+
+        body = json.loads(data, object_pairs_hook=pairs)
+        if (
+            not isinstance(body, dict)
+            or not {"pid", "start_utc"} <= body.keys()
+            or body.keys() - {"pid", "start_utc", "boot_id", "save_id"}
+            or type(body["pid"]) is not int
+            or body["pid"] <= 0
+            or not isinstance(body["start_utc"], str)
+            or not body["start_utc"]
+            or any(
+                not isinstance(body[k], str)
+                for k in ("boot_id", "save_id")
+                if k in body
+            )
+        ):
+            return "unknown", None
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return "unknown", None
+    if locked:
+        return "stale", (info.st_dev, info.st_ino)
+    try:
+        lock_fd = os.open(
+            ".", os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=directory
+        )
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    return "active", None
+                return "unknown", None
+        finally:
+            os.close(lock_fd)
+    except OSError:
+        return "unknown", None
+    return "stale", (info.st_dev, info.st_ino)
+
+
+def prune_marker_refusal(status, root):
+    path = os.path.join(root, PRUNE_MARKER)
+    if status == "active":
+        message = f"active prune marker: {path}"
+    elif status == "stale":
+        message = f"stale prune marker: {path}; recover with shit prune --clear-marker"
+    else:
+        message = f"unknown prune marker: {path}; inspect and remove manually; shit prune --clear-marker only removes valid stale markers"
+    error = ShitError(PRECONDITION)
+    error.message = message
+    return error
 
 
 def _is_main_git_dir(path):

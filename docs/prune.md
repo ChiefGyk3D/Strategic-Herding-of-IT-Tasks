@@ -42,3 +42,5 @@ The lock excludes writers that acquire the same project lock. The marker refuses
 Prune keeps the saved directory open and rechecks the manifest and saved payload hashes immediately before the first removal. A missing or changed saved file stops removal; changes after that check remain a race.
 
 Deletion checks each directory against the saved inventory before processing it and checks again for unexpected leftovers. A prune-wide operation limit and the lock deadline stop deletion if its budget is exhausted; the report warns that deletion may be partial.
+
+A valid marker is active while the store lock is held and stale when it is free. Store opens refuse active, stale, and unknown markers. After inspecting the saved copy and audit, run `shit prune --clear-marker` to remove a valid stale marker under the exclusive store lock. The command refuses unknown or hostile entries; inspect and remove those manually. It never removes a marker automatically.

@@ -1,5 +1,7 @@
 # Changelog
 
+- Classify prune markers and provide locked recovery for valid stale markers.
+
 - Exercise the prune marker across process boundaries and document its writer limitations and recovery.
 
 - Record phase-specific prune deletion failures and recovery details.
