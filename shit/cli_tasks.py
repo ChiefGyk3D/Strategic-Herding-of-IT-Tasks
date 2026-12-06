@@ -219,11 +219,6 @@ def _choose(project, out):
 
 
 def _init(ns):
-    if ns.attach is None and not _terminal():
-        raise ShitError(
-            FAILED_CLOSED,
-            "attachment choice required; use --attach new or --attach existing:ID",
-        )
     if (
         ns.attach is not None
         and ns.attach != "new"
@@ -246,6 +241,19 @@ def _init(ns):
         if exc.code != PRECONDITION:
             raise
     try:
+        if existing is not None:
+            found = file_backend_state.present(existing)
+            if found:
+                raise ShitError(
+                    PRECONDITION,
+                    f"found file-protocol state ({', '.join(found)}); "
+                    "file protocol was removed; start a new store",
+                )
+        if ns.attach is None and not _terminal():
+            raise ShitError(
+                FAILED_CLOSED,
+                "attachment choice required; use --attach new or --attach existing:ID",
+            )
         choice = ns.attach if ns.attach is not None else _choose(existing, ns.output)
         if choice != "new":
             task_id = choice[9:]

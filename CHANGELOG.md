@@ -9,6 +9,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Check for removed file-protocol state before asking for an attachment choice.
 - Choose new or existing work explicitly when initializing a project (#236).
 - Add read-only local readiness diagnostics with `shit doctor` (#229).
 - Derive self-review notes from the report model and optional reviewer tool (#227).
