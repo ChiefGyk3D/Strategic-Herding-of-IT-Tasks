@@ -287,3 +287,52 @@ def append_audit(state_dir, record):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+PRINT_LIMIT = 1000
+
+
+def main(argv=None, *, cwd=None):
+    """Show a bounded inventory; destructive operation is not yet available."""
+    import argparse
+    import sys
+
+    from .errors import CONFINEMENT, HUMAN_APPROVAL, INTERNAL, ShitError
+
+    parser = argparse.ArgumentParser(
+        prog="shit prune", description="Inventory the project store before pruning."
+    )
+    parser.add_argument("--yes-prune", action="store_true")
+    parser.add_argument("--non-interactive", action="store_true")
+    parser.add_argument("--confirm-name")
+    parser.add_argument("--force", action="count", default=0)
+    args = parser.parse_args(argv)
+    if args.yes_prune or args.non_interactive or args.confirm_name or args.force:
+        print("shit: pruning is not available", file=sys.stderr)
+        return HUMAN_APPROVAL
+    proj = None
+    try:
+        root, identity = project.discover_root_identity(cwd or os.getcwd())
+        proj = project.Project.open(root, identity)
+        entries = plan(proj._fd)
+        for entry in entries[:PRINT_LIMIT]:
+            print(f"{json.dumps(entry.path, ensure_ascii=True)} {entry.size}")
+        print(f"{len(entries)} entries, {sum(e.size for e in entries)} bytes")
+        if len(entries) > PRINT_LIMIT:
+            print(f"listing limited to {PRINT_LIMIT} entries")
+        return 0
+    except UnsafeEntry as exc:
+        print(
+            f"shit: unsafe entry {json.dumps(str(exc), ensure_ascii=True)}",
+            file=sys.stderr,
+        )
+        return CONFINEMENT
+    except ShitError as exc:
+        print(f"shit: {exc.message}", file=sys.stderr)
+        return exc.code
+    except (OSError, ValueError):
+        print("shit: internal error", file=sys.stderr)
+        return INTERNAL
+    finally:
+        if proj is not None:
+            proj.close()

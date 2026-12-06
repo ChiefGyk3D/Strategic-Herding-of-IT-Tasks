@@ -30,6 +30,8 @@ The code-built [untrusted model-path registry](docs/untrusted-model-paths.md) re
 The shared [model-output validator](docs/model-output-validation.md) strictly parses bounded JSON and rejects
 unsafe labels and text. It is ready for future adapters; this edition has no model-output caller yet.
 
+The [prune inventory](docs/prune.md) previews the project store; deletion is not yet available.
+
 ## SQLite store and queue
 
 SQLite is the only task, record, dependency, queue, and lease backend. The implementation is in `shit/store.py`, `shit/store_tasks.py`, and `shit/store_queue.py`; record bodies remain files by design. The queue rules are in [docs/queue-spec.md](docs/queue-spec.md), with implementation notes in [docs/queue.md](docs/queue.md).
