@@ -25,6 +25,43 @@ class PlanTests(unittest.TestCase):
             )
             self.assertEqual((root / "dir" / "file").read_bytes(), b"abc")
 
+    def test_global_inventory_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "a").mkdir()
+            (root / "a" / "b").mkdir()
+            (root / "a" / "b" / "file").write_bytes(b"1234")
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                for limit, value, message in (
+                    ("MAX_DEPTH", 2, "depth limit"),
+                    ("MAX_ENTRIES", 2, "entry limit"),
+                    ("MAX_SOURCE_BYTES", 3, "source byte limit"),
+                ):
+                    with (
+                        self.subTest(limit=limit),
+                        mock.patch.object(prune, limit, value),
+                        self.assertRaisesRegex(ValueError, message),
+                    ):
+                        prune.plan(fd)
+                self.assertEqual((root / "a" / "b" / "file").read_bytes(), b"1234")
+            finally:
+                os.close(fd)
+
+    def test_deep_tree_refuses_at_default_depth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            for _ in range(prune.MAX_DEPTH + 1):
+                path = path / "d"
+                path.mkdir()
+            fd = os.open(tmp, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaisesRegex(ValueError, "depth limit"):
+                    prune.plan(fd)
+                self.assertTrue(path.is_dir())
+            finally:
+                os.close(fd)
+
     def test_plan_refuses_other_device(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -12,6 +12,8 @@
 
 ## Unreleased
 
+- Bound prune inventory and snapshot totals, use iterative traversal, and check state filesystem free space.
+
 - Require the project directory name for prune confirmation and refuse `.shit`.
 
 - Sync the prune state directory after saving and each audit record, before deletion proceeds.

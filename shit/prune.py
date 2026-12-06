@@ -26,40 +26,69 @@ class UnsafeEntry(Exception):
     """A store entry cannot safely be included in a prune plan."""
 
 
+MAX_ENTRIES = 200_000
+MAX_DEPTH = 64
+MAX_SOURCE_BYTES = 8 * 1024**3
+MAX_SNAPSHOT_BYTES = 8 * 1024**3
+SPACE_MARGIN = 64 * 1024**2
+
+
 def plan(root_fd, check=None):
-    """Inventory without following links; reject anything other than files and directories."""
+    """Inventory iteratively without following links, subject to global limits."""
     os.lseek(root_fd, 0, os.SEEK_SET)
     entries = Plan(root_fd)
     root_device = os.fstat(root_fd).st_dev
-
-    def walk(fd, prefix):
-        if check is not None:
-            check(fd, prefix)
-        for name in sorted(project.bounded_names(fd)):
-            path = f"{prefix}/{name}" if prefix else name
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if info.st_dev != root_device:
-                raise UnsafeEntry(path)
-            if stat.S_ISDIR(info.st_mode):
-                child = os.open(
-                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
-                )
-                try:
-                    current = os.fstat(child)
-                    if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+    total = 0
+    stack = [(os.dup(root_fd), "", 0)]
+    try:
+        while stack:
+            fd, prefix, depth = stack.pop()
+            try:
+                if check is not None:
+                    check(fd, prefix)
+                for name in sorted(project.bounded_names(fd), reverse=True):
+                    path = f"{prefix}/{name}" if prefix else name
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if info.st_dev != root_device:
                         raise UnsafeEntry(path)
-                    entries.append(Entry(path, 0, True, info.st_dev, info.st_ino))
-                    walk(child, path)
-                finally:
-                    os.close(child)
-            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                entries.append(
-                    Entry(path, info.st_size, False, info.st_dev, info.st_ino)
-                )
-            else:
-                raise UnsafeEntry(path)
-
-    walk(root_fd, "")
+                    if len(entries) >= MAX_ENTRIES:
+                        raise ValueError("inventory exceeds entry limit")
+                    if depth + 1 > MAX_DEPTH:
+                        raise ValueError("inventory exceeds depth limit")
+                    if stat.S_ISDIR(info.st_mode):
+                        child = os.open(
+                            name,
+                            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                            dir_fd=fd,
+                        )
+                        try:
+                            current = os.fstat(child)
+                            if (current.st_dev, current.st_ino) != (
+                                info.st_dev,
+                                info.st_ino,
+                            ):
+                                raise UnsafeEntry(path)
+                            stack.append((child, path, depth + 1))
+                        except BaseException:
+                            os.close(child)
+                            raise
+                        entries.append(Entry(path, 0, True, info.st_dev, info.st_ino))
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        total += info.st_size
+                        if total > MAX_SOURCE_BYTES:
+                            raise ValueError("inventory exceeds source byte limit")
+                        entries.append(
+                            Entry(path, info.st_size, False, info.st_dev, info.st_ino)
+                        )
+                    else:
+                        raise UnsafeEntry(path)
+            finally:
+                os.close(fd)
+    finally:
+        for fd, _, _ in stack:
+            os.close(fd)
+    # Parents must precede children when saving.
+    entries.sort(key=lambda entry: (entry.path.count("/"), entry.path))
     return entries
 
 
@@ -256,6 +285,21 @@ def save_project(plan, state_dir):
         state_path = Path(os.path.realpath(f"/proc/self/fd/{state_fd}"))
         if os.path.commonpath((source_path, state_path)) == str(source_path):
             raise ValueError("state directory inside project")
+        if any(entry.size > MAX_FILE_BYTES for entry in plan if not entry.directory):
+            raise ValueError("file exceeds save limit")
+        snapshot_bytes = sum(entry.size for entry in plan if not entry.directory)
+        for entry in plan:
+            if entry.path == store.DB_NAME and not entry.directory:
+                source = _open_entry(plan.root_fd, entry)
+                try:
+                    snapshot_bytes += max(0, _sqlite_size(source) - entry.size)
+                finally:
+                    os.close(source)
+        if snapshot_bytes > MAX_SNAPSHOT_BYTES:
+            raise ValueError("snapshot exceeds total byte limit")
+        space = os.statvfs(state_fd)
+        if space.f_bavail * space.f_frsize < snapshot_bytes + SPACE_MARGIN:
+            raise ValueError("insufficient free space for snapshot and margin")
         name = f"{source_path.name}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{secrets.token_hex(16)}"
         os.mkdir(name, 0o700, dir_fd=state_fd)
         saved_fd = _open_save_dir(state_fd, name)
@@ -297,6 +341,13 @@ def save_project(plan, state_dir):
                                         dest_db.close()
                                 finally:
                                     source_db.close()
+                                if (
+                                    snapshot_bytes - entry.size + os.fstat(dest).st_size
+                                    > MAX_SNAPSHOT_BYTES
+                                ):
+                                    raise ValueError(
+                                        "snapshot exceeds total byte limit"
+                                    )
                                 if os.fstat(dest).st_size > MAX_FILE_BYTES:
                                     raise ValueError("snapshot exceeds save limit")
                                 os.fsync(dest)
@@ -635,7 +686,14 @@ def main(argv=None, *, cwd=None):
     except ShitError as exc:
         print(f"shit: {exc.message}", file=sys.stderr)
         return exc.code
-    except (OSError, ValueError, sqlite3.Error, StopIteration) as exc:
+    except (
+        OSError,
+        ValueError,
+        sqlite3.Error,
+        StopIteration,
+        MemoryError,
+        RecursionError,
+    ) as exc:
         print(f"shit: prune failed: {exc}", file=sys.stderr)
         if saved is not None:
             print(

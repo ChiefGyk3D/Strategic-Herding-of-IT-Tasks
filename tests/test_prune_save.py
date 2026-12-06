@@ -35,6 +35,21 @@ class SaveTests(unittest.TestCase):
     def save(self):
         return prune.save_project(prune.plan(self.fd), self.state)
 
+    def test_total_snapshot_and_free_space_refuse_before_save(self):
+        entries = prune.plan(self.fd)
+        with (
+            mock.patch.object(prune, "MAX_SNAPSHOT_BYTES", 1),
+            self.assertRaisesRegex(ValueError, "total byte limit"),
+        ):
+            prune.save_project(entries, self.state)
+        with (
+            mock.patch.object(prune, "SPACE_MARGIN", 10**30),
+            self.assertRaisesRegex(ValueError, "insufficient free space"),
+        ):
+            prune.save_project(entries, self.state)
+        self.assertEqual(list(self.state.iterdir()), [])
+        self.assertEqual((self.root / "record").read_text(), "record")
+
     def test_save_and_verify(self):
         saved = self.save()
         self.assertTrue(prune.verify_save(saved))
