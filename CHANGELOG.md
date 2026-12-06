@@ -82,6 +82,8 @@
 - Add verified, owner-only prune snapshots and append-only audit support.
 - Confine prune snapshot creation to verified directory descriptors.
 - Add a read-only prune inventory command; deletion is not yet available.
+- Report preserved hook paths relative to the pinned repository root (#236).
+- Add an optional repository-local privacy pre-commit hook with owner-only permissions (#230).
 - Restore the original idempotent, scriptable init behavior (#236).
 - Document the queue command and its actions in the command reference and README (#232).
 - Add queue inspection, owner hold, and retry commands (#232).

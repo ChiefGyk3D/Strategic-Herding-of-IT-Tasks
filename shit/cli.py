@@ -68,7 +68,7 @@ SUMMARY = {
     "queue": "inspect the queue, hold tasks or retry failed tasks",
     "approval": "record or inspect the approval tier",
     "store": "migrate a verified store",
-    "init": "create the .shit store",
+    "init": "create the .shit store or manage the privacy hook",
     "attach": "record a work attachment",
     "task": "create, show or move a task",
     "evidence": "add or show an evidence record",

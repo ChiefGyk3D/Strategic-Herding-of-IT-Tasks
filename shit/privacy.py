@@ -55,20 +55,38 @@ _STRIP = {"Mn", "Cf", "Cc"}
 # Generic content rules. Each is linear-time on a cleaned line. Placeholders such as <your-token> do
 # not match the assignment rule because the value must start with a non-bracket character.
 CONTENT_RULES = (
-    ("private-key", re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----")),
+    (
+        "private-key",
+        re.compile(r"-----BEGIN (?:[A-Z0-9]+ ){0,3}PRIVATE KEY(?: BLOCK)?-----"),
+    ),
     ("token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}")),
     ("token", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}")),
     ("token", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
     ("token", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}")),
     ("token", re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
-    ("token", re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")),
+    (
+        "token",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+    ),
     ("credential-url", re.compile(r"://[^/\s:@]{1,100}:[^/\s@]{3,100}@")),
-    ("credential", re.compile(
-        r"(?i)\b(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)s?"
-        r"[ \t]{0,20}[:=][ \t]{0,20}[\"']?[^\s\"'<>{}$()\[\]]{8,}")),
-    ("session-url", re.compile(r"(?i)https?://(?:www\.)?claude\.ai/\S{0,200}(?:session|share|chat|code)\S{0,200}")),
-    ("session-url", re.compile(r"(?i)https?://(?:www\.)?chatgpt\.com/(?:c|share)/[A-Za-z0-9-]{8,}")),
+    (
+        "credential",
+        re.compile(
+            r"(?i)\b(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|auth[_-]?token|token)s?"
+            r"[ \t]{0,20}[:=][ \t]{0,20}[\"']?[^\s\"'<>{}$()\[\]]{8,}"
+        ),
+    ),
+    (
+        "session-url",
+        re.compile(
+            r"(?i)https?://(?:www\.)?claude\.ai/\S{0,200}(?:session|share|chat|code)\S{0,200}"
+        ),
+    ),
+    (
+        "session-url",
+        re.compile(r"(?i)https?://(?:www\.)?chatgpt\.com/(?:c|share)/[A-Za-z0-9-]{8,}"),
+    ),
     ("session-url", re.compile(r"(?i)^claude-session:")),
 )
 
@@ -167,14 +185,21 @@ def load_deny(path, repo):
             first, second = os.fstat(fd), os.fstat(again)
         finally:
             os.close(again)
-        if (first.st_dev, first.st_ino) != (second.st_dev, second.st_ino) or not stat.S_ISREG(first.st_mode):
+        if (first.st_dev, first.st_ino) != (
+            second.st_dev,
+            second.st_ino,
+        ) or not stat.S_ISREG(first.st_mode):
             raise ShitError(CONFINEMENT)
     except BaseException:
         os.close(fd)
         raise
     try:
         st = os.fstat(fd)
-        if st.st_nlink != 1 or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600:
+        if (
+            st.st_nlink != 1
+            or st.st_uid != os.geteuid()
+            or stat.S_IMODE(st.st_mode) != 0o600
+        ):
             raise ShitError(CONFINEMENT)
         data = os.read(fd, MAX_DENY_BYTES + 1)
     except OSError:
@@ -248,7 +273,9 @@ class _Walk:
         self.codes = set()
 
     def part(self, name):
-        if name_embeds_secret(name) or (self.terms and _deny_entry(_fold(name), self.terms)):
+        if name_embeds_secret(name) or (
+            self.terms and _deny_entry(_fold(name), self.terms)
+        ):
             return WITHHELD
         return _printable(name)
 
@@ -296,7 +323,11 @@ class _Walk:
 
     def descend(self, dirfd, name, shown, depth):
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dirfd)
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=dirfd,
+            )
         except OSError:
             self.codes.add(CONFINEMENT)
             self.report(shown, 0, "confinement")
@@ -325,14 +356,22 @@ class _Walk:
             self.codes.add(INPUT_LIMIT)
             return
         try:
-            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dirfd)
+            fd = os.open(
+                name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=dirfd,
+            )
         except OSError:
             self.codes.add(CONFINEMENT)
             self.report(shown, 0, "confinement")
             return
         try:
             after = os.fstat(fd)
-            if not stat.S_ISREG(after.st_mode) or after.st_nlink != 1 or (after.st_dev, after.st_ino) != (st.st_dev, st.st_ino):
+            if (
+                not stat.S_ISREG(after.st_mode)
+                or after.st_nlink != 1
+                or (after.st_dev, after.st_ino) != (st.st_dev, st.st_ino)
+            ):
                 self.codes.add(CONFINEMENT)
                 self.report(shown, 0, "confinement")
                 return
@@ -354,7 +393,7 @@ class _Walk:
             self.report(shown, line, label)
 
 
-def scan_repo(repo, terms=(), identity=None):
+def scan_repo(repo, terms=(), identity=None, hook=False):
     """Scan the working tree. Return (exit code, output lines). No matched text is ever included.
 
     The root is opened without following a link; with `identity` (from discovery) a different directory is refused.
@@ -371,6 +410,16 @@ def scan_repo(repo, terms=(), identity=None):
             lines.append(f"{path}:{line} {label}")
         else:
             lines.append(f"{path}:{line}")
+    if hook:
+        hits = [
+            (path, line)
+            for path, line, label in walker.findings
+            if label != "confinement"
+        ]
+        lines = [f"{path}:{line}" for path, line in sorted(hits)]
+        lines.insert(0, f"findings: {len(hits)}")
+        if hits:
+            return _cli.PRIVACY_HIT, lines
     codes = set(walker.codes)
     if any(label != "confinement" for _, _, label in walker.findings):
         codes.add(_cli.PRIVACY_HIT)
@@ -399,16 +448,27 @@ def handler(args):
     root, identity = repo_root_identity(args.repo)
     path = resolve_deny_path(args.deny_file)
     terms = load_deny(path, root) if path else ()
-    return scan_repo(root, terms, identity)
+    return scan_repo(root, terms, identity, args.hook)
 
 
 def add_arguments(parser):
-    parser.add_argument("--repo", default=None, help="repository path (default: current directory)")
-    parser.add_argument("--deny-file", default=None, help="private deny list, outside the repository, mode 600")
+    parser.add_argument(
+        "--hook", action="store_true", help="summarize findings for the repository hook"
+    )
+    parser.add_argument(
+        "--repo", default=None, help="repository path (default: current directory)"
+    )
+    parser.add_argument(
+        "--deny-file",
+        default=None,
+        help="private deny list, outside the repository, mode 600",
+    )
 
 
 def register(subparsers):
-    parser = subparsers.add_parser("privacy-scan", help="scan the working tree for secrets and private terms")
+    parser = subparsers.add_parser(
+        "privacy-scan", help="scan the working tree for secrets and private terms"
+    )
     add_arguments(parser)
     parser.set_defaults(func=handler)
     return parser
@@ -416,7 +476,9 @@ def register(subparsers):
 
 def _build():
     parser = _cli.SafeParser(prog="shit")
-    sub = parser.add_subparsers(dest="command", required=True, parser_class=_cli.SafeParser)
+    sub = parser.add_subparsers(
+        dest="command", required=True, parser_class=_cli.SafeParser
+    )
     register(sub)
     return parser
 
