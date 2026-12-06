@@ -90,7 +90,7 @@ class SaveTests(unittest.TestCase):
                 kwargs["factory"] = BackupConnection
             return real_connect(*args, **kwargs)
 
-        with mock.patch.object(prune.sqlite3, "connect", side_effect=connect):
+        with mock.patch.object(prune.store.sqlite3, "connect", side_effect=connect):
             saved = self.save()
         with real_connect(saved / "payload" / "store.sqlite3") as conn:
             values = conn.execute("SELECT value FROM item ORDER BY value").fetchall()
@@ -259,6 +259,25 @@ class SaveTests(unittest.TestCase):
         with self.assertRaises(prune.UnsafeEntry):
             self.save()
 
+    def test_prune_reads_wrap_sqlite_errors(self):
+        for operation in (
+            prune.store.prune_database_size,
+            prune.store.prune_user_version,
+            prune.store.prune_has_open_tasks,
+        ):
+            with (
+                self.subTest(operation=operation.__name__),
+                mock.patch.object(
+                    prune.store.sqlite3,
+                    "connect",
+                    side_effect=sqlite3.OperationalError("private"),
+                ),
+            ):
+                with self.assertRaises(ShitError) as raised:
+                    operation(self.fd)
+                self.assertEqual(raised.exception.code, FAILED_CLOSED)
+                self.assertNotIn("private", str(raised.exception))
+
     def test_backup_sqlite_error_fails_closed(self):
         with (
             mock.patch.object(
@@ -275,7 +294,7 @@ class SaveTests(unittest.TestCase):
     def test_snapshot_cap_checked_before_backup(self):
         with (
             mock.patch(
-                "shit.prune._sqlite_size", return_value=prune.MAX_FILE_BYTES + 1
+                "shit.store.prune_database_size", return_value=prune.MAX_FILE_BYTES + 1
             ),
             mock.patch.object(prune.store, "backup_database_fd") as backup,
             self.assertRaisesRegex(ValueError, "snapshot exceeds"),
@@ -290,7 +309,7 @@ class SaveTests(unittest.TestCase):
 
         with (
             mock.patch.object(prune, "MAX_FILE_BYTES", 8),
-            mock.patch("shit.prune._sqlite_size", return_value=8),
+            mock.patch("shit.store.prune_database_size", return_value=8),
             mock.patch.object(
                 prune.store, "backup_database_fd", side_effect=oversized
             ) as backup,

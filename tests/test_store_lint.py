@@ -22,7 +22,7 @@ SQL_START = re.compile(r"\s*(select|insert|update|delete|create|drop|alter|pragm
                        r"|replace|vacuum|attach|detach|savepoint|release)\b", re.IGNORECASE)
 # Read-only statements are SELECT and these exact PRAGMA reads (no value, no argument list).
 READ_PRAGMAS = {"application_id", "user_version", "foreign_keys", "synchronous", "trusted_schema", "busy_timeout",
-                "recursive_triggers", "foreign_key_check", "integrity_check"}
+                "recursive_triggers", "foreign_key_check", "integrity_check", "page_count", "page_size"}
 PRAGMA_READ = re.compile(r"\s*pragma\s+([a-z_]+)\s*$", re.IGNORECASE)
 SELECT_ONLY = re.compile(r"\s*select\b", re.IGNORECASE)
 # Modules that open a path around the checks, names that run text as code, and attributes that reach any attribute.
@@ -54,6 +54,7 @@ ALLOWED_METHODS = {
     "_check_json": {"execute"}, "database_image": {"backup", "serialize"},
     # Prune snapshots only through its verified source and destination descriptors.
     "backup_database_fd": {"backup"},
+    "_prune_size_query": {"execute"}, "_prune_version_query": {"execute"}, "_prune_tasks_query": {"execute"},
     "migration_snapshot": {"execute"}, "migration_application": {"execute"}, "migration_version": {"execute"},
     "migration_foreign_keys": {"execute"}, "migration_begin": {"execute"},
     "migration_foreign_key_check": {"execute"}, "migration_integrity_check": {"execute"},
@@ -89,7 +90,7 @@ ALLOWED_METHODS = {
 IN_TRANSACTION = {"_append_entry", "_lifecycle_step", "_insert_lease", "_renew_lease_row", "_drop_lease", "_take_slot",
                   "_release_slots", "_expire", "_maintain", "_begin"}
 ALLOWED_REFLECTION = {("_open_once", "setconfig")}
-CONNECTORS = {"_open_once", "expected_fingerprint", "database_image", "backup_database_fd"}
+CONNECTORS = {"_open_once", "expected_fingerprint", "database_image", "backup_database_fd", "_prune_read_fd"}
 # The only functions that may assemble SQL text: schema DDL from this code's own vocabulary.
 BUILDERS = {(STORE, name) for name in (
     "schema_statements", "_guard", "_no_pair", "_queue_guards", "_lease_guards", "_chain_guard", "_stamp_check",

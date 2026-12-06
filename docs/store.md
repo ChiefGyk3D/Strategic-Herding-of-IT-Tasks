@@ -111,3 +111,5 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 Prune saves use a 1 GiB per-file limit, including the SQLite snapshot. The save and audit directory must be owner-only. Saves are verified against SHA-256 manifest entries before use. This support does not delete project data.
 
 Save directories, copied files, and manifests are opened relative to verified directory descriptors without following symbolic links. A replaced save directory causes the save to fail.
+
+Prune reads SQLite size, schema version and open-task state through descriptor-confined store helpers; SQLite errors fail closed.

@@ -1,5 +1,7 @@
 # Changelog
 
+- Keep prune database reads in the store and fail closed on SQLite errors.
+
 - Refuse store and migration opens while the prune marker exists.
 
 - List prune in the README and align its command reference with CLI help.

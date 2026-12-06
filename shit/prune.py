@@ -5,7 +5,6 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import stat
 import sys
 import time
@@ -350,28 +349,12 @@ def _save_file(parent, name, flags):
     return fd
 
 
-def _sqlite_size(source):
-    connection = sqlite3.connect(
-        f"file:/proc/self/fd/{source}?mode=ro&immutable=1", uri=True
-    )
-    try:
-        pages = connection.execute("PRAGMA page_count").fetchone()[0]
-        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
-        return pages * page_size
-    finally:
-        connection.close()
-
-
 def _sqlite_identity(fd):
     info = os.fstat(fd)
     header = os.pread(fd, 4, 24)
     if len(header) != 4:
-        raise ValueError("invalid SQLite header")
-    conn = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=ro&immutable=1", uri=True)
-    try:
-        version = conn.execute("PRAGMA user_version").fetchone()[0]
-    finally:
-        conn.close()
+        raise ValueError("invalid database header")
+    version = store.prune_user_version(fd)
     return {
         "device": info.st_dev,
         "inode": info.st_ino,
@@ -448,7 +431,9 @@ def save_project(plan, state_dir):
             if entry.path == store.DB_NAME and not entry.directory:
                 source = _open_entry(plan.root_fd, entry)
                 try:
-                    snapshot_bytes += max(0, _sqlite_size(source) - entry.size)
+                    snapshot_bytes += max(
+                        0, store.prune_database_size(source) - entry.size
+                    )
                 finally:
                     os.close(source)
         if snapshot_bytes > MAX_SNAPSHOT_BYTES:
@@ -492,7 +477,7 @@ def save_project(plan, state_dir):
                             )
                             if (
                                 entry.path == store.DB_NAME
-                                and _sqlite_size(source) > MAX_FILE_BYTES
+                                and store.prune_database_size(source) > MAX_FILE_BYTES
                             ):
                                 raise ValueError("snapshot exceeds save limit")
                             dest = _save_file(
@@ -694,16 +679,7 @@ def _has_open_tasks(entries):
     database = next(e for e in entries if e.path == store.DB_NAME and not e.directory)
     fd = _open_entry(entries.root_fd, database)
     try:
-        conn = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=ro&immutable=1", uri=True)
-        try:
-            return (
-                conn.execute(
-                    "SELECT 1 FROM tasks WHERE state IS NULL OR state != 'closed' LIMIT 1"
-                ).fetchone()
-                is not None
-            )
-        finally:
-            conn.close()
+        return store.prune_has_open_tasks(fd)
     finally:
         os.close(fd)
 
@@ -1009,7 +985,6 @@ def main(argv=None, *, cwd=None):
         OSError,
         UnicodeError,
         ValueError,
-        sqlite3.Error,
         StopIteration,
         MemoryError,
         RecursionError,

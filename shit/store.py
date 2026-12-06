@@ -2684,6 +2684,50 @@ def backup_database_fd(source_fd, dest_fd, check):
         raise ShitError(FAILED_CLOSED) from None
 
 
+def _prune_read_fd(fd, operation):
+    """Read an already verified descriptor through an immutable SQLite connection."""
+    pinned_fd = os.dup(fd)
+    try:
+        conn = sqlite3.connect(f"file:/proc/self/fd/{pinned_fd}?mode=ro&immutable=1", uri=True)
+        try:
+            return operation(conn)
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        raise ShitError(FAILED_CLOSED) from None
+    finally:
+        os.close(pinned_fd)
+
+
+def _prune_size_query(conn):
+    pages = conn.execute("PRAGMA page_count").fetchone()[0]
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    return pages * page_size
+
+
+def prune_database_size(fd):
+    """Return the database page footprint for prune's space limit."""
+    return _prune_read_fd(fd, _prune_size_query)
+
+
+def _prune_version_query(conn):
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def prune_user_version(fd):
+    """Return the pinned database schema version for prune identity checks."""
+    return _prune_read_fd(fd, _prune_version_query)
+
+
+def _prune_tasks_query(conn):
+    return conn.execute("SELECT 1 FROM tasks WHERE state IS NULL OR state != 'closed' LIMIT 1").fetchone() is not None
+
+
+def prune_has_open_tasks(fd):
+    """Check whether the pinned database contains a non-closed task."""
+    return _prune_read_fd(fd, _prune_tasks_query)
+
+
 def database_image(conn):
     """Return a consistent database backup as bytes."""
     dest = sqlite3.connect(':memory:')
