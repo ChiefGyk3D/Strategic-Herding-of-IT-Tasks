@@ -125,7 +125,7 @@ def prune_marker_status(directory, *, locked=False):
 def prune_marker_refusal(status, root):
     path = os.path.join(root, PRUNE_MARKER)
     if status == "active":
-        message = f"active prune marker: {path}"
+        message = f"active prune marker: {path} (prune in progress)"
     elif status == "stale":
         message = f"stale prune marker: {path}; recover with shit prune --clear-marker"
     else:
@@ -135,6 +135,14 @@ def prune_marker_refusal(status, root):
     return error
 
 
+def refuse_prune_marker(directory, root, *, allow=False):
+    """Refuse mutations while a prune marker is present on the pinned directory."""
+    if not allow:
+        status, _ = prune_marker_status(directory)
+        if status != "absent":
+            raise prune_marker_refusal(status, root)
+
+
 def _is_main_git_dir(path):
     """True when `path` is a real, user-owned git directory: not a symlink, with HEAD, objects and refs."""
     try:
@@ -142,8 +150,10 @@ def _is_main_git_dir(path):
         if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
             return False
         head = os.lstat(os.path.join(path, "HEAD"))
-        return (stat.S_ISREG(head.st_mode)
-                and all(stat.S_ISDIR(os.lstat(os.path.join(path, name)).st_mode) for name in ("objects", "refs")))
+        return stat.S_ISREG(head.st_mode) and all(
+            stat.S_ISDIR(os.lstat(os.path.join(path, name)).st_mode)
+            for name in ("objects", "refs")
+        )
     except (OSError, ValueError):
         return False
 
@@ -156,10 +166,16 @@ def _read_admin_file(name, dirfd):
     than the cap. No second pathname lookup follows.
     """
     try:
-        fd = os.open(name, os.O_RDONLY | _NOFOLLOW | _CLOEXEC | os.O_NONBLOCK, dir_fd=dirfd)
+        fd = os.open(
+            name, os.O_RDONLY | _NOFOLLOW | _CLOEXEC | os.O_NONBLOCK, dir_fd=dirfd
+        )
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 4096:
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or st.st_size > 4096
+            ):
                 raise ShitError(CONFINEMENT)
             data = os.read(fd, 4097)
         finally:
@@ -187,14 +203,20 @@ def _is_worktree_git_dir(path, dotgit):
         if not stat.S_ISREG(os.stat("HEAD", dir_fd=afd, follow_symlinks=False).st_mode):
             return False
         back = _read_admin_file("gitdir", afd)
-        if (not back.endswith("\n") or back.count("\n") != 1 or chr(0) in back
-                or os.path.realpath(back[:-1]) != os.path.realpath(dotgit)):
+        if (
+            not back.endswith("\n")
+            or back.count("\n") != 1
+            or chr(0) in back
+            or os.path.realpath(back[:-1]) != os.path.realpath(dotgit)
+        ):
             return False
         text = _read_admin_file("commondir", afd)
         if not text.endswith("\n") or text.count("\n") != 1 or chr(0) in text:
             return False
         # A relative commondir is looked up from the admin descriptor, not from a pathname that may have been swapped.
-        cfd = os.open(text[:-1], os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=afd)
+        cfd = os.open(
+            text[:-1], os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=afd
+        )
         try:
             return _is_git_dir_fd(cfd)
         finally:
@@ -215,19 +237,31 @@ def _gitdir_pointer(candidate, dirfd):
 
     The file is opened relative to the root descriptor `dirfd`, without following a link."""
     try:
-        fd = os.open(".git", os.O_RDONLY | _NOFOLLOW | _CLOEXEC | os.O_NONBLOCK, dir_fd=dirfd)
+        fd = os.open(
+            ".git", os.O_RDONLY | _NOFOLLOW | _CLOEXEC | os.O_NONBLOCK, dir_fd=dirfd
+        )
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_size > 4096:
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_uid != os.getuid()
+                or st.st_size > 4096
+            ):
                 raise ShitError(CONFINEMENT)
             text = os.read(fd, 4097).decode("utf-8")
         finally:
             os.close(fd)
     except (OSError, UnicodeDecodeError):
         raise ShitError(CONFINEMENT) from None
-    if chr(0) in text or len(text) > 4096 or not text.endswith("\n") or text.count("\n") != 1 or not text.startswith("gitdir: "):
+    if (
+        chr(0) in text
+        or len(text) > 4096
+        or not text.endswith("\n")
+        or text.count("\n") != 1
+        or not text.startswith("gitdir: ")
+    ):
         raise ShitError(CONFINEMENT)
-    target = text[len("gitdir: "):-1]
+    target = text[len("gitdir: ") : -1]
     if not os.path.isabs(target):
         target = os.path.join(candidate, target)
     return os.path.normpath(target)
@@ -239,9 +273,10 @@ def _is_git_dir_fd(gfd):
         if os.fstat(gfd).st_uid != os.getuid():
             return False
         head = os.stat("HEAD", dir_fd=gfd, follow_symlinks=False)
-        return (stat.S_ISREG(head.st_mode)
-                and all(stat.S_ISDIR(os.stat(name, dir_fd=gfd, follow_symlinks=False).st_mode)
-                        for name in ("objects", "refs")))
+        return stat.S_ISREG(head.st_mode) and all(
+            stat.S_ISDIR(os.stat(name, dir_fd=gfd, follow_symlinks=False).st_mode)
+            for name in ("objects", "refs")
+        )
     except OSError:
         return False
 
@@ -249,7 +284,9 @@ def _is_git_dir_fd(gfd):
 def _is_main_git_dir_at(dirfd):
     """True when `.git` below the root descriptor is a real, user-owned git directory (HEAD, objects, refs)."""
     try:
-        gfd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=dirfd)
+        gfd = os.open(
+            ".git", os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=dirfd
+        )
     except OSError:
         return False
     try:
@@ -281,7 +318,10 @@ def _repo_marker(candidate, dirfd=None):
         if stat.S_ISDIR(st.st_mode):
             ok = _is_main_git_dir_at(dirfd)
         elif stat.S_ISREG(st.st_mode):
-            ok = _is_repo_dir(_gitdir_pointer(candidate, dirfd), os.path.join(os.path.realpath(candidate), ".git"))
+            ok = _is_repo_dir(
+                _gitdir_pointer(candidate, dirfd),
+                os.path.join(os.path.realpath(candidate), ".git"),
+            )
         else:
             raise ShitError(CONFINEMENT)
         if not ok:
@@ -297,7 +337,10 @@ def _open_path(path):
 
     O_PATH needs no read permission, so a search-only ancestor still works."""
     try:
-        return os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
+        return os.open(
+            path,
+            getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC,
+        )
     except OSError:
         raise ShitError(CONFINEMENT) from None
 
@@ -327,7 +370,9 @@ def discover_root_identity(start, ceiling=None):
     here = Path(os.path.realpath(start))
     top = Path(os.path.realpath(ceiling)) if ceiling is not None else None
     for candidate in (here, *here.parents):
-        fd = _open_path(str(candidate))  # one descriptor: the identity and the marker are about the same inode
+        fd = _open_path(
+            str(candidate)
+        )  # one descriptor: the identity and the marker are about the same inode
         try:
             if _repo_marker(str(candidate), fd):
                 st = os.fstat(fd)
@@ -346,7 +391,13 @@ def discover_root(start, ceiling=None):
 
 def _os_error(exc):
     """Map an OSError to a stable code without carrying its text."""
-    if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EISDIR, errno.ENXIO, errno.EMLINK):
+    if exc.errno in (
+        errno.ELOOP,
+        errno.ENOTDIR,
+        errno.EISDIR,
+        errno.ENXIO,
+        errno.EMLINK,
+    ):
         return ShitError(CONFINEMENT)
     if exc.errno == errno.ENOENT:
         return ShitError(PRECONDITION)
@@ -386,7 +437,9 @@ class Project:
     @classmethod
     def _open_store(cls, repo, create, identity=None):
         repo = Path(os.path.realpath(repo))
-        repo_fd = open_root(repo, identity)  # no link followed; with `identity`, a swapped root is exit code 5
+        repo_fd = open_root(
+            repo, identity
+        )  # no link followed; with `identity`, a swapped root is exit code 5
         try:
             # The marker is checked again on this handle, so `.shit` is never created in a directory
             # that stopped being a repository after discovery.
@@ -400,7 +453,11 @@ class Project:
                 except OSError as exc:
                     raise _os_error(exc) from None
             try:
-                fd = os.open(STORE_NAME, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=repo_fd)
+                fd = os.open(
+                    STORE_NAME,
+                    os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC,
+                    dir_fd=repo_fd,
+                )
             except OSError as exc:
                 raise _os_error(exc) from None
         except BaseException:
@@ -417,6 +474,7 @@ class Project:
         """Create `.shit/` and its subdirectories, forcing mode 0700 on each (existing ones too)."""
         proj = cls._open_store(repo, create=True, identity=identity)
         try:
+            refuse_prune_marker(proj._fd, proj._root)
             os.fchmod(proj._fd, stat.S_IRWXU)  # == DIR_MODE (0o700)
             for sub in SUBDIRS:
                 try:
@@ -432,8 +490,15 @@ class Project:
                     raise _os_error(exc) from None
                 finally:
                     proj._close(fd)
-            lock = os.open(LOCK_NAME, os.O_WRONLY | os.O_CREAT | _NOFOLLOW | _CLOEXEC, FILE_MODE, dir_fd=proj._fd)
-            os.close(lock)  # created here so that locking never has to create it (see `locked`)
+            lock = os.open(
+                LOCK_NAME,
+                os.O_WRONLY | os.O_CREAT | _NOFOLLOW | _CLOEXEC,
+                FILE_MODE,
+                dir_fd=proj._fd,
+            )
+            os.close(
+                lock
+            )  # created here so that locking never has to create it (see `locked`)
         except OSError as exc:
             proj.close()
             raise _os_error(exc) from None
@@ -471,10 +536,14 @@ class Project:
         fd = os.dup(self._root_fd)
         try:
             for part in parts[:-1]:
-                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=fd)
+                nxt = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=fd
+                )
                 os.close(fd)
                 fd = nxt
-            leaf = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW | _CLOEXEC, dir_fd=fd)
+            leaf = os.open(
+                parts[-1], os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW | _CLOEXEC, dir_fd=fd
+            )
         except FileNotFoundError:
             return None
         except OSError:
@@ -483,7 +552,11 @@ class Project:
             os.close(fd)
         try:
             st = os.fstat(leaf)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_uid != os.getuid():
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or st.st_uid != os.getuid()
+            ):
                 raise ShitError(CONFINEMENT)
             data = b""
             while len(data) <= limit:
@@ -506,7 +579,12 @@ class Project:
 
     def _split(self, rel):
         """Split a store-relative path into safe components, or raise ShitError(5)."""
-        if not isinstance(rel, str) or rel == "" or "\x00" in rel or rel.startswith("/"):
+        if (
+            not isinstance(rel, str)
+            or rel == ""
+            or "\x00" in rel
+            or rel.startswith("/")
+        ):
             raise ShitError(CONFINEMENT)
         parts = rel.split("/")
         if any(part in ("", ".", "..") for part in parts):
@@ -529,7 +607,11 @@ class Project:
         try:
             for part in dir_parts:
                 try:
-                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=fd)
+                    nxt = os.open(
+                        part,
+                        os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC,
+                        dir_fd=fd,
+                    )
                 except OSError as exc:
                     raise _os_error(exc) from None
                 os.close(fd)
@@ -566,7 +648,11 @@ class Project:
                 if not stat.S_ISDIR(st.st_mode):
                     raise ShitError(CONFINEMENT)
                 try:
-                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=fd)
+                    nxt = os.open(
+                        part,
+                        os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC,
+                        dir_fd=fd,
+                    )
                 except OSError as exc:
                     raise _os_error(exc) from None
                 os.close(fd)
@@ -597,11 +683,19 @@ class Project:
         parts = self._split(rel)
         dirfd = self._walk(parts[:-1])
         try:
-            before = self._stat_leaf(dirfd, parts[-1]) if links == 1 else self._stat_leaf(dirfd, parts[-1], links)
+            before = (
+                self._stat_leaf(dirfd, parts[-1])
+                if links == 1
+                else self._stat_leaf(dirfd, parts[-1], links)
+            )
             if before is None:
                 raise ShitError(PRECONDITION)
             try:
-                fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW | _CLOEXEC, dir_fd=dirfd)
+                fd = os.open(
+                    parts[-1],
+                    os.O_RDONLY | os.O_NONBLOCK | _NOFOLLOW | _CLOEXEC,
+                    dir_fd=dirfd,
+                )
             except OSError as exc:
                 raise _os_error(exc) from None
         finally:
@@ -628,6 +722,7 @@ class Project:
 
     def write_atomic(self, rel, data, limit=DEFAULT_LIMIT):
         """Replace `rel` with `data` via a temp file in the same directory (fsync then rename)."""
+        refuse_prune_marker(self._fd, self._root)
         parts = self._split(rel)
         if len(data) > limit:
             raise ShitError(INPUT_LIMIT)
@@ -637,14 +732,19 @@ class Project:
         try:
             self._stat_leaf(dirfd, parts[-1])
             try:
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC, FILE_MODE, dir_fd=dirfd)
+                fd = os.open(
+                    tmp,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC,
+                    FILE_MODE,
+                    dir_fd=dirfd,
+                )
             except OSError as exc:
                 raise _os_error(exc) from None
             created = True
             try:
                 view = memoryview(data)
                 while view:
-                    view = view[os.write(fd, view):]
+                    view = view[os.write(fd, view) :]
                 os.fsync(fd)
             finally:
                 self._close(fd)
@@ -675,13 +775,23 @@ class Project:
         """Append `data` to a regular single-link file, creating it with mode 0600.
 
         With `limit`, an append that would make the file longer than `limit` is refused before any byte is written."""
+        refuse_prune_marker(self._fd, self._root)
         parts = self._split(rel)
         dirfd = self._walk(parts[:-1])
         try:
             self._stat_leaf(dirfd, parts[-1])
             try:
-                fd = os.open(parts[-1], os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | _NOFOLLOW | _CLOEXEC,
-                             FILE_MODE, dir_fd=dirfd)
+                fd = os.open(
+                    parts[-1],
+                    os.O_WRONLY
+                    | os.O_APPEND
+                    | os.O_CREAT
+                    | os.O_NONBLOCK
+                    | _NOFOLLOW
+                    | _CLOEXEC,
+                    FILE_MODE,
+                    dir_fd=dirfd,
+                )
             except OSError as exc:
                 raise _os_error(exc) from None
             try:
@@ -693,7 +803,7 @@ class Project:
                     raise ShitError(INPUT_LIMIT)
                 view = memoryview(data)
                 while view:
-                    view = view[os.write(fd, view):]
+                    view = view[os.write(fd, view) :]
                 os.fsync(fd)
             except OSError:
                 raise ShitError(INTERNAL) from None
@@ -704,6 +814,7 @@ class Project:
 
     def ensure_dir(self, name):
         """Create the single-component directory `name` below the store (mode 0700) if it is absent."""
+        refuse_prune_marker(self._fd, self._root)
         parts = self._split(name)
         if len(parts) != 1:
             raise ShitError(CONFINEMENT)
@@ -734,6 +845,7 @@ class Project:
         The content is written to a temp file and hard-linked into place, so the file appears complete or
         not at all, and an existing entry (even a symlink) is never opened or followed.
         """
+        refuse_prune_marker(self._fd, self._root)
         parts = self._split(rel)
         if len(data) > limit:
             raise ShitError(INPUT_LIMIT)
@@ -742,19 +854,30 @@ class Project:
         created = False
         try:
             try:
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC, FILE_MODE, dir_fd=dirfd)
+                fd = os.open(
+                    tmp,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC,
+                    FILE_MODE,
+                    dir_fd=dirfd,
+                )
             except OSError as exc:
                 raise _os_error(exc) from None
             created = True
             try:
                 view = memoryview(data)
                 while view:
-                    view = view[os.write(fd, view):]
+                    view = view[os.write(fd, view) :]
                 os.fsync(fd)
             finally:
                 self._close(fd)
             try:
-                os.link(tmp, parts[-1], src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
+                os.link(
+                    tmp,
+                    parts[-1],
+                    src_dir_fd=dirfd,
+                    dst_dir_fd=dirfd,
+                    follow_symlinks=False,
+                )
             except FileExistsError:
                 return False
             os.unlink(tmp, dir_fd=dirfd)
@@ -801,7 +924,11 @@ class Project:
             for tmp, key in temps:
                 group = seen[key]
                 other = [n for n in group if n != tmp]
-                if len(group) == 2 and len(other) == 1 and not other[0].startswith(".tmp-"):
+                if (
+                    len(group) == 2
+                    and len(other) == 1
+                    and not other[0].startswith(".tmp-")
+                ):
                     out.append((tmp, other[0]))
             return sorted(out)
         except OSError:
@@ -811,6 +938,7 @@ class Project:
 
     def finish_publications(self, name):
         """Remove the temp name of each exact pair (`publication_pairs`). Caller holds the lock."""
+        refuse_prune_marker(self._fd, self._root)
         pairs = self.publication_pairs(name)
         if not pairs:
             return
@@ -833,6 +961,7 @@ class Project:
             self._close(dirfd)
 
     def remove(self, rel):
+        refuse_prune_marker(self._fd, self._root)
         parts = self._split(rel)
         dirfd = self._walk(parts[:-1])
         try:
@@ -866,9 +995,17 @@ class Project:
         `hold` (default `MAX_HOLD_SECONDS`) bounds how long the lock may be used: past it, every confined store
         operation raises exit code 7 (`check_deadline`), so a slow or hostile tree cannot pin the lock forever.
         """
+        if create:
+            refuse_prune_marker(self._fd, self._root)
         if self._lock_fd is not None:
             raise ShitError(INTERNAL)
-        flags = os.O_RDWR | os.O_NONBLOCK | _NOFOLLOW | _CLOEXEC | (os.O_CREAT if create else 0)
+        flags = (
+            os.O_RDWR
+            | os.O_NONBLOCK
+            | _NOFOLLOW
+            | _CLOEXEC
+            | (os.O_CREAT if create else 0)
+        )
         try:
             check = os.open(LOCK_NAME, flags, FILE_MODE, dir_fd=self._fd)
         except FileNotFoundError:
@@ -881,7 +1018,11 @@ class Project:
             finally:
                 self._close(check)
         try:
-            fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=self._fd)
+            fd = os.open(
+                ".",
+                os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC,
+                dir_fd=self._fd,
+            )
         except OSError as exc:
             raise _os_error(exc) from None
         try:
@@ -891,7 +1032,10 @@ class Project:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     break
                 except OSError as exc:
-                    if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN) or time.monotonic() >= deadline:
+                    if (
+                        exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN)
+                        or time.monotonic() >= deadline
+                    ):
                         raise ShitError(INTERNAL) from None
                     time.sleep(0.02)
         except BaseException:

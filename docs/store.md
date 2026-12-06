@@ -115,3 +115,5 @@ Save directories, copied files, and manifests are opened relative to verified di
 Prune reads SQLite size, schema version and open-task state through descriptor-confined store helpers; SQLite errors fail closed.
 
 A valid stale prune marker can be cleared with `shit prune --clear-marker` under the store lock. Unknown or hostile markers require manual inspection and removal; store opens refuse all marker states.
+
+Write transactions check the pinned store directory for a prune marker before beginning.

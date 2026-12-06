@@ -128,6 +128,10 @@ class PruneDeletionTests(unittest.TestCase):
         (self.root / ".shit/.prune-in-progress").write_text("in progress\n")
         operations = {
             "transaction": lambda: store.write_transaction(conn).__enter__(),
+            "migration_begin": lambda: store.migration_begin(conn),
+            "init_store": lambda: store.init_store(opened),
+            "project_init": lambda: project.Project.init(root, identity),
+            "create_lock": lambda: opened.locked(create=True).__enter__(),
             "write_atomic": lambda: opened.write_atomic("tasks/a", b"a"),
             "append": lambda: opened.append("tasks/a", b"a"),
             "ensure_dir": lambda: opened.ensure_dir("new"),
