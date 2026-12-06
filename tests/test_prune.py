@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import _bootstrap  # noqa: F401
+import _bootstrap
 import test_hostile
 from test_hostile import os_surface_findings
 
@@ -12,6 +12,10 @@ from shit import prune
 
 
 class PlanTests(unittest.TestCase):
+    def test_changelog_starts_with_title(self):
+        changelog = Path(_bootstrap.ROOT, "CHANGELOG.md").read_text()
+        self.assertEqual(changelog.splitlines()[0], "# Changelog")
+
     def test_prune_os_surface_is_allowlisted(self):
         source = Path(prune.__file__).read_text()
         allowed = test_hostile.OS_ALLOWED_ATTRS | {"getpid", "ftruncate"}

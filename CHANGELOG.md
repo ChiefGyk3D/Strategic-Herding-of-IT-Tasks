@@ -1,7 +1,7 @@
+# Changelog
 - Refuse and roll back migration and schema initialization commits when a prune marker appears during the transaction.
 - Recognize retained partial prune markers and require explicit confirmation after showing the saved copy path before clearing them.
 - Refuse and roll back store transactions that see a prune marker immediately before commit.
-# Changelog
 - Preserve completed prune deletion when the lock deadline expires after the final sync.
 - Attempt a fallback audit record and report completed deletion when the final prune audit append fails.
 - Record caught post-intent deletion failures with a bounded reason and removal state.
