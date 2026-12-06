@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import _bootstrap
 from _helpers import BRIEF
+from test_routing import ROUTING_CONFIG
 
 from shit import adapters, brief, cli, project, run, store, store_tasks
 from shit.errors import ContractError, ShitError
@@ -83,7 +84,9 @@ class RunTests(unittest.TestCase):
             alias_code, alias, _ = invoke(
                 "--dry-run", "--json", "--override=--skip-git-repo-check"
             )
-            plain_code, plain, _ = invoke("--override=--skip-git-repo-check")
+            plain_code, plain, _ = invoke(
+                "--show-brief", "--override=--skip-git-repo-check"
+            )
         self.assertEqual((code, alias_code, plain_code), (0, 0, 0))
         self.assertEqual(encoded, alias)
         data = json.loads(encoded)
@@ -102,6 +105,35 @@ class RunTests(unittest.TestCase):
         self.assertIn("PATH", data["environment"])
         self.assertNotIn("SECRET_TEST", encoded)
         self.assertNotIn("secret-value", encoded + plain)
+
+    def test_routing_settings_and_class(self):
+        (self.repo / "config.toml").write_text(ROUTING_CONFIG)
+        settings = run.config.read_in(self.proj)
+        with self.assertRaises(ContractError) as expected:
+            adapters.get("codex").prepare(BRIEF, settings=settings)
+        with self.assertRaises(ContractError) as actual:
+            run.resolve_plan(self.proj, "t1", "codex", [])
+        self.assertEqual(str(actual.exception), str(expected.exception))
+        plan = run.resolve_plan(
+            self.proj, "t1", "codex", [], "implementer-well-specified"
+        )
+        self.assertIn("Do the thing.", plan.stdin)
+
+    def test_copilot_brief_redaction_and_exact_export(self):
+        plan = run.resolve_plan(self.proj, "t1", "copilot", [])
+
+        def output(as_json=False, show_brief=False):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                run.show_plan(plan, self.repo, as_json, show_brief)
+            return out.getvalue()
+
+        default = output()
+        self.assertNotIn("Do the thing.", default)
+        self.assertIn(f"<brief: {len(plan.prompt.encode())} bytes>", default)
+        self.assertIn("Do the thing.", output(show_brief=True))
+        self.assertEqual(json.loads(output(as_json=True))["argv"], list(plan.argv))
+        self.assertEqual(plan.stdin, "")
 
     def test_configured_timeout_bounds(self):
         from shit import config
