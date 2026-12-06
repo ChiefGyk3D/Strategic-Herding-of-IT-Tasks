@@ -1,4 +1,5 @@
 """Read-only doctor checks."""
+
 import contextlib
 import hashlib
 import io
@@ -41,8 +42,16 @@ class DoctorTests(unittest.TestCase):
             for name in dirs + files:
                 path = Path(root) / name
                 info = path.lstat()
-                digest = hashlib.sha256(path.read_bytes()).hexdigest() if stat.S_ISREG(info.st_mode) else None
-                result[str(path.relative_to(self.repo))] = (info.st_size, stat.S_IMODE(info.st_mode), digest)
+                digest = (
+                    hashlib.sha256(path.read_bytes()).hexdigest()
+                    if stat.S_ISREG(info.st_mode)
+                    else None
+                )
+                result[str(path.relative_to(self.repo))] = (
+                    info.st_size,
+                    stat.S_IMODE(info.st_mode),
+                    digest,
+                )
         return result
 
     def test_real_snapshot_with_store(self):
@@ -62,7 +71,11 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("store: not initialized (run shit init)", output)
 
     def test_old_python(self):
-        with mock.patch.object(sys, "version_info", mock.MagicMock(major=3, minor=10, **{"__ge__.return_value": False})):
+        with mock.patch.object(
+            sys,
+            "version_info",
+            mock.MagicMock(major=3, minor=10, **{"__ge__.return_value": False}),
+        ):
             self.assertEqual(self.run_doctor()[0], 8)
 
     def test_detached_head(self):
@@ -79,12 +92,16 @@ class DoctorTests(unittest.TestCase):
 
     def test_store_unreadable(self):
         self.init_store()
-        with mock.patch.object(cli_doctor.store, "connect_for_migration", side_effect=OSError):
+        with mock.patch.object(
+            cli_doctor.store, "connect_for_migration", side_effect=OSError
+        ):
             self.assertEqual(self.run_doctor()[0], 8)
 
     def test_store_schema_failure(self):
         self.init_store()
-        with mock.patch.object(cli_doctor.store_migrate, "schema_version", return_value=999):
+        with mock.patch.object(
+            cli_doctor.store_migrate, "schema_version", return_value=999
+        ):
             self.assertEqual(self.run_doctor()[0], 8)
 
     def test_open_permissions(self):
@@ -121,16 +138,70 @@ class DoctorTests(unittest.TestCase):
 
     def test_branch_refname_rules(self):
         head = self.repo / ".git" / "HEAD"
-        for name, valid in (("feature/foo+bar", True), ("foo..bar", False),
-                            ("foo/.bar", False), ("foo/bar.lock", False),
-                            ("foo@{bar", False), ("@", False), ("foo//bar", False)):
+        for name, valid in (
+            ("feature/foo+bar", True),
+            ("foo..bar", False),
+            ("foo/.bar", False),
+            ("foo/bar.lock", False),
+            ("foo@{bar", False),
+            ("@", False),
+            ("foo//bar", False),
+        ):
             with self.subTest(name=name):
                 head.write_text(f"ref: refs/heads/{name}\n")
                 output = self.run_doctor()[1]
                 self.assertIn("branch " + name if valid else "git: unavailable", output)
 
+    def test_hostile_branch_characters_are_unavailable(self):
+        head = self.repo / ".git" / "HEAD"
+        for char in (
+            "\u202e",
+            "\u0085",
+            "\u200b",
+            "\u2028",
+            "\u009b",
+            "\x1b",
+            "\u00a0",
+            "\ue000",
+            "\u0378",
+        ):
+            with self.subTest(character=ascii(char)):
+                head.write_text(
+                    f"ref: refs/heads/feature/{char}name\n", encoding="utf-8"
+                )
+                code, output = self.run_doctor()
+                self.assertEqual(code, 0)
+                self.assertIn("git: unavailable", output)
+                self.assertNotIn(char, output)
+
+    def test_printable_unicode_branch_is_escaped(self):
+        (self.repo / ".git" / "HEAD").write_text(
+            "ref: refs/heads/café\n", encoding="utf-8"
+        )
+        code, output = self.run_doctor()
+        self.assertEqual(code, 0)
+        self.assertIn(r"branch caf\xe9", output)
+        self.assertNotIn("é", output)
+
+    def test_repository_text_output_is_escaped(self):
+        hostile = "name\x1b\u202eé"
+        with (
+            mock.patch.object(cli_doctor, "_branch", return_value=hostile),
+            mock.patch.object(
+                cli_doctor, "_configured_adapters", return_value={hostile}
+            ),
+            mock.patch.object(cli_doctor.shutil, "which", return_value=None),
+        ):
+            code, output = self.run_doctor()
+        self.assertEqual(code, 0)
+        self.assertEqual(output.count(r"name\x1b\u202e\xe9"), 2)
+        for char in ("\x1b", "\u202e", "é"):
+            self.assertNotIn(char, output)
+
     def test_configured_prompt_only(self):
-        (self.repo / "config.toml").write_text('[providers.manual]\nadapter = "prompt"\n')
+        (self.repo / "config.toml").write_text(
+            '[providers.manual]\nadapter = "prompt"\n'
+        )
         with mock.patch.object(cli_doctor.shutil, "which", return_value=None):
             code, output = self.run_doctor()
         self.assertEqual(code, 0, output)
@@ -140,23 +211,34 @@ class DoctorTests(unittest.TestCase):
     def test_parent_swap_during_open_refused(self):
         self.init_store()
         original = cli_doctor.store.connect_for_migration
+
         def swap(*args, **kwargs):
             folder = self.repo / ".shit"
             folder.rename(self.repo / ".old-shit")
             import shutil
+
             shutil.copytree(self.repo / ".old-shit", folder)
             return original(*args, **kwargs)
-        with mock.patch.object(cli_doctor.store, "connect_for_migration", side_effect=swap):
+
+        with mock.patch.object(
+            cli_doctor.store, "connect_for_migration", side_effect=swap
+        ):
             self.assertEqual(self.run_doctor()[0], 8)
 
     def test_wal_appearing_during_open_refused(self):
         self.init_store()
         original = cli_doctor.store.connect_for_migration
+
         def appear(*args, **kwargs):
             conn = original(*args, **kwargs)
-            (self.repo / ".shit" / (cli_doctor.store.DB_NAME + "-wal")).write_bytes(b"x")
+            (self.repo / ".shit" / (cli_doctor.store.DB_NAME + "-wal")).write_bytes(
+                b"x"
+            )
             return conn
-        with mock.patch.object(cli_doctor.store, "connect_for_migration", side_effect=appear):
+
+        with mock.patch.object(
+            cli_doctor.store, "connect_for_migration", side_effect=appear
+        ):
             self.assertEqual(self.run_doctor()[0], 8)
 
     def test_usage(self):
