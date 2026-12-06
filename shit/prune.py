@@ -967,7 +967,8 @@ def main(argv=None, *, cwd=None):
                         "entries": len(entries),
                         "bytes": sum(e.size for e in entries),
                         "manifest_sha256": manifest_hash,
-                        "save_id": _escape(saved.name),
+                        "save_id": saved.name,
+                        "save_display": _escape(saved.name),
                         "outcome": "saved",
                     }
                     proj.check_deadline()

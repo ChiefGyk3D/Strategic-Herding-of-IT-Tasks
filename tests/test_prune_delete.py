@@ -304,7 +304,9 @@ sys.exit(0 if result != 0 else 1)
         ]
         intent = next(r for r in records if r["outcome"] == "intent")
         saved = next(p for p in state.iterdir() if p.is_dir())
-        self.assertEqual(intent["save_id"], prune._escape(saved.name))
+        self.assertEqual(intent["save_id"], saved.name)
+        self.assertEqual(intent["save_display"], prune._escape(saved.name))
+        self.assertTrue((state / intent["save_id"] / "payload").is_dir())
         self.assertEqual(
             intent["manifest_sha256"],
             hashlib.sha256((saved / "manifest.json").read_bytes()).hexdigest(),
