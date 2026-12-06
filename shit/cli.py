@@ -58,7 +58,7 @@ ROUTES = {
 
 SUMMARY = {
     "doctor": "check local project readiness",
-    "queue": "inspect and manage the queue",
+    "queue": "inspect the queue, hold tasks or retry failed tasks",
     "approval": "record or inspect the approval tier",
     "store": "migrate a verified store",
     "init": "create the .shit store",

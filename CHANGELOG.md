@@ -9,6 +9,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Document the queue command and its actions in the command reference and README (#232).
 - Add queue inspection, owner hold, and retry commands (#232).
 - Add read-only local readiness diagnostics with `shit doctor` (#229).
 - Derive self-review notes from the report model and optional reviewer tool (#227).
