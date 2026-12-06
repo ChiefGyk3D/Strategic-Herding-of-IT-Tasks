@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import secrets
+import sqlite3
 import stat
 import time
 from dataclasses import dataclass
@@ -29,11 +30,14 @@ def plan(root_fd):
     """Inventory without following links; reject anything other than files and directories."""
     os.lseek(root_fd, 0, os.SEEK_SET)
     entries = Plan(root_fd)
+    root_device = os.fstat(root_fd).st_dev
 
     def walk(fd, prefix):
         for name in sorted(project.bounded_names(fd)):
             path = f"{prefix}/{name}" if prefix else name
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if info.st_dev != root_device:
+                raise UnsafeEntry(path)
             if stat.S_ISDIR(info.st_mode):
                 child = os.open(
                     name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
@@ -77,15 +81,26 @@ def state_directory():
 
 
 def _state(path):
-    path = Path(path)
-    path.mkdir(mode=0o700, parents=True, exist_ok=True)
-    info = path.lstat()
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.getuid()
-        or info.st_mode & 0o077
-    ):
-        raise ValueError("unsafe state directory")
+    path = Path(path).absolute()
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in path.parts[1:]:
+            try:
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                )
+            except FileNotFoundError:
+                os.mkdir(part, mode=0o700, dir_fd=fd)
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                )
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("unsafe state directory")
+    finally:
+        os.close(fd)
     return path
 
 
@@ -141,6 +156,16 @@ def _digest(path):
     return size, digest.hexdigest()
 
 
+def _sqlite_size(source):
+    connection = sqlite3.connect(f"file:/proc/self/fd/{source}?mode=ro", uri=True)
+    try:
+        pages = connection.execute("PRAGMA page_count").fetchone()[0]
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+        return pages * page_size
+    finally:
+        connection.close()
+
+
 def save_project(plan, state_dir):
     """Save an inventory outside its source, then verify the manifest."""
     state = _state(state_dir)
@@ -161,6 +186,8 @@ def save_project(plan, state_dir):
         source = _open_entry(plan.root_fd, entry)
         try:
             if entry.path == store.DB_NAME:
+                if _sqlite_size(source) > MAX_FILE_BYTES:
+                    raise ValueError("snapshot exceeds save limit")
                 # The open descriptor pins the database identity while SQLite snapshots it.
                 target_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 os.close(target_fd)

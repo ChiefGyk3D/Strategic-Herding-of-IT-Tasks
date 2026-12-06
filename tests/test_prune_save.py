@@ -84,6 +84,28 @@ class SaveTests(unittest.TestCase):
         with self.assertRaises(prune.UnsafeEntry):
             self.save()
 
+    def test_snapshot_cap_checked_before_backup(self):
+        with (
+            mock.patch(
+                "shit.prune._sqlite_size", return_value=prune.MAX_FILE_BYTES + 1
+            ),
+            mock.patch("shit.store.backup_for_prune") as backup,
+            self.assertRaisesRegex(ValueError, "snapshot exceeds"),
+        ):
+            self.save()
+        backup.assert_not_called()
+        self.assertEqual((self.root / "record").read_text(), "record")
+
+    def test_symlinked_state_component_refused(self):
+        target = self.base / "target"
+        target.mkdir(mode=0o700)
+        link = self.base / "link"
+        link.symlink_to(target, target_is_directory=True)
+        with self.assertRaises((OSError, ValueError)):
+            prune.save_project(prune.plan(self.fd), link / "state")
+        self.assertEqual(list(target.iterdir()), [])
+        self.assertEqual((self.root / "record").read_text(), "record")
+
     def test_cap(self):
         with (
             mock.patch.object(prune, "MAX_FILE_BYTES", 2),
