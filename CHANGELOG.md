@@ -1,5 +1,7 @@
 # Changelog
 
+- Hold the project lock throughout prune and stop on a configurable deadline.
+
 
 - Refuse prune deletion when mount information is unavailable or the project store contains a mount.
 - Escape control characters in prune paths and error messages.

@@ -101,7 +101,7 @@ def _check_mounts(root, store_path):
         os.close(fd)
 
 
-def plan(root_fd, check=None):
+def plan(root_fd, check=None, deadline=None):
     """Inventory iteratively without following links, subject to global limits."""
     os.lseek(root_fd, 0, os.SEEK_SET)
     entries = Plan(root_fd)
@@ -110,11 +110,15 @@ def plan(root_fd, check=None):
     stack = [(os.dup(root_fd), "", 0)]
     try:
         while stack:
+            if deadline is not None:
+                deadline()
             fd, prefix, depth = stack.pop()
             try:
                 if check is not None:
                     check(fd, prefix)
                 for name in sorted(project.bounded_names(fd), reverse=True):
+                    if deadline is not None:
+                        deadline()
                     path = f"{prefix}/{name}" if prefix else name
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if info.st_dev != root_device:
@@ -259,11 +263,13 @@ def _open_entry(root_fd, entry):
         os.close(fd)
 
 
-def _copy_file(source, dest):
+def _copy_file(source, dest, check=None):
     with os.fdopen(os.dup(source), "rb") as src, os.fdopen(os.dup(dest), "wb") as out:
         count = 0
         digest = hashlib.sha256()
         while chunk := src.read(1024 * 1024):
+            if check is not None:
+                check()
             count += len(chunk)
             if count > MAX_FILE_BYTES:
                 raise ValueError("file exceeds save limit")
@@ -274,12 +280,14 @@ def _copy_file(source, dest):
         return count, digest.hexdigest()
 
 
-def _digest(fd):
+def _digest(fd, check=None):
     digest = hashlib.sha256()
     size = 0
     os.lseek(fd, 0, os.SEEK_SET)
     with os.fdopen(os.dup(fd), "rb") as stream:
         while chunk := stream.read(1024 * 1024):
+            if check is not None:
+                check()
             size += len(chunk)
             if size > MAX_FILE_BYTES:
                 raise ValueError("file exceeds save limit")
@@ -394,6 +402,7 @@ def _remember_created(created, parent, name, path, directory):
 
 def save_project(plan, state_dir):
     """Save an inventory outside its source, then verify the manifest."""
+    check = getattr(plan, "deadline", None)
     state = Path(state_dir).absolute()
     state_fd = _state_fd(state)
     try:
@@ -405,6 +414,8 @@ def save_project(plan, state_dir):
             raise ValueError("file exceeds save limit")
         snapshot_bytes = sum(entry.size for entry in plan if not entry.directory)
         for entry in plan:
+            if check is not None:
+                check()
             if entry.path == store.DB_NAME and not entry.directory:
                 source = _open_entry(plan.root_fd, entry)
                 try:
@@ -427,6 +438,8 @@ def save_project(plan, state_dir):
             manifest = []
             try:
                 for entry in plan:
+                    if check is not None:
+                        check()
                     parent, leaf = _save_parent(payload_fd, entry.path)
                     try:
                         if entry.directory:
@@ -465,7 +478,13 @@ def save_project(plan, state_dir):
                                             f"/proc/self/fd/{dest}"
                                         )
                                         try:
-                                            source_db.backup(dest_db)
+                                            source_db.backup(
+                                                dest_db,
+                                                pages=128,
+                                                progress=lambda *_: (
+                                                    check() if check else None
+                                                ),
+                                            )
                                         finally:
                                             dest_db.close()
                                     finally:
@@ -485,10 +504,18 @@ def save_project(plan, state_dir):
                                     os.ftruncate(dest, 0)
                                     os.lseek(dest, 0, os.SEEK_SET)
                                     os.lseek(source, 0, os.SEEK_SET)
-                                    source_digest = _copy_file(source, dest)
+                                    source_digest = (
+                                        _copy_file(source, dest, check)
+                                        if check
+                                        else _copy_file(source, dest)
+                                    )
                                 else:
-                                    source_digest = _copy_file(source, dest)
-                                size, digest = _digest(dest)
+                                    source_digest = (
+                                        _copy_file(source, dest, check)
+                                        if check
+                                        else _copy_file(source, dest)
+                                    )
+                                size, digest = _digest(dest, check)
                                 after = os.fstat(source)
                                 fields = lambda st: (
                                     st.st_size,
@@ -534,7 +561,7 @@ def save_project(plan, state_dir):
                 os.close(fd)
             os.fsync(saved_fd)
             os.fsync(state_fd)
-            _verify_save_fd(saved_fd)
+            _verify_save_fd(saved_fd, check)
             current = os.stat(name, dir_fd=state_fd, follow_symlinks=False)
             pinned = os.fstat(saved_fd)
             if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
@@ -551,7 +578,7 @@ def save_project(plan, state_dir):
         os.close(state_fd)
 
 
-def _verify_save_fd(saved_fd):
+def _verify_save_fd(saved_fd, check=None):
     fd = _save_file(saved_fd, "manifest.json", os.O_RDONLY)
     try:
         with os.fdopen(fd, "r", closefd=False) as stream:
@@ -561,11 +588,13 @@ def _verify_save_fd(saved_fd):
     payload_fd = _open_save_dir(saved_fd, "payload")
     try:
         for entry in manifest:
+            if check is not None:
+                check()
             parent, leaf = _save_parent(payload_fd, _manifest_path(entry))
             try:
                 fd = _save_file(parent, leaf, os.O_RDONLY)
                 try:
-                    if _digest(fd) != (entry["size"], entry["sha256"]):
+                    if _digest(fd, check) != (entry["size"], entry["sha256"]):
                         raise ValueError("save verification failed")
                 finally:
                     os.close(fd)
@@ -576,13 +605,13 @@ def _verify_save_fd(saved_fd):
     return True
 
 
-def verify_save(save_dir):
+def verify_save(save_dir, check=None):
     saved = Path(save_dir).absolute()
     state_fd = _state_fd(saved.parent)
     try:
         fd = _open_save_dir(state_fd, saved.name)
         try:
-            return _verify_save_fd(fd)
+            return _verify_save_fd(fd, check)
         finally:
             os.close(fd)
     finally:
@@ -681,6 +710,7 @@ def delete_project(proj, entries, manifest):
     identities[""] = (pinned.st_dev, pinned.st_ino)
 
     def check(fd, prefix):
+        proj.check_deadline()
         info = os.fstat(fd)
         path = os.readlink(f"/proc/self/fd/{fd}")
         expected = os.path.join(pinned_path, prefix) if prefix else pinned_path
@@ -690,6 +720,7 @@ def delete_project(proj, entries, manifest):
             raise ValueError("project directory deleted")
 
     def check_root():
+        proj.check_deadline()
         info = os.fstat(proj._root_fd)
         path = os.readlink(f"/proc/self/fd/{proj._root_fd}")
         if (
@@ -715,8 +746,9 @@ def delete_project(proj, entries, manifest):
         for entry in sorted(
             entries, key=lambda e: (e.path.count("/"), e.path), reverse=True
         ):
+            proj.check_deadline()
             _check_mounts(os.path.dirname(pinned_path), pinned_path)
-            observed = plan(fd, check)
+            observed = plan(fd, check, proj.check_deadline)
             if {e.path: e for e in observed} != remaining:
                 raise ValueError("project contents changed or unexpected entry found")
             parent, leaf = _save_parent(fd, entry.path, check)
@@ -730,7 +762,9 @@ def delete_project(proj, entries, manifest):
                 else:
                     source = _open_entry(fd, entry)
                     try:
-                        if _digest(source) != digests.get(entry.path):
+                        if _digest(source, proj.check_deadline) != digests.get(
+                            entry.path
+                        ):
                             raise ValueError("source changed since save")
                     finally:
                         os.close(source)
@@ -739,7 +773,7 @@ def delete_project(proj, entries, manifest):
             finally:
                 os.close(parent)
             del remaining[entry.path]
-        if plan(fd, check):
+        if plan(fd, check, proj.check_deadline):
             raise ValueError("unexpected entry found")
         info = os.stat(project.STORE_NAME, dir_fd=proj._root_fd, follow_symlinks=False)
         if (info.st_dev, info.st_ino) != (pinned.st_dev, pinned.st_ino):
@@ -778,7 +812,15 @@ def main(argv=None, *, cwd=None):
     parser.add_argument(
         "--force", action="count", default=0, help="repeat twice to allow open tasks"
     )
+    parser.add_argument(
+        "--lock-hold-seconds",
+        type=float,
+        default=300,
+        help="maximum lock hold time in seconds (default: 300)",
+    )
     args = parser.parse_args(argv)
+    if not 0 < args.lock_hold_seconds <= 3600:
+        parser.error("--lock-hold-seconds must be greater than 0 and at most 3600")
     destructive = (
         args.yes_prune
         or args.non_interactive
@@ -791,45 +833,49 @@ def main(argv=None, *, cwd=None):
     try:
         root, identity = project.discover_root_identity(cwd or os.getcwd())
         proj = project.Project.open(root, identity)
-        entries = plan(proj._fd)
-        if destructive:
-            _check_mounts(os.path.dirname(proj._root), proj._root)
-            error = _confirmation_error(
-                args, os.path.basename(os.path.dirname(proj._root)), entries
-            )
-            if error:
-                print(f"shit: {_escape(error)}", file=sys.stderr)
-                return HUMAN_APPROVAL
-            state = state_directory()
-            saved = save_project(entries, state)
-            verify_save(saved)
-            manifest_bytes = (saved / "manifest.json").read_bytes()
-            manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
-            manifest = json.loads(manifest_bytes)
-            info = os.fstat(proj._fd)
-            record = {
-                "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "device": info.st_dev,
-                "inode": info.st_ino,
-                "entries": len(entries),
-                "bytes": sum(e.size for e in entries),
-                "manifest_sha256": manifest_hash,
-                "outcome": "saved",
-            }
-            append_audit(state, record)
-            deleting = True
-            delete_project(proj, entries, manifest)
-            record["outcome"] = "deleted"
-            append_audit(state, record)
-            print(f"Saved copy: {_escape(saved)}")
+        with proj.locked(hold=args.lock_hold_seconds):
+            entries = plan(proj._fd, deadline=proj.check_deadline)
+            entries.deadline = proj.check_deadline
+            if destructive:
+                _check_mounts(os.path.dirname(proj._root), proj._root)
+                error = _confirmation_error(
+                    args, os.path.basename(os.path.dirname(proj._root)), entries
+                )
+                if error:
+                    print(f"shit: {_escape(error)}", file=sys.stderr)
+                    return HUMAN_APPROVAL
+                state = state_directory()
+                saved = save_project(entries, state)
+                verify_save(saved, proj.check_deadline)
+                manifest_bytes = (saved / "manifest.json").read_bytes()
+                manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+                manifest = json.loads(manifest_bytes)
+                info = os.fstat(proj._fd)
+                record = {
+                    "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "device": info.st_dev,
+                    "inode": info.st_ino,
+                    "entries": len(entries),
+                    "bytes": sum(e.size for e in entries),
+                    "manifest_sha256": manifest_hash,
+                    "outcome": "saved",
+                }
+                proj.check_deadline()
+                append_audit(state, record)
+                deleting = True
+                delete_project(proj, entries, manifest)
+                record["outcome"] = "deleted"
+                proj.check_deadline()
+                append_audit(state, record)
+                print(f"Saved copy: {_escape(saved)}")
+                return 0
+            print("Dry run: no files will be deleted")
+            for entry in entries[:PRINT_LIMIT]:
+                print(f"{_escape(entry.path)} {entry.size}")
+            print(f"{len(entries)} entries, {sum(e.size for e in entries)} bytes")
+            if len(entries) > PRINT_LIMIT:
+                print(f"listing limited to {PRINT_LIMIT} entries")
             return 0
-        print("Dry run: no files will be deleted")
-        for entry in entries[:PRINT_LIMIT]:
-            print(f"{_escape(entry.path)} {entry.size}")
-        print(f"{len(entries)} entries, {sum(e.size for e in entries)} bytes")
-        if len(entries) > PRINT_LIMIT:
-            print(f"listing limited to {PRINT_LIMIT} entries")
-        return 0
     except UnsafeEntry as exc:
         print(
             f"shit: unsafe entry {_escape(exc)}",
@@ -838,6 +884,11 @@ def main(argv=None, *, cwd=None):
         return CONFINEMENT
     except ShitError as exc:
         print(f"shit: {_escape(exc.message)}", file=sys.stderr)
+        if saved is not None:
+            print(
+                f"shit: saved copy: {_escape(saved)}; deletion {'may be partial' if deleting else 'has not started'}",
+                file=sys.stderr,
+            )
         return exc.code
     except (
         OSError,

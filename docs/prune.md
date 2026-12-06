@@ -32,3 +32,5 @@ Prune escapes control characters in displayed paths and error messages.
 Manifest entries store relative path bytes as `path_hex` and an escaped display string. If a Unicode error interrupts a save, prune removes only its own pinned save entries; if cleanup is unsafe or incomplete, it leaves the remainder and reports its path.
 
 Deletion also requires a readable, valid `/proc/self/mountinfo` within the size limit. It refuses mounts at or beneath the store and rechecks mount boundaries before and during deletion, including same-filesystem bind mounts.
+
+Prune holds the project’s exclusive advisory lock for inventory, task evaluation, saving, verification, audit and deletion. Other cooperating writers wait or refuse. The lock acquisition waits up to 5 seconds; the hold deadline defaults to 300 seconds and can be set with `--lock-hold-seconds` (greater than 0, at most 3600). Prune checks the deadline while traversing, copying, hashing and deleting; expiry stops work and reports whether deletion may be partial. Individual system calls can exceed the deadline.

@@ -11,7 +11,15 @@ from unittest.mock import patch
 
 import _bootstrap  # noqa: F401
 
-from shit import cli_tasks, prune
+from shit import cli_tasks, project, prune
+from shit.errors import INTERNAL, ShitError
+
+
+def holder_lock(obj):
+    return original_locked(obj, timeout=0)
+
+
+original_locked = project.Project.locked
 
 
 class PruneDeletionTests(unittest.TestCase):
@@ -44,6 +52,71 @@ class PruneDeletionTests(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()),
         ):
             return prune.main(self.args, cwd=self.root)
+
+    def test_lock_contention_refuses_without_changes(self):
+        root, identity = project.discover_root_identity(self.root)
+        holder = project.Project.open(root, identity)
+        before = (self.root / ".shit/store.sqlite3").read_bytes()
+        try:
+            with (
+                holder.locked(),
+                patch.object(
+                    project.Project,
+                    "locked",
+                    autospec=True,
+                    side_effect=lambda obj, **kw: holder_lock(obj),
+                ),
+            ):
+                self.assertNotEqual(self.run_prune(), 0)
+        finally:
+            holder.close()
+        self.assertEqual((self.root / ".shit/store.sqlite3").read_bytes(), before)
+        self.assertFalse((self.state / "shit").exists())
+
+    def test_open_tasks_and_writer_are_locked(self):
+        original = prune._has_open_tasks
+
+        def check(entries):
+            root, identity = project.discover_root_identity(self.root)
+            writer = project.Project.open(root, identity)
+            try:
+                with self.assertRaises(ShitError), writer.locked(timeout=0):
+                    pass
+            finally:
+                writer.close()
+            return original(entries)
+
+        with patch.object(prune, "_has_open_tasks", side_effect=check):
+            self.assertEqual(self.run_prune(), 0)
+
+    def test_deadline_mid_deletion_reports_partial(self):
+        (self.root / ".shit/zz_one").write_text("one")
+        (self.root / ".shit/zz_two").write_text("two")
+        original = os.unlink
+        removed = []
+
+        def unlink(path, *, dir_fd=None):
+            original(path, dir_fd=dir_fd)
+            removed.append(path)
+
+        original_check = project.Project.check_deadline
+
+        def deadline(obj):
+            if removed:
+                raise ShitError(INTERNAL)
+            return original_check(obj)
+
+        err = io.StringIO()
+        with (
+            patch.object(prune.os, "unlink", side_effect=unlink),
+            patch.object(project.Project, "check_deadline", deadline),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertNotEqual(prune.main(self.args, cwd=self.root), 0)
+        self.assertTrue(removed)
+        self.assertTrue((self.root / ".shit").exists())
+        self.assertIn("deletion may be partial", err.getvalue())
 
     def test_mountinfo_parser_and_refusal(self):
         root = str(self.root)
