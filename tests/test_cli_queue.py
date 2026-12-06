@@ -109,3 +109,84 @@ class QueueStoreTests(Base):
         )
         self.assertEqual(self.state("t1")["state"], "ready")
         self.consistent()
+
+
+class RealQueueCliTests(Base):
+    def command(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        code = cli_queue.main(list(args), cwd=str(self.repo), stdout=out, stderr=err)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_mixed_real_store_and_read_only_commands(self):
+        for name in (
+            "waiting",
+            "ready",
+            "dispatched",
+            "running",
+            "review",
+            "owner",
+            "ci",
+            "failed",
+            "done",
+        ):
+            self.task(name)
+        store.queue_add_edges(
+            self.conn, [("waiting", "ready", "draft")], "human", self.tick()
+        )
+        self.claim("dispatched")
+        self.running("running")
+        for name in ("review", "done"):
+            lease = self.running(name)
+            store.queue_submit(self.conn, self.present(lease), self.tick())
+        store.transition_task(self.conn, "done", "approved", "human", "ok", self.tick())
+        store.queue_complete(
+            self.conn, "done", "human", "done", self.tick(), check=lambda row: None
+        )
+        lease = self.claim("owner")
+        store.queue_hold(
+            self.conn, self.present(lease), "owner", "reason", "item", self.tick()
+        )
+        lease = self.claim("ci")
+        store.queue_hold(
+            self.conn, self.present(lease), "ci", "reason", "item", self.tick()
+        )
+        lease = self.running("failed")
+        store.queue_fail(self.conn, self.present(lease), self.tick())
+        before = self.db.read_bytes()
+        code, out, _ = self.command("status", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(out)["counts"], dict.fromkeys(queue_records.STATES, 1)
+        )
+        self.assertEqual(json.loads(out)["failure_counts"]["by_task"], {"failed": 1})
+        code, out, _ = self.command("graph", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(out)["edges"],
+            [{"task_id": "waiting", "needs_id": "ready", "type": "draft"}],
+        )
+        code, out, _ = self.command("list", "--state", "failed", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(out)["tasks"], [{"task_id": "failed", "state": "failed"}]
+        )
+        code, out, _ = self.command("list", "--limit", "2", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out)["tasks"]), 2)
+        self.assertEqual(before, self.db.read_bytes())
+
+    def test_missing_store_does_not_create_directory(self):
+        import tempfile
+        from pathlib import Path
+
+        from _bootstrap import make_git_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_git_dir(root / ".git")
+            for action in ("status", "graph", "list"):
+                out, err = io.StringIO(), io.StringIO()
+                self.assertNotEqual(
+                    cli_queue.main([action], cwd=str(root), stdout=out, stderr=err), 0
+                )
+                self.assertFalse((root / ".shit").exists())

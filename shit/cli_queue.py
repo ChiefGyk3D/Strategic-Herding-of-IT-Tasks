@@ -47,7 +47,6 @@ def _parser():
         p.add_argument("--json", action="store_true")
         if name == "list":
             p.add_argument("--state", choices=queue_records.STATES)
-            p.add_argument("--role")
             p.add_argument("--limit", type=int, default=100)
     p = sub.add_parser("hold")
     p.add_argument("task")
@@ -62,9 +61,7 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
     project = None
     try:
         args = _parser().parse_args(argv)
-        if args.action == "list" and (
-            not 1 <= args.limit <= MAX_LIMIT or args.role is not None
-        ):
+        if args.action == "list" and (not 1 <= args.limit <= MAX_LIMIT):
             raise ShitError(USAGE)
         ns = argparse.Namespace(cwd=cwd or os.getcwd())
         project = cli_tasks._open(ns)
