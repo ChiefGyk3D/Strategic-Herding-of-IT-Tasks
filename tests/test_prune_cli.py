@@ -1,5 +1,6 @@
 import contextlib
 import io
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -66,3 +67,136 @@ class PruneCliTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertNotEqual(prune.main(["--yes-prune"], cwd=root), 0)
             self.assertEqual((root / ".shit" / "store.sqlite3").read_bytes(), before)
+
+
+class PruneConfirmationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix=".proof-", dir=".")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        (self.root / ".git").mkdir()
+        (self.root / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        (self.root / ".git" / "objects").mkdir()
+        (self.root / ".git" / "refs").mkdir()
+        self.assertEqual(
+            cli_tasks.main(["init"], cwd=self.root, stdout=io.StringIO()), 0
+        )
+
+    def snapshot(self):
+        base = self.root / ".shit"
+        return {
+            str(p.relative_to(base)): (p.read_bytes() if p.is_file() else None)
+            for p in base.rglob("*")
+        }
+
+    def check_refusal(self, args, message, *, tty=False, answer="", open_tasks=False):
+        before = self.snapshot()
+        err = io.StringIO()
+        with (
+            patch("sys.stdin.isatty", return_value=tty),
+            patch("builtins.input", return_value=answer),
+            patch("shit.prune._has_open_tasks", return_value=open_tasks),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertNotEqual(prune.main(args, cwd=self.root), 0)
+        self.assertIn(message, err.getvalue())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_first_confirmation(self):
+        self.check_refusal(
+            ["--non-interactive", "--confirm-name", ".shit"], "--yes-prune"
+        )
+
+    def test_non_terminal_refuses(self):
+        self.check_refusal(["--yes-prune"], "terminal")
+
+    def test_name_flag_requires_non_interactive(self):
+        self.check_refusal(
+            ["--yes-prune", "--confirm-name", ".shit"], "--non-interactive", tty=True
+        )
+
+    def test_non_interactive_requires_matching_name(self):
+        for name in (None, "wrong"):
+            with self.subTest(name=name):
+                args = ["--yes-prune", "--non-interactive"]
+                if name is not None:
+                    args += ["--confirm-name", name]
+                self.check_refusal(args, "name")
+
+    def test_typed_name_must_match(self):
+        self.check_refusal(["--yes-prune"], "name", tty=True, answer="wrong")
+
+    def test_open_tasks_need_two_force_flags(self):
+        for count in (0, 1):
+            with self.subTest(count=count):
+                self.check_refusal(
+                    ["--yes-prune", "--non-interactive", "--confirm-name", ".shit"]
+                    + ["--force"] * count,
+                    "--force --force",
+                    open_tasks=True,
+                )
+
+    def test_valid_confirmations_reach_unavailable_guard(self):
+        self.check_refusal(
+            [
+                "--yes-prune",
+                "--non-interactive",
+                "--confirm-name",
+                ".shit",
+                "--force",
+                "--force",
+            ],
+            "not available",
+            open_tasks=True,
+        )
+        self.check_refusal(["--yes-prune"], "not available", tty=True, answer=".shit")
+
+    def test_database_open_tasks_are_detected_without_writes(self):
+        db = self.root / ".shit" / "store.sqlite3"
+        with contextlib.closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "INSERT INTO tasks (id, state, owner, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (
+                    "task1",
+                    "open",
+                    "human",
+                    "2026-01-01T00:00:00Z",
+                    "2026-01-01T00:00:00Z",
+                ),
+            )
+            conn.commit()
+        before = self.snapshot()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            result = prune.main(
+                ["--yes-prune", "--non-interactive", "--confirm-name", ".shit"],
+                cwd=self.root,
+            )
+        self.assertNotEqual(result, 0)
+        self.assertIn("--force --force", err.getvalue())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_cancelled_prompt_preserves_tree(self):
+        before = self.snapshot()
+        for exc in (EOFError, KeyboardInterrupt):
+            with (
+                self.subTest(exc=exc),
+                patch("sys.stdin.isatty", return_value=True),
+                patch("builtins.input", side_effect=exc),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                self.assertNotEqual(prune.main(["--yes-prune"], cwd=self.root), 0)
+            self.assertEqual(self.snapshot(), before)
+
+    def test_pending_wal_refuses_without_writes(self):
+        (self.root / ".shit" / "store.sqlite3-wal").write_bytes(b"pending")
+        before = self.snapshot()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertNotEqual(
+                prune.main(
+                    ["--yes-prune", "--non-interactive", "--confirm-name", ".shit"],
+                    cwd=self.root,
+                ),
+                0,
+            )
+        self.assertEqual(self.snapshot(), before)

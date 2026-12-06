@@ -382,6 +382,54 @@ def _append_audit_fd(state_fd, record):
         os.close(fd)
 
 
+def _has_open_tasks(entries):
+    """Read the pinned database without changing the store; refuse WAL state."""
+    if any(
+        e.path in (store.DB_NAME + "-wal", store.DB_NAME + "-journal") for e in entries
+    ):
+        raise ValueError("database has pending journal")
+    database = next(e for e in entries if e.path == store.DB_NAME and not e.directory)
+    fd = _open_entry(entries.root_fd, database)
+    try:
+        conn = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=ro&immutable=1", uri=True)
+        try:
+            return (
+                conn.execute(
+                    "SELECT 1 FROM tasks WHERE state IS NULL OR state != 'closed' LIMIT 1"
+                ).fetchone()
+                is not None
+            )
+        finally:
+            conn.close()
+    finally:
+        os.close(fd)
+
+
+def _confirmation_error(args, name, entries):
+    import sys
+
+    if not args.yes_prune:
+        return "--yes-prune is required"
+    if args.confirm_name is not None and not args.non_interactive:
+        return "--confirm-name requires --non-interactive"
+    if args.non_interactive:
+        confirmed = args.confirm_name
+    else:
+        if not sys.stdin.isatty():
+            return "a terminal or --non-interactive is required"
+        try:
+            confirmed = input(
+                f"Type {json.dumps(name, ensure_ascii=True)} to confirm: "
+            )
+        except (EOFError, KeyboardInterrupt):
+            return "name confirmation was cancelled"
+    if confirmed != name:
+        return "project directory name confirmation does not match"
+    if _has_open_tasks(entries) and args.force < 2:
+        return "open tasks require --force --force"
+    return None
+
+
 PRINT_LIMIT = 1000
 
 
@@ -400,14 +448,21 @@ def main(argv=None, *, cwd=None):
     parser.add_argument("--confirm-name")
     parser.add_argument("--force", action="count", default=0)
     args = parser.parse_args(argv)
-    if args.yes_prune or args.non_interactive or args.confirm_name or args.force:
-        print("shit: pruning is not available", file=sys.stderr)
-        return HUMAN_APPROVAL
+    destructive = (
+        args.yes_prune
+        or args.non_interactive
+        or args.confirm_name is not None
+        or args.force
+    )
     proj = None
     try:
         root, identity = project.discover_root_identity(cwd or os.getcwd())
         proj = project.Project.open(root, identity)
         entries = plan(proj._fd)
+        if destructive:
+            error = _confirmation_error(args, os.path.basename(proj._root), entries)
+            print(f"shit: {error or 'pruning is not available'}", file=sys.stderr)
+            return HUMAN_APPROVAL
         print("Dry run: no files will be deleted")
         for entry in entries[:PRINT_LIMIT]:
             print(f"{json.dumps(entry.path, ensure_ascii=True)} {entry.size}")
@@ -424,7 +479,7 @@ def main(argv=None, *, cwd=None):
     except ShitError as exc:
         print(f"shit: {exc.message}", file=sys.stderr)
         return exc.code
-    except (OSError, ValueError):
+    except (OSError, ValueError, sqlite3.Error, StopIteration):
         print("shit: internal error", file=sys.stderr)
         return INTERNAL
     finally:
