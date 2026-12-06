@@ -162,3 +162,10 @@ class SaveTests(unittest.TestCase):
             self.assertRaises(ValueError),
         ):
             self.save()
+
+    def test_state_parent_traversal_refused(self):
+        with self.assertRaises(ValueError):
+            prune._state(self.base / "temporary" / ".." / "target")
+        self.assertFalse((self.base / "temporary").exists())
+        self.assertFalse((self.base / "target").exists())
+        self.assertEqual((self.root / "record").read_text(), "record")

@@ -89,6 +89,8 @@ def _state(path):
         relative = path.relative_to(home)
     except ValueError:
         raise ValueError("state directory outside state home") from None
+    if ".." in home.parts or ".." in relative.parts:
+        raise ValueError("unsafe state path")
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in home.parts[1:]:
