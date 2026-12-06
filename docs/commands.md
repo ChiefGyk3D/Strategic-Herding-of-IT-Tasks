@@ -4,6 +4,7 @@
 
 | Command | What it does | Page |
 |---|---|---|
+| `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |
 | `shit init` | create the .shit store | [init.md](init.md) |
 | `shit task` | create, show or move a task | [task.md](task.md) |

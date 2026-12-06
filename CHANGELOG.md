@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Add local no-key approval acknowledgement commands, configuration, and check reporting.
 - Define store schema v2 provider guards and version diagnostics.
 
 - Report ambiguous merge outcomes separately and print allowances only after success.
@@ -73,3 +75,5 @@
 
 - Add an optional advisory dispatch pace guard.
 
+
+- Add a chained library for recording no-key approval acknowledgements.
