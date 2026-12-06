@@ -299,6 +299,19 @@ def _connect_shape_ok(call, function):
     if not call.args:
         return False
     first = call.args[0]
+    # Descriptor-confined opens avoid path races.
+    if function in CONNECTORS and isinstance(first, ast.JoinedStr):
+        parts = first.values
+        if (len(parts) in (2, 3) and isinstance(parts[0], ast.Constant)
+                and isinstance(parts[1], ast.FormattedValue) and isinstance(parts[1].value, ast.Name)
+                and parts[1].conversion == -1 and parts[1].format_spec is None):
+            if parts[0].value == "/proc/self/fd/" and len(parts) == 2:
+                return True
+            if (parts[0].value == "file:/proc/self/fd/" and len(parts) == 3
+                    and isinstance(parts[2], ast.Constant) and parts[2].value in ("?mode=ro&immutable=1", "?mode=ro")
+                    and any(k.arg == "uri" and isinstance(k.value, ast.Constant) and k.value.value is True
+                            for k in call.keywords)):
+                return True
     if function == "_open_once":
         return isinstance(first, ast.Call) and isinstance(first.func, ast.Name) and first.func.id == "_uri"
     if function in ("expected_fingerprint", "database_image"):
@@ -472,6 +485,22 @@ FUTURE = {**ALLOWED_METHODS, "f": {"execute"}}
 
 
 class BiteTests(unittest.TestCase):
+    def test_descriptor_connect_shapes_are_allowed(self):
+        for arg in ('f"/proc/self/fd/{fd}"', 'f"file:/proc/self/fd/{fd}?mode=ro", uri=True',
+                    'f"file:/proc/self/fd/{fd}?mode=ro&immutable=1", uri=True'):
+            with self.subTest(arg=arg):
+                source = f"def _open_once(fd):\n    return sqlite3.connect({arg})"
+                self.assertEqual(access_findings(source, STORE), [])
+
+    def test_descriptor_connect_rejects_other_shapes(self):
+        for arg in ('path', 'f"/tmp/{x}"', 'f"/proc/self/fd/{x.y}"',
+                    'f"/proc/self/fd/{x}/../etc"', '"/proc/self/fd/" + str(x)',
+                    'f"file:/proc/self/fd/{x}?mode=rw", uri=True',
+                    'f"file:/proc/self/fd/{x}?mode=ro"', 'f"/proc/self/fd/{x!r}"'):
+            with self.subTest(arg=arg):
+                source = f"def _open_once(x):\n    return sqlite3.connect({arg})"
+                self.assertTrue(access_findings(source, STORE), source)
+
     def test_sql_text_building_is_caught(self):
         bad = (
             'conn.execute(f"SELECT * FROM t WHERE a = {x}")', 'q = f"DELETE FROM t WHERE a = {x}"',
