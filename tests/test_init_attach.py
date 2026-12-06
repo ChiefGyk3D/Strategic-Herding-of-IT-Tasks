@@ -1,4 +1,4 @@
-"""Non-interactive init must require an explicit attachment choice."""
+"""Attachment choices depend on whether a store already exists."""
 
 import io
 import json
@@ -13,16 +13,17 @@ from shit import cli_tasks
 
 
 class InitAttach(unittest.TestCase):
-    def test_non_terminal_refuses_before_creating_store(self):
+    def test_fresh_non_terminal_initializes_new(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             make_git_dir(root / ".git")
             out, err = io.StringIO(), io.StringIO()
             with patch("sys.stdin", io.StringIO("")):
                 code = cli_tasks.main(["init"], cwd=str(root), stdout=out, stderr=err)
-            self.assertEqual(code, 8)
-            self.assertIn("--attach", err.getvalue())
-            self.assertFalse((root / ".shit").exists())
+            self.assertEqual(code, 0, err.getvalue())
+            self.assertIn("attach: new (no existing work)", out.getvalue())
+            self.assertIn('"attach": "new"', out.getvalue())
+            self.assertTrue((root / ".shit" / "store.sqlite3").exists())
 
     def test_flag_new_initializes_without_prompt(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -54,6 +55,15 @@ class InitAttach(unittest.TestCase):
                 root = Path(tmp)
                 make_git_dir(root / ".git")
                 out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(
+                    cli_tasks.main(
+                        ["init", "--attach", "new"],
+                        cwd=str(root),
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    ),
+                    0,
+                )
                 with (
                     patch("sys.stdin", io.StringIO(answer)),
                     patch.object(cli_tasks, "_terminal", return_value=True),
@@ -62,8 +72,7 @@ class InitAttach(unittest.TestCase):
                         ["init"], cwd=str(root), stdout=out, stderr=err
                     )
                 self.assertEqual(code, expected, err.getvalue())
-                self.assertEqual((root / ".shit").exists(), expected == 0)
-                self.assertIn("only new", out.getvalue())
+                self.assertIn("Attach to work:", out.getvalue())
 
     def test_existing_flag_prompt_cancel_and_idempotence(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -111,6 +120,11 @@ class InitAttach(unittest.TestCase):
                 }
 
             before_store = snapshot()
+            code, out, err = run(["init"])
+            self.assertEqual(code, 8)
+            self.assertIn("attachment choice required", err)
+            self.assertEqual(out, "")
+            self.assertEqual(snapshot(), before_store)
             self.assertEqual(run(["init"], "q\n")[0], 8)
             self.assertEqual(db.read_bytes(), before)
             self.assertEqual(snapshot(), before_store)
@@ -134,6 +148,15 @@ class InitAttach(unittest.TestCase):
             root = Path(tmp)
             make_git_dir(root / ".git")
             out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(
+                cli_tasks.main(
+                    ["init", "--attach", "new"],
+                    cwd=str(root),
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                ),
+                0,
+            )
             with (
                 patch("sys.stdin", io.StringIO("x" * 65)),
                 patch.object(cli_tasks, "_terminal", return_value=True),
@@ -145,7 +168,7 @@ class InitAttach(unittest.TestCase):
             self.assertEqual(code, 8)
             self.assertNotIn("\x1b", out.getvalue())
             self.assertIn("\\u001b", out.getvalue())
-            self.assertFalse((root / ".shit").exists())
+            self.assertTrue((root / ".shit" / "store.sqlite3").exists())
 
     def test_flag_never_prompts(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -190,6 +213,15 @@ class InitAttach(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             make_git_dir(root / ".git")
+            self.assertEqual(
+                cli_tasks.main(
+                    ["init", "--attach", "new"],
+                    cwd=str(root),
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                ),
+                0,
+            )
             stream = io.StringIO()
             with (
                 patch("sys.stdin", stream),
@@ -200,7 +232,7 @@ class InitAttach(unittest.TestCase):
                     ["init"], cwd=str(root), stdout=io.StringIO(), stderr=io.StringIO()
                 )
             self.assertEqual(code, 8)
-            self.assertFalse((root / ".shit").exists())
+            self.assertTrue((root / ".shit" / "store.sqlite3").exists())
 
     def test_existing_flag_skips_prompt_and_missing_store_refuses(self):
         with tempfile.TemporaryDirectory() as tmp:

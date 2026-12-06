@@ -249,12 +249,19 @@ def _init(ns):
                     f"found file-protocol state ({', '.join(found)}); "
                     "file protocol was removed; start a new store",
                 )
-        if ns.attach is None and not _terminal():
-            raise ShitError(
-                FAILED_CLOSED,
-                "attachment choice required; use --attach new or --attach existing:ID",
-            )
-        choice = ns.attach if ns.attach is not None else _choose(existing, ns.output)
+        has_store = existing is not None and existing.exists(store.DB_NAME)
+        if ns.attach is None and not has_store:
+            ns.output.write("attach: new (no existing work)\n")
+            choice = "new"
+        elif ns.attach is None:
+            if not _terminal():
+                raise ShitError(
+                    FAILED_CLOSED,
+                    "attachment choice required; use --attach new or --attach existing:ID",
+                )
+            choice = _choose(existing, ns.output)
+        else:
+            choice = ns.attach
         if choice != "new":
             task_id = choice[9:]
             if existing is None or not existing.exists(store.DB_NAME):
