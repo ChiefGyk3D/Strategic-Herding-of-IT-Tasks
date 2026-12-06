@@ -7,6 +7,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Add read-only local readiness diagnostics with `shit doctor` (#229).
 - Enforce configured per-provider claim caps atomically (#184).
 - Design an optional hardware-key approval gate and explicit weaker no-key acknowledgement (#214).
 - Record the optional TUI framework decision and CLI parity requirement (#139).

@@ -31,6 +31,9 @@ For privacy scan findings, output contains only the file path and line number. I
 
 | Command | Code | Meaning for this command |
 |---|---:|---|
+| `doctor` | 0 | No failing check; an uninitialized store and missing adapters are notes. |
+| `doctor` | 2 | Arguments are invalid. |
+| `doctor` | 8 | Unsupported Python, an unreadable or unsupported existing store, overly open store permissions, or an active write-ahead log. |
 | `task` | 0 | The task record was created or displayed. |
 | `task` | 1 | An unexpected internal failure occurred. |
 | `task` | 2 | Task arguments are invalid. |

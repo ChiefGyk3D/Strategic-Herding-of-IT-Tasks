@@ -1,0 +1,108 @@
+"""Read-only doctor checks."""
+import contextlib
+import hashlib
+import io
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from _bootstrap import make_git_dir
+
+from shit import cli, cli_doctor, cli_tasks
+
+
+class DoctorTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(dir=os.environ.get("DOCTOR_PROOF_DIR"))
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        make_git_dir(self.repo / ".git")
+        self.old_cwd = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, self.old_cwd)
+
+    def run_doctor(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = cli.main(["doctor"])
+        return code, out.getvalue()
+
+    def init_store(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_tasks.main(["init"], cwd=str(self.repo)), 0)
+
+    def snapshot(self):
+        result = {}
+        for root, dirs, files in os.walk(self.repo):
+            for name in dirs + files:
+                path = Path(root) / name
+                info = path.lstat()
+                digest = hashlib.sha256(path.read_bytes()).hexdigest() if stat.S_ISREG(info.st_mode) else None
+                result[str(path.relative_to(self.repo))] = (info.st_size, stat.S_IMODE(info.st_mode), digest)
+        return result
+
+    def test_real_snapshot_with_store(self):
+        self.init_store()
+        before = self.snapshot()
+        code, output = self.run_doctor()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(before, self.snapshot())
+        self.assertIn("store: readable", output)
+        self.assertIn("not checked (doctor does not launch git)", output)
+
+    def test_real_snapshot_without_store(self):
+        before = self.snapshot()
+        code, output = self.run_doctor()
+        self.assertEqual(code, 0, output)
+        self.assertEqual(before, self.snapshot())
+        self.assertIn("store: not initialized (run shit init)", output)
+
+    def test_old_python(self):
+        with mock.patch.object(sys, "version_info", mock.MagicMock(major=3, minor=10, **{"__ge__.return_value": False})):
+            self.assertEqual(self.run_doctor()[0], 8)
+
+    def test_detached_head(self):
+        (self.repo / ".git" / "HEAD").write_text("a" * 40 + "\n")
+        self.assertIn("branch detached", self.run_doctor()[1])
+
+    def test_invalid_head_and_symlink(self):
+        head = self.repo / ".git" / "HEAD"
+        head.write_text("ref: refs/heads/bad name\n")
+        self.assertIn("git: unavailable", self.run_doctor()[1])
+        head.unlink()
+        head.symlink_to(self.repo / "target")
+        self.assertIn("git: unavailable", self.run_doctor()[1])
+
+    def test_store_unreadable(self):
+        self.init_store()
+        with mock.patch.object(cli_doctor.store, "connect_for_migration", side_effect=OSError):
+            self.assertEqual(self.run_doctor()[0], 8)
+
+    def test_store_schema_failure(self):
+        self.init_store()
+        with mock.patch.object(cli_doctor.store_migrate, "schema_version", return_value=999):
+            self.assertEqual(self.run_doctor()[0], 8)
+
+    def test_open_permissions(self):
+        self.init_store()
+        (self.repo / ".shit").chmod(0o750)
+        self.assertEqual(self.run_doctor()[0], 8)
+
+    def test_adapter_missing(self):
+        with mock.patch.object(cli_doctor.shutil, "which", return_value=None):
+            code, output = self.run_doctor()
+        self.assertEqual(code, 0)
+        self.assertIn("missing", output)
+
+    def test_wal_refused(self):
+        self.init_store()
+        (self.repo / ".shit" / (cli_doctor.store.DB_NAME + "-wal")).touch()
+        self.assertEqual(self.run_doctor()[0], 8)
+
+    def test_usage(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli_doctor.main(["bad"]), 2)
