@@ -24,9 +24,12 @@ class SaveTests(unittest.TestCase):
         (self.root / "record").write_text("record")
         self.fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
         self.state = self.base / "state"
+        self.env = mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(self.base)})
+        self.env.start()
 
     def tearDown(self):
         os.close(self.fd)
+        self.env.stop()
         self.tmp.cleanup()
 
     def save(self):
@@ -63,6 +66,25 @@ class SaveTests(unittest.TestCase):
         self.state.chmod(0o755)
         with self.assertRaises(ValueError):
             self.save()
+
+    def test_symlink_in_state_home_refused(self):
+        (self.base / "home").mkdir(mode=0o700)
+        link = self.base / "alias"
+        link.symlink_to(self.base, target_is_directory=True)
+        with (
+            mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(link / "home")}),
+            self.assertRaises((OSError, ValueError)),
+        ):
+            prune.save_project(prune.plan(self.fd), link / "home" / "state")
+        self.assertEqual((self.root / "record").read_text(), "record")
+
+    def test_loose_intermediate_state_component_refused(self):
+        parent = self.base / "loose"
+        parent.mkdir(mode=0o755)
+        parent.chmod(0o755)
+        with self.assertRaises(ValueError):
+            prune.save_project(prune.plan(self.fd), parent / "state")
+        self.assertEqual((self.root / "record").read_text(), "record")
 
     def test_audit_appends(self):
         prune.append_audit(self.state, {"outcome": "saved"})

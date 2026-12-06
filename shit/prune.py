@@ -82,9 +82,25 @@ def state_directory():
 
 def _state(path):
     path = Path(path).absolute()
+    home = Path(
+        os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
+    ).absolute()
+    try:
+        relative = path.relative_to(home)
+    except ValueError:
+        raise ValueError("state directory outside state home") from None
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        for part in path.parts[1:]:
+        for part in home.parts[1:]:
+            child = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+            )
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("unsafe state home")
+        for part in relative.parts:
             try:
                 child = os.open(
                     part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
@@ -96,9 +112,9 @@ def _state(path):
                 )
             os.close(fd)
             fd = child
-        info = os.fstat(fd)
-        if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("unsafe state directory")
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("unsafe state directory")
     finally:
         os.close(fd)
     return path
