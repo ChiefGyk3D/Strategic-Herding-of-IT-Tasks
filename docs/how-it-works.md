@@ -40,6 +40,8 @@ If an assistant does the edit, give it a bounded task and inspect both the diff 
 
 ## 3. Review, decide, and close
 
+Before these commands, write the brief and the report with its `## Cleanup` section as shown in the [sample task](sample-task.md); the section must describe the cleanup performed and retained work.
+
 ```sh
 shit review add rename review-1 --report result --verdict pass --summary "Human inspected both files and test output" --actor human
 shit decision add rename decision-1 --status accepted --question "Accept rename?" --choice "Yes" --rationale "Behavior is unchanged" --actor human
