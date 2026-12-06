@@ -275,7 +275,7 @@ def state_directory():
     )
 
 
-def _state_fd(path):
+def _state_fd(path, project_path=None):
     path = Path(path).absolute()
     home = Path(
         os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state"
@@ -286,6 +286,15 @@ def _state_fd(path):
         raise ValueError("state directory outside state home") from None
     if ".." in home.parts or ".." in relative.parts:
         raise ValueError("unsafe state path")
+
+    def check_creation(parent_fd, part):
+        if project_path is not None:
+            parent = Path(os.path.realpath(f"/proc/self/fd/{parent_fd}"))
+            candidate = parent / part
+            common = os.path.commonpath((project_path, candidate))
+            if common in (str(project_path), str(candidate)):
+                raise ValueError("state directory overlaps project")
+
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in home.parts[1:]:
@@ -297,6 +306,7 @@ def _state_fd(path):
                 parent = os.fstat(fd)
                 if parent.st_uid != os.getuid() or parent.st_mode & 0o022:
                     raise ValueError("unsafe state home parent") from None
+                check_creation(fd, part)
                 os.mkdir(part, mode=0o700, dir_fd=fd)
                 child = os.open(
                     part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
@@ -316,6 +326,7 @@ def _state_fd(path):
                     part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
                 )
             except FileNotFoundError:
+                check_creation(fd, part)
                 os.mkdir(part, mode=0o700, dir_fd=fd)
                 child = os.open(
                     part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
@@ -510,9 +521,9 @@ def save_project(plan, state_dir):
     """Save an inventory outside its source, then verify the manifest."""
     check = getattr(plan, "deadline", None)
     state = Path(state_dir).absolute()
-    state_fd = _state_fd(state)
+    source_path = Path(os.path.realpath(f"/proc/self/fd/{plan.root_fd}"))
+    state_fd = _state_fd(state, source_path.parent)
     try:
-        source_path = Path(os.path.realpath(f"/proc/self/fd/{plan.root_fd}"))
         state_path = Path(os.path.realpath(f"/proc/self/fd/{state_fd}"))
         project_path = source_path.parent
         common = os.path.commonpath((project_path, state_path))

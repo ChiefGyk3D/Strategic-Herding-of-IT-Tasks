@@ -50,6 +50,22 @@ class SaveTests(unittest.TestCase):
                     prune.save_project(prune.plan(self.fd), state)
                 self.assertEqual((self.root / "record").read_text(), "record")
 
+    def test_missing_overlapping_state_creates_no_project_entries(self):
+        for home in (self.project / "missing", self.root / "missing"):
+            with self.subTest(home=home):
+                before = sorted(
+                    str(p.relative_to(self.project)) for p in self.project.rglob("*")
+                )
+                with (
+                    mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(home)}),
+                    self.assertRaisesRegex(ValueError, "state directory.*project"),
+                ):
+                    prune.save_project(prune.plan(self.fd), prune.state_directory())
+                after = sorted(
+                    str(p.relative_to(self.project)) for p in self.project.rglob("*")
+                )
+                self.assertEqual(after, before)
+
     def test_total_snapshot_and_free_space_refuse_before_save(self):
         entries = prune.plan(self.fd)
         with (

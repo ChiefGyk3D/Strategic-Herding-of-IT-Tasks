@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse overlapping prune state paths before creating directories in the project.
+
 - Refuse FIFO entries in prune saves without blocking verification.
 
 - Create missing owner-only state-home components for prune saves under an owner-controlled parent.
