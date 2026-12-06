@@ -9,6 +9,8 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+
+- Document prune deletion, confirmations, saved copies and audit records.
 - Delete confirmed stores only after a verified snapshot and saved audit, stopping on changed entries.
 - Add prune confirmation gates while deletion remains unavailable.
 - Label the registered prune command's inventory as a dry run and document it in the command reference.

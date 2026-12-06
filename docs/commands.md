@@ -21,7 +21,7 @@
 | `shit quota` | read weekly quota pace | [quota.md](quota.md) |
 | `shit idle` | the idle policy (idle check) | [idle-policy.md](idle-policy.md) |
 | `shit privacy-scan` | scan the working tree for secrets and private terms | [privacy-scan.md](privacy-scan.md) |
-| `shit prune` | preview the project store without deleting it | [prune.md](prune.md) |
+| `shit prune` | preview, or save and delete, the project store | [prune.md](prune.md) |
 | `shit threads` | print the request plan for pull request review threads | [threads.md](threads.md) |
 | `shit yardstick` | print measured counts and labeled estimates for the project | [yardstick.md](yardstick.md) |
 | `shit assets` | list or copy the packaged role, pack, prompt and template files | [assets.md](assets.md) |

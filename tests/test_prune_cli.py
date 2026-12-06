@@ -12,6 +12,19 @@ from shit import cli, cli_tasks, prune
 
 
 class PruneCliTests(unittest.TestCase):
+    def test_help_explains_confirmation_and_force(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), self.assertRaises(SystemExit):
+            prune.main(["--help"])
+        for text in (
+            "dry run",
+            "--yes-prune",
+            "--confirm-name",
+            "--non-interactive",
+            "--force --force",
+        ):
+            self.assertIn(text, output.getvalue())
+
     def test_registered_command_is_a_read_only_dry_run(self):
         with tempfile.TemporaryDirectory(prefix=".proof-", dir=".") as tmp:
             root = Path(tmp).resolve()

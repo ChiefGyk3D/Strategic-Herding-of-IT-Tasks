@@ -1,7 +1,21 @@
-# Prune inventory
+# Prune
 
-`shit prune` runs a dry run by default and lists the current project's `.shit` store without changing it. Names are JSON-escaped, and the output includes the total number of entries and bytes. At most 1,000 names are printed; the totals cover the full inventory. Symbolic links, special files, hard-linked files, and entries on another filesystem cause a refusal.
+`shit prune` previews or removes the current project's `.shit` store. Run the dry run first:
 
-A deletion request requires `--yes-prune`, then the exact `.shit` directory name typed at a terminal. For non-interactive use, provide `--non-interactive --confirm-name .shit`. Open tasks require `--force --force`. A database with a pending journal or WAL is refused. A verified snapshot and a saved audit entry precede deletion. The command stops on unexpected or changed entries and reports the saved copy if deletion may be partial. A second audit entry records successful deletion.
+```sh
+shit prune
+```
 
-Saved SQLite snapshots are limited to 1 GiB: SQLite page count times page size is checked before backup, and the resulting file size is checked afterward. Other saved files have the same per-file limit.
+The dry run changes nothing. It lists relative names and sizes with JSON escaping, then prints total entries and bytes. The list is capped at 1,000 entries; totals cover the complete inventory. Symlinks, special files, hard-linked files and entries on another filesystem cause refusal.
+
+To delete, pass `--yes-prune` and type the project directory's base name at the terminal prompt. This is the name of the directory containing `.shit`, not `.shit` itself. With open tasks, pass `--force --force` as well. Without a terminal, explicitly use non-interactive mode and supply the same name:
+
+```sh
+shit prune --yes-prune --non-interactive --confirm-name PROJECT_NAME
+```
+
+Replace `PROJECT_NAME` with the actual base name. Add `--force --force` if tasks remain open. A database with a pending journal or WAL is refused.
+
+Before deletion, prune creates an owner-only saved copy and verifies its manifest. Copies and the append-only `prune-audit.log` live outside the project store in `$XDG_STATE_HOME/shit/prune/`, or `~/.local/state/shit/prune/` when `XDG_STATE_HOME` is unset. The audit records a saved outcome before deletion and a deleted outcome afterward. If deletion encounters changed or unexpected entries, it stops and reports the saved copy; deletion may be partial. A failure writing the final audit entry can likewise occur after deletion.
+
+Only the inventoried `.shit` store is removed. Project files outside that store, the saved copy and the audit log are not deleted. SQLite snapshots and other saved files are limited to 1 GiB each; SQLite size is checked before and after backup.

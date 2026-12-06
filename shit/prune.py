@@ -493,12 +493,22 @@ def main(argv=None, *, cwd=None):
     from .errors import CONFINEMENT, HUMAN_APPROVAL, INTERNAL, ShitError
 
     parser = argparse.ArgumentParser(
-        prog="shit prune", description="Inventory the project store before pruning."
+        prog="shit prune",
+        description="Preview the project store in a dry run, or save and delete it.",
+        epilog="Open tasks require --force --force.",
     )
-    parser.add_argument("--yes-prune", action="store_true")
-    parser.add_argument("--non-interactive", action="store_true")
-    parser.add_argument("--confirm-name")
-    parser.add_argument("--force", action="count", default=0)
+    parser.add_argument("--yes-prune", action="store_true", help="confirm deletion")
+    parser.add_argument(
+        "--non-interactive",
+        action="store_true",
+        help="use a supplied confirmation name",
+    )
+    parser.add_argument(
+        "--confirm-name", help="project directory name; requires --non-interactive"
+    )
+    parser.add_argument(
+        "--force", action="count", default=0, help="repeat twice to allow open tasks"
+    )
     args = parser.parse_args(argv)
     destructive = (
         args.yes_prune

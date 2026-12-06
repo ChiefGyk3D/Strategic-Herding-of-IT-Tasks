@@ -30,7 +30,7 @@ The code-built [untrusted model-path registry](docs/untrusted-model-paths.md) re
 The shared [model-output validator](docs/model-output-validation.md) strictly parses bounded JSON and rejects
 unsafe labels and text. It is ready for future adapters; this edition has no model-output caller yet.
 
-The [prune inventory](docs/prune.md) previews the project store; deletion is not yet available.
+[Prune](docs/prune.md) previews the project store and can save and delete it after confirmation.
 
 ## SQLite store and queue
 
