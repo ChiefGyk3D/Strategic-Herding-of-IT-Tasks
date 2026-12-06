@@ -64,6 +64,62 @@ class PruneDeletionTests(unittest.TestCase):
         self.assertEqual((self.root / ".shit/unexpected").read_text(), "keep")
         self.assertTrue((self.root / ".shit/store.sqlite3").exists())
 
+    def test_moved_ancestors_stop_before_unlink(self):
+        for ancestor in ("project", "store", "outer", "inner"):
+            with self.subTest(ancestor=ancestor):
+                nested = self.root / ".shit/zz_outer/inner"
+                nested.mkdir(parents=True, exist_ok=True)
+                (self.root / ".shit/zz_outer").chmod(0o700)
+                nested.chmod(0o700)
+                (nested / "victim").write_text("keep")
+                source = {
+                    "project": self.root,
+                    "store": self.root / ".shit",
+                    "outer": self.root / ".shit/zz_outer",
+                    "inner": nested,
+                }[ancestor]
+                destination = self.root.parent / (self.root.name + "-moved")
+                original = prune._save_parent
+                moved = False
+
+                def move_after_open(
+                    fd,
+                    path,
+                    check=None,
+                    *,
+                    original=original,
+                    source=source,
+                    destination=destination,
+                ):
+                    nonlocal moved
+                    result = original(fd, path, check)
+                    if check is not None and path == "zz_outer/inner/victim":
+                        source.rename(destination)
+                        moved = True
+                    return result
+
+                try:
+                    with patch.object(
+                        prune, "_save_parent", side_effect=move_after_open
+                    ):
+                        self.assertNotEqual(self.run_prune(), 0)
+                    self.assertTrue(moved)
+                    relative = {
+                        "project": ".shit/zz_outer/inner/victim",
+                        "store": "zz_outer/inner/victim",
+                        "outer": "inner/victim",
+                        "inner": "victim",
+                    }[ancestor]
+                    self.assertEqual((destination / relative).read_text(), "keep")
+                finally:
+                    if moved:
+                        destination.rename(source)
+
+    def test_missing_proc_descriptor_paths_refuses_deletion(self):
+        with patch.object(prune.os, "readlink", side_effect=OSError("no proc")):
+            self.assertNotEqual(self.run_prune(), 0)
+        self.assertTrue((self.root / ".shit/store.sqlite3").exists())
+
     def test_predelete_failures_leave_store_untouched(self):
         for target in ("save_project", "verify_save", "append_audit"):
             with self.subTest(target=target):

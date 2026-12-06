@@ -26,13 +26,15 @@ class UnsafeEntry(Exception):
     """A store entry cannot safely be included in a prune plan."""
 
 
-def plan(root_fd):
+def plan(root_fd, check=None):
     """Inventory without following links; reject anything other than files and directories."""
     os.lseek(root_fd, 0, os.SEEK_SET)
     entries = Plan(root_fd)
     root_device = os.fstat(root_fd).st_dev
 
     def walk(fd, prefix):
+        if check is not None:
+            check(fd, prefix)
         for name in sorted(project.bounded_names(fd)):
             path = f"{prefix}/{name}" if prefix else name
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -194,16 +196,22 @@ def _open_save_dir(parent, name):
     return fd
 
 
-def _save_parent(root, path):
+def _save_parent(root, path, check=None):
     parts = path.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError("unsafe save path")
     fd = os.dup(root)
     try:
+        prefix = ""
+        if check is not None:
+            check(fd, prefix)
         for part in parts[:-1]:
             child = _open_save_dir(fd, part)
             os.close(fd)
             fd = child
+            prefix = f"{prefix}/{part}" if prefix else part
+            if check is not None:
+                check(fd, prefix)
         return fd, parts[-1]
     except BaseException:
         os.close(fd)
@@ -444,6 +452,32 @@ def _confirmation_error(args, name, entries):
 def delete_project(proj, entries):
     """Remove only pinned inventory entries, stopping on any tree change."""
     pinned = os.fstat(proj._fd)
+    root_pin = os.fstat(proj._root_fd)
+    pinned_path = os.path.abspath(proj._root)
+    identities = {e.path: (e.device, e.inode) for e in entries if e.directory}
+    identities[""] = (pinned.st_dev, pinned.st_ino)
+
+    def check(fd, prefix):
+        info = os.fstat(fd)
+        path = os.readlink(f"/proc/self/fd/{fd}")
+        expected = os.path.join(pinned_path, prefix) if prefix else pinned_path
+        if (info.st_dev, info.st_ino) != identities.get(prefix) or path != expected:
+            raise ValueError("project directory moved or changed")
+        if path.endswith(" (deleted)"):
+            raise ValueError("project directory deleted")
+
+    def check_root():
+        info = os.fstat(proj._root_fd)
+        path = os.readlink(f"/proc/self/fd/{proj._root_fd}")
+        if (
+            (info.st_dev, info.st_ino) != (root_pin.st_dev, root_pin.st_ino)
+            or path != os.path.dirname(pinned_path)
+            or path.endswith(" (deleted)")
+        ):
+            raise ValueError("project parent moved or changed")
+
+    check_root()
+    check(proj._fd, "")
     fd = os.open(
         project.STORE_NAME,
         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
@@ -457,14 +491,15 @@ def delete_project(proj, entries):
         for entry in sorted(
             entries, key=lambda e: (e.path.count("/"), e.path), reverse=True
         ):
-            observed = plan(fd)
+            observed = plan(fd, check)
             if {e.path: e for e in observed} != remaining:
                 raise ValueError("project contents changed or unexpected entry found")
-            parent, leaf = _save_parent(fd, entry.path)
+            parent, leaf = _save_parent(fd, entry.path, check)
             try:
                 info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
                 if (info.st_dev, info.st_ino) != (entry.device, entry.inode):
                     raise ValueError("project entry changed")
+                check(parent, entry.path.rpartition("/")[0])
                 if entry.directory:
                     os.rmdir(leaf, dir_fd=parent)
                 else:
@@ -472,11 +507,13 @@ def delete_project(proj, entries):
             finally:
                 os.close(parent)
             del remaining[entry.path]
-        if plan(fd):
+        if plan(fd, check):
             raise ValueError("unexpected entry found")
         info = os.stat(project.STORE_NAME, dir_fd=proj._root_fd, follow_symlinks=False)
         if (info.st_dev, info.st_ino) != (pinned.st_dev, pinned.st_ino):
             raise ValueError("project directory changed")
+        check(fd, "")
+        check_root()
         os.rmdir(project.STORE_NAME, dir_fd=proj._root_fd)
     finally:
         os.close(fd)
