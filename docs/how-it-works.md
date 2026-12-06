@@ -40,6 +40,8 @@ If an assistant does the edit, give it a bounded task and inspect both the diff 
 
 ## 3. Review, decide, and close
 
+Before these commands, write the brief and the report with its `## Cleanup` section as shown in the [sample task](sample-task.md); the section must describe the cleanup performed and retained work.
+
 ```sh
 shit review add rename review-1 --report result --verdict pass --summary "Human inspected both files and test output" --actor human
 shit decision add rename decision-1 --status accepted --question "Accept rename?" --choice "Yes" --rationale "Behavior is unchanged" --actor human
@@ -47,7 +49,7 @@ shit task move rename approved --reason "human review passed" --actor human
 shit close rename --reason "accepted and complete" --actor human
 ```
 
-The review names a report; the decision records the choice and rationale. Only `human` may move to `approved`. Close requires an approved task, a successful report, the latest review to be a human pass on a successful report, unchanged referenced evidence, and an effective accepted human decision. Missing records exit 9, changed evidence exits 3, and missing human approval exits 10. Closing too early produces `shit: illegal lifecycle transition` and exit 4. A closed task is terminal.
+The review names a report; the decision records the choice and rationale. Only `human` may move to `approved`. Close requires an approved task, a successful report, the latest review to be a human pass on a successful report, unchanged referenced evidence, a report cleanup section when the brief assigns cleanup, and an effective accepted human decision. The cleanup section must describe what was cleaned; a brief with `cleanup_duty: none` does not require it. Missing records exit 9, changed evidence exits 3, and missing human approval exits 10. Closing too early produces `shit: illegal lifecycle transition` and exit 4. A closed task is terminal.
 
 Why: a successful worker report alone is not acceptance. These checks preserve an explicit human decision and bind review to evidence, but actor labels and written summaries are not identity verification. If review requests changes, a human can move `review` back to `open` and repeat the work. Failed work also requires a human to reopen it. See [close](close.md).
 
