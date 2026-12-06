@@ -117,7 +117,7 @@ class PruneConfirmationTests(unittest.TestCase):
 
     def test_missing_first_confirmation(self):
         self.check_refusal(
-            ["--non-interactive", "--confirm-name", ".shit"], "--yes-prune"
+            ["--non-interactive", "--confirm-name", self.root.name], "--yes-prune"
         )
 
     def test_non_terminal_refuses(self):
@@ -125,7 +125,9 @@ class PruneConfirmationTests(unittest.TestCase):
 
     def test_name_flag_requires_non_interactive(self):
         self.check_refusal(
-            ["--yes-prune", "--confirm-name", ".shit"], "--non-interactive", tty=True
+            ["--yes-prune", "--confirm-name", self.root.name],
+            "--non-interactive",
+            tty=True,
         )
 
     def test_non_interactive_requires_matching_name(self):
@@ -136,6 +138,21 @@ class PruneConfirmationTests(unittest.TestCase):
                     args += ["--confirm-name", name]
                 self.check_refusal(args, "name")
 
+    def test_store_name_is_refused(self):
+        self.check_refusal(
+            ["--yes-prune", "--non-interactive", "--confirm-name", ".shit"],
+            "name",
+        )
+
+    def test_prompt_shows_project_name(self):
+        with (
+            patch("sys.stdin.isatty", return_value=True),
+            patch("builtins.input", return_value="wrong") as prompt,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertNotEqual(prune.main(["--yes-prune"], cwd=self.root), 0)
+        self.assertIn(self.root.name, prompt.call_args.args[0])
+
     def test_typed_name_must_match(self):
         self.check_refusal(["--yes-prune"], "name", tty=True, answer="wrong")
 
@@ -143,7 +160,12 @@ class PruneConfirmationTests(unittest.TestCase):
         for count in (0, 1):
             with self.subTest(count=count):
                 self.check_refusal(
-                    ["--yes-prune", "--non-interactive", "--confirm-name", ".shit"]
+                    [
+                        "--yes-prune",
+                        "--non-interactive",
+                        "--confirm-name",
+                        self.root.name,
+                    ]
                     + ["--force"] * count,
                     "--force --force",
                     open_tasks=True,
@@ -167,7 +189,7 @@ class PruneConfirmationTests(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             result = prune.main(
-                ["--yes-prune", "--non-interactive", "--confirm-name", ".shit"],
+                ["--yes-prune", "--non-interactive", "--confirm-name", self.root.name],
                 cwd=self.root,
             )
         self.assertNotEqual(result, 0)
@@ -192,7 +214,12 @@ class PruneConfirmationTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertNotEqual(
                 prune.main(
-                    ["--yes-prune", "--non-interactive", "--confirm-name", ".shit"],
+                    [
+                        "--yes-prune",
+                        "--non-interactive",
+                        "--confirm-name",
+                        self.root.name,
+                    ],
                     cwd=self.root,
                 ),
                 0,

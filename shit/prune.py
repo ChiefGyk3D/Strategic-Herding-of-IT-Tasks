@@ -463,7 +463,7 @@ def _confirmation_error(args, name, entries):
             )
         except (EOFError, KeyboardInterrupt):
             return "name confirmation was cancelled"
-    if confirmed != name:
+    if confirmed == ".shit" or confirmed != name:
         return "project directory name confirmation does not match"
     if _has_open_tasks(entries) and args.force < 2:
         return "open tasks require --force --force"
@@ -590,7 +590,9 @@ def main(argv=None, *, cwd=None):
         proj = project.Project.open(root, identity)
         entries = plan(proj._fd)
         if destructive:
-            error = _confirmation_error(args, os.path.basename(proj._root), entries)
+            error = _confirmation_error(
+                args, os.path.basename(os.path.dirname(proj._root)), entries
+            )
             if error:
                 print(f"shit: {error}", file=sys.stderr)
                 return HUMAN_APPROVAL

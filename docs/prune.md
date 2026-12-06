@@ -11,10 +11,11 @@ The dry run changes nothing. It lists relative names and sizes with JSON escapin
 To delete, pass `--yes-prune` and type the project directory's base name at the terminal prompt. This is the name of the directory containing `.shit`, not `.shit` itself. With open tasks, pass `--force --force` as well. Without a terminal, explicitly use non-interactive mode and supply the same name:
 
 ```sh
-shit prune --yes-prune --non-interactive --confirm-name PROJECT_NAME
+cd /path/to/my-project
+shit prune --yes-prune --non-interactive --confirm-name my-project
 ```
 
-Replace `PROJECT_NAME` with the actual base name. Add `--force --force` if tasks remain open. A database with a pending journal or WAL is refused.
+Replace `my-project` with the actual base name; `.shit` is always refused. Add `--force --force` if tasks remain open. A database with a pending journal or WAL is refused.
 
 Before deletion, prune creates an owner-only saved copy and verifies its manifest. Copies and the append-only `prune-audit.log` live outside the project store in `$XDG_STATE_HOME/shit/prune/`, or `~/.local/state/shit/prune/` when `XDG_STATE_HOME` is unset. The audit records a saved outcome before deletion and a deleted outcome afterward. Prune syncs the state directory after creating the save and manifest and after each audit record; a sync failure before deletion stops removal. If deletion encounters changed or unexpected entries, it stops and reports the saved copy; deletion may be partial. A failure writing the final audit entry can likewise occur after deletion.
 

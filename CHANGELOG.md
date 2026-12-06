@@ -12,6 +12,8 @@
 
 ## Unreleased
 
+- Require the project directory name for prune confirmation and refuse `.shit`.
+
 - Sync the prune state directory after saving and each audit record, before deletion proceeds.
 
 - Document prune deletion, confirmations, saved copies and audit records.

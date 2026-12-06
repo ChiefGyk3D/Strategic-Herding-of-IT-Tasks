@@ -29,7 +29,12 @@ class PruneDeletionTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state)})
         self.env.start()
         self.addCleanup(self.env.stop)
-        self.args = ["--yes-prune", "--non-interactive", "--confirm-name", ".shit"]
+        self.args = [
+            "--yes-prune",
+            "--non-interactive",
+            "--confirm-name",
+            self.root.name,
+        ]
 
     def run_prune(self):
         with (
