@@ -34,3 +34,5 @@ Manifest entries store relative path bytes as `path_hex` and an escaped display 
 Deletion also requires a readable, valid `/proc/self/mountinfo` within the size limit. It refuses mounts at or beneath the store and rechecks mount boundaries before and during deletion, including same-filesystem bind mounts.
 
 Prune holds the project’s exclusive advisory lock for inventory, task evaluation, saving, verification, audit and deletion. Other cooperating writers wait or refuse. The lock acquisition waits up to 5 seconds; the hold deadline defaults to 300 seconds and can be set with `--lock-hold-seconds` (greater than 0, at most 3600). Prune checks the deadline while traversing, copying, hashing and deleting; expiry stops work and reports whether deletion may be partial. Individual system calls can exceed the deadline.
+
+Prune keeps the saved directory open and rechecks the manifest and saved payload hashes immediately before the first removal. A missing or changed saved file stops removal; changes after that check remain a race.

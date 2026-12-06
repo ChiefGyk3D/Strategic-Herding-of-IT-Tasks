@@ -578,13 +578,18 @@ def save_project(plan, state_dir):
         os.close(state_fd)
 
 
-def _verify_save_fd(saved_fd, check=None):
+def _manifest_bytes(saved_fd):
     fd = _save_file(saved_fd, "manifest.json", os.O_RDONLY)
     try:
-        with os.fdopen(fd, "r", closefd=False) as stream:
-            manifest = json.load(stream)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            return stream.read()
     finally:
         os.close(fd)
+
+
+def _verify_save_fd(saved_fd, check=None, manifest=None):
+    if manifest is None:
+        manifest = json.loads(_manifest_bytes(saved_fd))
     payload_fd = _open_save_dir(saved_fd, "payload")
     try:
         for entry in manifest:
@@ -606,6 +611,8 @@ def _verify_save_fd(saved_fd, check=None):
 
 
 def verify_save(save_dir, check=None):
+    if isinstance(save_dir, int):
+        return _verify_save_fd(save_dir, check)
     saved = Path(save_dir).absolute()
     state_fd = _state_fd(saved.parent)
     try:
@@ -700,7 +707,7 @@ def _confirmation_error(args, name, entries):
     return None
 
 
-def delete_project(proj, entries, manifest):
+def delete_project(proj, entries, manifest, before_first_removal=None):
     """Remove only pinned inventory entries, stopping on any tree change."""
     pinned = os.fstat(proj._fd)
     root_pin = os.fstat(proj._root_fd)
@@ -708,6 +715,12 @@ def delete_project(proj, entries, manifest):
     digests = {_manifest_path(e): (e["size"], e["sha256"]) for e in manifest}
     identities = {e.path: (e.device, e.inode) for e in entries if e.directory}
     identities[""] = (pinned.st_dev, pinned.st_ino)
+
+    def verify_before_removal():
+        nonlocal before_first_removal
+        if before_first_removal is not None:
+            before_first_removal()
+            before_first_removal = None
 
     def check(fd, prefix):
         proj.check_deadline()
@@ -758,6 +771,7 @@ def delete_project(proj, entries, manifest):
                     raise ValueError("project entry changed")
                 check(parent, entry.path.rpartition("/")[0])
                 if entry.directory:
+                    verify_before_removal()
                     os.rmdir(leaf, dir_fd=parent)
                 else:
                     source = _open_entry(fd, entry)
@@ -769,6 +783,7 @@ def delete_project(proj, entries, manifest):
                     finally:
                         os.close(source)
                     check(parent, entry.path.rpartition("/")[0])
+                    verify_before_removal()
                     os.unlink(leaf, dir_fd=parent)
             finally:
                 os.close(parent)
@@ -780,6 +795,7 @@ def delete_project(proj, entries, manifest):
             raise ValueError("project directory changed")
         check(fd, "")
         check_root()
+        verify_before_removal()
         os.rmdir(project.STORE_NAME, dir_fd=proj._root_fd)
     finally:
         os.close(fd)
@@ -846,27 +862,41 @@ def main(argv=None, *, cwd=None):
                     return HUMAN_APPROVAL
                 state = state_directory()
                 saved = save_project(entries, state)
-                verify_save(saved, proj.check_deadline)
-                manifest_bytes = (saved / "manifest.json").read_bytes()
-                manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
-                manifest = json.loads(manifest_bytes)
-                info = os.fstat(proj._fd)
-                record = {
-                    "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "device": info.st_dev,
-                    "inode": info.st_ino,
-                    "entries": len(entries),
-                    "bytes": sum(e.size for e in entries),
-                    "manifest_sha256": manifest_hash,
-                    "outcome": "saved",
-                }
-                proj.check_deadline()
-                append_audit(state, record)
-                deleting = True
-                delete_project(proj, entries, manifest)
-                record["outcome"] = "deleted"
-                proj.check_deadline()
-                append_audit(state, record)
+                state_fd = _state_fd(saved.parent)
+                try:
+                    saved_fd = _open_save_dir(state_fd, saved.name)
+                finally:
+                    os.close(state_fd)
+                try:
+                    verify_save(saved_fd, proj.check_deadline)
+                    manifest_bytes = _manifest_bytes(saved_fd)
+                    manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+                    manifest = json.loads(manifest_bytes)
+                    info = os.fstat(proj._fd)
+                    record = {
+                        "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "device": info.st_dev,
+                        "inode": info.st_ino,
+                        "entries": len(entries),
+                        "bytes": sum(e.size for e in entries),
+                        "manifest_sha256": manifest_hash,
+                        "outcome": "saved",
+                    }
+                    proj.check_deadline()
+                    append_audit(state, record)
+
+                    def verify_before_removal():
+                        if _manifest_bytes(saved_fd) != manifest_bytes:
+                            raise ValueError("save manifest changed")
+                        _verify_save_fd(saved_fd, proj.check_deadline, manifest)
+
+                    deleting = True
+                    delete_project(proj, entries, manifest, verify_before_removal)
+                    record["outcome"] = "deleted"
+                    proj.check_deadline()
+                    append_audit(state, record)
+                finally:
+                    os.close(saved_fd)
                 print(f"Saved copy: {_escape(saved)}")
                 return 0
             print("Dry run: no files will be deleted")

@@ -263,6 +263,35 @@ sys.exit(0 if result != 0 else 1)
         self.assertTrue(any(audit_syncs[0] < i < first_unlink for i in state_syncs))
         self.assertTrue(any(audit_syncs[1] < i for i in state_syncs))
 
+    def test_saved_payload_changes_before_deletion_refuse(self):
+        victim = self.root / ".shit/zz_payload"
+        victim.write_text("saved bytes")
+        original = prune.append_audit
+
+        for change in ("rename", "remove", "alter"):
+            with self.subTest(change=change):
+
+                def mutate(state, record, change=change):
+                    original(state, record)
+                    if record["outcome"] == "saved":
+                        saved = next(
+                            p
+                            for p in Path(state).iterdir()
+                            if p.is_dir() and (p / "payload/zz_payload").exists()
+                        )
+                        payload = saved / "payload/zz_payload"
+                        if change == "rename":
+                            payload.rename(payload.with_name("renamed"))
+                        elif change == "remove":
+                            payload.rename(self.root / "removed-payload")
+                        else:
+                            payload.write_text("changed bytes")
+
+                with patch.object(prune, "append_audit", side_effect=mutate):
+                    self.assertNotEqual(self.run_prune(), 0)
+                self.assertEqual(victim.read_text(), "saved bytes")
+                self.assertTrue((self.root / ".shit/store.sqlite3").exists())
+
     def test_unexpected_entry_stops_deletion(self):
         original = prune.append_audit
 
