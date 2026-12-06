@@ -15,3 +15,5 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [Threat model](threat-model.md): boundaries and residual risks.
 
 The optional [pace guard](pace-guard.md) provides advisory dispatch warnings.
+
+- [Approval tier record](approval.md)

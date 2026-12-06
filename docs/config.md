@@ -12,6 +12,12 @@ The whole file is checked on every command that reads settings, by `shit/config.
 |---|---|---|
 | `schema_version` | none, required | Must be the integer `1`. Any other value is refused. |
 
+## `[approval]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `no_key_ack_days` | `90` | Integer from 1 to 365; expiry duration for a no-key acknowledgement. See [Approval tier record](approval.md). |
+
 ## `[queue_providers]`
 
 | Key | Default | Effect |

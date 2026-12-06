@@ -59,3 +59,5 @@
 
 - [GitHub merge watcher adapter](merge-watch-github.md)
 
+
+- [Approval tier record](approval.md)

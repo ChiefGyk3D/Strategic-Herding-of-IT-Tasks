@@ -14,12 +14,14 @@ The event log chain is verified too. Output is a fixed line per failed element, 
 validated task id. No record content, file name or exception text is ever printed (TM-08).
 """
 
+import datetime as dt
 import os
 import re
 import stat
 
 from . import (
     _cli,
+    approval,
     brief,
     config,
     evidence,
@@ -278,6 +280,14 @@ def run_check(repo, task=None, identity=None):
         if not stat.S_ISDIR(st.st_mode):
             raise ShitError(CONFINEMENT)
         failures = _Failures()
+        try:
+            tier = approval.current_tier(project._root, dt.datetime.now(dt.UTC))
+            approval_line = approval.status_line(tier)
+            if tier.reason == "unverified":
+                failures.add(FAILED_CLOSED, "approval", "unverified: " + ", ".join(tier.problems))
+        except approval.ApprovalError:
+            approval_line = "approval-tier: unset"
+            failures.add(FAILED_CLOSED, "approval", "unverified: storage error")
         store_lines = []  # set below, once the project is read
         found_file_state = file_backend_state.present(project)
         if found_file_state:
@@ -347,6 +357,7 @@ def run_check(repo, task=None, identity=None):
     code = failures.code()
     lines = [line for _, line in failures.items] + failures.warnings
     lines.extend(store_lines)
+    lines.append(approval_line)
     lines.append(f"check: {'failed' if code else 'ok'} ({len(ids)} task{'s' if len(ids) != 1 else ''})")
     return code, lines
 

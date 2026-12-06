@@ -84,6 +84,7 @@ _MAX_WEIGHT = 1000
 # "gap" seconds 0 to 86400, "blocks" integer 0 to 1000, "ready" path under .shit (the idle policy's ready-work file), "timeout" milliseconds 0 to 600000 (the store lock wait). The top level has only schema_version.
 SCHEMA = {
     "": {"schema_version": "int1"},
+    "approval": {"no_key_ack_days": "approval_days"},
     "project": {"name": "slug"},
     "tracker": {"repository": "repo", "host": "host"},
     "roles": {"names": "slugs"},
@@ -146,6 +147,7 @@ REQUIRED = {
 }
 # Defaults applied when an optional key is absent. Privacy scanning fails closed: absent means on.
 DEFAULTS = {
+    "approval": {"no_key_ack_days": 90},
     "roles": {"names": ["implementer", "reviewer", "researcher", "planner"]},
     "privacy": {"scan": True},
     "limits": {"on_exceed": "warn"},
@@ -315,6 +317,10 @@ def _check_value(kind, value):
     if kind == "limit":
         if type(value) is not int or not 1 <= value <= _MAX_LIMIT:
             raise rejected("limits: must be an integer from 1 to 10000000")
+        return value
+    if kind == "approval_days":
+        if type(value) is not int or not 1 <= value <= 365:
+            raise rejected("approval: no_key_ack_days must be an integer from 1 to 365")
         return value
     if kind == "timeout":
         if type(value) is not int or not 0 <= value <= 600000:
