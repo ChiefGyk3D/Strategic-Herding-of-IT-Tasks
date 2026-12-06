@@ -136,21 +136,6 @@ class PruneConfirmationTests(unittest.TestCase):
                     open_tasks=True,
                 )
 
-    def test_valid_confirmations_reach_unavailable_guard(self):
-        self.check_refusal(
-            [
-                "--yes-prune",
-                "--non-interactive",
-                "--confirm-name",
-                ".shit",
-                "--force",
-                "--force",
-            ],
-            "not available",
-            open_tasks=True,
-        )
-        self.check_refusal(["--yes-prune"], "not available", tty=True, answer=".shit")
-
     def test_database_open_tasks_are_detected_without_writes(self):
         db = self.root / ".shit" / "store.sqlite3"
         with contextlib.closing(sqlite3.connect(db)) as conn:

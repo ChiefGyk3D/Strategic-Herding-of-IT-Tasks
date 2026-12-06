@@ -1,0 +1,84 @@
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import _bootstrap  # noqa: F401
+
+from shit import cli_tasks, prune
+
+
+class PruneDeletionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix=".proof-", dir=".")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        (self.root / ".git").mkdir()
+        (self.root / ".git/HEAD").write_text("ref: refs/heads/main\n")
+        (self.root / ".git/objects").mkdir()
+        (self.root / ".git/refs").mkdir()
+        self.assertEqual(
+            cli_tasks.main(["init"], cwd=self.root, stdout=io.StringIO()), 0
+        )
+        self.state = self.root / "state"
+        self.state.mkdir(mode=0o700)
+        self.env = patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.args = ["--yes-prune", "--non-interactive", "--confirm-name", ".shit"]
+
+    def run_prune(self):
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            return prune.main(self.args, cwd=self.root)
+
+    def test_success_saves_and_audits_before_and_after_deletion(self):
+        (self.root / ".shit/extra").write_text("data")
+        self.assertEqual(self.run_prune(), 0)
+        self.assertFalse((self.root / ".shit").exists())
+        state = self.state / "shit/prune"
+        records = [
+            json.loads(line)
+            for line in (state / "prune-audit.log").read_text().splitlines()
+        ]
+        self.assertEqual([r["outcome"] for r in records], ["saved", "deleted"])
+        saved = next(p for p in state.iterdir() if p.is_dir())
+        self.assertEqual((saved / "extra").read_text(), "data")
+
+    def test_unexpected_entry_stops_deletion(self):
+        original = prune.append_audit
+
+        def inject(state, record):
+            original(state, record)
+            if record["outcome"] == "saved":
+                (self.root / ".shit/unexpected").write_text("keep")
+
+        with patch.object(prune, "append_audit", side_effect=inject):
+            self.assertNotEqual(self.run_prune(), 0)
+        self.assertEqual((self.root / ".shit/unexpected").read_text(), "keep")
+        self.assertTrue((self.root / ".shit/store.sqlite3").exists())
+
+    def test_predelete_failures_leave_store_untouched(self):
+        for target in ("save_project", "verify_save", "append_audit"):
+            with self.subTest(target=target):
+                before = {
+                    p: p.read_bytes()
+                    for p in (self.root / ".shit").rglob("*")
+                    if p.is_file()
+                }
+                with patch.object(prune, target, side_effect=OSError("injected")):
+                    self.assertNotEqual(self.run_prune(), 0)
+                self.assertEqual(
+                    {
+                        p: p.read_bytes()
+                        for p in (self.root / ".shit").rglob("*")
+                        if p.is_file()
+                    },
+                    before,
+                )

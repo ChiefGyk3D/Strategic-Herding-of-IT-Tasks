@@ -9,6 +9,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Delete confirmed stores only after a verified snapshot and saved audit, stopping on changed entries.
 - Add prune confirmation gates while deletion remains unavailable.
 - Label the registered prune command's inventory as a dry run and document it in the command reference.
 - Check SQLite snapshot size before and after prune backup.

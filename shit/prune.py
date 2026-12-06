@@ -225,7 +225,9 @@ def _save_file(parent, name, flags):
 
 
 def _sqlite_size(source):
-    connection = sqlite3.connect(f"file:/proc/self/fd/{source}?mode=ro", uri=True)
+    connection = sqlite3.connect(
+        f"file:/proc/self/fd/{source}?mode=ro&immutable=1", uri=True
+    )
     try:
         pages = connection.execute("PRAGMA page_count").fetchone()[0]
         page_size = connection.execute("PRAGMA page_size").fetchone()[0]
@@ -271,9 +273,18 @@ def save_project(plan, state_dir):
                         )
                         try:
                             if entry.path == store.DB_NAME:
-                                store.backup_for_prune(
-                                    f"/proc/self/fd/{source}", f"/proc/self/fd/{dest}"
+                                source_db = sqlite3.connect(
+                                    f"file:/proc/self/fd/{source}?mode=ro&immutable=1",
+                                    uri=True,
                                 )
+                                try:
+                                    dest_db = sqlite3.connect(f"/proc/self/fd/{dest}")
+                                    try:
+                                        source_db.backup(dest_db)
+                                    finally:
+                                        dest_db.close()
+                                finally:
+                                    source_db.close()
                                 if os.fstat(dest).st_size > MAX_FILE_BYTES:
                                     raise ValueError("snapshot exceeds save limit")
                                 os.fsync(dest)
@@ -430,11 +441,52 @@ def _confirmation_error(args, name, entries):
     return None
 
 
+def delete_project(proj, entries):
+    """Remove only pinned inventory entries, stopping on any tree change."""
+    pinned = os.fstat(proj._fd)
+    fd = os.open(
+        project.STORE_NAME,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        dir_fd=proj._root_fd,
+    )
+    try:
+        current = os.fstat(fd)
+        if (current.st_dev, current.st_ino) != (pinned.st_dev, pinned.st_ino):
+            raise ValueError("project directory changed")
+        remaining = {entry.path: entry for entry in entries}
+        for entry in sorted(
+            entries, key=lambda e: (e.path.count("/"), e.path), reverse=True
+        ):
+            observed = plan(fd)
+            if {e.path: e for e in observed} != remaining:
+                raise ValueError("project contents changed or unexpected entry found")
+            parent, leaf = _save_parent(fd, entry.path)
+            try:
+                info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                if (info.st_dev, info.st_ino) != (entry.device, entry.inode):
+                    raise ValueError("project entry changed")
+                if entry.directory:
+                    os.rmdir(leaf, dir_fd=parent)
+                else:
+                    os.unlink(leaf, dir_fd=parent)
+            finally:
+                os.close(parent)
+            del remaining[entry.path]
+        if plan(fd):
+            raise ValueError("unexpected entry found")
+        info = os.stat(project.STORE_NAME, dir_fd=proj._root_fd, follow_symlinks=False)
+        if (info.st_dev, info.st_ino) != (pinned.st_dev, pinned.st_ino):
+            raise ValueError("project directory changed")
+        os.rmdir(project.STORE_NAME, dir_fd=proj._root_fd)
+    finally:
+        os.close(fd)
+
+
 PRINT_LIMIT = 1000
 
 
 def main(argv=None, *, cwd=None):
-    """Show a bounded inventory; destructive operation is not yet available."""
+    """Show an inventory or save and prune a confirmed project."""
     import argparse
     import sys
 
@@ -455,14 +507,40 @@ def main(argv=None, *, cwd=None):
         or args.force
     )
     proj = None
+    saved = None
+    deleting = False
     try:
         root, identity = project.discover_root_identity(cwd or os.getcwd())
         proj = project.Project.open(root, identity)
         entries = plan(proj._fd)
         if destructive:
             error = _confirmation_error(args, os.path.basename(proj._root), entries)
-            print(f"shit: {error or 'pruning is not available'}", file=sys.stderr)
-            return HUMAN_APPROVAL
+            if error:
+                print(f"shit: {error}", file=sys.stderr)
+                return HUMAN_APPROVAL
+            state = state_directory()
+            saved = save_project(entries, state)
+            verify_save(saved)
+            manifest_hash = hashlib.sha256(
+                (saved / "manifest.json").read_bytes()
+            ).hexdigest()
+            info = os.fstat(proj._fd)
+            record = {
+                "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "device": info.st_dev,
+                "inode": info.st_ino,
+                "entries": len(entries),
+                "bytes": sum(e.size for e in entries),
+                "manifest_sha256": manifest_hash,
+                "outcome": "saved",
+            }
+            append_audit(state, record)
+            deleting = True
+            delete_project(proj, entries)
+            record["outcome"] = "deleted"
+            append_audit(state, record)
+            print(f"Saved copy: {saved}")
+            return 0
         print("Dry run: no files will be deleted")
         for entry in entries[:PRINT_LIMIT]:
             print(f"{json.dumps(entry.path, ensure_ascii=True)} {entry.size}")
@@ -479,8 +557,13 @@ def main(argv=None, *, cwd=None):
     except ShitError as exc:
         print(f"shit: {exc.message}", file=sys.stderr)
         return exc.code
-    except (OSError, ValueError, sqlite3.Error, StopIteration):
-        print("shit: internal error", file=sys.stderr)
+    except (OSError, ValueError, sqlite3.Error, StopIteration) as exc:
+        print(f"shit: prune failed: {exc}", file=sys.stderr)
+        if saved is not None:
+            print(
+                f"shit: saved copy: {saved}; deletion {'may be partial' if deleting else 'has not started'}",
+                file=sys.stderr,
+            )
         return INTERNAL
     finally:
         if proj is not None:
