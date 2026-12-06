@@ -20,6 +20,7 @@ to the caller, who can ask `store.queue_entry_for_key` (the reconciling read) wi
 import secrets
 
 from . import audit_export, commands, store, store_tasks
+from . import config as config_mod
 from . import task as task_mod
 
 _ATTEMPTS = 3
@@ -94,6 +95,9 @@ def enqueue(project, task_id, actor, *, now=None, config=None, busy_timeout_ms=N
 
 
 def claim(project, request, *, now=None, config=None, busy_timeout_ms=None, provider_policy=None):
+    if provider_policy is None:
+        settings = config_mod.read_in(project)
+        provider_policy = config_mod.queue_providers(settings or {"queue_providers": {"instances": [], "caps": {}}})
     return _run(project, lambda conn, at, key, met: store.queue_claim(conn, request, at, config=config, met=met,
                                                                        key=key, provider_policy=provider_policy), now, config, busy_timeout_ms)
 

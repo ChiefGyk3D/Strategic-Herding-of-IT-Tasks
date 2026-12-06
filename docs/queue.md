@@ -21,3 +21,5 @@ Verified by `tests.test_store_queue.OperationTests.test_a_dispatched_lease_that_
 Apply slots are advisory coordination for cooperating callers. Target validation is point-in-time and does not bind a later filesystem write to the object checked at acquisition. See [store.md](store.md) and [threat-model.md](threat-model.md).
 
 The queue adapter is an API layer. The command-line parser currently exposes task, record, check, and audit commands, but no queue command group. Verified by `tests.test_cli_tasks.Cli.test_sqlite_backend_whole_flow_and_unified_store_commands`.
+
+Provider caps coordinate cooperating callers sharing one store and the same policy; they are not authentication. Claims count live leases inside the write transaction. Expiry is lazy and rolls back when a claim is refused. A backward clock fails closed; a forward-skewed clock can expire work early. Lowering a cap does not revoke or prevent renewal of existing leases.

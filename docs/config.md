@@ -23,14 +23,18 @@ The whole file is checked on every command that reads settings, by `shit/config.
 | Key | Default | Effect |
 |---|---|---|
 | `instances` | none | Up to 64 unique instance names, each a lowercase ASCII slug of 1–64 characters (`[a-z0-9][a-z0-9-]{0,63}`). Order is preserved; names are not normalized. |
-| `caps` | none | Optional table mapping configured instance names to integer caps from 0 to 1000. Reserved meaning: once claim enforcement exists (a later stage), a cap of zero will refuse every new claim and an instance without a cap will be unlimited. This stage only validates and records the policy; it changes no claim. |
+| `caps` | none | Optional table mapping configured instance names to integer caps from 0 to 1000. A cap of zero refuses every new claim; an instance without a cap is unlimited. |
+
+Caps are enforced from stage 4. A missing cap means unlimited; leave it out for unlimited.
+A cap of 0 refuses every new claim for that instance.
+Once any cap is set, a claim without a provider is refused for AI and script workers.
 
 For example, `[queue_providers]` may contain `instances = ["worker-a"]`, followed by
 `[queue_providers.caps]` and `worker-a = 2`. An absent section defines no instances or caps.
-The immutable policy accessor fingerprints sorted instances and caps with SHA-256. A future
-claim transaction will compare fingerprints so cooperating callers with different policies fail
-closed. A cap coordinates cooperating callers sharing one store; it does not authenticate a
-provider, and separate stores do not share a limit. This stage changes no claims or enforcement.
+A cap coordinates cooperating callers sharing one store and using the same policy; it does not
+authenticate a provider, and separate stores do not share a limit. When any cap is configured,
+AI and script claims must name a provider. Human claims omit it. Existing unidentified
+non-human leases block new capped claims until they end.
 The proposed reviewer-provider registry is separate pending a design decision on unification.
 
 ## `[project]`
