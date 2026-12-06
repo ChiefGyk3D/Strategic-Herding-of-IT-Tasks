@@ -174,8 +174,11 @@ if __name__ == "__main__":
 
 
 class QueueProviderDocs(unittest.TestCase):
-    def test_caps_are_reserved(self):
+    def test_caps_are_enforced(self):
         page = (DOCS / "config.md").read_text()
         section = page.split("## `[queue_providers]`", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("Reserved meaning: once claim enforcement exists", section)
-        self.assertNotIn("Zero always refuses", section)
+        for sentence in ("Caps are enforced from stage 4.",
+                         "A missing cap means unlimited; leave it out for unlimited.",
+                         "A cap of 0 refuses every new claim for that instance.",
+                         "Once any cap is set, a claim without a provider is refused for AI and script workers."):
+            self.assertIn(sentence, section)
