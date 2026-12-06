@@ -5,6 +5,8 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Record the optional TUI framework decision and CLI parity requirement (#139).
+
 - Add explicit backed-up transactional v1-to-v2 store migration with post-migration verification and a committed-state failure message; keep database access in the store module.
 
 - Harden queue provider validation against hostile Python subclasses and clarify that cap enforcement is reserved for a later stage (#181).
