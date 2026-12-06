@@ -195,9 +195,9 @@ class HookTests(unittest.TestCase):
         with mock.patch.object(hooks.os, "stat", side_effect=swapped):
             self.assertNotEqual(self.run_init()[0], 0)
         self.assertEqual(self.hook.read_bytes(), old)
-        with mock.patch.object(hooks.os, "replace", wraps=os.replace) as replace:
+        with mock.patch.object(hooks.os, "rename", wraps=os.rename) as rename:
             self.assertEqual(self.run_init()[0], 0)
-            replace.assert_called_once()
+            rename.assert_called_once()
         self.assertEqual(self.hook.read_bytes(), hooks.SCRIPT)
 
     def test_uninstall_refuses_inode_swap(self):

@@ -166,7 +166,7 @@ def manage(root, identity, uninstall=False):
                     or (now.st_dev, now.st_ino) != (opened.st_dev, opened.st_ino)
                 ):
                     _refuse("hook changed during inspection")
-                os.replace(name, "pre-commit", src_dir_fd=current, dst_dir_fd=current)
+                os.rename(name, "pre-commit", src_dir_fd=current, dst_dir_fd=current)
             installed = os.stat("pre-commit", dir_fd=current, follow_symlinks=False)
             if not stat.S_ISREG(installed.st_mode) or (
                 installed.st_dev,
