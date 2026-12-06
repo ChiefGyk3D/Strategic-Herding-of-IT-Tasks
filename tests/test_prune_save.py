@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import sqlite3
 import stat
 import tempfile
@@ -75,6 +76,26 @@ class SaveTests(unittest.TestCase):
             self.assertEqual(
                 conn.execute("SELECT value FROM item").fetchone()[0], "saved"
             )
+
+    def test_verify_refuses_fifo_without_blocking(self):
+        for relative in ("manifest.json", "payload/record"):
+            with self.subTest(relative=relative):
+                saved = self.save()
+                target = saved / relative
+                target.unlink()
+                os.mkfifo(target, 0o600)
+
+                def timed_out(signum, frame):
+                    raise TimeoutError("FIFO open blocked")
+
+                previous = signal.signal(signal.SIGALRM, timed_out)
+                signal.alarm(1)
+                try:
+                    with self.assertRaisesRegex(ValueError, "unsafe save file"):
+                        prune.verify_save(saved)
+                finally:
+                    signal.alarm(0)
+                    signal.signal(signal.SIGALRM, previous)
 
     def test_sqlite_saved_payload_is_backup_output(self):
         real_connect = sqlite3.connect

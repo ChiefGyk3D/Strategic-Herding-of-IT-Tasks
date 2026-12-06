@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse FIFO entries in prune saves without blocking verification.
+
 - Create missing owner-only state-home components for prune saves under an owner-controlled parent.
 
 - Verify the saved manifest and payload before clearing a stale prune marker with a recorded save.

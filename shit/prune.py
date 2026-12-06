@@ -432,7 +432,7 @@ def _save_parent(root, path, check=None):
 
 
 def _save_file(parent, name, flags):
-    fd = os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=parent)
     info = os.fstat(fd)
     if (
         not stat.S_ISREG(info.st_mode)
