@@ -201,3 +201,88 @@ class InitAttach(unittest.TestCase):
                 )
             self.assertEqual(code, 8)
             self.assertFalse((root / ".shit").exists())
+
+    def test_existing_flag_skips_prompt_and_missing_store_refuses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_git_dir(root / ".git")
+
+            def run(args):
+                return cli_tasks.main(
+                    args, cwd=str(root), stdout=io.StringIO(), stderr=io.StringIO()
+                )
+
+            with patch.object(
+                cli_tasks, "_choose", side_effect=AssertionError("prompted")
+            ):
+                self.assertEqual(run(["init", "--attach", "existing:one"]), 8)
+                self.assertFalse((root / ".shit").exists())
+                self.assertEqual(run(["init", "--attach", "new"]), 0)
+                self.assertEqual(
+                    run(
+                        [
+                            "task",
+                            "create",
+                            "one",
+                            "--title",
+                            "First",
+                            "--summary",
+                            "Summary",
+                            "--owner",
+                            "human",
+                            "--actor",
+                            "human",
+                        ]
+                    ),
+                    0,
+                )
+                self.assertEqual(run(["init", "--attach", "existing:one"]), 0)
+
+    def test_existing_store_eof_and_interrupt_preserve_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_git_dir(root / ".git")
+            self.assertEqual(
+                cli_tasks.main(
+                    ["init", "--attach", "new"],
+                    cwd=str(root),
+                    stdout=io.StringIO(),
+                    stderr=io.StringIO(),
+                ),
+                0,
+            )
+
+            def snapshot():
+                return {
+                    str(p.relative_to(root / ".shit")): p.read_bytes()
+                    for p in (root / ".shit").rglob("*")
+                    if p.is_file()
+                }
+
+            before = snapshot()
+            for interrupt in (False, True):
+                stream = io.StringIO("")
+                with (
+                    self.subTest(interrupt=interrupt),
+                    patch("sys.stdin", stream),
+                    patch.object(cli_tasks, "_terminal", return_value=True),
+                ):
+                    if interrupt:
+                        with patch.object(
+                            stream, "readline", side_effect=KeyboardInterrupt
+                        ):
+                            code = cli_tasks.main(
+                                ["init"],
+                                cwd=str(root),
+                                stdout=io.StringIO(),
+                                stderr=io.StringIO(),
+                            )
+                    else:
+                        code = cli_tasks.main(
+                            ["init"],
+                            cwd=str(root),
+                            stdout=io.StringIO(),
+                            stderr=io.StringIO(),
+                        )
+                self.assertEqual(code, 8)
+                self.assertEqual(snapshot(), before)
