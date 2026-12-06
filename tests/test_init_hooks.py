@@ -11,7 +11,9 @@ from shit import cli_tasks
 
 class HookTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir=".proof-230")
+        scratch = Path(__file__).resolve().parent.parent / ".proof-230"
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         git = self.root / ".git"
@@ -115,3 +117,53 @@ class HookTests(unittest.TestCase):
         self.assertIn("unavailable", result.stderr)
         env["SHIT_HOOK_STRICT"] = "1"
         self.assertNotEqual(run().returncode, 0)
+
+    def test_findings_block_even_when_scan_also_reports_error(self):
+        import shutil
+        import subprocess
+        import sys
+
+        shell = shutil.which("sh")
+        if not shell:
+            self.skipTest("sh unavailable")
+        self.assertEqual(self.run_init()[0], 0)
+        bindir = self.root / "bin"
+        bindir.mkdir()
+        launcher = bindir / "shit"
+        source = Path(__file__).resolve().parent.parent
+        launcher.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(source)!r})\nfrom shit.cli import main\nraise SystemExit(main())\n"
+        )
+        launcher.chmod(0o755)
+        (self.root / "finding.txt").write_text("gh" + "p_" + "a1B2c3D4e5" * 4)
+        (self.root / "unsafe").symlink_to(self.root / "missing")
+        result = subprocess.run(
+            [shell, str(self.hook)],
+            cwd=self.root,
+            env={"PATH": str(bindir)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("finding.txt", result.stdout)
+        self.assertIn("findings:", result.stdout)
+
+    def test_uninstall_refuses_inode_swap(self):
+        from shit import hooks
+
+        self.assertEqual(self.run_init()[0], 0)
+        original = hooks.os.stat
+
+        def swapped(path, *args, **kwargs):
+            result = original(path, *args, **kwargs)
+            if path == "pre-commit" and kwargs.get("follow_symlinks") is False:
+                values = list(result)
+                values[1] += 1
+                return os.stat_result(values)
+            return result
+
+        with mock.patch.object(hooks.os, "stat", side_effect=swapped):
+            self.assertNotEqual(self.run_init("--uninstall")[0], 0)
+        self.assertTrue(self.hook.exists())

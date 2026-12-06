@@ -17,7 +17,7 @@ if ! command -v shit >/dev/null 2>&1; then
     [ "${SHIT_HOOK_STRICT:-0}" = 1 ] && exit 1
     exit 0
 fi
-shit privacy-scan
+shit privacy-scan --hook
 status=$?
 case "$status" in
     0) exit 0 ;;
@@ -34,7 +34,7 @@ def _refuse(message, code=CONFINEMENT):
     raise ShitError(code, message)
 
 
-def _read_file(fd, name):
+def _read_file(fd, name, with_stat=False):
     try:
         f = os.open(
             name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd
@@ -48,7 +48,7 @@ def _read_file(fd, name):
         data = os.read(f, 65537)
         if len(data) > 65536:
             _refuse("unsafe hook or repository configuration")
-        return data
+        return (data, st) if with_stat else data
     finally:
         os.close(f)
 
@@ -105,10 +105,15 @@ def manage(root, identity, uninstall=False):
                 os.fchmod(child, 0o755)
             fds.append(child)
             current = child
-        existing = _read_file(current, "pre-commit")
+        result = _read_file(current, "pre-commit", with_stat=True)
+        existing, original = result if result is not None else (None, None)
+        if original is not None:
+            now = os.stat("pre-commit", dir_fd=current, follow_symlinks=False)
+            if (now.st_dev, now.st_ino) != (original.st_dev, original.st_ino):
+                _refuse("hook changed during inspection")
         if existing is not None and MARKER not in existing.splitlines(keepends=True):
             _refuse(
-                "foreign pre-commit hook; add this line manually: shit privacy-scan",
+                "foreign pre-commit hook; add this line manually: shit privacy-scan --hook",
                 PRECONDITION,
             )
         if uninstall:
@@ -131,19 +136,29 @@ def manage(root, identity, uninstall=False):
         )
         try:
             os.fchmod(fd, 0o755)
+            temp_stat = os.fstat(fd)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(SCRIPT)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.link(
-                name,
-                "pre-commit",
-                src_dir_fd=current,
-                dst_dir_fd=current,
-                follow_symlinks=False,
-            )
+            try:
+                os.stat("pre-commit", dir_fd=current, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                _refuse("hook appeared during installation")
+            os.replace(name, "pre-commit", src_dir_fd=current, dst_dir_fd=current)
+            installed = os.stat("pre-commit", dir_fd=current, follow_symlinks=False)
+            if not stat.S_ISREG(installed.st_mode) or (
+                installed.st_dev,
+                installed.st_ino,
+            ) != (temp_stat.st_dev, temp_stat.st_ino):
+                _refuse("hook changed during installation")
         finally:
-            os.unlink(name, dir_fd=current)
+            try:
+                os.unlink(name, dir_fd=current)
+            except FileNotFoundError:
+                pass
     except OSError:
         _refuse("unsafe or inaccessible hook path")
     finally:
