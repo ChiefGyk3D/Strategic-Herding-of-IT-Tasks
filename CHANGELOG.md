@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse store and migration opens while the prune marker exists.
+
 - List prune in the README and align its command reference with CLI help.
 
 - Keep prune filesystem operations within the reviewed OS surface.

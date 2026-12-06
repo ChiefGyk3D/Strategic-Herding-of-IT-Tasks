@@ -34,6 +34,8 @@ Verified by `tests.test_store.FingerprintTests.test_untouched_store_verifies_and
 
 The store requires Python 3.11 or later and SQLite 3.37 or later. The `.shit` directory, database, and any `-wal`, `-shm`, or `-journal` sidecar must be owned by the effective user, must not be a symlink or multiply linked file, and must have only permitted owner bits. Opened file identities are checked against the paths. Sidecar replacement during open is retried once because SQLite can legitimately remove and recreate a sidecar; a second mismatch is exit code 5.
 
+Store and migration opens refuse a `.prune-in-progress` entry in the store directory; an internal prune-only bypass permits recovery operations. Verified by `tests.test_prune_delete.PruneDeletionTests.test_store_connect_refuses_prune_marker` and `tests.test_prune_delete.PruneDeletionTests.test_migration_open_refuses_prune_marker_and_internal_bypass`.
+
 Every connection enables foreign keys, WAL mode, full synchronous writes, the configured busy timeout, disabled trusted schema, recursive triggers, and autocommit mode. The defensive database flag is enabled when the Python runtime exposes it.
 
 Verified by `tests.test_store.ConnectSettingsTests.test_settings_read_back`, `tests.test_store.ConnectSettingsTests.test_defensive_flag_is_set_when_available`, `tests.test_store.ConfinementTests.test_sidecars_may_disappear_or_appear_between_lstat_and_open`, and `tests.test_store.ConfinementTests.test_wide_or_hard_linked_sidecar_is_refused`.

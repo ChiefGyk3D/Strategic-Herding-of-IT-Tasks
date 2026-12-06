@@ -67,6 +67,16 @@ class PruneDeletionTests(unittest.TestCase):
         finally:
             opened.close()
 
+    def test_migration_open_refuses_prune_marker_and_internal_bypass(self):
+        marker = self.root / ".shit/.prune-in-progress"
+        marker.write_text("in progress\n")
+        database = self.root / ".shit/store.sqlite3"
+        with self.assertRaises(ShitError) as refusal:
+            store.connect_for_migration(database)
+        self.assertIn(str(marker), refusal.exception.message)
+        conn = store.connect_for_migration(database, _allow_prune_marker=True)
+        conn.close()
+
     def test_changed_sqlite_counter_after_verification_stops_unlink(self):
         original = prune._digest
         original_delete = prune.delete_project

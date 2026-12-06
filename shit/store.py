@@ -742,14 +742,25 @@ def _verify_sidecars(project, db_name=DB_NAME):
             os.close(fd)
 
 
-def _open(project, busy_timeout_ms, initialize):
+def _open(project, busy_timeout_ms, initialize, *, _allow_prune_marker=False):
     _check_floor()
     timeout = _timeout(busy_timeout_ms)
-    return _open_once(project, timeout, initialize)
+    return _open_once(project, timeout, initialize, _allow_prune_marker=_allow_prune_marker)
 
 
-def _open_once(project, timeout, initialize, *, migration_name=None, readonly=False, immutable=False):
+def _open_once(project, timeout, initialize, *, migration_name=None, readonly=False, immutable=False, _allow_prune_marker=False):
     _check_directory(project)
+    if not _allow_prune_marker:
+        try:
+            os.stat(".prune-in-progress", dir_fd=project._fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise _os_error(exc) from None
+        else:
+            error = ShitError(PRECONDITION)
+            error.message = f"prune in progress: {os.path.join(project._root, '.prune-in-progress')}"
+            raise error
     path = _db_path(project) if migration_name is None else os.path.join(project._root, migration_name)
     before = _lstat(path, required=True)
     _verify_sidecars(project, migration_name or DB_NAME)
@@ -930,15 +941,15 @@ def _refuse_file_protocol_state(project):
         raise error
 
 
-def connect(project, busy_timeout_ms=None, *, allow_file_protocol_state=False):
+def connect(project, busy_timeout_ms=None, *, allow_file_protocol_state=False, _allow_prune_marker=False):
     """Open the project's store. Ordinary opens refuse removed file-protocol state."""
     if not allow_file_protocol_state:
         _refuse_file_protocol_state(project)
-    return _open(project, busy_timeout_ms, initialize=False)
+    return _open(project, busy_timeout_ms, initialize=False, _allow_prune_marker=_allow_prune_marker)
 
 
 
-def connect_for_migration(path, *, timeout=5.0, readonly=False, immutable=False):
+def connect_for_migration(path, *, timeout=5.0, readonly=False, immutable=False, _allow_prune_marker=False):
     """Open an existing store without requiring a particular schema version."""
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 <= timeout <= MAX_BUSY_TIMEOUT_MS / 1000:
         raise ShitError(USAGE)
@@ -957,7 +968,7 @@ def connect_for_migration(path, *, timeout=5.0, readonly=False, immutable=False)
             _root = parent
             _fd = fd
 
-        return _open_once(MigrationDirectory(), milliseconds, False, migration_name=name, readonly=readonly, immutable=immutable)
+        return _open_once(MigrationDirectory(), milliseconds, False, migration_name=name, readonly=readonly, immutable=immutable, _allow_prune_marker=_allow_prune_marker)
     finally:
         os.close(fd)
 
