@@ -1,6 +1,7 @@
 """Non-interactive init must require an explicit attachment choice."""
 
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -101,18 +102,32 @@ class InitAttach(unittest.TestCase):
             )
             db = root / ".shit" / "store.sqlite3"
             before = db.read_bytes()
+
+            def snapshot():
+                return {
+                    str(path.relative_to(root / ".shit")): path.read_bytes()
+                    for path in (root / ".shit").rglob("*")
+                    if path.is_file()
+                }
+
+            before_store = snapshot()
             self.assertEqual(run(["init"], "q\n")[0], 8)
             self.assertEqual(db.read_bytes(), before)
+            self.assertEqual(snapshot(), before_store)
             self.assertEqual(run(["init", "--attach", "existing:missing"])[0], 8)
             self.assertEqual(db.read_bytes(), before)
+            self.assertEqual(snapshot(), before_store)
             code, out, err = run(["init"], "1\n")
             self.assertEqual(code, 0, err)
             self.assertIn('"existing:one"', out)
             self.assertEqual(run(["init", "--attach", "existing:one"])[0], 0)
             record = root / ".shit" / "attachments" / "one.json"
-            import json
-
-            self.assertEqual(json.loads(record.read_text())["task_id"], "one")
+            saved = record.read_bytes()
+            self.assertEqual(json.loads(saved)["task_id"], "one")
+            self.assertEqual(json.loads(saved)["kind"], "attach")
+            self.assertEqual(run(["init", "--attach", "existing:one"])[0], 0)
+            self.assertEqual(record.read_bytes(), saved)
+            self.assertEqual(len(list(record.parent.iterdir())), 1)
 
     def test_prompt_escapes_titles_and_bounded_input(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -131,6 +146,45 @@ class InitAttach(unittest.TestCase):
             self.assertNotIn("\x1b", out.getvalue())
             self.assertIn("\\u001b", out.getvalue())
             self.assertFalse((root / ".shit").exists())
+
+    def test_flag_never_prompts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_git_dir(root / ".git")
+            with patch.object(
+                cli_tasks, "_choose", side_effect=AssertionError("prompted")
+            ):
+                self.assertEqual(
+                    cli_tasks.main(
+                        ["init", "--attach", "new"],
+                        cwd=str(root),
+                        stdout=io.StringIO(),
+                        stderr=io.StringIO(),
+                    ),
+                    0,
+                )
+
+    def test_three_invalid_answers_do_not_read_fourth(self):
+        stream = io.StringIO("x\nx\nx\nn\n")
+        with patch("sys.stdin", stream), self.assertRaises(cli_tasks.ShitError):
+            cli_tasks._choose(None, io.StringIO())
+        self.assertEqual(stream.readline(), "n\n")
+
+    def test_recent_choices_are_limited_and_ordered(self):
+        import sqlite3
+
+        from shit import store
+
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE tasks (id TEXT, created_at TEXT)")
+        conn.executemany(
+            "INSERT INTO tasks VALUES (?, ?)",
+            [(f"task-{i:02}", f"{i:02}") for i in range(21)],
+        )
+        self.assertEqual(
+            store.recent_task_ids(conn), [f"task-{i:02}" for i in range(20, 0, -1)]
+        )
 
     def test_interrupt_cancels_without_creating_store(self):
         with tempfile.TemporaryDirectory() as tmp:
