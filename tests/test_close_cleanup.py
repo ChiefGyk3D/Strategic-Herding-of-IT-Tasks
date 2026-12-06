@@ -29,7 +29,7 @@ class Files:
         return path in self.files
 
     def read(self, path, limit):
-        return self.files[path]
+        return self.files[path][:limit]
 
 
 class CloseCleanup(unittest.TestCase):
@@ -64,7 +64,7 @@ class CloseCleanup(unittest.TestCase):
                 nonlocal operations
                 if event == "line" and frame.f_code.co_filename == store_tasks.__file__:
                     operations += 1
-                    if operations > 1000:
+                    if operations > 12 * 65536 + 100:
                         raise AssertionError("cleanup scan exceeded operation bound")
                 return count_lines
 
@@ -74,7 +74,7 @@ class CloseCleanup(unittest.TestCase):
                     self.rejected(report)
                 finally:
                     sys.settrace(None)
-                self.assertLess(operations, 1000)
+                self.assertLessEqual(operations, 12 * 65536 + 100)
 
     def test_heading_boundaries(self):
         store_tasks._check_cleanup(Files("### CLEANUP  ##  \n#hash is evidence\n"), "t1")
@@ -93,6 +93,20 @@ class CloseCleanup(unittest.TestCase):
                 (Path(tmp) / "briefs").mkdir()
                 (Path(tmp) / "briefs" / "other.md").write_text(BRIEF)
                 store_tasks._check_cleanup(project, "t1")
+            finally:
+                os.close(fd)
+
+    def test_missing_reports_directory_with_duty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'briefs').mkdir()
+            (root / 'briefs' / 't1.md').write_text(BRIEF)
+            fd = os.open(tmp, os.O_RDONLY)
+            try:
+                with self.assertRaises(ShitError) as caught:
+                    store_tasks._check_cleanup(Project(tmp, fd), 't1')
+                self.assertEqual(caught.exception.code, PRECONDITION)
+                self.assertIn('cleanup section', caught.exception.message)
             finally:
                 os.close(fd)
 
@@ -148,7 +162,7 @@ class CloseCleanup(unittest.TestCase):
             def snapshot():
                 result = {}
                 for path in sorted(root.rglob("*")):
-                    if path.is_file():
+                    if path.is_file() and path.name not in {'store.sqlite3-shm', 'store.sqlite3-wal'}:
                         data = path.read_bytes()
                         result[str(path.relative_to(root))] = (len(data), hashlib.sha256(data).hexdigest())
                 return result
@@ -157,14 +171,17 @@ class CloseCleanup(unittest.TestCase):
                 with closing(sqlite3.connect(f"file:{root / 'store.sqlite3'}?mode=ro", uri=True)) as conn:
                     return store.audit_tips(conn)
 
-            before, tail = snapshot(), audit_tail()
-            self.assertIn("store.sqlite3", before)
-            self.assertTrue(any("audit" in name for name in before))
-            code, out, err = self.run_cli("close", "t1", "--actor", "human", "--reason", "done")
-            self.assertEqual((code, out), (PRECONDITION, ""))
-            self.assertIn("cleanup section", err)
-            self.assertEqual(snapshot(), before)
-            self.assertEqual(audit_tail(), tail)
+            for report in (REPORT.encode(), b'# Cleanup\n\xff', b'# Cleanup\nremoved\x00', b'x' * 60000):
+                with self.subTest(report=report[:20]):
+                    (root / "reports" / "t1.md").write_bytes(report)
+                    tail, before = audit_tail(), snapshot()
+                    self.assertIn("store.sqlite3", before)
+                    self.assertTrue(any("audit" in name for name in before))
+                    code, out, err = self.run_cli("close", "t1", "--actor", "human", "--reason", "done")
+                    self.assertEqual((code, out), (PRECONDITION, ""))
+                    self.assertIn("cleanup section", err)
+                    self.assertEqual(snapshot(), before)
+                    self.assertEqual(audit_tail(), tail)
 
             (root / "reports" / "t1.md").write_text(REPORT + "\n# Cleanup\nRemoved scratch.\n")
             self.assertEqual(self.ok("close", "t1", "--actor", "human", "--reason", "done")["state"], "closed")

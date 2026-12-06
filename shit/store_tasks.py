@@ -19,11 +19,12 @@ import stat
 
 from . import artifacts, audit_export, brief, commands, records, store
 from . import task as task_mod
-from ._text import decode
+from ._text import check_text, decode
 from .errors import (
     CONFINEMENT,
     HUMAN_APPROVAL,
     ILLEGAL_TRANSITION,
+    INPUT_LIMIT,
     PRECONDITION,
     REJECTED,
     USAGE,
@@ -415,12 +416,30 @@ def _check_cleanup(project, task_id):
     if duty in {"none", "n/a", "no cleanup", "no cleanup duty"}:
         return
     report_path = f"reports/{task_id}.md"
-    if not project.exists(report_path):
+    try:
+        exists = project.exists(report_path)
+    except ShitError as exc:
+        if exc.code != PRECONDITION:
+            raise
+        exists = False
+    if not exists:
         raise ShitError(PRECONDITION, "cleanup section required in report")
-    report = project.read(report_path, limit=65536)
+    try:
+        report = project.read(report_path, limit=65536)
+    except ShitError as exc:
+        if exc.code == INPUT_LIMIT:  # Preserve the reader's explicit size limit.
+            raise
+        raise ShitError(PRECONDITION, "cleanup section required in report") from None
+    except OSError:
+        raise ShitError(PRECONDITION, "cleanup section required in report") from None
     if len(report) > 65536:
         raise ShitError(PRECONDITION, "cleanup section report exceeds size limit")
-    lines = decode(report).splitlines()
+    try:
+        text = decode(report)
+        check_text(text)
+    except ContractError:
+        raise ShitError(PRECONDITION, "cleanup section required in report") from None
+    lines = text.splitlines()
     content_lines = []
     found = False
     for line in lines:
