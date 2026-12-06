@@ -220,6 +220,14 @@ class SaveTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.save()
 
+    def test_missing_state_home_is_created_and_save_verified(self):
+        home = self.base / "new" / "state"
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(home)}):
+            saved = prune.save_project(prune.plan(self.fd), home / "shit" / "prune")
+            self.assertTrue(prune.verify_save(saved))
+        for directory in (home.parent, home, home / "shit", home / "shit" / "prune"):
+            self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+
     def test_symlink_in_state_home_refused(self):
         (self.base / "home").mkdir(mode=0o700)
         link = self.base / "alias"

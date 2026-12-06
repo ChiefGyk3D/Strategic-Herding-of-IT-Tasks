@@ -289,9 +289,22 @@ def _state_fd(path):
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for part in home.parts[1:]:
-            child = os.open(
-                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
-            )
+            try:
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                )
+            except FileNotFoundError:
+                parent = os.fstat(fd)
+                if parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+                    raise ValueError("unsafe state home parent") from None
+                os.mkdir(part, mode=0o700, dir_fd=fd)
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                )
+                created = os.fstat(child)
+                if created.st_uid != os.getuid() or created.st_mode & 0o077:
+                    os.close(child)
+                    raise ValueError("unsafe state home")
             os.close(fd)
             fd = child
         info = os.fstat(fd)
