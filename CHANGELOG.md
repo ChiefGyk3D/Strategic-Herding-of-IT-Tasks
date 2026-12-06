@@ -5,6 +5,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Design an optional hardware-key approval gate and explicit weaker no-key acknowledgement (#214).
 - Record the optional TUI framework decision and CLI parity requirement (#139).
 
 - Add explicit backed-up transactional v1-to-v2 store migration with post-migration verification and a committed-state failure message; keep database access in the store module.
