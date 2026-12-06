@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import _bootstrap  # noqa: F401
 
-from shit import cli_tasks, project, prune
+from shit import cli_tasks, project, prune, store
 from shit.errors import INTERNAL, ShitError
 
 
@@ -53,6 +53,19 @@ class PruneDeletionTests(unittest.TestCase):
             contextlib.redirect_stderr(io.StringIO()),
         ):
             return prune.main(self.args, cwd=self.root)
+
+    def test_store_connect_refuses_prune_marker(self):
+        marker = self.root / ".shit/.prune-in-progress"
+        marker.write_text("123 2026-01-01T00:00:00Z\n")
+        root, identity = project.discover_root_identity(self.root)
+        opened = project.Project.open(root, identity)
+        try:
+            with self.assertRaises(ShitError) as refusal:
+                conn = store.connect(opened)
+                conn.close()
+            self.assertIn(str(marker), refusal.exception.message)
+        finally:
+            opened.close()
 
     def test_changed_sqlite_counter_after_verification_stops_unlink(self):
         original = prune._digest
