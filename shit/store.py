@@ -1216,6 +1216,13 @@ def _history_rows(conn, task_id):
         (task_id,)).fetchall()]
 
 
+def recent_task_ids(conn):
+    """Return at most twenty newest task identifiers."""
+    return [row[0] for row in conn.execute(
+        "SELECT id FROM tasks ORDER BY created_at DESC, rowid DESC LIMIT 20"
+    ).fetchall()]
+
+
 def get_task(conn, task_id):
     """The task row and its history as one dict (no title or summary: those are in the body file), or None."""
     task = _task_row(conn, task_id)

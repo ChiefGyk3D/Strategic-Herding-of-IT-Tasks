@@ -10,7 +10,7 @@ For a structured coworker pilot, use the [team testing guide](team-testing.md).
 
 There are two parts: the `shit` command, and the role and pack files for your assistant. Follow the [installation guide](install.md) for prerequisites, installation, updates and removal without administrator rights.
 
-After installing, run `shit init` inside your project's Git repository, then `shit check`. Exit codes are in [exit-codes.md](exit-codes.md).
+After installing, run `shit init` (or `shit init --attach new` without a terminal) inside your project's Git repository, then `shit check`. Exit codes are in [exit-codes.md](exit-codes.md).
 
 ### Role and pack files
 
