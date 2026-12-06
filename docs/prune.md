@@ -43,10 +43,10 @@ Prune keeps the saved directory open and rechecks the manifest and saved payload
 
 Deletion checks each directory against the saved inventory before processing it and checks again for unexpected leftovers. A prune-wide operation limit and the lock deadline stop deletion if its budget is exhausted; the report warns that deletion may be partial.
 
-A valid marker is active while the store lock is held and stale when it is free. Store opens refuse active, stale, and unknown markers. After inspecting the saved copy and audit, run `shit prune --clear-marker` to remove a valid stale marker under the exclusive store lock. The command refuses unknown or hostile entries; inspect and remove those manually. It never removes a marker automatically.
+A valid marker is active while the store lock is held and stale when it is free. Store opens refuse active, stale, and unknown markers. After inspecting the saved copy and audit, run `shit prune --clear-marker` to print the saved copy path (or `unknown` if no save was recorded). After inspection, run `shit prune --clear-marker --yes-clear` to remove a valid stale marker under the exclusive store lock. The command refuses unknown or hostile entries; inspect and remove those manually. It never removes a marker automatically.
 
 Project mutations and write transactions check the marker before starting. A write transaction checks again immediately before commit and rolls back if it sees the marker. This check alone does not prevent a marker appearing between the check and commit; stop existing connections before pruning.
 
-If deletion starts but does not remove the store, prune retains the marker and reports the saved copy. Inspect the remainder and saved copy before the owner runs `shit prune --clear-marker`. The marker records a partial outcome when it can be synced.
+If deletion starts but does not remove the store, prune retains the marker and reports the saved copy. Inspect the remainder and saved copy before the owner runs `shit prune --clear-marker --yes-clear`. The marker records a partial outcome when it can be synced.
 
 Caught failures after deletion intent are recorded as `deletion-failed` with a bounded `reason`, `may_be_partial`, and `store_present`. If writing that record fails, prune reports the audit failure while retaining the original error. A crash can leave intent as the final record.

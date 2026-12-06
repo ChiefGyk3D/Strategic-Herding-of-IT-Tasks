@@ -42,7 +42,29 @@ _CLOEXEC = os.O_CLOEXEC
 PRUNE_MARKER = ".prune-in-progress"
 
 
-def prune_marker_status(directory, *, locked=False):
+def valid_prune_marker(body):
+    """Validate the complete marker format shared by its reader and writer."""
+    if not isinstance(body, dict) or not {"pid", "start_utc"} <= body.keys():
+        return False
+    if body.keys() - {"pid", "start_utc", "boot_id", "save_id", "outcome"}:
+        return False
+    if type(body["pid"]) is not int or body["pid"] <= 0:
+        return False
+    if not isinstance(body["start_utc"], str) or not body["start_utc"]:
+        return False
+    if any(not isinstance(body[k], str) for k in ("boot_id", "save_id") if k in body):
+        return False
+    if "save_id" in body and (
+        not body["save_id"]
+        or body["save_id"] in (".", "..")
+        or "/" in body["save_id"]
+        or "\x00" in body["save_id"]
+    ):
+        return False
+    return "outcome" not in body or (body["outcome"] == "partial" and "save_id" in body)
+
+
+def prune_marker_status(directory, *, locked=False, marker_body=None):
     """Return the marker classification and its pinned identity, without following links."""
     try:
         named = os.stat(PRUNE_MARKER, dir_fd=directory, follow_symlinks=False)
@@ -85,21 +107,10 @@ def prune_marker_status(directory, *, locked=False):
             return result
 
         body = json.loads(data, object_pairs_hook=pairs)
-        if (
-            not isinstance(body, dict)
-            or not {"pid", "start_utc"} <= body.keys()
-            or body.keys() - {"pid", "start_utc", "boot_id", "save_id"}
-            or type(body["pid"]) is not int
-            or body["pid"] <= 0
-            or not isinstance(body["start_utc"], str)
-            or not body["start_utc"]
-            or any(
-                not isinstance(body[k], str)
-                for k in ("boot_id", "save_id")
-                if k in body
-            )
-        ):
+        if not valid_prune_marker(body):
             return "unknown", None
+        if marker_body is not None:
+            marker_body.update(body)
     except (OSError, ValueError, UnicodeError, RecursionError):
         return "unknown", None
     if locked:

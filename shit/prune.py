@@ -87,6 +87,8 @@ def _prune_marker(directory):
 
 
 def _write_marker(marker, directory):
+    if not project.valid_prune_marker(marker["body"]):
+        raise ValueError("invalid prune marker")
     data = json.dumps(marker["body"], sort_keys=True).encode() + b"\n"
     os.lseek(marker["fd"], 0, os.SEEK_SET)
     os.ftruncate(marker["fd"], 0)
@@ -1027,6 +1029,9 @@ def main(argv=None, *, cwd=None):
     parser.add_argument(
         "--clear-marker", action="store_true", help="clear a valid stale prune marker"
     )
+    parser.add_argument(
+        "--yes-clear", action="store_true", help="confirm stale marker removal"
+    )
     parser.add_argument("--yes-prune", action="store_true", help="confirm deletion")
     parser.add_argument(
         "--non-interactive",
@@ -1056,6 +1061,8 @@ def main(argv=None, *, cwd=None):
     )
     if args.clear_marker and destructive:
         parser.error("--clear-marker cannot be combined with deletion options")
+    if args.yes_clear and not args.clear_marker:
+        parser.error("--yes-clear requires --clear-marker")
     proj = None
     saved = None
     deleting = False
@@ -1065,9 +1072,21 @@ def main(argv=None, *, cwd=None):
         proj = project.Project.open(root, identity)
         if args.clear_marker:
             with proj.locked(hold=args.lock_hold_seconds):
-                status, identity = project.prune_marker_status(proj._fd, locked=True)
+                body = {}
+                status, identity = project.prune_marker_status(
+                    proj._fd, locked=True, marker_body=body
+                )
                 if status != "stale":
                     raise project.prune_marker_refusal(status, proj._root)
+                saved_path = (
+                    state_directory() / body["save_id"]
+                    if "save_id" in body
+                    else "unknown"
+                )
+                print(f"Saved copy: {_escape(saved_path)}")
+                if not args.yes_clear:
+                    print("shit: --yes-clear required to clear marker", file=sys.stderr)
+                    return HUMAN_APPROVAL
                 current = os.stat(MARKER, dir_fd=proj._fd, follow_symlinks=False)
                 if (current.st_dev, current.st_ino) != identity:
                     raise project.prune_marker_refusal("unknown", proj._root)

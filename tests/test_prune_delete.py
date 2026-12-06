@@ -171,7 +171,9 @@ class PruneDeletionTests(unittest.TestCase):
                         contextlib.redirect_stdout(io.StringIO()),
                         contextlib.redirect_stderr(io.StringIO()),
                     ):
-                        result = prune.main(["--clear-marker"], cwd=self.root)
+                        result = prune.main(
+                            ["--clear-marker", "--yes-clear"], cwd=self.root
+                        )
                     self.assertEqual(result == 0, kind == "stale")
                 if marker.is_dir():
                     marker.rmdir()
@@ -457,6 +459,54 @@ finally:
                 store.connect(opened)
         finally:
             opened.close()
+
+    def test_partial_marker_recovery_requires_confirmation(self):
+        self.assert_partial_marker("deadline")
+        marker = self.root / ".shit/.prune-in-progress"
+        body = json.loads(marker.read_text())
+        root, identity = project.discover_root_identity(self.root)
+        opened = project.Project.open(root, identity)
+        try:
+            self.assertEqual(project.prune_marker_status(opened._fd)[0], "stale")
+        finally:
+            opened.close()
+        saved = self.state / "shit/prune" / body["save_id"]
+        for args, expected in (
+            (["--clear-marker"], False),
+            (["--clear-marker", "--yes-clear"], True),
+        ):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                result = prune.main(args, cwd=self.root)
+            self.assertEqual(result == 0, expected)
+            self.assertIn(str(saved), out.getvalue() + err.getvalue())
+            self.assertEqual(marker.exists(), not expected)
+
+    def test_partial_marker_unknown_shapes_refused(self):
+        marker = self.root / ".shit/.prune-in-progress"
+        base = {
+            "pid": 123,
+            "start_utc": "2026-01-01T00:00:00Z",
+            "save_id": "save",
+            "outcome": "partial",
+        }
+        variants = [
+            {**base, "outcome": "deleted"},
+            {**base, "extra": 1},
+            {**base, "save_id": "../escape"},
+            {k: v for k, v in base.items() if k != "save_id"},
+        ]
+        for body in variants:
+            with self.subTest(body=body):
+                marker.write_text(json.dumps(body))
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    contextlib.redirect_stderr(io.StringIO()),
+                ):
+                    self.assertNotEqual(
+                        prune.main(["--clear-marker", "--yes-clear"], cwd=self.root), 0
+                    )
+                self.assertTrue(marker.exists())
 
     def test_partial_marker_after_deadline(self):
         self.assert_partial_marker("deadline")

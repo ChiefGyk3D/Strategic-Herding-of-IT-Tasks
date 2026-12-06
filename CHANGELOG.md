@@ -1,3 +1,4 @@
+- Recognize retained partial prune markers and require explicit confirmation after showing the saved copy path before clearing them.
 - Refuse and roll back store transactions that see a prune marker immediately before commit.
 # Changelog
 - Attempt a fallback audit record and report completed deletion when the final prune audit append fails.
