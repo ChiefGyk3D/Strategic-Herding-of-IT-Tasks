@@ -9,7 +9,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
-- Add an optional repository-local privacy pre-commit hook (#230).
+- Add an optional repository-local privacy pre-commit hook with owner-only permissions (#230).
 - Add read-only local readiness diagnostics with `shit doctor` (#229).
 - Derive self-review notes from the report model and optional reviewer tool (#227).
 - Enforce configured per-provider claim caps atomically (#184).

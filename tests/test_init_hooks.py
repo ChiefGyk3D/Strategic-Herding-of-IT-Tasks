@@ -34,9 +34,13 @@ class HookTests(unittest.TestCase):
         self.assertEqual(self.run_init()[0], 0)
         data = self.hook.read_bytes()
         self.assertIn(b"# managed by shit init --hooks", data)
-        self.assertEqual(stat.S_IMODE(self.hook.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(self.hook.stat().st_mode), 0o700)
+        self.assertEqual(self.hook.stat().st_mode & 0o077, 0)
+        self.hook.chmod(0o755)
         self.assertEqual(self.run_init()[0], 0)
         self.assertEqual(self.hook.read_bytes(), data)
+        self.assertEqual(stat.S_IMODE(self.hook.stat().st_mode), 0o700)
+        self.assertEqual(self.hook.stat().st_mode & 0o077, 0)
 
     def test_foreign_and_uninstall(self):
         self.hook.parent.mkdir()
@@ -199,6 +203,8 @@ class HookTests(unittest.TestCase):
             self.assertEqual(self.run_init()[0], 0)
             rename.assert_called_once()
         self.assertEqual(self.hook.read_bytes(), hooks.SCRIPT)
+        self.assertEqual(stat.S_IMODE(self.hook.stat().st_mode), 0o700)
+        self.assertEqual(self.hook.stat().st_mode & 0o077, 0)
 
     def test_uninstall_refuses_inode_swap(self):
         from shit import hooks

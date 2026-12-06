@@ -101,9 +101,9 @@ def manage(root, identity, uninstall=False):
             except FileNotFoundError:
                 if uninstall:
                     return
-                os.mkdir(part, 0o755, dir_fd=current)
+                os.mkdir(part, 0o700, dir_fd=current)
                 child = os.open(part, FLAGS, dir_fd=current)
-                os.fchmod(child, 0o755)
+                os.fchmod(child, 0o700)
             fds.append(child)
             current = child
         result = _read_file(current, "pre-commit", with_stat=True)
@@ -121,9 +121,9 @@ def manage(root, identity, uninstall=False):
             if existing is not None:
                 os.unlink("pre-commit", dir_fd=current)
             return
-        if existing == SCRIPT:
+        if existing == SCRIPT and stat.S_IMODE(original.st_mode) == 0o700:
             return
-        if existing is not None:
+        if existing is not None and existing != SCRIPT:
             versions = re.findall(rb"(?m)^# version ([0-9]+)$", existing)
             if len(versions) != 1 or versions[0] != b"0":
                 _refuse(
@@ -134,11 +134,11 @@ def manage(root, identity, uninstall=False):
         fd = os.open(
             name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o755,
+            0o700,
             dir_fd=current,
         )
         try:
-            os.fchmod(fd, 0o755)
+            os.fchmod(fd, 0o700)
             temp_stat = os.fstat(fd)
             with os.fdopen(fd, "wb") as stream:
                 stream.write(SCRIPT)
