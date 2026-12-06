@@ -67,6 +67,8 @@ ALLOWED_METHODS = {
     "record_event": {"execute"}, "list_records": {"execute"}, "record_ids": {"execute"}, "list_events": {"execute"}, "_tip": {"execute"},
     "create_task": {"execute"}, "transition_task": {"execute"}, "add_record": {"execute"},
     "_verify_tasks_unmapped": {"execute"},
+    # Attachment choices read a bounded list of recent task IDs.
+    "recent_task_ids": {"execute"},
     # dependency graph (issue 62)
     "_graph_task_exists": {"execute"}, "_graph_has_path": {"execute"}, "_graph_check_caps": {"execute"},
     "add_edges": {"execute"}, "remove_edge": {"execute"}, "list_edges": {"execute"}, "needs_of": {"execute"},

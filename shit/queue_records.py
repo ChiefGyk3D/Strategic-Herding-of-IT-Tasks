@@ -414,7 +414,9 @@ EFFECTS = {
     "expired": {**_NONE, "remove": True, "life": (("running", "failed", "wrapper"),)},
     "submitted": {**_NONE, "remove": True, "life": (("running", "review", "wrapper"),)},
     "failed": {**_NONE, "remove": True, "life": tuple((a, "failed", c) for a, _, c in _LEAVE)},
-    "held": {**_NONE, "remove": True, "life": tuple((a, "blocked", c) for a, _, c in _LEAVE)},
+    "held": {**_NONE, "remove": True, "life": (*tuple((a, "blocked", c) for a, _, c in _LEAVE),
+                                                  ("open", "blocked", "human"),
+                                                  ("review", "blocked", "human"))},
     "reopened": {**_NONE, "life": tuple((a, "open", "entry") for a in ("review", "failed", "blocked"))},
     "done": {**_NONE, "life": (("approved", "closed", "entry"),)},
 }

@@ -17,13 +17,16 @@ from . import (
     _cli,
     assets,
     cli_approval,
+    cli_attach,
     cli_doctor,
+    cli_queue,
     cli_store,
     cli_tasks,
     pace_guard,
     privacy,
     prune,
     quota,
+    run,
     threads,
     yardstick,
 )
@@ -33,10 +36,13 @@ from .errors import OK, USAGE
 # The task parser and `threads` take the command name as their first argument; privacy-scan and
 # yardstick add or need none.
 ROUTES = {
+    "run": (run, False),
     "doctor": (cli_doctor, False),
+    "queue": (cli_queue, False),
     "approval": (cli_approval, False),
     "store": (cli_store, False),
     "init": (cli_tasks, True),
+    "attach": (cli_attach, False),
     "task": (cli_tasks, True),
     "evidence": (cli_tasks, True),
     "report": (cli_tasks, True),
@@ -57,10 +63,13 @@ ROUTES = {
 }
 
 SUMMARY = {
+    "run": "export a task plan through an adapter",
     "doctor": "check local project readiness",
+    "queue": "inspect the queue, hold tasks or retry failed tasks",
     "approval": "record or inspect the approval tier",
     "store": "migrate a verified store",
     "init": "create the .shit store",
+    "attach": "record a work attachment",
     "task": "create, show or move a task",
     "evidence": "add or show an evidence record",
     "report": "add or show a report record",
