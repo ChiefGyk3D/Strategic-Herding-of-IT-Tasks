@@ -1059,6 +1059,7 @@ def main(argv=None, *, cwd=None):
     proj = None
     saved = None
     deleting = False
+    deletion_completed = False
     try:
         root, identity = project.discover_root_identity(cwd or os.getcwd())
         proj = project.Project.open(root, identity)
@@ -1132,7 +1133,25 @@ def main(argv=None, *, cwd=None):
                             proj, entries, manifest, verify_before_removal, marker
                         )
                         proj.check_deadline()
+                        deletion_completed = True
+                        record["outcome"] = "deleted"
+                        append_audit(state, record)
                     except Exception as exc:
+                        if record["outcome"] == "deleted":
+                            record["outcome"] = "deleted-audit-failed"
+                            record["store_removed"] = True
+                            try:
+                                append_audit(state, record)
+                            except Exception:  # noqa: BLE001 - preserve original error
+                                print(
+                                    "shit: failed to append fallback audit record",
+                                    file=sys.stderr,
+                                )
+                            print(
+                                f"shit: deletion completed; audit incomplete; saved copy: {_escape(saved)}",
+                                file=sys.stderr,
+                            )
+                            raise
                         record["outcome"] = "deletion-failed"
                         record["reason"] = _deletion_failure_reason(exc)
                         record["may_be_partial"] = marker["removal_succeeded"]
@@ -1153,8 +1172,6 @@ def main(argv=None, *, cwd=None):
                                 file=sys.stderr,
                             )
                         raise
-                    record["outcome"] = "deleted"
-                    append_audit(state, record)
                 finally:
                     os.close(saved_fd)
                 print(f"Saved copy: {_escape(saved)}")
@@ -1174,7 +1191,7 @@ def main(argv=None, *, cwd=None):
         return CONFINEMENT
     except ShitError as exc:
         print(f"shit: {_escape(exc.message)}", file=sys.stderr)
-        if saved is not None:
+        if saved is not None and not deletion_completed:
             print(
                 f"shit: saved copy: {_escape(saved)}; deletion {'may be partial' if deleting else 'has not started'}",
                 file=sys.stderr,
@@ -1189,7 +1206,7 @@ def main(argv=None, *, cwd=None):
         RecursionError,
     ) as exc:
         print(f"shit: prune failed: {_escape(exc)}", file=sys.stderr)
-        if saved is not None:
+        if saved is not None and not deletion_completed:
             print(
                 f"shit: saved copy: {_escape(saved)}; deletion {'may be partial' if deleting else 'has not started'}",
                 file=sys.stderr,

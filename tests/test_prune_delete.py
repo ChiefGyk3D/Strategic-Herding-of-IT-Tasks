@@ -72,6 +72,58 @@ class PruneDeletionTests(unittest.TestCase):
         self.assertFalse(records[-1]["may_be_partial"])
         self.assertTrue(records[-1]["store_present"])
 
+    def test_deleted_audit_failure_attempts_completion(self):
+        original = prune.append_audit
+
+        def fail_deleted(state, record):
+            if record["outcome"] == "deleted":
+                raise OSError("completion audit failed")
+            original(state, record)
+
+        stderr = io.StringIO()
+        with (
+            patch.object(prune, "append_audit", side_effect=fail_deleted),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertNotEqual(prune.main(self.args, cwd=self.root), 0)
+        records = [
+            json.loads(line)
+            for line in (self.state / "shit/prune/prune-audit.log")
+            .read_text()
+            .splitlines()
+        ]
+        self.assertEqual(records[-1]["outcome"], "deleted-audit-failed")
+        self.assertTrue(records[-1]["store_removed"])
+        self.assertFalse((self.root / ".shit").exists())
+        self.assertIn("completion audit failed", stderr.getvalue())
+        self.assertIn("deletion completed", stderr.getvalue())
+        self.assertIn("audit incomplete", stderr.getvalue())
+        self.assertIn(records[-1]["save_id"], stderr.getvalue())
+
+    def test_deleted_audit_fallback_failure_reports_state(self):
+        original = prune.append_audit
+        attempts = []
+
+        def fail_completion(state, record):
+            attempts.append(record["outcome"])
+            if record["outcome"] in ("deleted", "deleted-audit-failed"):
+                raise OSError("completion audit failed")
+            original(state, record)
+
+        stderr = io.StringIO()
+        with (
+            patch.object(prune, "append_audit", side_effect=fail_completion),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertNotEqual(prune.main(self.args, cwd=self.root), 0)
+        self.assertEqual(attempts[-2:], ["deleted", "deleted-audit-failed"])
+        self.assertFalse((self.root / ".shit").exists())
+        self.assertIn("saved copy:", stderr.getvalue())
+        self.assertIn("deletion completed", stderr.getvalue())
+        self.assertIn("audit incomplete", stderr.getvalue())
+
     def test_store_connect_refuses_prune_marker(self):
         marker = self.root / ".shit/.prune-in-progress"
         marker.write_text("123 2026-01-01T00:00:00Z\n")

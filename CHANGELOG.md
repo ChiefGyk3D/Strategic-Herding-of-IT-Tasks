@@ -1,5 +1,6 @@
 - Refuse and roll back store transactions that see a prune marker immediately before commit.
 # Changelog
+- Attempt a fallback audit record and report completed deletion when the final prune audit append fails.
 - Record caught post-intent deletion failures with a bounded reason and removal state.
 - Retain the prune marker after partial deletion and give recovery guidance.
 
