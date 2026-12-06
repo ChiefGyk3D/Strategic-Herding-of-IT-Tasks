@@ -654,6 +654,17 @@ finally:
             prune._check_mounts(root, store)
 
     def test_real_bind_mount_refuses(self):
+        try:
+            probe = subprocess.run(
+                ["unshare", "-Urm", "true"], capture_output=True, timeout=5, check=False
+            )
+            available = probe.returncode == 0 and not os.environ.get(
+                "SHIT_TEST_DISABLE_NAMESPACES"
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            available = False
+        if not available:
+            self.skipTest("user and mount namespaces are not available here")
         external = self.root / "external"
         external.mkdir()
         (external / "victim").write_text("keep")
@@ -676,7 +687,7 @@ sys.exit(0 if result != 0 else 1)
                 check=False,
                 timeout=20,
             )
-        except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.TimeoutExpired) as exc:
             self.skipTest(f"mount namespace unavailable: {exc}")
         if result.returncode in (1, 77) and (
             b"unshare failed" in result.stderr or result.returncode == 77
@@ -684,6 +695,15 @@ sys.exit(0 if result != 0 else 1)
             self.skipTest("user/mount namespace or bind mount unavailable")
         self.assertEqual(result.returncode, 0, result.stderr.decode(errors="replace"))
         self.assertEqual((external / "victim").read_text(), "keep")
+
+    def test_namespace_probe_failure_skips_bind_mount(self):
+        with (
+            patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1)),
+            self.assertRaisesRegex(
+                unittest.SkipTest, "user and mount namespaces are not available here"
+            ),
+        ):
+            self.test_real_bind_mount_refuses()
 
     def test_mount_appearing_before_deletion_refuses(self):
         original = prune.append_audit
