@@ -1063,8 +1063,8 @@ def verify(conn, deep=False):
         raise map_error(exc) from None
 
 
-def _provider_column(conn):
-    return "NULL AS provider" if conn.execute("PRAGMA user_version").fetchone()[0] == 1 else "provider"
+def _legacy_provider_schema(conn):
+    return conn.execute("PRAGMA user_version").fetchone()[0] == 1
 
 
 def _verify_unmapped(conn, deep):
@@ -1073,9 +1073,15 @@ def _verify_unmapped(conn, deep):
         "SELECT q.task_id, q.state_after FROM queue_entries q WHERE q.seq = (SELECT max(m.seq) FROM queue_entries m "
         "WHERE m.task_id = q.task_id AND m.state_after IS NOT NULL)").fetchall()
     states = dict(live)
-    leases = {row[0]: row for row in conn.execute(
-        "SELECT task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals, "
-        + _provider_column(conn) + " FROM leases").fetchall()}
+    if _legacy_provider_schema(conn):
+        lease_rows = conn.execute(
+            "SELECT task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals, "
+            "NULL AS provider FROM leases").fetchall()
+    else:
+        lease_rows = conn.execute(
+            "SELECT task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals, "
+            "provider FROM leases").fetchall()
+    leases = {row[0]: row for row in lease_rows}
     for task, state in states.items():
         if state in _LIVE and task not in leases:
             found.add("claim_without_lease")
@@ -1083,10 +1089,16 @@ def _verify_unmapped(conn, deep):
         if states.get(task) not in _LIVE:
             found.add("lease_without_live_claim")
     for task, lease in leases.items():
-        claim = conn.execute(
-            "SELECT lease_id, generation, step, worker, worker_kind, timestamp, " + _provider_column(conn)
-            + " FROM queue_entries WHERE task_id = ? "
-            "AND kind = 'claimed' ORDER BY seq DESC LIMIT 1", (task,)).fetchone()
+        if _legacy_provider_schema(conn):
+            claim = conn.execute(
+                "SELECT lease_id, generation, step, worker, worker_kind, timestamp, NULL AS provider "
+                "FROM queue_entries WHERE task_id = ? AND kind = 'claimed' ORDER BY seq DESC LIMIT 1",
+                (task,)).fetchone()
+        else:
+            claim = conn.execute(
+                "SELECT lease_id, generation, step, worker, worker_kind, timestamp, provider "
+                "FROM queue_entries WHERE task_id = ? AND kind = 'claimed' ORDER BY seq DESC LIMIT 1",
+                (task,)).fetchone()
         if claim is None or tuple(claim) != (lease[1], lease[2], lease[3], lease[4], lease[5], lease[6], lease[9]):
             found.add("lease_differs_from_claim")
             continue
@@ -1785,10 +1797,16 @@ def _validated(entry):
 def queue_entries(conn):
     """The whole queue log, oldest first, as the validated records `queue_records.replay` reads."""
     names = ("seq", *_ENTRY_COLUMNS, "shards")
-    rows = conn.execute(
-        "SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, "
-        + _provider_column(conn) + ", step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards FROM queue_entries "
-        "ORDER BY seq").fetchall()
+    if _legacy_provider_schema(conn):
+        rows = conn.execute(
+            "SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, "
+            "NULL AS provider, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards "
+            "FROM queue_entries ORDER BY seq").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, "
+            "provider, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards "
+            "FROM queue_entries ORDER BY seq").fetchall()
     return [_validated(_entry_from_row(names, row)) for row in rows]
 
 
@@ -1796,11 +1814,19 @@ def _task_entries(conn, task_id, up_to=None):
     """The queue entries of one task, numbered 1, 2, 3 so `queue_records.replay` reads them alone.
 
     Tasks are independent in the replay, so the state of one task is the replay of its own entries."""
-    rows = conn.execute(
-        "SELECT id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, "
-        + _provider_column(conn) + ", step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message FROM queue_entries WHERE task_id = ? "
-        "AND kind <> 'graph_changed' AND seq <= ? ORDER BY seq",
-        (task_id, (1 << 62) if up_to is None else up_to)).fetchall()
+    params = (task_id, (1 << 62) if up_to is None else up_to)
+    if _legacy_provider_schema(conn):
+        rows = conn.execute(
+            "SELECT id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, "
+            "NULL AS provider, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message "
+            "FROM queue_entries WHERE task_id = ? AND kind <> 'graph_changed' AND seq <= ? ORDER BY seq",
+            params).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, "
+            "provider, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message "
+            "FROM queue_entries WHERE task_id = ? AND kind <> 'graph_changed' AND seq <= ? ORDER BY seq",
+            params).fetchall()
     out = []
     for number, row in enumerate(rows, start=1):
         entry = _entry_from_row(_ENTRY_COLUMNS, row)
@@ -2566,6 +2592,13 @@ def audit_hash_at(conn, chain, seq):
     return None if row is None else row[0]
 
 
+def _legacy_audit_queue(conn):
+    return conn.execute(
+        "SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, "
+        "worker_kind, NULL AS provider, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, "
+        "shards, prev_hash, hash FROM queue_entries ORDER BY seq").fetchall()
+
+
 def audit_chains(conn):
     """({chain: [(seq, hash, line bytes)]}) for both chains, oldest first, each verified while it is read.
 
@@ -2574,15 +2607,19 @@ def audit_chains(conn):
     so both chains come from one commit."""
     out = {}
     names = ("seq", *_ENTRY_COLUMNS, "shards", "prev_hash", "hash")
+    if _legacy_provider_schema(conn):
+        queue_rows = _legacy_audit_queue(conn)
+    else:
+        queue_rows = conn.execute(
+            "SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, "
+            "worker_kind, provider, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, "
+            "shards, prev_hash, hash FROM queue_entries ORDER BY seq").fetchall()
     sources = (
         ("events", [(row[0], row[1], row[2], _event_line(row[3:])) for row in conn.execute(
             "SELECT seq, prev_hash, hash, id, task_id, timestamp, actor, event, message, record_id, from_state, "
             "to_state, exit_code FROM events ORDER BY seq").fetchall()]),
-        ("queue", [(row[0], row[-2], row[-1], _queue_line(_entry_from_row(names[1:-2], row[1:-2]))) for row in
-                   conn.execute(
-                       "SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, "
-                       "worker_kind, " + _provider_column(conn) + ", step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, "
-                       "shards, prev_hash, hash FROM queue_entries ORDER BY seq").fetchall()]),
+        ("queue", [(row[0], row[-2], row[-1], _queue_line(_entry_from_row(names[1:-2], row[1:-2])))
+                   for row in queue_rows]),
     )
     for chain, rows in sources:
         previous, items = GENESIS, []

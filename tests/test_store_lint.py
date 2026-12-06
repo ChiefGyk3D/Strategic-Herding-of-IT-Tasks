@@ -79,6 +79,7 @@ ALLOWED_METHODS = {
     "_release_slots": {"execute"},
     # audit export (issue 63, C6): reads only.
     "audit_hash_at": {"execute"}, "audit_chains": {"execute"},
+    "_legacy_provider_schema": {"execute"}, "_legacy_audit_queue": {"execute"},
 }
 # Functions that write without opening a transaction. Each may run only inside `with write_transaction(...)` or inside
 # another of them (checked at every call site), and each refuses at run time when the connection is not in one. Being
