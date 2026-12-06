@@ -67,6 +67,26 @@ class PruneDeletionTests(unittest.TestCase):
         finally:
             opened.close()
 
+    def test_open_connection_and_project_mutations_refuse_marker(self):
+        root, identity = project.discover_root_identity(self.root)
+        opened = project.Project.open(root, identity)
+        self.addCleanup(opened.close)
+        conn = store.connect(opened)
+        self.addCleanup(conn.close)
+        (self.root / ".shit/.prune-in-progress").write_text("in progress\n")
+        operations = {
+            "transaction": lambda: store.write_transaction(conn).__enter__(),
+            "write_atomic": lambda: opened.write_atomic("tasks/a", b"a"),
+            "append": lambda: opened.append("tasks/a", b"a"),
+            "ensure_dir": lambda: opened.ensure_dir("new"),
+            "create_exclusive": lambda: opened.create_exclusive("tasks/a", b"a"),
+            "finish_publications": lambda: opened.finish_publications("tasks"),
+            "remove": lambda: opened.remove("tasks/a"),
+        }
+        for name, operation in operations.items():
+            with self.subTest(name=name), self.assertRaises(ShitError):
+                operation()
+
     def test_migration_open_refuses_prune_marker_and_internal_bypass(self):
         marker = self.root / ".shit/.prune-in-progress"
         marker.write_text("in progress\n")
