@@ -159,9 +159,11 @@ class SaveTests(unittest.TestCase):
     def test_cap(self):
         with (
             mock.patch.object(prune, "MAX_FILE_BYTES", 2),
-            self.assertRaises(ValueError),
+            mock.patch("shit.prune._open_entry") as open_entry,
+            self.assertRaisesRegex(ValueError, "file exceeds save limit"),
         ):
             self.save()
+        open_entry.assert_not_called()
 
     def test_state_parent_traversal_refused(self):
         with self.assertRaises(ValueError):
