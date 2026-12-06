@@ -21,3 +21,5 @@ Before deletion, prune creates an owner-only saved copy and verifies its manifes
 Only the inventoried `.shit` store is removed. Project files outside that store, the saved copy and the audit log are not deleted. SQLite snapshots and other saved files are limited to 1 GiB each; SQLite size is checked before and after backup.
 
 Deletion requires `/proc/self/fd` to verify open directory identities and locations before each removal; it stops if a directory moves or descriptor paths are unavailable. A nanosecond window remains between each check and its removal syscall; this residual is accepted because a process able to rename the owner’s directory can already delete its files directly.
+
+Prune refuses a save if a source changes during copying or its bytes differ from the saved copy. Before each file removal it hashes the source again and stops if it differs from the manifest. Changes after that check and before removal remain a race.

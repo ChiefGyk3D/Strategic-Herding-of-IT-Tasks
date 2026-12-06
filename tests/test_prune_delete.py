@@ -64,6 +64,21 @@ class PruneDeletionTests(unittest.TestCase):
         self.assertEqual((self.root / ".shit/unexpected").read_text(), "keep")
         self.assertTrue((self.root / ".shit/store.sqlite3").exists())
 
+    def test_in_place_mutation_after_save_stops_deletion(self):
+        victim = self.root / ".shit/zz_victim"
+        victim.write_bytes(b"before")
+        original = prune.append_audit
+
+        def mutate(state, record):
+            original(state, record)
+            if record["outcome"] == "saved":
+                victim.write_bytes(b"after!")
+
+        with patch.object(prune, "append_audit", side_effect=mutate):
+            self.assertNotEqual(self.run_prune(), 0)
+        self.assertEqual(victim.read_bytes(), b"after!")
+        self.assertTrue((self.root / ".shit/store.sqlite3").exists())
+
     def test_moved_ancestors_stop_before_unlink(self):
         for ancestor in ("project", "store", "outer", "inner"):
             with self.subTest(ancestor=ancestor):

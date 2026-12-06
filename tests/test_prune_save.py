@@ -61,6 +61,39 @@ class SaveTests(unittest.TestCase):
         self.assertEqual((self.root / "record").read_bytes(), before)
         self.assertTrue((self.root / "store.sqlite3").exists())
 
+    def test_in_place_mutation_during_copy_refuses_save(self):
+        original = prune.os.fsync
+        mutated = False
+
+        def mutate(fd):
+            nonlocal mutated
+            if not mutated and os.fstat(fd).st_size == 6:
+                (self.root / "record").write_bytes(b"change")
+                mutated = True
+            original(fd)
+
+        with (
+            mock.patch.object(prune.os, "fsync", side_effect=mutate),
+            self.assertRaisesRegex(ValueError, "source changed during save"),
+        ):
+            self.save()
+        self.assertTrue(mutated)
+        self.assertEqual((self.root / "record").read_bytes(), b"change")
+
+    def test_copy_digest_mismatch_refuses_save(self):
+        original = prune._copy_file
+
+        def corrupt(source, dest):
+            digest = original(source, dest)
+            os.pwrite(dest, b"X", 0)
+            return digest
+
+        with (
+            mock.patch.object(prune, "_copy_file", side_effect=corrupt),
+            self.assertRaisesRegex(ValueError, "source changed during save"),
+        ):
+            self.save()
+
     def test_loose_state_refused(self):
         self.state.mkdir(mode=0o755)
         self.state.chmod(0o755)

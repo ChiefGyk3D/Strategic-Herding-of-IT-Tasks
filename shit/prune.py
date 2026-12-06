@@ -161,13 +161,16 @@ def _open_entry(root_fd, entry):
 def _copy_file(source, dest):
     with os.fdopen(os.dup(source), "rb") as src, os.fdopen(os.dup(dest), "wb") as out:
         count = 0
+        digest = hashlib.sha256()
         while chunk := src.read(1024 * 1024):
             count += len(chunk)
             if count > MAX_FILE_BYTES:
                 raise ValueError("file exceeds save limit")
+            digest.update(chunk)
             out.write(chunk)
         out.flush()
         os.fsync(out.fileno())
+        return count, digest.hexdigest()
 
 
 def _digest(fd):
@@ -271,6 +274,7 @@ def save_project(plan, state_dir):
                         raise ValueError("file exceeds save limit")
                     source = _open_entry(plan.root_fd, entry)
                     try:
+                        before = os.fstat(source)
                         if (
                             entry.path == store.DB_NAME
                             and _sqlite_size(source) > MAX_FILE_BYTES
@@ -296,9 +300,25 @@ def save_project(plan, state_dir):
                                 if os.fstat(dest).st_size > MAX_FILE_BYTES:
                                     raise ValueError("snapshot exceeds save limit")
                                 os.fsync(dest)
+                                os.ftruncate(dest, 0)
+                                os.lseek(dest, 0, os.SEEK_SET)
+                                os.lseek(source, 0, os.SEEK_SET)
+                                source_digest = _copy_file(source, dest)
                             else:
-                                _copy_file(source, dest)
+                                source_digest = _copy_file(source, dest)
                             size, digest = _digest(dest)
+                            after = os.fstat(source)
+                            fields = lambda st: (
+                                st.st_size,
+                                st.st_mtime_ns,
+                                st.st_ctime_ns,
+                                st.st_ino,
+                            )
+                            if fields(before) != fields(after) or source_digest != (
+                                size,
+                                digest,
+                            ):
+                                raise ValueError("source changed during save")
                         finally:
                             os.close(dest)
                     finally:
@@ -449,11 +469,12 @@ def _confirmation_error(args, name, entries):
     return None
 
 
-def delete_project(proj, entries):
+def delete_project(proj, entries, manifest):
     """Remove only pinned inventory entries, stopping on any tree change."""
     pinned = os.fstat(proj._fd)
     root_pin = os.fstat(proj._root_fd)
     pinned_path = os.path.abspath(proj._root)
+    digests = {e["path"]: (e["size"], e["sha256"]) for e in manifest}
     identities = {e.path: (e.device, e.inode) for e in entries if e.directory}
     identities[""] = (pinned.st_dev, pinned.st_ino)
 
@@ -503,6 +524,13 @@ def delete_project(proj, entries):
                 if entry.directory:
                     os.rmdir(leaf, dir_fd=parent)
                 else:
+                    source = _open_entry(fd, entry)
+                    try:
+                        if _digest(source) != digests.get(entry.path):
+                            raise ValueError("source changed since save")
+                    finally:
+                        os.close(source)
+                    check(parent, entry.path.rpartition("/")[0])
                     os.unlink(leaf, dir_fd=parent)
             finally:
                 os.close(parent)
@@ -568,9 +596,9 @@ def main(argv=None, *, cwd=None):
             state = state_directory()
             saved = save_project(entries, state)
             verify_save(saved)
-            manifest_hash = hashlib.sha256(
-                (saved / "manifest.json").read_bytes()
-            ).hexdigest()
+            manifest_bytes = (saved / "manifest.json").read_bytes()
+            manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+            manifest = json.loads(manifest_bytes)
             info = os.fstat(proj._fd)
             record = {
                 "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -583,7 +611,7 @@ def main(argv=None, *, cwd=None):
             }
             append_audit(state, record)
             deleting = True
-            delete_project(proj, entries)
+            delete_project(proj, entries, manifest)
             record["outcome"] = "deleted"
             append_audit(state, record)
             print(f"Saved copy: {saved}")

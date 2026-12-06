@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse prune saves when source files change during copying, and stop deletion when source bytes differ from the saved manifest.
+
 - Require cleanup evidence in task reports before closing tasks with a cleanup duty.
 
 
