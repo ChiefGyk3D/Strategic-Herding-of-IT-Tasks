@@ -22,12 +22,12 @@ from . import task as task_mod
 from ._text import decode
 from .errors import (
     CONFINEMENT,
-    ContractError,
     HUMAN_APPROVAL,
     ILLEGAL_TRANSITION,
     PRECONDITION,
     REJECTED,
     USAGE,
+    ContractError,
     ShitError,
 )
 from .project import bounded_names
@@ -417,9 +417,25 @@ def _check_cleanup(project, task_id):
     report_path = f"reports/{task_id}.md"
     if not project.exists(report_path):
         raise ShitError(PRECONDITION, "cleanup section required in report")
-    text = decode(project.read(report_path, limit=65536))
-    match = re.search(r"(?im)^#{1,6}\s+cleanup\s*#*\s*$([^#]*(?:^(?!#{1,6}\s).*(?:\n|$))*)", text)
-    content = match.group(1).strip() if match else ""
+    report = project.read(report_path, limit=65536)
+    if len(report) > 65536:
+        raise ShitError(PRECONDITION, "cleanup section report exceeds size limit")
+    lines = decode(report).splitlines()
+    content_lines = []
+    found = False
+    for line in lines:
+        heading = line.lstrip()
+        marks = len(heading) - len(heading.lstrip("#"))
+        is_heading = 1 <= marks <= 6 and len(heading) > marks and heading[marks].isspace()
+        if is_heading:
+            if found:
+                break
+            title = heading[marks:].strip().rstrip("#").rstrip()
+            if title.casefold() == "cleanup":
+                found = True
+        elif found:
+            content_lines.append(line)
+    content = "\n".join(content_lines).strip()
     if not content or re.fullmatch(r"(?is)[\s*_.:-]*(?:nothing|none|n/a|nothing (?:was )?(?:cleaned|removed)|no(?:thing)? cleanup)[\s*_.:-]*", content):
         raise ShitError(PRECONDITION, "cleanup section must describe what was cleaned")
 

@@ -1,20 +1,22 @@
 """Cleanup evidence is required before closing tasks with a cleanup duty."""
 import hashlib
 import os
-from contextlib import closing
 import sqlite3
+import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import _bootstrap  # noqa: F401
+import test_cli_tasks
 from _bootstrap import make_git_dir
 from _helpers import BRIEF, REPORT
-import test_cli_tasks
 
 from shit import store, store_tasks
-from shit.project import Project
 from shit.errors import PRECONDITION, REJECTED, ShitError
+from shit.project import Project
 
 
 class Files:
@@ -51,6 +53,33 @@ class CloseCleanup(unittest.TestCase):
 
     def test_valid_cleanup(self):
         store_tasks._check_cleanup(Files('# Cleanup\nRemoved scratch.\n'), 't1')
+
+    def test_hostile_report_is_bounded(self):
+        reports = ["# Cleanup\n" + ("   \n# noise\n" * 100000),
+                   "# Cleanup\n" + " " * (1024 * 1024)]
+        for report in reports:
+            operations = 0
+
+            def count_lines(frame, event, arg):
+                nonlocal operations
+                if event == "line" and frame.f_code.co_filename == store_tasks.__file__:
+                    operations += 1
+                    if operations > 1000:
+                        raise AssertionError("cleanup scan exceeded operation bound")
+                return count_lines
+
+            with self.subTest(size=len(report)), patch.object(store_tasks.re, "search", side_effect=AssertionError("unbounded regex search")):
+                try:
+                    sys.settrace(count_lines)
+                    self.rejected(report)
+                finally:
+                    sys.settrace(None)
+                self.assertLess(operations, 1000)
+
+    def test_heading_boundaries(self):
+        store_tasks._check_cleanup(Files("### CLEANUP  ##  \n#hash is evidence\n"), "t1")
+        self.rejected("# Cleanup\n   \n## Next\nremoved\n")
+        self.rejected("####### Cleanup\nremoved\n")
 
     def test_no_duty(self):
         store_tasks._check_cleanup(Files(None, 'none'), 't1')
