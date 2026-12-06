@@ -71,7 +71,11 @@ def register(subparsers):
     """Add the task commands to an argparse subparsers object; each sets `func`."""
     p = _add_sub(subparsers, "init", help="create the .shit store")
     p.add_argument("--backend", default=None)
-    p.add_argument("--attach", default=None)
+    p.add_argument(
+        "--attach",
+        default=None,
+        help="choose new without a prompt (existing attachment is not yet available)",
+    )
     p.set_defaults(func=_init)
 
     p = _add_sub(subparsers, "task", help="create, show or move a task")
@@ -170,10 +174,10 @@ def _open(ns):
 
 
 def _init(ns):
-    if ns.attach is not None:
-        raise ShitError(FAILED_CLOSED, "attachment selection is not available yet")
-    if not sys.stdin.isatty():
-        raise ShitError(FAILED_CLOSED, "attachment choice required; use --attach")
+    if ns.attach is not None and ns.attach != "new":
+        raise ShitError(FAILED_CLOSED, "attachment must be new or existing:ID")
+    if ns.attach is None:
+        raise ShitError(FAILED_CLOSED, "attachment choice required; use --attach new")
     if ns.backend == "files":
         error = ShitError(USAGE)
         error.message = "file protocol was removed; start a new store"
@@ -197,7 +201,7 @@ def _init(ns):
         store.init_store(proj, configured.busy_timeout_ms)
     finally:
         proj.close()
-    return {"initialized": True}
+    return {"initialized": True, "attach": "new"}
 
 
 def _with_project(ns, fn):
