@@ -66,7 +66,7 @@ class RunTests(unittest.TestCase):
 
         class Tiny(type(original)):
             def command(self, fields, prompt, extra):
-                return (sys.executable, "-c", "print('ok')"), prompt
+                return (sys.executable, "-c", "import os; print(os.getcwd())"), prompt
 
         def invoke(*args):
             out, err = io.StringIO(), io.StringIO()
@@ -93,10 +93,13 @@ class RunTests(unittest.TestCase):
         self.assertEqual(argv, json.loads(encoded)["argv"])
         launch = run.SubprocessLauncher.launch
         launched = []
+        child_cwds = []
 
         def capture(self, argv, *args):
             launched.append(argv)
-            return launch(self, argv, *args)
+            result = launch(self, argv, *args)
+            child_cwds.append(result.stdout.decode().strip())
+            return result
 
         with (
             patch("shit.run.adapters.get", return_value=Tiny()),
@@ -104,8 +107,34 @@ class RunTests(unittest.TestCase):
         ):
             code, output, _ = invoke("--json")
         self.assertEqual(launched, [argv])
+        self.assertTrue(os.path.samefile(child_cwds[0], self.repo))
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output)["exit_code"], 0)
+
+        repo = self.repo
+        fake_cwds = []
+
+        def fake_launch(self, argv, env, stdin, cwd, timeout, max_output):
+            fake_cwds.append(cwd)
+            if not os.path.samefile(cwd, repo):
+                raise AssertionError("wrong cwd")
+            return run.Result(0, False, 0, False, b"", b"")
+
+        with (
+            patch("shit.run.adapters.get", return_value=Tiny()),
+            patch.object(run.SubprocessLauncher, "launch", fake_launch),
+        ):
+            code, _, _ = invoke()
+        self.assertEqual(code, 0)
+        self.assertRegex(fake_cwds[0], r"^/proc/self/fd/\d+$")
+
+        with (
+            patch("shit.run.adapters.get", return_value=Tiny()),
+            patch("shit.run.os.path.isdir", return_value=False),
+        ):
+            code, _, err = invoke()
+        self.assertEqual(code, 11)
+        self.assertIn("subprocess or tool unavailable", err)
 
         class Failing(Tiny):
             def command(self, fields, prompt, extra):

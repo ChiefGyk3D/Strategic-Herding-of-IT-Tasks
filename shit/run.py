@@ -163,14 +163,27 @@ def _handle(ns):
             return OK, []
         if plan.argv is None:
             raise ShitError(USAGE)
-        result = SubprocessLauncher().launch(
-            list(plan.argv),
-            minimal_env(os.environ, plan.env_allow),
-            plan.stdin,
-            proj.repo,
-            ns.timeout,
-            DEFAULT_MAX_OUTPUT,
-        )
+        try:
+            root_fd = proj.dup_root()
+        except OSError:
+            raise _cli.CodedError(_cli.TOOL_UNAVAILABLE) from None
+        try:
+            cwd = f"/proc/self/fd/{root_fd}"
+            if not os.path.isdir(cwd):
+                raise _cli.CodedError(_cli.TOOL_UNAVAILABLE)
+            try:
+                result = SubprocessLauncher().launch(
+                    list(plan.argv),
+                    minimal_env(os.environ, plan.env_allow),
+                    plan.stdin,
+                    cwd,
+                    ns.timeout,
+                    DEFAULT_MAX_OUTPUT,
+                )
+            except OSError:
+                raise _cli.CodedError(_cli.TOOL_UNAVAILABLE) from None
+        finally:
+            os.close(root_fd)
         info = {
             "exit_code": result.exit_code,
             "timed_out": result.timed_out,
