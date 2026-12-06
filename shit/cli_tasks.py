@@ -34,7 +34,15 @@ from . import (
     store,
 )
 from . import project as project_mod
-from .errors import INTERNAL, MESSAGES, OK, PRECONDITION, USAGE, ShitError
+from .errors import (
+    FAILED_CLOSED,
+    INTERNAL,
+    MESSAGES,
+    OK,
+    PRECONDITION,
+    USAGE,
+    ShitError,
+)
 from .lifecycle import ACTORS, STATES
 
 FILE_BACKEND_ARTIFACTS = file_backend_state.FILE_BACKEND_ARTIFACTS
@@ -63,6 +71,7 @@ def register(subparsers):
     """Add the task commands to an argparse subparsers object; each sets `func`."""
     p = _add_sub(subparsers, "init", help="create the .shit store")
     p.add_argument("--backend", default=None)
+    p.add_argument("--attach", default=None)
     p.set_defaults(func=_init)
 
     p = _add_sub(subparsers, "task", help="create, show or move a task")
@@ -161,6 +170,10 @@ def _open(ns):
 
 
 def _init(ns):
+    if ns.attach is not None:
+        raise ShitError(FAILED_CLOSED, "attachment selection is not available yet")
+    if not sys.stdin.isatty():
+        raise ShitError(FAILED_CLOSED, "attachment choice required; use --attach")
     if ns.backend == "files":
         error = ShitError(USAGE)
         error.message = "file protocol was removed; start a new store"
@@ -328,7 +341,10 @@ _ADD_RUN = {
 
 def _show(ns):
     return _with_project(
-        ns, lambda p, selected: selected.records.show(p, ns.kind, ns.id, **_timeout(selected))
+        ns,
+        lambda p, selected: selected.records.show(
+            p, ns.kind, ns.id, **_timeout(selected)
+        ),
     )
 
 
