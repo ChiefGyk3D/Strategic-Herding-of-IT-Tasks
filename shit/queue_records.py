@@ -62,7 +62,7 @@ _LEASE = {"lease_id", "generation"}
 KINDS = {
     "enqueued": (set(), set(), HW, ("waiting", "ready")),
     "ready": (set(), set(), W, ("ready",)),
-    "claimed": (_LEASE | {"worker", "worker_kind", "step", "expires_at"}, set(), W, ("dispatched",)),
+    "claimed": (_LEASE | {"worker", "worker_kind", "step", "expires_at"}, {"provider"}, W, ("dispatched",)),
     "started": (_LEASE | {"worker", "step", "attempt"}, set(), W, ("running",)),
     "renewed": (_LEASE | {"worker", "step", "expires_at"}, set(), W, ("dispatched", "running")),
     "released": (_LEASE, set(), W, ("ready",)),
@@ -163,6 +163,10 @@ def validate_entry(obj):
         records._choice(obj, "step", STEPS)
     if "worker_kind" in obj:
         records._choice(obj, "worker_kind", WORKER_KINDS)
+    if "provider" in obj:
+        records._slug(obj, "provider")
+        if obj["worker_kind"] == "human":
+            raise reject()
     for key in ("expires_at", "not_before"):
         if key in obj:
             records._stamp(obj, key)
@@ -223,12 +227,16 @@ LEASE_KEYS = {"schema", "schema_version", "task_id", "step", "worker", "worker_k
 def validate_lease(obj):
     if not isinstance(obj, dict):
         raise reject()
-    records._keys(obj, LEASE_KEYS, set())
+    records._keys(obj, LEASE_KEYS, {"provider"})
     records._version(obj, "lease")
     records._slug(obj, "task_id")
     records._choice(obj, "step", STEPS)
     records._slug(obj, "worker")
     records._choice(obj, "worker_kind", WORKER_KINDS)
+    if "provider" in obj:
+        records._slug(obj, "provider")
+        if obj["worker_kind"] == "human":
+            raise reject()
     if not isinstance(obj["lease_id"], str) or not LEASE_ID.fullmatch(obj["lease_id"]):
         raise reject()
     if type(obj["generation"]) is not int or obj["generation"] < 1:
@@ -320,6 +328,8 @@ def _step(task, entry, before):
         task["lease"] = {"lease_id": entry["lease_id"], "generation": entry["generation"], "worker": entry["worker"],
                          "worker_kind": entry["worker_kind"], "step": entry["step"], "claimed_at": stamp,
                          "expires_at": entry["expires_at"], "renewals": 0}
+        if "provider" in entry:
+            task["lease"]["provider"] = entry["provider"]
     elif kind == "started":
         if before != "dispatched" or not _lease_matches(task, entry) or entry["attempt"] != task["attempts"] + 1:
             raise reject()
@@ -430,6 +440,8 @@ def check_effects(doc, entry, before=None, after=None):
         same = ("task_id", "lease_id", "generation", "expires_at") if spec["lease"] == "renew" else (
             "task_id", "lease_id", "generation", "expires_at", "step", "worker", "worker_kind")
         if any(lease[k] != entry.get(k, task_id if k == "task_id" else None) for k in same):
+            raise reject()
+        if spec["lease"] == "new" and lease.get("provider") != entry.get("provider"):
             raise reject()
         if spec["lease"] == "new" and (lease["claimed_at"] != entry["timestamp"] or lease["renewals"] != 0):
             raise reject()

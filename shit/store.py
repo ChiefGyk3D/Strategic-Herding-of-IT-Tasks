@@ -223,7 +223,7 @@ def _kind_rules():
     """One alternative per queue-entry kind: its actors, state, required and forbidden columns."""
     alternatives = []
     for kind, (required, optional, actors, states) in sorted(queue_records.KINDS.items()):
-        if not (required | optional) <= set(_EXTRA_COLUMNS):
+        if not (required | optional) <= set(_EXTRA_COLUMNS) | {"provider"}:
             raise ValueError("a queue-entry field has no column")
         parts = ["kind = '" + kind + "'", "actor IN (" + _literal_list(actors) + ")"]
         parts.append("state_after IN (" + _literal_list(states) + ")" if states else "state_after IS NULL")
@@ -1063,6 +1063,10 @@ def verify(conn, deep=False):
         raise map_error(exc) from None
 
 
+def _provider_column(conn):
+    return "NULL AS provider" if conn.execute("PRAGMA user_version").fetchone()[0] == 1 else "provider"
+
+
 def _verify_unmapped(conn, deep):
     found = set()
     live = conn.execute(
@@ -1070,8 +1074,8 @@ def _verify_unmapped(conn, deep):
         "WHERE m.task_id = q.task_id AND m.state_after IS NOT NULL)").fetchall()
     states = dict(live)
     leases = {row[0]: row for row in conn.execute(
-        "SELECT task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals "
-        "FROM leases").fetchall()}
+        "SELECT task_id, lease_id, generation, step, worker, worker_kind, claimed_at, expires_at, renewals, "
+        + _provider_column(conn) + " FROM leases").fetchall()}
     for task, state in states.items():
         if state in _LIVE and task not in leases:
             found.add("claim_without_lease")
@@ -1080,9 +1084,10 @@ def _verify_unmapped(conn, deep):
             found.add("lease_without_live_claim")
     for task, lease in leases.items():
         claim = conn.execute(
-            "SELECT lease_id, generation, step, worker, worker_kind, timestamp FROM queue_entries WHERE task_id = ? "
+            "SELECT lease_id, generation, step, worker, worker_kind, timestamp, " + _provider_column(conn)
+            + " FROM queue_entries WHERE task_id = ? "
             "AND kind = 'claimed' ORDER BY seq DESC LIMIT 1", (task,)).fetchone()
-        if claim is None or tuple(claim) != (lease[1], lease[2], lease[3], lease[4], lease[5], lease[6]):
+        if claim is None or tuple(claim) != (lease[1], lease[2], lease[3], lease[4], lease[5], lease[6], lease[9]):
             found.add("lease_differs_from_claim")
             continue
         last = conn.execute(
@@ -1671,7 +1676,7 @@ _PRESENT_KEYS = {"task_id", "lease_id", "generation"}
 _CLAIM_KEYS = {"task_id", "step", "worker", "worker_kind"}
 MAX_TARGETS = 32
 _ENTRY_COLUMNS = ("id", "task_id", "timestamp", "actor", "kind", "state_after", "lease_id", "generation", "worker",
-                  "worker_kind", "step", "hold_kind", "not_before", "attempt", "expires_at", "orphan_sha256",
+                  "worker_kind", "provider", "step", "hold_kind", "not_before", "attempt", "expires_at", "orphan_sha256",
                   "message")
 _LEASE_ORDER = ("step", "worker", "worker_kind", "lease_id", "generation", "claimed_at", "expires_at", "renewals")
 
@@ -1782,7 +1787,7 @@ def queue_entries(conn):
     names = ("seq", *_ENTRY_COLUMNS, "shards")
     rows = conn.execute(
         "SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, "
-        "step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards FROM queue_entries "
+        + _provider_column(conn) + ", step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards FROM queue_entries "
         "ORDER BY seq").fetchall()
     return [_validated(_entry_from_row(names, row)) for row in rows]
 
@@ -1792,8 +1797,8 @@ def _task_entries(conn, task_id, up_to=None):
 
     Tasks are independent in the replay, so the state of one task is the replay of its own entries."""
     rows = conn.execute(
-        "SELECT id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, step, "
-        "hold_kind, not_before, attempt, expires_at, orphan_sha256, message FROM queue_entries WHERE task_id = ? "
+        "SELECT id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, worker_kind, "
+        + _provider_column(conn) + ", step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message FROM queue_entries WHERE task_id = ? "
         "AND kind <> 'graph_changed' AND seq <= ? ORDER BY seq",
         (task_id, (1 << 62) if up_to is None else up_to)).fetchall()
     out = []
@@ -1854,6 +1859,8 @@ def _effective(conn, queued, task_id, met):
 def _lease_record(task_id, lease):
     record = {"schema": "lease", "schema_version": 1, "task_id": task_id}
     record.update({key: lease[key] for key in _LEASE_ORDER})
+    if "provider" in lease:
+        record["provider"] = lease["provider"]
     return queue_records.validate_lease(record)
 
 
@@ -1968,7 +1975,7 @@ def queue_snapshot(conn, met=None):
             "attempts": queued["attempts"], "generation": queued["generation"],
             "waiting_on": sorted({e["needs_id"] for e in _unmet(conn, task_id, met)}),
             "not_before": queued["not_before"],
-            "lease": None if lease is None else {k: lease[k] for k in ("worker", "step", "generation", "expires_at")},
+            "lease": None if lease is None else {k: lease[k] for k in ("worker", "step", "generation", "expires_at", "provider") if k in lease},
         }
     return out
 
@@ -1991,11 +1998,11 @@ def _append_entry(conn, fields, now, key=None):
     shards = json.dumps(entry["shards"], separators=(",", ":"), ensure_ascii=True) if "shards" in entry else None
     conn.execute(
         "INSERT INTO queue_entries (seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, "
-        "worker, worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, "
-        "prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "worker, worker_kind, provider, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, shards, "
+        "prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (seq + 1, entry["id"], entry["task_id"], now, entry["actor"], entry["kind"], entry.get("state_after"),
          entry.get("lease_id"), entry.get("generation"), entry.get("worker"), entry.get("worker_kind"),
-         entry.get("step"), entry.get("hold_kind"), entry.get("not_before"), entry.get("attempt"),
+         entry.get("provider"), entry.get("step"), entry.get("hold_kind"), entry.get("not_before"), entry.get("attempt"),
          entry.get("expires_at"), entry.get("orphan_sha256"), entry["message"], shards, previous, digest))
     _fault("entry")
     return entry
@@ -2034,10 +2041,10 @@ def _lifecycle_step(conn, task_id, frm, to, actor, reason, now, blocked_reason=N
 
 def _insert_lease(conn, lease):
     _require_transaction(conn)
-    conn.execute("INSERT INTO leases (task_id, lease_id, generation, step, worker, worker_kind, claimed_at, "
-                 "expires_at, renewals) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    conn.execute("INSERT INTO leases (task_id, lease_id, generation, step, worker, worker_kind, provider, claimed_at, "
+                 "expires_at, renewals) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                  (lease["task_id"], lease["lease_id"], lease["generation"], lease["step"], lease["worker"],
-                  lease["worker_kind"], lease["claimed_at"], lease["expires_at"], lease["renewals"]))
+                  lease["worker_kind"], lease.get("provider"), lease["claimed_at"], lease["expires_at"], lease["renewals"]))
     _fault("lease-row")
 
 
@@ -2132,22 +2139,31 @@ def queue_enqueue(conn, task_id, actor, now, *, config=None, met=None, key=None)
                              "state_after": "waiting" if unmet else "ready"}, now, key)
 
 
-def queue_claim(conn, request, now, *, config=None, met=None, key=None):
+def queue_claim(conn, request, now, *, config=None, met=None, key=None, provider_policy=None):
     """Claim one step of a ready task under a new lease; returns the lease record.
 
     The request holds only the task id, the step, the worker label and its kind. The entry is written before the
     lease row; the generation is the previous one plus one."""
-    _shape(request, _CLAIM_KEYS)
+    if not isinstance(request, dict) or set(request) not in (_CLAIM_KEYS, _CLAIM_KEYS | {"provider"}):
+        raise ShitError(USAGE)
     task_id, step, worker, kind = (request[k] for k in ("task_id", "step", "worker", "worker_kind"))
     if (not isinstance(task_id, str) or not records.SLUG.fullmatch(task_id) or step not in queue_records.STEPS
             or not isinstance(worker, str) or not records.SLUG.fullmatch(worker)
             or kind not in queue_records.WORKER_KINDS):
         raise ShitError(USAGE)
+    if "provider" in request:
+        provider = request["provider"]
+        if (type(provider) is not str or not records.SLUG.fullmatch(provider) or kind == "human"
+                or provider_policy is None or provider not in provider_policy.instances):
+            raise ShitError(USAGE)
     config, key = _options(now, config, key)
     with write_transaction(conn):
         seen = _keyed(conn, key, task_id, ("claimed",))
         if seen is not None:
-            return _lease_at(conn, task_id, seen)
+            prior = _lease_at(conn, task_id, seen)
+            if any(prior.get(k) != request.get(k) for k in ("step", "worker", "worker_kind", "provider")):
+                raise ShitError(REJECTED)
+            return prior
         _begin(conn, now, met)
         queued = _queued(conn, task_id)
         if queued is None:
@@ -2163,10 +2179,13 @@ def queue_claim(conn, request, now, *, config=None, met=None, key=None):
         lease = {"schema": "lease", "schema_version": 1, "task_id": task_id, "step": step, "worker": worker,
                  "worker_kind": kind, "lease_id": _new_lease_id(), "generation": queued["generation"] + 1,
                  "claimed_at": now, "expires_at": _plus(now, config["lease_ttl_seconds"]), "renewals": 0}
+        if "provider" in request:
+            lease["provider"] = request["provider"]
         queue_records.validate_lease(lease)
         _append_entry(conn, {"task_id": task_id, "actor": "wrapper", "kind": "claimed", "state_after": "dispatched",
                              "lease_id": lease["lease_id"], "generation": lease["generation"], "worker": worker,
-                             "worker_kind": kind, "step": step, "expires_at": lease["expires_at"]}, now, key)
+                             "worker_kind": kind, **({"provider": request["provider"]} if "provider" in request else {}),
+                             "step": step, "expires_at": lease["expires_at"]}, now, key)
         _insert_lease(conn, lease)
     return lease
 
@@ -2488,7 +2507,7 @@ _LINE_LEASE = ("task_id", "actor", "kind", "state_after", "lease_id", "generatio
 _LINE_ORDER = {
     "enqueued": ("task_id", "actor", "kind", "state_after"),
     "ready": ("task_id", "actor", "kind", "state_after"),
-    "claimed": (*_LINE_LEASE, "worker", "worker_kind", "step", "expires_at"),
+    "claimed": (*_LINE_LEASE, "worker", "worker_kind", "provider", "step", "expires_at"),
     "started": (*_LINE_LEASE, "worker", "step", "attempt"),
     "renewed": (*_LINE_LEASE, "worker", "step", "expires_at"),
     "released": _LINE_LEASE,
@@ -2562,7 +2581,7 @@ def audit_chains(conn):
         ("queue", [(row[0], row[-2], row[-1], _queue_line(_entry_from_row(names[1:-2], row[1:-2]))) for row in
                    conn.execute(
                        "SELECT seq, id, task_id, timestamp, actor, kind, state_after, lease_id, generation, worker, "
-                       "worker_kind, step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, "
+                       "worker_kind, " + _provider_column(conn) + ", step, hold_kind, not_before, attempt, expires_at, orphan_sha256, message, "
                        "shards, prev_hash, hash FROM queue_entries ORDER BY seq").fetchall()]),
     )
     for chain, rows in sources:
