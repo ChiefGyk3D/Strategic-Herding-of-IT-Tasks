@@ -41,10 +41,10 @@ STABLE_EXIT_CODES = tuple(range(1, 14))
 class ShitError(Exception):
     """An error that maps to one stable exit code. It never carries raw paths, content or OS text."""
 
-    def __init__(self, code):
-        super().__init__(MESSAGES[code])
+    def __init__(self, code, message=None):
+        super().__init__(message or MESSAGES[code])
         self.code = code
-        self.message = MESSAGES[code]
+        self.message = message or MESSAGES[code]
 
 RECORD_REJECTED = 3
 CONFINEMENT_VIOLATION = 5

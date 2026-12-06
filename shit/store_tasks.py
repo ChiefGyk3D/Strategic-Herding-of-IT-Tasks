@@ -14,12 +14,15 @@ state, owner, history and times come from the database, and `get_task` joins the
 
 import hashlib
 import os
+import re
 import stat
 
-from . import artifacts, audit_export, commands, records, store
+from . import artifacts, audit_export, brief, commands, records, store
 from . import task as task_mod
+from ._text import decode
 from .errors import (
     CONFINEMENT,
+    ContractError,
     HUMAN_APPROVAL,
     ILLEGAL_TRANSITION,
     PRECONDITION,
@@ -393,6 +396,34 @@ def add_decision(project, *, task_id, decision_id, status, question, choice, rat
 # -- closing ---------------------------------------------------------------------------------------------------
 
 
+def _check_cleanup(project, task_id):
+    """Require a substantive cleanup section when the task brief assigns cleanup."""
+    brief_path = f"briefs/{task_id}.md"
+    try:
+        exists = project.exists(brief_path)
+    except ShitError as exc:
+        if exc.code == PRECONDITION:  # The briefs directory does not exist.
+            return
+        raise ShitError(REJECTED, "brief cannot be read or validated") from None
+    if not exists:
+        return
+    try:
+        fields = brief.parse(decode(project.read(brief_path, limit=brief.MAX_BYTES)))
+    except (ShitError, ContractError, OSError):
+        raise ShitError(REJECTED, "brief cannot be read or validated") from None
+    duty = fields["cleanup_duty"].strip().lower().rstrip(".")
+    if duty in {"none", "n/a", "no cleanup", "no cleanup duty"}:
+        return
+    report_path = f"reports/{task_id}.md"
+    if not project.exists(report_path):
+        raise ShitError(PRECONDITION, "cleanup section required in report")
+    text = decode(project.read(report_path, limit=65536))
+    match = re.search(r"(?im)^#{1,6}\s+cleanup\s*#*\s*$([^#]*(?:^(?!#{1,6}\s).*(?:\n|$))*)", text)
+    content = match.group(1).strip() if match else ""
+    if not content or re.fullmatch(r"(?is)[\s*_.:-]*(?:nothing|none|n/a|nothing (?:was )?(?:cleaned|removed)|no(?:thing)? cleanup)[\s*_.:-]*", content):
+        raise ShitError(PRECONDITION, "cleanup section must describe what was cleaned")
+
+
 def _check_closable(project, conn, task_id):
     loaded = {kind: [_load(project, conn, kind, rid, task_id) for rid in store.record_ids(conn, kind, task_id)]
               for kind in commands.KINDS_ORDER}
@@ -411,6 +442,7 @@ def _check_closable(project, conn, task_id):
             raise ShitError(PRECONDITION)
         if _hash_in_root(project, evidence["path"]) != (evidence["sha256"], evidence["size"]):
             raise ShitError(REJECTED)
+    _check_cleanup(project, task_id)
     superseded = {d["supersedes_id"] for d in loaded["decision"] if "supersedes_id" in d}
     effective = [d for d in loaded["decision"] if d["id"] not in superseded and d["status"] in ("accepted", "rejected")]
     if not effective or effective[-1]["status"] != "accepted" or effective[-1]["actor"] != "human":

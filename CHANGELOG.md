@@ -1,5 +1,7 @@
 # Changelog
 
+- Require cleanup evidence in task reports before closing tasks with a cleanup duty.
+
 
 - Add local no-key approval acknowledgement commands, configuration, and check reporting.
 - Define store schema v2 provider guards and version diagnostics.
