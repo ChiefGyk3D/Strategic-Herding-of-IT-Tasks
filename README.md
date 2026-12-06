@@ -17,6 +17,8 @@ shit --help
 
 `pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `approval`, `store`, `init`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `ready`, `idle`, `pace-guard`, `quota`, `privacy-scan`, `threads`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
 
+The [design principles](docs/design-principles.md) guide every change.
+
 For a coworker pilot, see the [team testing guide](docs/team-testing.md).
 
 ## Starter set (stage 1)

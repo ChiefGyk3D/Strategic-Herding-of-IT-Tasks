@@ -4,6 +4,7 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 
 ## Read in this order
 
+- [Design principles](design-principles.md): weigh confidentiality, integrity and availability in every change.
 - [How it works](how-it-works.md): follow a task from creation through review and closure.
 - [Getting started](getting-started.md): install the command and the role files.
 - [Team testing](team-testing.md): run a small coworker pilot and report feedback.

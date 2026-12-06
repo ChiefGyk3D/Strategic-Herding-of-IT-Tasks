@@ -7,6 +7,8 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+
+- Document the CIA design principles and add an optional CIA note to task briefs.
 - Enforce configured per-provider claim caps atomically (#184).
 - Design an optional hardware-key approval gate and explicit weaker no-key acknowledgement (#214).
 - Record the optional TUI framework decision and CLI parity requirement (#139).
