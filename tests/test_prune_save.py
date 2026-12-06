@@ -16,7 +16,9 @@ class SaveTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix=".proof-235r1", dir=".")
         self.base = Path(self.tmp.name).resolve()
-        self.root = self.base / "project"
+        self.project = self.base / "project"
+        self.project.mkdir(mode=0o700)
+        self.root = self.project / ".shit"
         self.root.mkdir(mode=0o700)
         with sqlite3.connect(self.root / "store.sqlite3") as conn:
             conn.execute("CREATE TABLE item (value TEXT)")
@@ -34,6 +36,17 @@ class SaveTests(unittest.TestCase):
 
     def save(self):
         return prune.save_project(prune.plan(self.fd), self.state)
+
+    def test_state_overlapping_project_refused(self):
+        (self.project / "state").mkdir(mode=0o700)
+        for state in (self.project / "state", self.project, self.base):
+            with self.subTest(state=state):
+                with (
+                    mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(state)}),
+                    self.assertRaisesRegex(ValueError, "state directory.*project"),
+                ):
+                    prune.save_project(prune.plan(self.fd), state)
+                self.assertEqual((self.root / "record").read_text(), "record")
 
     def test_total_snapshot_and_free_space_refuse_before_save(self):
         entries = prune.plan(self.fd)

@@ -24,7 +24,7 @@ original_locked = project.Project.locked
 
 class PruneDeletionTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix=".proof-", dir=".")
+        self.tmp = tempfile.TemporaryDirectory(prefix=".proof-235r1", dir=".")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         (self.root / ".git").mkdir()
@@ -34,8 +34,9 @@ class PruneDeletionTests(unittest.TestCase):
         self.assertEqual(
             cli_tasks.main(["init"], cwd=self.root, stdout=io.StringIO()), 0
         )
-        self.state = self.root / "state"
-        self.state.mkdir(mode=0o700)
+        self.state_tmp = tempfile.TemporaryDirectory(prefix=".proof-235r1", dir=".")
+        self.addCleanup(self.state_tmp.cleanup)
+        self.state = Path(self.state_tmp.name).resolve()
         self.env = patch.dict(os.environ, {"XDG_STATE_HOME": str(self.state)})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -233,7 +234,7 @@ sys.exit(0 if result != 0 else 1)
         self.assertEqual((saved / "payload" / "extra").read_text(), "data")
 
     def test_saved_path_and_errors_escape_control_characters(self):
-        odd_state = self.root / "state\n\x1bname"
+        odd_state = self.state / "state\n\x1bname"
         odd_state.mkdir(mode=0o700)
         stdout, stderr = io.StringIO(), io.StringIO()
         with (
@@ -246,7 +247,7 @@ sys.exit(0 if result != 0 else 1)
         self.assertNotIn("state\n\x1bname", stdout.getvalue() + stderr.getvalue())
 
     def test_failure_escapes_exception_and_saved_path(self):
-        odd_state = self.root / "state\n\x1bname"
+        odd_state = self.state / "state\n\x1bname"
         odd_state.mkdir(mode=0o700)
         stdout, stderr = io.StringIO(), io.StringIO()
         with (

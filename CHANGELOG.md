@@ -1,5 +1,6 @@
 # Changelog
 
+- Refuse prune state directories that overlap the project directory.
 - Preserve SQLite backup snapshots and recheck source database identity before prune deletion.
 
 - Pin and recheck the saved manifest and payload immediately before prune starts removing entries.

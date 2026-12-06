@@ -427,8 +427,10 @@ def save_project(plan, state_dir):
     try:
         source_path = Path(os.path.realpath(f"/proc/self/fd/{plan.root_fd}"))
         state_path = Path(os.path.realpath(f"/proc/self/fd/{state_fd}"))
-        if os.path.commonpath((source_path, state_path)) == str(source_path):
-            raise ValueError("state directory inside project")
+        project_path = source_path.parent
+        common = os.path.commonpath((project_path, state_path))
+        if common in (str(project_path), str(state_path)):
+            raise ValueError("state directory overlaps project")
         if any(entry.size > MAX_FILE_BYTES for entry in plan if not entry.directory):
             raise ValueError("file exceeds save limit")
         snapshot_bytes = sum(entry.size for entry in plan if not entry.directory)
