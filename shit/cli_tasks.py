@@ -31,20 +31,10 @@ from . import (
     commands,
     file_backend_state,
     idle,
-    records,
     store,
-    store_tasks,
 )
 from . import project as project_mod
-from .errors import (
-    FAILED_CLOSED,
-    INTERNAL,
-    MESSAGES,
-    OK,
-    PRECONDITION,
-    USAGE,
-    ShitError,
-)
+from .errors import INTERNAL, MESSAGES, OK, PRECONDITION, USAGE, ShitError
 from .lifecycle import ACTORS, STATES
 
 FILE_BACKEND_ARTIFACTS = file_backend_state.FILE_BACKEND_ARTIFACTS
@@ -73,11 +63,6 @@ def register(subparsers):
     """Add the task commands to an argparse subparsers object; each sets `func`."""
     p = _add_sub(subparsers, "init", help="create the .shit store")
     p.add_argument("--backend", default=None)
-    p.add_argument(
-        "--attach",
-        default=None,
-        help="choose without prompting: new or existing:TASK_ID",
-    )
     p.set_defaults(func=_init)
 
     p = _add_sub(subparsers, "task", help="create, show or move a task")
@@ -175,58 +160,7 @@ def _open(ns):
     return project_mod.Project.open(root, identity)
 
 
-def _terminal():
-    return sys.stdin.isatty()
-
-
-def _choices(project):
-    if project is None or not project.exists(store.DB_NAME):
-        return []
-    conn = store.connect(project)
-    try:
-        ids = store.recent_task_ids(conn)
-    finally:
-        conn.close()
-    return [
-        (task_id, store_tasks.get_task(project, task_id)["title"]) for task_id in ids
-    ]
-
-
-def _choose(project, out):
-    choices = _choices(project)
-    out.write("Attach to work: n for new, q to cancel.\n")
-    if project is None or not project.exists(store.DB_NAME):
-        out.write("No store exists; only new is available.\n")
-    for number, (task_id, title) in enumerate(choices, 1):
-        out.write(f"{number}. {task_id}: {json.dumps(title, ensure_ascii=True)}\n")
-    for _ in range(3):
-        out.write("Choice: ")
-        out.flush()
-        try:
-            line = sys.stdin.readline(65)
-        except KeyboardInterrupt:
-            raise ShitError(FAILED_CLOSED, "attachment cancelled") from None
-        if not line or not line.endswith("\n") or len(line) > 64:
-            raise ShitError(FAILED_CLOSED, "attachment cancelled")
-        answer = line.strip()
-        if answer == "q":
-            raise ShitError(FAILED_CLOSED, "attachment cancelled")
-        if answer == "n":
-            return "new"
-        if answer.isascii() and answer.isdecimal() and 1 <= int(answer) <= len(choices):
-            return "existing:" + choices[int(answer) - 1][0]
-    raise ShitError(FAILED_CLOSED, "attachment cancelled")
-
-
 def _init(ns):
-    if (
-        ns.attach is not None
-        and ns.attach != "new"
-        and not (
-            ns.attach.startswith("existing:") and records.SLUG.fullmatch(ns.attach[9:])
-        )
-    ):
-        raise ShitError(FAILED_CLOSED, "attachment must be new or existing:ID")
     if ns.backend == "files":
         error = ShitError(USAGE)
         error.message = "file protocol was removed; start a new store"
@@ -234,70 +168,6 @@ def _init(ns):
     if ns.backend not in (None, backend_name.SQLITE):
         raise ShitError(USAGE)
     root, identity = _root(ns)
-    existing = None
-    try:
-        existing = project_mod.Project.open(root, identity)
-    except ShitError as exc:
-        if exc.code != PRECONDITION:
-            raise
-    try:
-        if existing is not None:
-            found = file_backend_state.present(existing)
-            if found:
-                raise ShitError(
-                    PRECONDITION,
-                    f"found file-protocol state ({', '.join(found)}); "
-                    "file protocol was removed; start a new store",
-                )
-        has_store = existing is not None and existing.exists(store.DB_NAME)
-        if ns.attach is None and not has_store:
-            choice = "new"
-        elif ns.attach is None:
-            if not _terminal():
-                raise ShitError(
-                    FAILED_CLOSED,
-                    "attachment choice required; use --attach new or --attach existing:ID",
-                )
-            choice = _choose(existing, ns.output)
-        else:
-            choice = ns.attach
-        if choice != "new":
-            task_id = choice[9:]
-            if existing is None or not existing.exists(store.DB_NAME):
-                raise ShitError(FAILED_CLOSED, "existing task not found")
-            try:
-                store_tasks.get_task(existing, task_id)
-            except ShitError:
-                raise ShitError(FAILED_CLOSED, "existing task not found") from None
-            with existing.locked():
-                store_tasks.get_task(existing, task_id)
-                existing.ensure_dir("attachments")
-                data = (
-                    json.dumps(
-                        {
-                            "kind": "attach",
-                            "task_id": task_id,
-                            "timestamp": commands._now(),
-                        },
-                        ensure_ascii=True,
-                    ).encode()
-                    + b"\n"
-                )
-                path = f"attachments/{task_id}.json"
-                if not existing.create_exclusive(path, data):
-                    prior = records.parse(existing.read(path, limit=1024))
-                    if (
-                        set(prior) != {"kind", "task_id", "timestamp"}
-                        or prior["kind"] != "attach"
-                        or prior["task_id"] != task_id
-                        or not isinstance(prior["timestamp"], str)
-                        or not records.TIMESTAMP.fullmatch(prior["timestamp"])
-                    ):
-                        raise ShitError(FAILED_CLOSED, "invalid attachment record")
-            return {"initialized": True, "attach": choice}
-    finally:
-        if existing is not None:
-            existing.close()
     proj = project_mod.Project.init(root, identity)
     try:
         configured = backend.resolve(proj)
@@ -314,8 +184,6 @@ def _init(ns):
         store.init_store(proj, configured.busy_timeout_ms)
     finally:
         proj.close()
-    if has_store:
-        return {"initialized": True, "attach": "new"}
     return {"initialized": True}
 
 
@@ -489,7 +357,6 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
     try:
         ns = build_parser().parse_args(sys.argv[1:] if argv is None else argv)
         ns.cwd = cwd or os.getcwd()
-        ns.output = out
         if hasattr(ns, "repo") and ns.repo is None:
             ns.repo = ns.cwd
         result = ns.func(ns)
