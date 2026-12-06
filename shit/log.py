@@ -116,13 +116,13 @@ class EventLog:
         return self.verify_lines(log_lines, chain_lines)
 
     @staticmethod
-    def verify_lines(log_lines, chain_lines):
+    def verify_lines(log_lines, chain_lines, *, load=records.load_event, lifecycle=_check_lifecycle):
         """`verify` over lines already read (for example the lines left after a torn tail is dropped). Pure."""
         if len(chain_lines) != len(log_lines):
             raise ShitError(REJECTED)
         previous, events, seen = GENESIS, [], set()
         for line, recorded in zip(log_lines, chain_lines):
-            event = records.load_event(line)
+            event = load(line)
             if event["id"] in seen:
                 raise ShitError(REJECTED)
             seen.add(event["id"])
@@ -130,7 +130,7 @@ class EventLog:
             if recorded.decode("ascii", "replace") != previous:
                 raise ShitError(REJECTED)
             events.append(event)
-        _check_lifecycle(events)
+        lifecycle(events)
         return events
 
     def prepare(self, event):

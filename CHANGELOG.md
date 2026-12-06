@@ -72,3 +72,5 @@
 
 - Add an optional advisory dispatch pace guard.
 
+
+- Add a chained library for recording no-key approval acknowledgements.
