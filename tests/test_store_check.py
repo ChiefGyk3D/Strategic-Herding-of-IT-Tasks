@@ -63,7 +63,7 @@ class ReportTests(StoreCheckCase):
 
     def test_a_project_without_a_store_has_no_store_section(self):
         code, lines = check.run_check(self.repo)
-        self.assertEqual((code, lines), (0, ["check: ok (0 tasks)"]))
+        self.assertEqual((code, lines), (0, ["approval-tier: unset", "check: ok (0 tasks)"]))
 
     def test_an_unindexed_task_body_without_a_database_fails_closed(self):
         body = {
