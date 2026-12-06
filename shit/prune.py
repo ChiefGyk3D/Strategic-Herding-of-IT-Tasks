@@ -742,6 +742,17 @@ def _confirmation_error(args, name, entries):
     return None
 
 
+class DeletionSyncError(OSError):
+    """Directory removal durability could not be verified."""
+
+
+def _sync_deletion_directory(fd):
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        raise DeletionSyncError(str(exc)) from exc
+
+
 def delete_project(proj, entries, manifest, before_first_removal=None):
     """Remove only pinned inventory entries, stopping on any tree change."""
     pinned = os.fstat(proj._fd)
@@ -862,6 +873,7 @@ def delete_project(proj, entries, manifest, before_first_removal=None):
             os.lseek(directory, 0, os.SEEK_SET)
             if project.bounded_names(directory):
                 raise ValueError("unexpected entry found")
+            _sync_deletion_directory(directory)
 
         remove_directory(fd, "")
         info = os.stat(project.STORE_NAME, dir_fd=proj._root_fd, follow_symlinks=False)
@@ -871,6 +883,7 @@ def delete_project(proj, entries, manifest, before_first_removal=None):
         check_root()
         verify_before_removal()
         os.rmdir(project.STORE_NAME, dir_fd=proj._root_fd)
+        _sync_deletion_directory(proj._root_fd)
     finally:
         os.close(fd)
 
@@ -968,7 +981,12 @@ def main(argv=None, *, cwd=None):
                     record["outcome"] = "intent"
                     append_audit(state, record)
                     deleting = True
-                    delete_project(proj, entries, manifest, verify_before_removal)
+                    try:
+                        delete_project(proj, entries, manifest, verify_before_removal)
+                    except DeletionSyncError:
+                        record["outcome"] = "deleted-unsynced"
+                        append_audit(state, record)
+                        raise
                     record["outcome"] = "deleted"
                     proj.check_deadline()
                     append_audit(state, record)

@@ -1,5 +1,7 @@
 # Changelog
 
+- Sync removed directories before recording prune completion and report sync failures.
+
 - Record a durable deletion intent identifying the verified save and manifest before prune removes anything.
 - Route SQLite prune backups through the tested backup helper.
 - Bound deletion operations and check each directory twice instead of repeatedly inventorying the whole tree.

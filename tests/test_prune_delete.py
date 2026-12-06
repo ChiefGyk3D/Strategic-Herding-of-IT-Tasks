@@ -325,6 +325,80 @@ sys.exit(0 if result != 0 else 1)
         saved = next(p for p in state.iterdir() if p.is_dir())
         self.assertEqual((saved / "payload" / "extra").read_text(), "data")
 
+    def test_deletion_sync_order_before_completion(self):
+        nested = self.root / ".shit/nested"
+        nested.mkdir()
+        (nested / "item").write_text("data")
+        events = []
+        sync, unlink, rmdir, audit = os.fsync, os.unlink, os.rmdir, prune.append_audit
+
+        def fd_path(fd):
+            return Path(os.readlink(f"/proc/self/fd/{fd}"))
+
+        def record_sync(fd):
+            events.append(("sync", fd_path(fd)))
+            return sync(fd)
+
+        def record_unlink(path, *, dir_fd=None):
+            events.append(("unlink", fd_path(dir_fd) / path))
+            return unlink(path, dir_fd=dir_fd)
+
+        def record_rmdir(path, *, dir_fd=None):
+            events.append(("rmdir", fd_path(dir_fd) / path))
+            return rmdir(path, dir_fd=dir_fd)
+
+        def record_audit(state, record):
+            events.append(("audit", record["outcome"]))
+            return audit(state, record)
+
+        with (
+            patch.object(prune.os, "fsync", side_effect=record_sync),
+            patch.object(prune.os, "unlink", side_effect=record_unlink),
+            patch.object(prune.os, "rmdir", side_effect=record_rmdir),
+            patch.object(prune, "append_audit", side_effect=record_audit),
+        ):
+            self.assertEqual(self.run_prune(), 0)
+        for directory in (nested, self.root / ".shit"):
+            removed = events.index(("rmdir", directory))
+            children = [
+                i
+                for i, (kind, path) in enumerate(events)
+                if kind in ("unlink", "rmdir") and path.parent == directory
+            ]
+            self.assertTrue(children)
+            self.assertTrue(
+                any(
+                    max(children) < i < removed
+                    for i, event in enumerate(events)
+                    if event == ("sync", directory)
+                )
+            )
+        self.assertLess(
+            events.index(("rmdir", self.root / ".shit")),
+            events.index(("sync", self.root)),
+        )
+        self.assertLess(
+            events.index(("sync", self.root)), events.index(("audit", "deleted"))
+        )
+
+    def test_deletion_sync_failure_records_unsynced(self):
+        real_sync = os.fsync
+
+        def sync(fd):
+            if Path(os.readlink(f"/proc/self/fd/{fd}")) == self.root:
+                raise OSError("directory sync failed")
+            return real_sync(fd)
+
+        with patch.object(prune.os, "fsync", side_effect=sync):
+            self.assertNotEqual(self.run_prune(), 0)
+        records = [
+            json.loads(line)
+            for line in (self.state / "shit/prune/prune-audit.log")
+            .read_text()
+            .splitlines()
+        ]
+        self.assertEqual(records[-1]["outcome"], "deleted-unsynced")
+
     def test_saved_path_and_errors_escape_control_characters(self):
         odd_state = self.state / "state\n\x1bname"
         odd_state.mkdir(mode=0o700)
