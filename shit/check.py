@@ -325,6 +325,11 @@ def run_check(repo, task=None, identity=None):
                         ids = [task]
                     for task_id in ids:
                         _check_task(project, task_id, statuses[task_id], failures)
+                        for rid in store.record_ids(conn, "review", task_id):
+                            review = store_tasks._load(project, conn, "review", rid, task_id)
+                            if store_tasks._review_result(project, conn, review)["review_note"] == "SELF-REVIEW":
+                                failures.warnings.append(f"note: {task_id}: SELF-REVIEW")
+                                break
                     if _root_unchanged(repo, repo_fd, project, failures):
                         _check_limits(repo_fd, failures)
                         _root_unchanged(repo, repo_fd, project, failures)

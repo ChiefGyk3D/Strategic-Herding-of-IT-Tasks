@@ -1,5 +1,7 @@
 # Changelog
 
+- Require cleanup evidence in task reports before closing tasks with a cleanup duty.
+
 
 - Add local no-key approval acknowledgement commands, configuration, and check reporting.
 - Define store schema v2 provider guards and version diagnostics.
@@ -8,6 +10,7 @@
 
 ## Unreleased
 - Add read-only local readiness diagnostics with `shit doctor` (#229).
+- Derive self-review notes from the report model and optional reviewer tool (#227).
 - Enforce configured per-provider claim caps atomically (#184).
 - Design an optional hardware-key approval gate and explicit weaker no-key acknowledgement (#214).
 - Record the optional TUI framework decision and CLI parity requirement (#139).

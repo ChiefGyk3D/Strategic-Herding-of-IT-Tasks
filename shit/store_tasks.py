@@ -14,17 +14,21 @@ state, owner, history and times come from the database, and `get_task` joins the
 
 import hashlib
 import os
+import re
 import stat
 
-from . import artifacts, audit_export, commands, records, store
+from . import artifacts, audit_export, brief, commands, records, store
 from . import task as task_mod
+from ._text import check_text, decode
 from .errors import (
     CONFINEMENT,
     HUMAN_APPROVAL,
     ILLEGAL_TRANSITION,
+    INPUT_LIMIT,
     PRECONDITION,
     REJECTED,
     USAGE,
+    ContractError,
     ShitError,
 )
 from .project import bounded_names
@@ -274,6 +278,18 @@ def _load(project, conn, kind, record_id, task_id=None):
     return record
 
 
+def _review_result(project, conn, review):
+    report = _load(project, conn, "report", review["report_id"], review["task_id"])
+    author, reviewer = report.get("model"), review.get("reviewer_tool")
+    if not author or not reviewer or not author.strip() or not reviewer.strip():
+        note = "UNKNOWN: author or reviewer tool is unknown"
+    elif author.strip().casefold() == reviewer.strip().casefold():
+        note = "SELF-REVIEW"
+    else:
+        note = "different tool names reported"
+    return {**review, "review_note": note}
+
+
 def show(project, kind, record_id, *, busy_timeout_ms=None):
     if kind not in commands.DIRS:
         raise ShitError(USAGE)
@@ -283,7 +299,8 @@ def show(project, kind, record_id, *, busy_timeout_ms=None):
         conn = _connect(project, False, busy_timeout_ms)
         try:
             with store.read_snapshot(conn):
-                return _load(project, conn, kind, record_id)
+                record = _load(project, conn, kind, record_id)
+                return _review_result(project, conn, record) if kind == "review" else record
         finally:
             conn.close()
 
@@ -315,7 +332,7 @@ def _add(project, kind, record, check, busy_timeout_ms):
             audit_export.after_commit(project, conn)
             _fault("committed")
             _check_published(project, conn, kind, record_id)
-            return current
+            return _review_result(project, conn, current) if kind == "review" else current
         finally:
             conn.close()
 
@@ -362,9 +379,11 @@ def add_report(project, *, task_id, report_id, outcome, summary, evidence_ids, a
     return _add(project, "report", record, check, busy_timeout_ms)
 
 
-def add_review(project, *, task_id, review_id, report_id, verdict, summary, actor, now=None, busy_timeout_ms=None):
+def add_review(project, *, task_id, review_id, report_id, verdict, summary, actor, reviewer_tool=None, now=None,
+               busy_timeout_ms=None):
+    extra = {} if reviewer_tool is None else {"reviewer_tool": reviewer_tool}
     record = commands._base("review", review_id, task_id, actor, now, report_id=report_id, verdict=verdict,
-                            summary=summary)
+                            summary=summary, **extra)
 
     def check(conn, task, rec):
         if task["state"] != "review":
@@ -393,6 +412,68 @@ def add_decision(project, *, task_id, decision_id, status, question, choice, rat
 # -- closing ---------------------------------------------------------------------------------------------------
 
 
+def _check_cleanup(project, task_id):
+    """Require a substantive cleanup section when the task brief assigns cleanup."""
+    brief_path = f"briefs/{task_id}.md"
+    try:
+        exists = project.exists(brief_path)
+    except ShitError as exc:
+        if exc.code == PRECONDITION:  # The briefs directory does not exist.
+            return
+        raise ShitError(REJECTED, "brief cannot be read or validated") from None
+    if not exists:
+        return
+    try:
+        fields = brief.parse(decode(project.read(brief_path, limit=brief.MAX_BYTES)))
+    except (ShitError, ContractError, OSError):
+        raise ShitError(REJECTED, "brief cannot be read or validated") from None
+    duty = fields["cleanup_duty"].strip().lower().rstrip(".")
+    if duty in {"none", "n/a", "no cleanup", "no cleanup duty"}:
+        return
+    report_path = f"reports/{task_id}.md"
+    try:
+        exists = project.exists(report_path)
+    except ShitError as exc:
+        if exc.code != PRECONDITION:
+            raise
+        exists = False
+    if not exists:
+        raise ShitError(PRECONDITION, "cleanup section required in report")
+    try:
+        report = project.read(report_path, limit=65536)
+    except ShitError as exc:
+        if exc.code == INPUT_LIMIT:  # Preserve the reader's explicit size limit.
+            raise
+        raise ShitError(PRECONDITION, "cleanup section required in report") from None
+    except OSError:
+        raise ShitError(PRECONDITION, "cleanup section required in report") from None
+    if len(report) > 65536:
+        raise ShitError(PRECONDITION, "cleanup section report exceeds size limit")
+    try:
+        text = decode(report)
+        check_text(text)
+    except ContractError:
+        raise ShitError(PRECONDITION, "cleanup section required in report") from None
+    lines = text.splitlines()
+    content_lines = []
+    found = False
+    for line in lines:
+        heading = line.lstrip()
+        marks = len(heading) - len(heading.lstrip("#"))
+        is_heading = 1 <= marks <= 6 and len(heading) > marks and heading[marks].isspace()
+        if is_heading:
+            if found:
+                break
+            title = heading[marks:].strip().rstrip("#").rstrip()
+            if title.casefold() == "cleanup":
+                found = True
+        elif found:
+            content_lines.append(line)
+    content = "\n".join(content_lines).strip()
+    if not content or re.fullmatch(r"(?is)[\s*_.:-]*(?:nothing|none|n/a|nothing (?:was )?(?:cleaned|removed)|no(?:thing)? cleanup)[\s*_.:-]*", content):
+        raise ShitError(PRECONDITION, "cleanup section must describe what was cleaned")
+
+
 def _check_closable(project, conn, task_id):
     loaded = {kind: [_load(project, conn, kind, rid, task_id) for rid in store.record_ids(conn, kind, task_id)]
               for kind in commands.KINDS_ORDER}
@@ -411,6 +492,7 @@ def _check_closable(project, conn, task_id):
             raise ShitError(PRECONDITION)
         if _hash_in_root(project, evidence["path"]) != (evidence["sha256"], evidence["size"]):
             raise ShitError(REJECTED)
+    _check_cleanup(project, task_id)
     superseded = {d["supersedes_id"] for d in loaded["decision"] if "supersedes_id" in d}
     effective = [d for d in loaded["decision"] if d["id"] not in superseded and d["status"] in ("accepted", "rejected")]
     if not effective or effective[-1]["status"] != "accepted" or effective[-1]["actor"] != "human":

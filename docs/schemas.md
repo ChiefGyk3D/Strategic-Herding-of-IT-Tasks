@@ -221,7 +221,7 @@ An evidence record names one regular file under the repository and pins it by di
 
 ## Review record
 
-A review records a verdict on one report. Common fields as above (`schema` `review`), plus `report_id` (slug of a report of the same task), `verdict` (`pass`, `changes` or `fail`) and `summary` (nonempty, at most 4,000 characters). A review is accepted only while the task is in `review`. A review is not an approval: only an accepted decision by a human, followed by the human transition into `approved`, grants approval.
+A review records a verdict on one report. Common fields as above (`schema` `review`), plus `report_id` (slug of a report of the same task), `verdict` (`pass`, `changes` or `fail`) and `summary` (nonempty, at most 4,000 characters). The optional `reviewer_tool` is bounded text of at most 500 characters, like the report model. The derived review note is never accepted as a stored header field. A review is accepted only while the task is in `review`. A review is not an approval: only an accepted decision by a human, followed by the human transition into `approved`, grants approval.
 
 ## Recording and closing rules
 
