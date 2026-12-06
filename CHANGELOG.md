@@ -1,5 +1,7 @@
 # Changelog
 
+- Record a durable deletion intent identifying the verified save and manifest before prune removes anything.
+- Route SQLite prune backups through the tested backup helper.
 - Bound deletion operations and check each directory twice instead of repeatedly inventorying the whole tree.
 - Refuse prune state directories that overlap the project directory.
 - Preserve SQLite backup snapshots and recheck source database identity before prune deletion.

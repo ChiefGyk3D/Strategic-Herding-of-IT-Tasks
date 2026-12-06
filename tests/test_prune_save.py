@@ -263,7 +263,7 @@ class SaveTests(unittest.TestCase):
             mock.patch(
                 "shit.prune._sqlite_size", return_value=prune.MAX_FILE_BYTES + 1
             ),
-            mock.patch("shit.store.backup_for_prune") as backup,
+            mock.patch.object(prune, "_backup_sqlite", create=True) as backup,
             self.assertRaisesRegex(ValueError, "snapshot exceeds"),
         ):
             self.save()
@@ -271,13 +271,15 @@ class SaveTests(unittest.TestCase):
         self.assertEqual((self.root / "record").read_text(), "record")
 
     def test_snapshot_cap_checked_after_backup(self):
-        def oversized(_source, destination):
-            Path(destination).write_bytes(b"x" * 9)
+        def oversized(_source, destination, _check):
+            os.write(destination, b"x" * 9)
 
         with (
             mock.patch.object(prune, "MAX_FILE_BYTES", 8),
             mock.patch("shit.prune._sqlite_size", return_value=8),
-            mock.patch("shit.store.backup_for_prune", side_effect=oversized),
+            mock.patch.object(
+                prune, "_backup_sqlite", side_effect=oversized, create=True
+            ) as backup,
             self.assertRaisesRegex(ValueError, "snapshot exceeds save limit"),
         ):
             entries = prune.plan(self.fd)
@@ -296,6 +298,7 @@ class SaveTests(unittest.TestCase):
                 wraps=lambda fd, entry: os.open(entry.path, os.O_RDONLY, dir_fd=fd),
             ):
                 prune.save_project(entries, self.state)
+        backup.assert_called_once()
         self.assertEqual((self.root / "record").read_text(), "record")
 
     def test_symlinked_state_component_refused(self):

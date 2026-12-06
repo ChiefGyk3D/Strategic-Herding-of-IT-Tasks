@@ -268,6 +268,35 @@ sys.exit(0 if result != 0 else 1)
             self.assertNotEqual(self.run_prune(), 0)
         self.assertTrue((self.root / ".shit/store.sqlite3").exists())
 
+    def test_intent_identifies_save_and_failed_intent_preserves_store(self):
+        original = prune.append_audit
+
+        def fail_intent(state, record):
+            if record["outcome"] == "intent":
+                raise OSError("intent failed")
+            original(state, record)
+
+        with patch.object(prune, "append_audit", side_effect=fail_intent):
+            self.assertNotEqual(self.run_prune(), 0)
+        self.assertTrue((self.root / ".shit/store.sqlite3").exists())
+
+    def test_intent_record_identifies_saved_manifest(self):
+        import hashlib
+
+        self.assertEqual(self.run_prune(), 0)
+        state = self.state / "shit/prune"
+        records = [
+            json.loads(line)
+            for line in (state / "prune-audit.log").read_text().splitlines()
+        ]
+        intent = next(r for r in records if r["outcome"] == "intent")
+        saved = next(p for p in state.iterdir() if p.is_dir())
+        self.assertEqual(intent["save_id"], prune._escape(saved.name))
+        self.assertEqual(
+            intent["manifest_sha256"],
+            hashlib.sha256((saved / "manifest.json").read_bytes()).hexdigest(),
+        )
+
     def test_success_saves_and_audits_before_and_after_deletion(self):
         (self.root / ".shit/extra").write_text("data")
         self.assertEqual(self.run_prune(), 0)
@@ -277,7 +306,9 @@ sys.exit(0 if result != 0 else 1)
             json.loads(line)
             for line in (state / "prune-audit.log").read_text().splitlines()
         ]
-        self.assertEqual([r["outcome"] for r in records], ["saved", "deleted"])
+        self.assertEqual(
+            [r["outcome"] for r in records], ["saved", "intent", "deleted"]
+        )
         saved = next(p for p in state.iterdir() if p.is_dir())
         self.assertEqual((saved / "payload" / "extra").read_text(), "data")
 
@@ -343,10 +374,10 @@ sys.exit(0 if result != 0 else 1)
             for i, (kind, path) in enumerate(events)
             if kind == "sync" and path.name == "manifest.json"
         )
-        self.assertEqual(len(audit_syncs), 2)
+        self.assertEqual(len(audit_syncs), 3)
         self.assertTrue(any(manifest_sync < i < audit_syncs[0] for i in state_syncs))
         self.assertTrue(any(audit_syncs[0] < i < first_unlink for i in state_syncs))
-        self.assertTrue(any(audit_syncs[1] < i for i in state_syncs))
+        self.assertTrue(any(audit_syncs[2] < i for i in state_syncs))
 
     def test_saved_payload_changes_before_deletion_refuse(self):
         victim = self.root / ".shit/zz_payload"
