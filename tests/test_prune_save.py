@@ -62,6 +62,26 @@ class SaveTests(unittest.TestCase):
                 conn.execute("SELECT value FROM item").fetchone()[0], "saved"
             )
 
+    def test_sqlite_saved_payload_is_backup_output(self):
+        real_connect = sqlite3.connect
+
+        class BackupConnection(sqlite3.Connection):
+            def backup(self, target, **kwargs):
+                super().backup(target, **kwargs)
+                target.execute("INSERT INTO item VALUES ('backup-only')")
+                target.commit()
+
+        def connect(*args, **kwargs):
+            if kwargs.get("uri") and "immutable=1" in str(args[0]):
+                kwargs["factory"] = BackupConnection
+            return real_connect(*args, **kwargs)
+
+        with mock.patch.object(prune.sqlite3, "connect", side_effect=connect):
+            saved = self.save()
+        with real_connect(saved / "payload" / "store.sqlite3") as conn:
+            values = conn.execute("SELECT value FROM item ORDER BY value").fetchall()
+        self.assertEqual(values, [("backup-only",), ("saved",)])
+
     def test_byte_path_save_verify_and_unicode_cleanup(self):
         raw = b"odd-\xff"
         fd = os.open(

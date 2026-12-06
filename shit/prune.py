@@ -356,6 +356,25 @@ def _sqlite_size(source):
         connection.close()
 
 
+def _sqlite_identity(fd):
+    info = os.fstat(fd)
+    header = os.pread(fd, 4, 24)
+    if len(header) != 4:
+        raise ValueError("invalid SQLite header")
+    conn = sqlite3.connect(f"file:/proc/self/fd/{fd}?mode=ro&immutable=1", uri=True)
+    try:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+    finally:
+        conn.close()
+    return {
+        "device": info.st_dev,
+        "inode": info.st_ino,
+        "size": info.st_size,
+        "change_counter": int.from_bytes(header, "big"),
+        "user_version": version,
+    }
+
+
 def _manifest_path(entry):
     return os.fsdecode(bytes.fromhex(entry["path_hex"]))
 
@@ -456,6 +475,11 @@ def save_project(plan, state_dir):
                         source = _open_entry(plan.root_fd, entry)
                         try:
                             before = os.fstat(source)
+                            source_identity = (
+                                _sqlite_identity(source)
+                                if entry.path == store.DB_NAME
+                                else None
+                            )
                             if (
                                 entry.path == store.DB_NAME
                                 and _sqlite_size(source) > MAX_FILE_BYTES
@@ -501,14 +525,7 @@ def save_project(plan, state_dir):
                                     if os.fstat(dest).st_size > MAX_FILE_BYTES:
                                         raise ValueError("snapshot exceeds save limit")
                                     os.fsync(dest)
-                                    os.ftruncate(dest, 0)
-                                    os.lseek(dest, 0, os.SEEK_SET)
-                                    os.lseek(source, 0, os.SEEK_SET)
-                                    source_digest = (
-                                        _copy_file(source, dest, check)
-                                        if check
-                                        else _copy_file(source, dest)
-                                    )
+                                    source_digest = _digest(source, check)
                                 else:
                                     source_digest = (
                                         _copy_file(source, dest, check)
@@ -523,9 +540,16 @@ def save_project(plan, state_dir):
                                     st.st_ctime_ns,
                                     st.st_ino,
                                 )
-                                if fields(before) != fields(after) or source_digest != (
-                                    size,
-                                    digest,
+                                if (
+                                    fields(before) != fields(after)
+                                    or (
+                                        source_identity is not None
+                                        and _sqlite_identity(source) != source_identity
+                                    )
+                                    or (
+                                        source_identity is None
+                                        and source_digest != (size, digest)
+                                    )
                                 ):
                                     raise ValueError("source changed during save")
                             finally:
@@ -538,6 +562,14 @@ def save_project(plan, state_dir):
                                 "display": _escape(entry.path),
                                 "size": size,
                                 "sha256": digest,
+                                **(
+                                    {
+                                        "source_identity": source_identity,
+                                        "source_sha256": source_digest[1],
+                                    }
+                                    if source_identity is not None
+                                    else {}
+                                ),
                             }
                         )
                         os.fsync(parent)
@@ -713,6 +745,9 @@ def delete_project(proj, entries, manifest, before_first_removal=None):
     root_pin = os.fstat(proj._root_fd)
     pinned_path = os.path.abspath(proj._root)
     digests = {_manifest_path(e): (e["size"], e["sha256"]) for e in manifest}
+    source_databases = {
+        _manifest_path(e): e for e in manifest if "source_identity" in e
+    }
     identities = {e.path: (e.device, e.inode) for e in entries if e.directory}
     identities[""] = (pinned.st_dev, pinned.st_ino)
 
@@ -776,15 +811,27 @@ def delete_project(proj, entries, manifest, before_first_removal=None):
                 else:
                     source = _open_entry(fd, entry)
                     try:
-                        if _digest(source, proj.check_deadline) != digests.get(
-                            entry.path
-                        ):
+                        db_entry = source_databases.get(entry.path)
+                        expected = (
+                            (
+                                db_entry["source_identity"]["size"],
+                                db_entry["source_sha256"],
+                            )
+                            if db_entry
+                            else digests.get(entry.path)
+                        )
+                        if _digest(source, proj.check_deadline) != expected:
                             raise ValueError("source changed since save")
+                        check(parent, entry.path.rpartition("/")[0])
+                        verify_before_removal()
+                        if (
+                            db_entry
+                            and _sqlite_identity(source) != db_entry["source_identity"]
+                        ):
+                            raise ValueError("database changed since save")
+                        os.unlink(leaf, dir_fd=parent)
                     finally:
                         os.close(source)
-                    check(parent, entry.path.rpartition("/")[0])
-                    verify_before_removal()
-                    os.unlink(leaf, dir_fd=parent)
             finally:
                 os.close(parent)
             del remaining[entry.path]

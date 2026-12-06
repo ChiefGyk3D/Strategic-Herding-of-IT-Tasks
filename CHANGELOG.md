@@ -1,5 +1,7 @@
 # Changelog
 
+- Preserve SQLite backup snapshots and recheck source database identity before prune deletion.
+
 - Pin and recheck the saved manifest and payload immediately before prune starts removing entries.
 - Hold the project lock throughout prune and stop on a configurable deadline.
 

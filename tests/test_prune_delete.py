@@ -53,6 +53,42 @@ class PruneDeletionTests(unittest.TestCase):
         ):
             return prune.main(self.args, cwd=self.root)
 
+    def test_changed_sqlite_counter_after_verification_stops_unlink(self):
+        original = prune._digest
+        original_delete = prune.delete_project
+        changed = False
+        deleting = False
+
+        def digest(fd, *args):
+            nonlocal changed
+            result = original(fd, *args)
+            if (
+                deleting
+                and not changed
+                and os.readlink(f"/proc/self/fd/{fd}")
+                == str(self.root / ".shit/store.sqlite3")
+            ):
+                changed = True
+                with (self.root / ".shit/store.sqlite3").open("r+b") as stream:
+                    stream.seek(24)
+                    counter = int.from_bytes(stream.read(4), "big")
+                    stream.seek(24)
+                    stream.write(((counter + 1) % (1 << 32)).to_bytes(4, "big"))
+            return result
+
+        def delete(*args, **kwargs):
+            nonlocal deleting
+            deleting = True
+            return original_delete(*args, **kwargs)
+
+        with (
+            patch.object(prune, "_digest", side_effect=digest),
+            patch.object(prune, "delete_project", side_effect=delete),
+        ):
+            self.assertNotEqual(self.run_prune(), 0)
+        self.assertTrue(changed)
+        self.assertTrue((self.root / ".shit/store.sqlite3").exists())
+
     def test_lock_contention_refuses_without_changes(self):
         root, identity = project.discover_root_identity(self.root)
         holder = project.Project.open(root, identity)

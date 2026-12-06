@@ -23,7 +23,7 @@ Only the inventoried `.shit` store is removed. Project files outside that store,
 
 Deletion requires `/proc/self/fd` to verify open directory identities and locations before each removal; it stops if a directory moves or descriptor paths are unavailable. A nanosecond window remains between each check and its removal syscall; this residual is accepted because a process able to rename the owner’s directory can already delete its files directly.
 
-Prune refuses a save if a source changes during copying or its bytes differ from the saved copy. Before each file removal it hashes the source again and stops if it differs from the manifest. Changes after that check and before removal remain a race.
+Prune retains and hashes the SQLite backup output as the saved database. Under the project lock, its manifest records the source database device, inode, size, SQLite header change counter, user version and source hash. Prune checks the source hash and rechecks that identity immediately before unlinking the database; a changed counter stops deletion. For other files, prune refuses a save if the source changes during copying or differs from the saved copy, and hashes the source again before removal. Changes after the final checks and before removal remain a race.
 
 Inventory refuses more than 200,000 entries, depth greater than 64, or more than 8 GiB of source bytes. Saved file and SQLite snapshot bytes are limited to 8 GiB total. Before saving, prune requires available state-filesystem space for that total plus a 64 MiB margin; concurrent writes can still consume space. Resource exhaustion is reported as a refusal.
 
