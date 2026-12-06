@@ -118,6 +118,34 @@ class SaveTests(unittest.TestCase):
         backup.assert_not_called()
         self.assertEqual((self.root / "record").read_text(), "record")
 
+    def test_snapshot_cap_checked_after_backup(self):
+        def oversized(_source, destination):
+            Path(destination).write_bytes(b"x" * 9)
+
+        with (
+            mock.patch.object(prune, "MAX_FILE_BYTES", 8),
+            mock.patch("shit.prune._sqlite_size", return_value=8),
+            mock.patch("shit.store.backup_for_prune", side_effect=oversized),
+            self.assertRaises(ValueError),
+        ):
+            entries = prune.plan(self.fd)
+            entries[:] = [
+                prune.Entry(
+                    e.path,
+                    0 if e.path == "store.sqlite3" else e.size,
+                    e.directory,
+                    e.device,
+                    e.inode,
+                )
+                for e in entries
+            ]
+            with mock.patch(
+                "shit.prune._open_entry",
+                wraps=lambda fd, entry: os.open(entry.path, os.O_RDONLY, dir_fd=fd),
+            ):
+                prune.save_project(entries, self.state)
+        self.assertEqual((self.root / "record").read_text(), "record")
+
     def test_symlinked_state_component_refused(self):
         target = self.base / "target"
         target.mkdir(mode=0o700)
