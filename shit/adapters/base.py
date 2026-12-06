@@ -4,7 +4,7 @@ back into a validated report header.
 An adapter only produces and parses text. It never starts a process, never opens a socket, never reads
 the environment and never writes a file: running the tool is the worker's act. The plan it returns says
 exactly what would run (argument array, standard input, permissions, files, environment names, timeout)
-so `run --dry-run` can show it before launch (docs/threat-model.md, subprocess launch requirements).
+so `run` can export it for a launcher controlled by the user.
 
 Refusals use the shared exit codes (docs/exit-codes.md) and never echo the rejected value:
   2 unknown adapter or configuration key; 3 record rejected; 7 input exceeds a limit;
@@ -22,14 +22,16 @@ from shit.errors import HUMAN_APPROVAL, INPUT_LIMIT, USAGE, ContractError, rejec
 MAX_PROMPT_BYTES = 98304
 MAX_OUTPUT_BYTES = 262144
 DEFAULT_TIMEOUT = 600
-MAX_TIMEOUT = 3600
+MAX_TIMEOUT = 86400
 MAX_EXTRA_ARGS = 8
 MAX_ARG_CHARS = 200
 # The only parent environment variables that may reach a child process. No credential is on the list.
 ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ")
 CONFIG_KEYS = ("extra_args", "timeout")
 
-_ARG = re.compile(rf"[ -~]{{1,{MAX_ARG_CHARS}}}")  # printable ASCII only; no control character, no newline
+_ARG = re.compile(
+    rf"[ -~]{{1,{MAX_ARG_CHARS}}}"
+)  # printable ASCII only; no control character, no newline
 
 _REPORT_LINES = """ROLE: <your role>   MODEL: <exact model id, or n/a - done by hand>
 HEAD: <short sha>   BASE: <short sha>
@@ -68,12 +70,16 @@ class Plan:
         """Plain text for a dry run: exact executable and arguments, permissions, files, environment."""
         lines = [f"adapter: {self.adapter}"]
         if self.argv is None:
-            lines.append("command: none (nothing is run; copy the text below into your own tool)")
+            lines.append(
+                "command: none (nothing is run; copy the text below into your own tool)"
+            )
         else:
             lines.append("command: " + " ".join(_show(a) for a in self.argv))
         lines.append(f"permissions: {self.permissions}")
         lines.append("files: " + (", ".join(self.files) if self.files else "none"))
-        lines.append("environment: " + ", ".join(self.env_allow) + " (nothing else is passed)")
+        lines.append(
+            "environment: " + ", ".join(self.env_allow) + " (nothing else is passed)"
+        )
         lines.append(f"timeout: {self.timeout} seconds")
         lines.append(f"standard input: {len(self.stdin.encode())} bytes")
         for item in self.overrides:
@@ -91,7 +97,11 @@ def clean_env(parent):
     out = {}
     for key in ENV_ALLOW:
         value = parent.get(key)
-        if isinstance(value, str) and "\x00" not in value and all(ch.isprintable() for ch in value):
+        if (
+            isinstance(value, str)
+            and "\x00" not in value
+            and all(ch.isprintable() for ch in value)
+        ):
             out[key] = value
     return out
 
@@ -116,14 +126,20 @@ class Adapter:
     takes_extra_args = True
 
     def info(self):
-        return {"name": self.name, "needs": list(self.needs), "never": list(self.never),
-                "permissions": self.default_permissions}
+        return {
+            "name": self.name,
+            "needs": list(self.needs),
+            "never": list(self.never),
+            "permissions": self.default_permissions,
+        }
 
     def command(self, fields, prompt, extra):
         """Return (argv or None, stdin). The prompt is data: it is never part of a shell string."""
         raise NotImplementedError
 
-    def prepare(self, brief_text, *, config=None, override=False, settings=None, task_class=None):
+    def prepare(
+        self, brief_text, *, config=None, override=False, settings=None, task_class=None
+    ):
         """Validate the brief and the configuration, and return a Plan. Raises ContractError.
 
         With `settings` (from shit.config) or a `task_class`, the launch goes through the model router: the class
@@ -141,14 +157,25 @@ class Adapter:
         elif task_class not in routing.TASK_CLASSES:
             raise rejected("routing: a known task class is required")
         else:
-            model = routing.select_model(settings, task_class, fields.get("model"), role=fields["role"])
+            model = routing.select_model(
+                settings, task_class, fields.get("model"), role=fields["role"]
+            )
             if model is not None:
                 fields["model"] = model
         adapter_settings, overrides = self._settings(config, override)
         prompt = _PREAMBLE + brief.render(fields) + _POSTAMBLE
         argv, stdin = self.command(fields, prompt, adapter_settings["extra_args"])
-        return Plan(self.name, prompt, argv, stdin, self.default_permissions, tuple(fields["scope"]), ENV_ALLOW,
-                    adapter_settings["timeout"], overrides)
+        return Plan(
+            self.name,
+            prompt,
+            argv,
+            stdin,
+            self.default_permissions,
+            tuple(fields["scope"]),
+            ENV_ALLOW,
+            adapter_settings["timeout"],
+            overrides,
+        )
 
     def _settings(self, config, override):
         config = {} if config is None else config
@@ -169,7 +196,9 @@ class Adapter:
             if arg not in self.safe_extra_args:
                 if not override:
                     raise ContractError(HUMAN_APPROVAL, "human approval required")
-                overrides.append(f"unsafe extra argument {index + 1} allowed by explicit per-run override")
+                overrides.append(
+                    f"unsafe extra argument {index + 1} allowed by explicit per-run override"
+                )
         return {"timeout": timeout, "extra_args": tuple(extra)}, tuple(overrides)
 
     def parse_output(self, text):

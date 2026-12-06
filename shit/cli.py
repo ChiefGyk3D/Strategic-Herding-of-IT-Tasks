@@ -57,7 +57,7 @@ ROUTES = {
 }
 
 SUMMARY = {
-    "run": "run a task through an adapter",
+    "run": "export a task plan through an adapter",
     "doctor": "check local project readiness",
     "approval": "record or inspect the approval tier",
     "store": "migrate a verified store",

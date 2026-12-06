@@ -1,7 +1,7 @@
-# Run a task
+# Export a task plan
 
-Use `shit run TASK_ID --adapter codex --dry-run` first to inspect the exact argument array and environment names. A dry run never starts a process. `--json` prints the plan as JSON. Task title and summary travel through the adapter's existing prompt channel.
+SHIT never launches; export the plan and give it to a launcher you control. Use `shit run TASK_ID --adapter codex` to print the exact argument array, one JSON-encoded element per line. `--json` exports the same data as JSON. `--dry-run` is a compatibility no-op: every invocation exports only.
 
-The default uses the adapter's safe permissions. An adapter may allow individual extra arguments with `--override=NAME`; each accepted override appears in dry-run and run output. Other overrides are refused. The text-only prompt adapter has no command to launch.
+The plan includes the project root working directory, whether standard input is used and its byte length, accepted overrides, and the recommended timeout. The validated brief is carried in the adapter's standard input plan, not in its argument array. An adapter may allow individual extra arguments with `--override=NAME`; other overrides are refused. The text-only prompt adapter has no command array.
 
-The child receives only PATH, LANG, LC_ALL, TERM and any environment names declared by its adapter that are present. Values are never printed. `--timeout SECONDS` defaults to 600 and accepts 1 through 86400; on timeout the process group is killed. Captured output is limited to 1 MiB and truncation is reported. Run output reports the exit status, duration, timeout and truncation; captured tool output is not displayed.
+The minimal environment allowlist is exported as data too: it names the variables the launcher should pass. Environment values are never printed. Set `[run]` `timeout` in `config.toml` to recommend 1 through 86400 seconds; the default is 600. The launcher is responsible for applying it.

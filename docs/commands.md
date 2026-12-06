@@ -4,6 +4,7 @@
 
 | Command | What it does | Page |
 |---|---|---|
+| `shit run` | export a task plan through an adapter | [run.md](run.md) |
 | `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
 | `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |

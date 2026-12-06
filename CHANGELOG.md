@@ -1,7 +1,7 @@
 # Changelog
 
 
-- Add a bounded adapter run command with a dry-run preview.
+- Add an export-only adapter plan command with a recommended timeout.
 - Require cleanup evidence in task reports before closing tasks with a cleanup duty.
 
 

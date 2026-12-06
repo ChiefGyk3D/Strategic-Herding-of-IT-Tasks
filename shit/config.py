@@ -26,23 +26,76 @@ from shit import backend_name, routing
 from shit._text import check_size, check_text, decode, has_placeholder, read_bounded
 from shit.errors import ContractError, rejected
 
-SETUP_INSTALLERS = frozenset({"apt", "apt-get", "aptitude", "dnf", "yum", "zypper", "apk"})
+SETUP_INSTALLERS = frozenset(
+    {"apt", "apt-get", "aptitude", "dnf", "yum", "zypper", "apk"}
+)
 
 MAX_BYTES = 8192
 
 # Reject flags that supply code or suppress execution of the protected script.
-_GRAMMAR_DENIED_FLAGS = frozenset({
-    "-c", "-m", "-s", "-i", "-W", "-X", "-O", "-p", "--command", "--module", "--rcfile", "--init-file",
-    "-n", "-h", "-V", "--help", "--version", "--check", "--dry-run", "--noexec", "--syntax-only",
-    "--compile", "--list", "-l", "-t", "-D", "-d",
-})
-_GRAMMAR_DENIED_INTERPRETERS = frozenset({
-    "true", "false", "echo", "cat", "test", "printf", "exit", ":", "read", "type", "command", "builtin",
-    "env", "sudo", "time", "nice", "nohup", "xargs", "timeout", "eval", "exec", "source", ".",
-})
+_GRAMMAR_DENIED_FLAGS = frozenset(
+    {
+        "-c",
+        "-m",
+        "-s",
+        "-i",
+        "-W",
+        "-X",
+        "-O",
+        "-p",
+        "--command",
+        "--module",
+        "--rcfile",
+        "--init-file",
+        "-n",
+        "-h",
+        "-V",
+        "--help",
+        "--version",
+        "--check",
+        "--dry-run",
+        "--noexec",
+        "--syntax-only",
+        "--compile",
+        "--list",
+        "-l",
+        "-t",
+        "-D",
+        "-d",
+    }
+)
+_GRAMMAR_DENIED_INTERPRETERS = frozenset(
+    {
+        "true",
+        "false",
+        "echo",
+        "cat",
+        "test",
+        "printf",
+        "exit",
+        ":",
+        "read",
+        "type",
+        "command",
+        "builtin",
+        "env",
+        "sudo",
+        "time",
+        "nice",
+        "nohup",
+        "xargs",
+        "timeout",
+        "eval",
+        "exec",
+        "source",
+        ".",
+    }
+)
 
 _SLUG = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-_REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/(?!-{1}|\.{1,2}$)[A-Za-z0-9._-]{1,100}")
+_REPO = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}/(?!-{1}|\.{1,2}$)[A-Za-z0-9._-]{1,100}"
+)
 # Host name of the code host (for example a self-hosted GitHub Enterprise), no scheme, no port, no path.
 _HOST = re.compile(
     r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?){0,8}"
@@ -59,9 +112,20 @@ _IDLE_SOURCES = ("queue", "file")
 _MODEL_REJECT_MODES = ("block", "flag")
 _BACKENDS = (backend_name.SQLITE,)
 # Data only: the package never invokes these backends.
-SECRET_BACKENDS = frozenset({"doppler", "cyberark", "azure-key-vault", "gcp-secret-manager", "aws-secrets-manager", "hashicorp-vault"})
+SECRET_BACKENDS = frozenset(
+    {
+        "doppler",
+        "cyberark",
+        "azure-key-vault",
+        "gcp-secret-manager",
+        "aws-secrets-manager",
+        "hashicorp-vault",
+    }
+)
 _SECRET_REF = re.compile(r"ref/[A-Za-z0-9][A-Za-z0-9._/-]{0,199}")
-_SECRET_LITERAL = re.compile(r"(?i)(?:^|/)(?:sk[-_]|gh[pousr]_|xox[baprs]-|akia|bearer|password|token=|secret=)")
+_SECRET_LITERAL = re.compile(
+    r"(?i)(?:^|/)(?:sk[-_]|gh[pousr]_|xox[baprs]-|akia|bearer|password|token=|secret=)"
+)
 
 
 # Event kinds the yardstick report (shit/yardstick.py) can weight, in docs/schemas.md event order.
@@ -100,6 +164,7 @@ SCHEMA = {
     },
     "yardstick": {name: "weight" for name in WEIGHT_KEYS},
     "store": {"backend": "backend", "busy_timeout_ms": "timeout"},
+    "run": {"timeout": "run_timeout"},
     "idle": {
         "mode": "idlemode",
         "capacity": "capacity",
@@ -122,12 +187,22 @@ SCHEMA = {
         "max_age_seconds": "pace_age",
         "log_max_bytes": "limit",
     },
-    "merge_watch": {"gate": "check_name", "method": "merge_method", "threads": "thread_rule",
-                    "wait_seconds": "merge_wait", "forge_cli": "forge_slug", "required_checks": "check_names",
-                    "env_pass": "env_names", "protect_paths": "protect_paths",
-                    "gate_files": "gate_files", "grammar_interpreters": "grammar_interpreters",
-                    "grammar_flags": "grammar_flags", "grammar_setup_installers": "grammar_setup_installers",
-                    "grammar_max_bytes": "grammar_max_bytes", "grammar_max_lines": "grammar_max_lines"},
+    "merge_watch": {
+        "gate": "check_name",
+        "method": "merge_method",
+        "threads": "thread_rule",
+        "wait_seconds": "merge_wait",
+        "forge_cli": "forge_slug",
+        "required_checks": "check_names",
+        "env_pass": "env_names",
+        "protect_paths": "protect_paths",
+        "gate_files": "gate_files",
+        "grammar_interpreters": "grammar_interpreters",
+        "grammar_flags": "grammar_flags",
+        "grammar_setup_installers": "grammar_setup_installers",
+        "grammar_max_bytes": "grammar_max_bytes",
+        "grammar_max_lines": "grammar_max_lines",
+    },
     "model_output": {
         "max_bytes": "model_bytes",
         "max_depth": "model_depth",
@@ -148,6 +223,7 @@ REQUIRED = {
 # Defaults applied when an optional key is absent. Privacy scanning fails closed: absent means on.
 DEFAULTS = {
     "approval": {"no_key_ack_days": 90},
+    "run": {"timeout": 600},
     "roles": {"names": ["implementer", "reviewer", "researcher", "planner"]},
     "privacy": {"scan": True},
     "limits": {"on_exceed": "warn"},
@@ -182,7 +258,12 @@ DEFAULTS = {
         "log_path": ".shit/pace-guard.jsonl",
         "log_max_bytes": 1048576,
     },
-    "merge_watch": {"threads": "refuse", "wait_seconds": 60, "protect_paths": [], "gate_files": []},
+    "merge_watch": {
+        "threads": "refuse",
+        "wait_seconds": 60,
+        "protect_paths": [],
+        "gate_files": [],
+    },
     "model_output": {
         "max_bytes": 65536,
         "max_depth": 20,
@@ -221,7 +302,12 @@ def _normalized_relative_path(value):
 
 
 def _check_value(kind, value):
-    if kind in ("gate_files", "grammar_interpreters", "grammar_flags", "grammar_setup_installers"):
+    if kind in (
+        "gate_files",
+        "grammar_interpreters",
+        "grammar_flags",
+        "grammar_setup_installers",
+    ):
         limit = 8 if kind == "grammar_setup_installers" else 16
         if not isinstance(value, list) or len(value) > limit:
             raise rejected("merge_watch: invalid grammar list")
@@ -230,11 +316,17 @@ def _check_value(kind, value):
                 valid = valid_relative_path(item, 200) and item.split("/")[-1] != "."
             elif kind == "grammar_setup_installers":
                 if not isinstance(item, str) or item not in SETUP_INSTALLERS:
-                    raise rejected("merge_watch: installers allowed: apt, apt-get, aptitude, dnf, yum, zypper, apk")
+                    raise rejected(
+                        "merge_watch: installers allowed: apt, apt-get, aptitude, dnf, yum, zypper, apk"
+                    )
                 valid = True
             elif kind == "grammar_flags":
-                valid = (isinstance(item, str) and bool(re.fullmatch(r"(?:-[A-Za-z0-9]|--[a-z][a-z0-9-]*)", item))
-                         and len(item) <= 64 and item not in _GRAMMAR_DENIED_FLAGS)
+                valid = (
+                    isinstance(item, str)
+                    and bool(re.fullmatch(r"(?:-[A-Za-z0-9]|--[a-z][a-z0-9-]*)", item))
+                    and len(item) <= 64
+                    and item not in _GRAMMAR_DENIED_FLAGS
+                )
             else:
                 valid = isinstance(item, str) and bool(_SLUG.fullmatch(item))
                 if kind == "grammar_interpreters":
@@ -250,9 +342,12 @@ def _check_value(kind, value):
             raise rejected("merge_watch: invalid grammar limit")
         return value
     if kind == "protect_paths":
-        if (not isinstance(value, list) or len(value) > 64
-                or any(not valid_relative_path(path, 200, directory=True) for path in value)
-                or len(set(value)) != len(value)):
+        if (
+            not isinstance(value, list)
+            or len(value) > 64
+            or any(not valid_relative_path(path, 200, directory=True) for path in value)
+            or len(set(value)) != len(value)
+        ):
             raise rejected("merge_watch: invalid protected paths")
         return list(value)
     if kind == "merge_wait":
@@ -260,7 +355,11 @@ def _check_value(kind, value):
             raise rejected("merge_watch: wait_seconds must be 1 to 3600")
         return value
     if kind in ("merge_method", "thread_rule"):
-        allowed = ("merge", "squash", "rebase") if kind == "merge_method" else ("refuse", "ignore")
+        allowed = (
+            ("merge", "squash", "rebase")
+            if kind == "merge_method"
+            else ("refuse", "ignore")
+        )
         if not isinstance(value, str) or value not in allowed:
             raise rejected("merge_watch: invalid setting")
         return value
@@ -268,8 +367,12 @@ def _check_value(kind, value):
         if not isinstance(value, list) or len(value) > 32:
             raise rejected("merge_watch: env_pass must be a list of at most 32 names")
         for name in value:
-            if (not isinstance(name, str) or not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", name)
-                    or name.startswith(("LD_", "PYTHON")) or name in ("PATH", "HOME")):
+            if (
+                not isinstance(name, str)
+                or not re.fullmatch(r"[A-Z_][A-Z0-9_]{0,63}", name)
+                or name.startswith(("LD_", "PYTHON"))
+                or name in ("PATH", "HOME")
+            ):
                 raise rejected("merge_watch: invalid environment name")
         if len(set(value)) != len(value):
             raise rejected("merge_watch: duplicate environment name")
@@ -321,6 +424,10 @@ def _check_value(kind, value):
     if kind == "approval_days":
         if type(value) is not int or not 1 <= value <= 365:
             raise rejected("approval: no_key_ack_days must be an integer from 1 to 365")
+        return value
+    if kind == "run_timeout":
+        if type(value) is not int or not 1 <= value <= 86400:
+            raise rejected("run: timeout must be an integer from 1 to 86400")
         return value
     if kind == "timeout":
         if type(value) is not int or not 0 <= value <= 600000:
@@ -382,7 +489,9 @@ def _check_value(kind, value):
     _check_str(value)
     if kind == "forge_slug" and not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", value):
         raise rejected("merge_watch: invalid forge CLI")
-    if kind == "check_name" and (len(value) > 100 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ./_-]*", value)):
+    if kind == "check_name" and (
+        len(value) > 100 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ./_-]*", value)
+    ):
         raise rejected("merge_watch: invalid check name")
     if kind == "line" and "\n" in value:
         raise rejected("value must be a single line")
@@ -433,7 +542,15 @@ def _check_model_list(
 
 # Keys the [routing] table and each [routing.tasks.CLASS] table accept (docs/config.md lists exactly these).
 ROUTING_KEYS = frozenset(
-    {"models", "local_models", "cyber_model", "gated_models", "pace_threshold", "tasks", "web_read_roles"}
+    {
+        "models",
+        "local_models",
+        "cyber_model",
+        "gated_models",
+        "pace_threshold",
+        "tasks",
+        "web_read_roles",
+    }
 )
 ROUTE_KEYS = frozenset({"models", "fallbacks", "pace_models", "evidence"})
 
@@ -474,9 +591,16 @@ def _check_routing(value):
     ):
         raise rejected("routing: pace threshold must be a non-negative number")
     roles = value.get("web_read_roles", [])
-    if (not isinstance(roles, list) or len(roles) > _MAX_MODELS
-            or any(not isinstance(role, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", role)
-                   for role in roles) or len(set(roles)) != len(roles)):
+    if (
+        not isinstance(roles, list)
+        or len(roles) > _MAX_MODELS
+        or any(
+            not isinstance(role, str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", role)
+            for role in roles
+        )
+        or len(set(roles)) != len(roles)
+    ):
         raise rejected("routing: web-read roles must be unique lowercase slugs")
     tasks = value.get("tasks", {})
     if not isinstance(tasks, dict):
@@ -533,22 +657,35 @@ def _check_secrets(value):
     for provider, entry in value.items():
         if not _SLUG.fullmatch(provider):
             raise rejected("secrets: provider must be a lowercase slug")
-        if not isinstance(entry, dict) or set(entry) - {"backend", "reference", "project", "config"}:
+        if not isinstance(entry, dict) or set(entry) - {
+            "backend",
+            "reference",
+            "project",
+            "config",
+        }:
             raise rejected("secrets: provider configuration is invalid")
         backend = entry.get("backend")
         if not isinstance(backend, str) or backend not in SECRET_BACKENDS:
             raise rejected("secrets: backend is not recognized")
         reference = entry.get("reference")
-        if (not isinstance(reference, str) or not _SECRET_REF.fullmatch(reference)
-                or _SECRET_LITERAL.search(reference) or ".." in reference.split("/")
-                or any(len(part) > 64 for part in reference.split("/"))):
-            raise rejected("secrets: reference must be a safe ref/ path, not a secret value")
+        if (
+            not isinstance(reference, str)
+            or not _SECRET_REF.fullmatch(reference)
+            or _SECRET_LITERAL.search(reference)
+            or ".." in reference.split("/")
+            or any(len(part) > 64 for part in reference.split("/"))
+        ):
+            raise rejected(
+                "secrets: reference must be a safe ref/ path, not a secret value"
+            )
         if backend == "doppler":
             if set(entry) != {"backend", "reference", "project", "config"}:
                 raise rejected("secrets: doppler requires project and config")
             for key in ("project", "config"):
                 if not isinstance(entry[key], str) or not _SLUG.fullmatch(entry[key]):
-                    raise rejected("secrets: project and config must be lowercase slugs")
+                    raise rejected(
+                        "secrets: project and config must be lowercase slugs"
+                    )
         elif set(entry) != {"backend", "reference"}:
             raise rejected("secrets: unexpected provider fields")
         clean[provider] = dict(entry)
@@ -567,13 +704,18 @@ class QueueProviderPolicy:
 
 def _check_queue_providers(value):
     try:
-        if (type(value) is not dict or any(type(key) is not str for key in value)
-                or set(value) - {"instances", "caps"}):
+        if (
+            type(value) is not dict
+            or any(type(key) is not str for key in value)
+            or set(value) - {"instances", "caps"}
+        ):
             raise rejected("queue_providers: invalid table or keys")
         instances = value.get("instances", [])
         if type(instances) is not list or len(instances) > 64:
             raise rejected("queue_providers: invalid instance list")
-        if any(type(item) is not str or not _SLUG.fullmatch(item) for item in instances):
+        if any(
+            type(item) is not str or not _SLUG.fullmatch(item) for item in instances
+        ):
             raise rejected("queue_providers: invalid instance slug")
         if len(set(instances)) != len(instances):
             raise rejected("queue_providers: duplicate instance")
@@ -586,17 +728,23 @@ def _check_queue_providers(value):
             raise rejected("queue_providers: invalid cap")
         return {"instances": list(instances), "caps": dict(caps)}
     except ContractError as error:
-        if (type(error) is ContractError and type(error.code) is int and error.code == 3
-                and len(error.args) == 1 and type(error.args[0]) is str
-                and error.args[0] in {
-                    "queue_providers: invalid table or keys",
-                    "queue_providers: invalid instance list",
-                    "queue_providers: invalid instance slug",
-                    "queue_providers: duplicate instance",
-                    "queue_providers: caps must be a table",
-                    "queue_providers: unknown capped instance",
-                    "queue_providers: invalid cap",
-                }):
+        if (
+            type(error) is ContractError
+            and type(error.code) is int
+            and error.code == 3
+            and len(error.args) == 1
+            and type(error.args[0]) is str
+            and error.args[0]
+            in {
+                "queue_providers: invalid table or keys",
+                "queue_providers: invalid instance list",
+                "queue_providers: invalid instance slug",
+                "queue_providers: duplicate instance",
+                "queue_providers: caps must be a table",
+                "queue_providers: unknown capped instance",
+                "queue_providers: invalid cap",
+            }
+        ):
             raise error from None
         raise rejected("queue_providers: invalid table or keys") from None
     except BaseException:  # noqa: BLE001 - boundary must hide unexpected exception details
@@ -610,9 +758,15 @@ def queue_providers(cfg):
     caps = dict(section["caps"])
     canonical = json.dumps(
         ["queue-providers-v1", sorted(instances), sorted(caps.items())],
-        ensure_ascii=True, separators=(",", ":"),
+        ensure_ascii=True,
+        separators=(",", ":"),
     ).encode("ascii")
-    return QueueProviderPolicy(instances, caps.keys().mapping, bool(caps), hashlib.sha256(canonical).hexdigest())
+    return QueueProviderPolicy(
+        instances,
+        caps.keys().mapping,
+        bool(caps),
+        hashlib.sha256(canonical).hexdigest(),
+    )
 
 
 def parse(text):
@@ -630,12 +784,17 @@ def parse(text):
         if name in SCHEMA:
             if not isinstance(value, dict):
                 raise rejected(f"{name}: must be a table")
-        elif name not in ("routing", "secrets", "queue_providers") and name not in SCHEMA[""]:
+        elif (
+            name not in ("routing", "secrets", "queue_providers")
+            and name not in SCHEMA[""]
+        ):
             raise rejected("unknown key or table")
     for table, keys in SCHEMA.items():
         section = raw if table == "" else raw.get(table, {})
         for key in section:
-            if table == "" and (key in SCHEMA or key in ("routing", "secrets", "queue_providers")):
+            if table == "" and (
+                key in SCHEMA or key in ("routing", "secrets", "queue_providers")
+            ):
                 continue
             if key not in keys:
                 raise rejected("unknown key")
@@ -664,14 +823,31 @@ def parse(text):
         if not {"gate", "method", "forge_cli", "required_checks"} <= watch.keys():
             raise rejected("merge_watch: required setting missing")
         if watch["gate_files"]:
-            if any(not any(_normalized_relative_path(path) == _normalized_relative_path(protected)
-                           or (protected.endswith("/") and (_normalized_relative_path(protected) == "."
-                               or _normalized_relative_path(path).startswith(_normalized_relative_path(protected) + "/")))
-                           for protected in watch["protect_paths"]) for path in watch["gate_files"]):
+            if any(
+                not any(
+                    _normalized_relative_path(path)
+                    == _normalized_relative_path(protected)
+                    or (
+                        protected.endswith("/")
+                        and (
+                            _normalized_relative_path(protected) == "."
+                            or _normalized_relative_path(path).startswith(
+                                _normalized_relative_path(protected) + "/"
+                            )
+                        )
+                    )
+                    for protected in watch["protect_paths"]
+                )
+                for path in watch["gate_files"]
+            ):
                 raise rejected("merge_watch: gate files must be protected")
-            for key, default in (("grammar_interpreters", ["python3", "bash"]),
-                                 ("grammar_flags", ["-e"]), ("grammar_setup_installers", []),
-                                 ("grammar_max_bytes", 65536), ("grammar_max_lines", 2000)):
+            for key, default in (
+                ("grammar_interpreters", ["python3", "bash"]),
+                ("grammar_flags", ["-e"]),
+                ("grammar_setup_installers", []),
+                ("grammar_max_bytes", 65536),
+                ("grammar_max_lines", 2000),
+            ):
                 watch.setdefault(key, default)
         if watch["gate"] not in watch["required_checks"]:
             raise rejected("merge_watch: gate must be required")
