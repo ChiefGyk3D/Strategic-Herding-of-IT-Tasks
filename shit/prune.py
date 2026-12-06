@@ -1,5 +1,6 @@
 """Build a confined, read-only inventory of a project store."""
 
+import contextlib
 import hashlib
 import json
 import os
@@ -33,6 +34,64 @@ MAX_SOURCE_BYTES = 8 * 1024**3
 MAX_SNAPSHOT_BYTES = 8 * 1024**3
 SPACE_MARGIN = 64 * 1024**2
 MAX_DELETE_OPERATIONS = 3 * MAX_ENTRIES + 2
+MARKER = ".prune-in-progress"
+
+
+@contextlib.contextmanager
+def _prune_marker(directory):
+    fd = os.open(
+        MARKER,
+        os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=directory,
+    )
+    marker = {"fd": fd, "present": True}
+    try:
+        body = {
+            "pid": os.getpid(),
+            "start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        try:
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as stream:
+                body["boot_id"] = stream.read(128).strip()
+        except OSError:
+            pass
+        marker["body"] = body
+        _write_marker(marker, directory)
+        yield marker
+    finally:
+        try:
+            _remove_marker(marker, directory)
+        finally:
+            os.close(fd)
+
+
+def _write_marker(marker, directory):
+    data = json.dumps(marker["body"], sort_keys=True).encode() + b"\n"
+    os.lseek(marker["fd"], 0, os.SEEK_SET)
+    os.ftruncate(marker["fd"], 0)
+    while data:
+        written = os.write(marker["fd"], data)
+        if not written:
+            raise OSError("marker write failed")
+        data = data[written:]
+    os.fsync(marker["fd"])
+    os.fsync(directory)
+
+
+def _remove_marker(marker, directory):
+    if marker["present"]:
+        _check_marker(marker, directory)
+        os.unlink(MARKER, dir_fd=directory)
+        marker["present"] = False
+        os.fsync(directory)
+
+
+def _check_marker(marker, directory):
+    pinned = os.fstat(marker["fd"])
+    current = os.stat(MARKER, dir_fd=directory, follow_symlinks=False)
+    if (pinned.st_dev, pinned.st_ino) != (current.st_dev, current.st_ino):
+        raise ValueError("prune marker changed")
 
 
 MOUNTINFO_PATH = "/proc/self/mountinfo"
@@ -106,7 +165,7 @@ def _check_mounts(root, store_path):
         os.close(fd)
 
 
-def plan(root_fd, check=None, deadline=None):
+def plan(root_fd, check=None, deadline=None, *, exclude_marker=False):
     """Inventory iteratively without following links, subject to global limits."""
     os.lseek(root_fd, 0, os.SEEK_SET)
     entries = Plan(root_fd)
@@ -122,6 +181,8 @@ def plan(root_fd, check=None, deadline=None):
                 if check is not None:
                     check(fd, prefix)
                 for name in sorted(project.bounded_names(fd), reverse=True):
+                    if exclude_marker and not prefix and name == MARKER:
+                        continue
                     if deadline is not None:
                         deadline()
                     path = f"{prefix}/{name}" if prefix else name
@@ -720,7 +781,7 @@ def _sync_deletion_directory(fd):
         raise DeletionSyncError(str(exc)) from exc
 
 
-def delete_project(proj, entries, manifest, before_first_removal=None):
+def delete_project(proj, entries, manifest, before_first_removal=None, marker=None):
     """Remove only pinned inventory entries, stopping on any tree change."""
     pinned = os.fstat(proj._fd)
     root_pin = os.fstat(proj._root_fd)
@@ -788,7 +849,11 @@ def delete_project(proj, entries, manifest, before_first_removal=None):
             budget()
             check(directory, prefix)
             expected_children = children.get(prefix, {})
-            if set(project.bounded_names(directory)) != set(expected_children):
+            names = set(project.bounded_names(directory))
+            if not prefix and marker is not None:
+                _check_marker(marker, directory)
+                names.discard(MARKER)
+            if names != set(expected_children):
                 raise ValueError("project contents changed or unexpected entry found")
             for leaf, entry in sorted(expected_children.items(), reverse=True):
                 budget()
@@ -838,7 +903,11 @@ def delete_project(proj, entries, manifest, before_first_removal=None):
             budget()
             check(directory, prefix)
             os.lseek(directory, 0, os.SEEK_SET)
-            if project.bounded_names(directory):
+            names = set(project.bounded_names(directory))
+            if not prefix and marker is not None:
+                _check_marker(marker, directory)
+                names.discard(MARKER)
+            if names:
                 raise ValueError("unexpected entry found")
             _sync_deletion_directory(directory)
 
@@ -849,6 +918,8 @@ def delete_project(proj, entries, manifest, before_first_removal=None):
         check(fd, "")
         check_root()
         verify_before_removal()
+        if marker is not None:
+            _remove_marker(marker, fd)
         os.rmdir(project.STORE_NAME, dir_fd=proj._root_fd)
         _sync_deletion_directory(proj._root_fd)
     finally:
@@ -903,8 +974,11 @@ def main(argv=None, *, cwd=None):
     try:
         root, identity = project.discover_root_identity(cwd or os.getcwd())
         proj = project.Project.open(root, identity)
-        with proj.locked(hold=args.lock_hold_seconds):
-            entries = plan(proj._fd, deadline=proj.check_deadline)
+        with (
+            proj.locked(hold=args.lock_hold_seconds),
+            _prune_marker(proj._fd) as marker,
+        ):
+            entries = plan(proj._fd, deadline=proj.check_deadline, exclude_marker=True)
             entries.deadline = proj.check_deadline
             if destructive:
                 _check_mounts(os.path.dirname(proj._root), proj._root)
@@ -914,6 +988,8 @@ def main(argv=None, *, cwd=None):
                     return HUMAN_APPROVAL
                 state = state_directory()
                 saved = save_project(entries, state)
+                marker["body"]["save_id"] = saved.name
+                _write_marker(marker, proj._fd)
                 state_fd = _state_fd(saved.parent)
                 try:
                     saved_fd = _open_save_dir(state_fd, saved.name)
@@ -948,7 +1024,9 @@ def main(argv=None, *, cwd=None):
                     append_audit(state, record)
                     deleting = True
                     try:
-                        delete_project(proj, entries, manifest, verify_before_removal)
+                        delete_project(
+                            proj, entries, manifest, verify_before_removal, marker
+                        )
                     except DeletionSyncError:
                         record["outcome"] = "deleted-unsynced"
                         append_audit(state, record)

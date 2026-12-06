@@ -11,6 +11,7 @@
 - Sync removed directories before recording prune completion and report sync failures.
 
 - Record a durable deletion intent identifying the verified save and manifest before prune removes anything.
+- Create and sync a pinned writer-exclusion marker throughout prune, removing it only after data deletion or refusal.
 - Keep descriptor-confined prune SQLite backups in the store module.
 - Record the raw saved directory basename in prune audit `save_id` for recovery.
 - Bound deletion operations and check each directory twice instead of repeatedly inventorying the whole tree.

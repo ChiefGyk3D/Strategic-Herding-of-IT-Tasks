@@ -6,7 +6,7 @@
 shit prune
 ```
 
-The dry run changes nothing. It lists relative names and sizes with JSON escaping, then prints total entries and bytes. The list is capped at 1,000 entries; totals cover the complete inventory. Symlinks, special files, hard-linked files and entries on another filesystem cause refusal.
+The dry run temporarily creates a writer-exclusion marker, but does not change stored data. It lists relative names and sizes with JSON escaping, then prints total entries and bytes. The list is capped at 1,000 entries; totals cover the complete inventory. Symlinks, special files, hard-linked files and entries on another filesystem cause refusal.
 
 To delete, pass `--yes-prune` and type the project directory's base name at the terminal prompt. This is the name of the directory containing `.shit`, not `.shit` itself. With open tasks, pass `--force --force` as well. Without a terminal, explicitly use non-interactive mode and supply the same name:
 
@@ -34,6 +34,8 @@ Manifest entries store relative path bytes as `path_hex` and an escaped display 
 Deletion also requires a readable, valid `/proc/self/mountinfo` within the size limit. It refuses mounts at or beneath the store and rechecks mount boundaries before and during deletion, including same-filesystem bind mounts.
 
 Prune holds the project’s exclusive advisory lock for inventory, task evaluation, saving, verification, audit and deletion. Other cooperating writers wait or refuse. The lock acquisition waits up to 5 seconds; the hold deadline defaults to 300 seconds and can be set with `--lock-hold-seconds` (greater than 0, at most 3600). Prune checks the deadline while traversing, copying, hashing and deleting; expiry stops work and reports whether deletion may be partial. Individual system calls can exceed the deadline.
+
+Under that lock prune creates and syncs an owner-only `.prune-in-progress` marker, containing the process ID, UTC start time, available boot ID and saved-copy ID once known. Store opens refuse while it exists. The marker is excluded from inventory, saved manifest and data deletion. On refusal it is removed and the store directory synced; on success it is removed and the directory synced after the last data entry and before the store directory is removed. An interrupted process can leave the marker behind and subsequent runs refuse it.
 
 Prune keeps the saved directory open and rechecks the manifest and saved payload hashes immediately before the first removal. A missing or changed saved file stops removal; changes after that check remain a race.
 

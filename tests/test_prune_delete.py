@@ -149,6 +149,41 @@ class PruneDeletionTests(unittest.TestCase):
         with patch.object(prune, "_has_open_tasks", side_effect=check):
             self.assertEqual(self.run_prune(), 0)
 
+    def test_prune_marker_blocks_other_process_writer(self):
+        original = prune._has_open_tasks
+        script = """
+import sys
+from shit import project, store
+from shit.errors import ShitError
+root, identity = project.discover_root_identity(sys.argv[1])
+opened = project.Project.open(root, identity)
+try:
+    try:
+        conn = store.connect(opened)
+        conn.execute("INSERT INTO meta (key, value) VALUES ('proof', 'written')")
+        conn.commit()
+        conn.close()
+    except ShitError:
+        sys.exit(0)
+    sys.exit(1)
+finally:
+    opened.close()
+"""
+
+        def check(entries):
+            result = subprocess.run(
+                [sys.executable, "-c", script, str(self.root)],
+                cwd=Path(__file__).resolve().parent.parent,
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            return original(entries)
+
+        with patch.object(prune, "_has_open_tasks", side_effect=check):
+            self.assertEqual(self.run_prune(), 0)
+
     def test_deadline_mid_deletion_reports_partial(self):
         (self.root / ".shit/zz_one").write_text("one")
         (self.root / ".shit/zz_two").write_text("two")
