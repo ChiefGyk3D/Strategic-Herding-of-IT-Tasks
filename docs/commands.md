@@ -7,6 +7,7 @@
 | `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
 | `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |
+| `shit attach` | record a work attachment | [attach.md](attach.md) |
 | `shit init` | create the .shit store | [init.md](init.md) |
 | `shit task` | create, show or move a task | [task.md](task.md) |
 | `shit evidence` | add or show an evidence record | [records.md](records.md) |

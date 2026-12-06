@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Add `shit attach` for explicit work attachment choices (#236).
 - Require cleanup evidence in task reports before closing tasks with a cleanup duty.
 
 
