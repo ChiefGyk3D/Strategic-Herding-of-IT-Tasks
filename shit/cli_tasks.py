@@ -328,7 +328,10 @@ _ADD_RUN = {
 
 def _show(ns):
     return _with_project(
-        ns, lambda p, selected: selected.records.show(p, ns.kind, ns.id, **_timeout(selected))
+        ns,
+        lambda p, selected: selected.records.show(
+            p, ns.kind, ns.id, **_timeout(selected)
+        ),
     )
 
 

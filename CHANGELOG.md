@@ -1,6 +1,7 @@
 # Changelog
 
 
+- Add `shit attach` for explicit work attachment choices (#236).
 - Add an export-only adapter plan command with a recommended timeout.
 - Require cleanup evidence in task reports before closing tasks with a cleanup duty.
 
@@ -11,6 +12,7 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
+- Restore the original idempotent, scriptable init behavior (#236).
 - Document the queue command and its actions in the command reference and README (#232).
 - Add queue inspection, owner hold, and retry commands (#232).
 - Add read-only local readiness diagnostics with `shit doctor` (#229).

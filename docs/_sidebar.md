@@ -14,6 +14,7 @@
 - [init](init.md)
 - [Sample task](sample-task.md)
 - [task](task.md)
+- [Attach](attach.md)
 - [run](run.md)
 - [Records](records.md)
 - [close](close.md)
