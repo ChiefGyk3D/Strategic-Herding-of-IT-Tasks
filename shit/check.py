@@ -281,7 +281,7 @@ def run_check(repo, task=None, identity=None):
             raise ShitError(CONFINEMENT)
         failures = _Failures()
         try:
-            tier = approval.current_tier(project._root, dt.datetime.now(dt.UTC))
+            tier = approval.current_tier(project._root, dt.datetime.now(dt.UTC), identity=(os.fstat(project._fd).st_dev, os.fstat(project._fd).st_ino))
             approval_line = approval.status_line(tier)
             if tier.reason == "unverified":
                 failures.add(FAILED_CLOSED, "approval", "unverified: " + ", ".join(tier.problems))

@@ -1,6 +1,7 @@
 """Commands for the local approval acknowledgement record."""
 
 import datetime as dt
+import os
 import sys
 
 from . import approval, config
@@ -42,10 +43,10 @@ def main(argv=None):
             if phrase != PHRASE:
                 print("approval: acknowledgement refused", file=sys.stderr)
                 return USAGE
-            approval.record_acknowledgement(project._root, approval.ACK_TEXT, now, days)
+            approval.record_acknowledgement(project._root, approval.ACK_TEXT, now, days, identity=(os.fstat(project._fd).st_dev, os.fstat(project._fd).st_ino))
         elif command == "revoke-no-key":
-            approval.record_revocation(project._root, now)
-        result = approval.current_tier(project._root, now)
+            approval.record_revocation(project._root, now, identity=(os.fstat(project._fd).st_dev, os.fstat(project._fd).st_ino))
+        result = approval.current_tier(project._root, now, identity=(os.fstat(project._fd).st_dev, os.fstat(project._fd).st_ino))
         print(approval.status_line(result))
         if command == "status":
             if result.reason not in ("none", "absent"):

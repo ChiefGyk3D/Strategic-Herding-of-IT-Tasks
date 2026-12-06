@@ -1,13 +1,14 @@
 """Record and replay the no-key acknowledgement in a dedicated hash chain."""
 
+import contextlib
 import datetime as dt
+import fcntl
 import hashlib
 import json
 import os
 import stat
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 
 from .errors import ShitError
 from .log import GENESIS, EventLog, chain_hash
@@ -38,48 +39,89 @@ def _timestamp(value):
     return value.astimezone(dt.UTC)
 
 
-def _read(directory):
+@contextlib.contextmanager
+def _directory(directory, identity=None, hook=None):
     try:
-        directory = Path(directory)
-        info = directory.stat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-            raise ApprovalError("unsafe directory")
-        result = []
-        for name in ("approval.log", "approval.chain"):
-            path = directory / name
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except FileNotFoundError:
-                result.append(b"")
-                continue
-            with os.fdopen(fd, "rb") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise ApprovalError("unsafe file")
-                data = stream.read(MAX_BYTES + 1)
-            if len(data) > MAX_BYTES:
-                return directory, None, None, ["oversized log"]
-            result.append(data)
-        return directory, *result, []
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077 or (identity is not None and
+                    (info.st_dev, info.st_ino) != identity)):
+                raise ApprovalError("unsafe directory")
+            if hook:
+                hook()
+            named = os.stat(directory, follow_symlinks=False)
+            if not stat.S_ISDIR(named.st_mode) or (named.st_dev, named.st_ino) != (info.st_dev, info.st_ino):
+                raise ApprovalError("unsafe directory")
+            yield fd
+        finally:
+            os.close(fd)
     except OSError as exc:
         raise ApprovalError("storage error") from exc
+
+
+def _open_file(directory, name, flags, mode=0o600):
+    fd = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, mode, dir_fd=directory)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ApprovalError("unsafe file")
+    return fd
+
+
+def _read(directory):
+    result = []
+    for name in ("approval.log", "approval.chain"):
+        try:
+            fd = _open_file(directory, name, os.O_RDONLY)
+        except FileNotFoundError:
+            result.append(b"")
+            continue
+        with os.fdopen(fd, "rb") as stream:
+            data = stream.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            return directory, None, None, ["oversized log"]
+        result.append(data)
+    return directory, *result, []
+
+
+def _load(line):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+
+    def constant(value):
+        raise ValueError("invalid constant")
+
+    return json.loads(line, object_pairs_hook=pairs, parse_constant=constant)
 
 
 def _replay(directory, now):
     directory, raw, chain, problems = _read(directory)
     if problems:
         return directory, [], [], problems
-    if (raw and not raw.endswith(b"\n")) or (chain and not chain.endswith(b"\n")):
-        return directory, [], [], ["incomplete line"]
-    lines, hashes = raw.splitlines(), chain.splitlines()
+    if any(len(part) + 1 > MAX_LINE for part in raw.splitlines()):
+        return directory, [], [], ["oversized line or entry count"]
+    # Only the final interrupted append can be discarded; verify the entire prefix.
+    lines = raw[:raw.rfind(b"\n") + 1].splitlines()
+    hashes = chain[:chain.rfind(b"\n") + 1].splitlines()
+    if len(lines) == len(hashes) + 1:
+        lines.pop()
+    elif len(lines) != len(hashes) or (chain and not chain.endswith(b"\n") and len(lines) != len(hashes) + 1):
+        return directory, [], [], ["chain length mismatch"]
     if len(lines) > MAX_ENTRIES or any(len(line) + 1 > MAX_LINE for line in lines):
         return directory, [], [], ["oversized line or entry count"]
     if len(lines) != len(hashes):
         return directory, [], [], ["chain length mismatch"]
     try:
-        verified = EventLog.verify_lines(lines, hashes, load=json.loads, lifecycle=lambda events: None)
+        verified = EventLog.verify_lines(lines, hashes, load=_load, lifecycle=lambda events: None)
     except (ShitError, ValueError, TypeError, KeyError, UnicodeError, AttributeError):
         return directory, [], [], ["chain mismatch or duplicate id or invalid entry"]
-    entries, seen, last = [], set(), None
+    entries, seen, last, active_until = [], set(), None, None
     for entry in verified:
         try:
             if not isinstance(entry, dict):
@@ -98,12 +140,21 @@ def _replay(directory, now):
                 return directory, [], [], ["wrong policy version or schema"]
             kind = entry["kind"]
             if kind == "acknowledge-no-key":
+                if set(entry) != {"schema", "id", "ts", "kind", "policy_version", "text", "text_sha256", "expires_ts"}:
+                    raise ValueError
                 text = entry["text"]
                 if text != ACK_TEXT or entry["text_sha256"] != hashlib.sha256(text.encode("utf-8")).hexdigest():
                     return directory, [], [], ["wrong text digest or text"]
                 expiry = _timestamp(dt.datetime.fromisoformat(entry["expires_ts"]))
                 if expiry <= stamp or expiry > stamp + dt.timedelta(days=365):
                     raise ValueError
+                active_until = expiry
+            elif kind == "revoke-no-key":
+                if set(entry) != {"schema", "id", "ts", "kind", "policy_version"}:
+                    raise ValueError
+                if active_until is None or stamp >= active_until:
+                    return directory, [], [], ["transition"]
+                active_until = None
             elif kind != "revoke-no-key":
                 return directory, [], [], ["unknown kind"]
             seen.add(ident)
@@ -114,9 +165,10 @@ def _replay(directory, now):
     return directory, entries, hashes, []
 
 
-def current_tier(directory, now):
+def current_tier(directory, now, *, identity=None, hook=None):
     now = _timestamp(now)
-    _, entries, _, problems = _replay(directory, now)
+    with _directory(directory, identity, hook) as fd:
+        _, entries, _, problems = _replay(fd, now)
     if problems:
         return TierResult("unset", "unverified", None, None, tuple(problems))
     if not entries:
@@ -131,46 +183,59 @@ def current_tier(directory, now):
     return TierResult("no-key", "none", acknowledged.date().isoformat(), expiry.date().isoformat(), ())
 
 
-def _append(directory, now, kind, **fields):
+def _append(directory, now, kind, *, identity=None, hook=None, **fields):
     now = _timestamp(now)
-    directory, entries, hashes, problems = _replay(directory, now)
-    if problems:
-        raise ApprovalError("unverified log")
-    if entries and now < _timestamp(dt.datetime.fromisoformat(entries[-1]["ts"])):
-        raise ApprovalError("backward clock")
-    if kind == "revoke-no-key" and current_tier(directory, now).tier != "no-key":
-        raise ApprovalError("no active acknowledgement")
-    entry = {"schema": 1, "id": uuid.uuid4().hex, "ts": now.isoformat(), "kind": kind,
-             "policy_version": POLICY_VERSION, **fields}
-    line = json.dumps(entry, ensure_ascii=True, separators=(",", ":")).encode("ascii")
-    if len(line) + 1 > MAX_LINE or len(entries) >= MAX_ENTRIES:
-        raise ApprovalError("storage limit")
-    digest = chain_hash(hashes[-1].decode("ascii") if hashes else GENESIS, line).encode("ascii")
-    try:
-        if sum(len(json.dumps(e, ensure_ascii=True, separators=(",", ":")).encode("ascii")) + 1 for e in entries) + len(line) + 1 > MAX_BYTES:
-            raise ApprovalError("storage limit")
-        for name, data in (("approval.log", line), ("approval.chain", digest)):
-            fd = os.open(directory / name, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(fd, "ab") as stream:
-                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                    raise ApprovalError("unsafe file")
-                stream.write(data + b"\n")
-    except OSError as exc:
-        raise ApprovalError("storage error") from exc
+    with _directory(directory, identity, hook) as dfd:
+        lock = _open_file(dfd, "approval.lock", os.O_RDWR | os.O_CREAT)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            _, entries, hashes, problems = _replay(dfd, now)
+            if problems:
+                raise ApprovalError("unverified log")
+            if entries and now < _timestamp(dt.datetime.fromisoformat(entries[-1]["ts"])):
+                raise ApprovalError("backward clock")
+            if kind == "revoke-no-key" and (not entries or entries[-1]["kind"] != "acknowledge-no-key"
+                    or now >= _timestamp(dt.datetime.fromisoformat(entries[-1]["expires_ts"]))):
+                raise ApprovalError("no active acknowledgement")
+            entry = {"schema": 1, "id": uuid.uuid4().hex, "ts": now.isoformat(), "kind": kind,
+                     "policy_version": POLICY_VERSION, **fields}
+            line = json.dumps(entry, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+            if len(line) + 1 > MAX_LINE or len(entries) >= MAX_ENTRIES:
+                raise ApprovalError("storage limit")
+            digest = chain_hash(hashes[-1].decode("ascii") if hashes else GENESIS, line).encode("ascii")
+            # Preserve exactly the verified prefix, removing only an interrupted final append.
+            _, raw, chain, _ = _read(dfd)
+            prefix = b"".join(part + b"\n" for part in raw.splitlines()[:len(hashes)])
+            chain_prefix = b"".join(part + b"\n" for part in hashes)
+            if len(prefix) + len(line) + 1 > MAX_BYTES:
+                raise ApprovalError("storage limit")
+            os.fsync(dfd)
+            for name, original, verified, data in (("approval.log", raw, prefix, line),
+                                                   ("approval.chain", chain, chain_prefix, digest)):
+                fd = _open_file(dfd, name, os.O_WRONLY | os.O_CREAT)
+                with os.fdopen(fd, "r+b", buffering=0) as stream:
+                    if original != verified:
+                        stream.truncate(len(verified))
+                    stream.seek(0, os.SEEK_END)
+                    stream.write(data + b"\n")
+                    os.fsync(stream.fileno())
+                os.fsync(dfd)
+        finally:
+            os.close(lock)
 
 
-def record_acknowledgement(directory, text, now, days):
+def record_acknowledgement(directory, text, now, days, *, identity=None, hook=None):
     if text != ACK_TEXT:
         raise ApprovalError("incorrect acknowledgement")
     if type(days) is not int or not 1 <= days <= 365:
         raise ApprovalError("invalid duration")
     now = _timestamp(now)
-    _append(directory, now, "acknowledge-no-key", text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+    _append(directory, now, "acknowledge-no-key", identity=identity, hook=hook, text_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
             text=text, expires_ts=(now + dt.timedelta(days=days)).isoformat())
 
 
-def record_revocation(directory, now):
-    _append(directory, now, "revoke-no-key")
+def record_revocation(directory, now, *, identity=None, hook=None):
+    _append(directory, now, "revoke-no-key", identity=identity, hook=hook)
 
 
 def status_line(result):
