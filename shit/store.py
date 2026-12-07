@@ -2259,6 +2259,15 @@ def queue_enqueue(conn, task_id, actor, now, *, config=None, met=None, key=None)
                              "state_after": "waiting" if unmet else "ready"}, now, key)
 
 
+class ProviderCapacityError(ShitError):
+    """A provider cannot accept another lease."""
+
+    reason = "capacity"
+
+    def __init__(self):
+        super().__init__(ILLEGAL_TRANSITION)
+
+
 def queue_claim(conn, request, now, *, config=None, met=None, key=None, provider_policy=None):
     """Claim one step of a ready task under a new lease; returns the lease record.
 
@@ -2301,10 +2310,8 @@ def queue_claim(conn, request, now, *, config=None, met=None, key=None, provider
                 raise ShitError(USAGE)
             if kind != "human" and "provider" in request and request["provider"] in provider_policy.caps:
                 unidentified, count = _provider_capacity(conn, request["provider"])
-                if unidentified:
-                    raise ShitError(ILLEGAL_TRANSITION)
-                if count >= provider_policy.caps[request["provider"]]:
-                    raise ShitError(ILLEGAL_TRANSITION)
+                if unidentified or count >= provider_policy.caps[request["provider"]]:
+                    raise ProviderCapacityError()
         lease = {"schema": "lease", "schema_version": 1, "task_id": task_id, "step": step, "worker": worker,
                  "worker_kind": kind, "lease_id": _new_lease_id(), "generation": queued["generation"] + 1,
                  "claimed_at": now, "expires_at": _plus(now, config["lease_ttl_seconds"]), "renewals": 0}

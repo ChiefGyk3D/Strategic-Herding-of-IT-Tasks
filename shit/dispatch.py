@@ -1,9 +1,12 @@
-"""Export queue work after recording its running intent."""
+"""Export first-step draft work after recording its running intent.
+
+Apply and review steps are claimed by their own commands.
+"""
 
 import time
 
 from . import config as config_mod
-from . import store_queue
+from . import store, store_queue
 
 
 class PlanRefused(Exception):
@@ -54,7 +57,10 @@ def dispatch_pass(
 ):
     """Claim and export up to limit ready tasks in queue order."""
     settings = dict(config or {})
-    project_config = config_mod.read_in(project) or {} if config is None else {}
+    if config is None:
+        project_config = config_mod.read_in(project) or {}
+    else:
+        project_config = config
     bounds = settings.pop("dispatch", project_config.get("dispatch", {}))
     if not isinstance(bounds, dict):
         raise config_mod.rejected("dispatch: must be a table")
@@ -78,48 +84,60 @@ def dispatch_pass(
     active = sum(
         state["state"] in ("dispatched", "running") for state in snapshot.values()
     )
-    reason = None
+    stop_reason = None
     for task_id in ready:
         if len(entries) >= limit:
-            reason = "item-limit"
+            stop_reason = "item-limit"
             break
         if clock() - started >= max_seconds:
-            reason = "time-limit"
+            stop_reason = "time-limit"
             break
         if capacity is not None and active >= capacity:
-            reason = "capacity"
+            stop_reason = "capacity"
             break
         request = {
             "task_id": task_id,
-            "step": "draft",
+            "step": "draft",  # Apply and review are claimed by their own commands.
             "worker": "dispatcher",
-            "worker_kind": "human",
+            "worker_kind": "script",
         }
+        if provider_policy is not None and len(provider_policy.instances) == 1:
+            request["provider"] = provider_policy.instances[0]
         try:
             lease = store_queue.claim(
                 project, request, provider_policy=provider_policy, **options
             )
-            presented = {
-                key: lease[key] for key in ("task_id", "lease_id", "generation")
-            }
-            store_queue.start(project, presented, **options)
+        except store.ProviderCapacityError:
+            entries.append((task_id, "held-for-capacity", "capacity"))
+            stop_reason = "capacity" if len(entries) < len(ready) else None
+            break
         except Exception:  # noqa: BLE001 - isolate each task without exposing exception text
+            entries.append((task_id, "failed", "queue"))
+            continue
+        presented = {key: lease[key] for key in ("task_id", "lease_id", "generation")}
+        try:
+            store_queue.start(project, presented, **options)
+        except Exception:  # noqa: BLE001 - release a claimed lease on start failure
+            try:
+                store_queue.release(project, presented, **options)
+            except Exception:  # noqa: BLE001, S110 - expiry remains the recovery path
+                pass
             entries.append((task_id, "failed", "queue"))
             continue
         try:
             exporter(task_id, lease)
         except Exception as exc:  # noqa: BLE001 - isolate each task without exposing exception text
             if isinstance(exc, PlanRefused):
-                reason = "plan-refused"
+                outcome_reason = "plan-refused"
             elif isinstance(exc, AdapterMissing):
-                reason = "adapter-missing"
+                outcome_reason = "adapter-missing"
             else:
-                reason = "exporter-error"
+                outcome_reason = "exporter-error"
             try:
                 store_queue.fail(project, presented, **options)
             except Exception:  # noqa: BLE001 - preserve isolation if queue failure cannot be recorded
-                reason = "queue"
-            entries.append((task_id, "failed", reason))
+                outcome_reason = "queue"
+            entries.append((task_id, "failed", outcome_reason))
         else:
             entries.append((task_id, "exported", None))
             active += 1
@@ -130,6 +148,6 @@ def dispatch_pass(
     return _Summary(
         _Counts((counts["exported"], counts["failed"])),
         tuple(entries),
-        reason,
+        stop_reason,
         len(ready) - len(entries),
     )

@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Correct dispatch stop reporting, provider capacity handling, lease release, and script worker attribution.
 - Document dispatch ordering, recovery, bounds, and report-import handoff.
 
 - Configure the lease duration requested for each dispatch claim.

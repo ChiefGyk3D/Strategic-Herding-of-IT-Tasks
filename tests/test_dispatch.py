@@ -76,6 +76,96 @@ class DispatchTests(AdapterCase):
         store_queue.retry_task(self.proj, "b", now=self.tick())
         self.assertEqual(self.status()["b"]["state"], "ready")
 
+    def test_failure_does_not_stop_pass(self):
+        for name in ("a", "b", "c"):
+            self.task(name)
+
+        def export(task, lease):
+            if task == "b":
+                raise RuntimeError()
+
+        result = dispatch.dispatch_pass(self.proj, export, now=self.tick(), config={})
+        self.assertEqual(
+            (result["stopped_early"], result["reason"], result["untouched"]),
+            (False, None, 0),
+        )
+        self.assertEqual(result["entries"][1], ("b", "failed", "exporter-error"))
+
+    def test_provider_capacity_holds_ready_task(self):
+        from shit import config
+
+        for name in ("a", "b", "c"):
+            self.task(name)
+        policy = config.queue_providers(
+            {"queue_providers": {"instances": ["p"], "caps": {"p": 1}}}
+        )
+        result = dispatch.dispatch_pass(
+            self.proj,
+            lambda *_: None,
+            now=self.tick(),
+            config={},
+            provider_policy=policy,
+        )
+        self.assertEqual(result["entries"][1], ("b", "held-for-capacity", "capacity"))
+        self.assertEqual(
+            (result["stopped_early"], result["reason"], result["untouched"]),
+            (True, "capacity", 1),
+        )
+        self.assertEqual(self.status()["b"]["state"], "ready")
+
+    def test_start_failure_releases_claim(self):
+        self.task("a")
+        export = mock.Mock()
+        with mock.patch.object(store_queue, "start", side_effect=RuntimeError()):
+            result = dispatch.dispatch_pass(
+                self.proj, export, now=self.tick(), config={}
+            )
+        export.assert_not_called()
+        self.assertEqual(result["entries"], (("a", "failed", "queue"),))
+        self.assertEqual(self.status()["a"]["state"], "ready")
+
+    def test_dispatch_claim_is_script(self):
+        self.task("a")
+        leases = []
+        dispatch.dispatch_pass(
+            self.proj,
+            lambda task, lease: leases.append(lease),
+            now=self.tick(),
+            config={},
+        )
+        self.assertEqual(
+            (leases[0]["worker_kind"], leases[0]["worker"], leases[0]["step"]),
+            ("script", "dispatcher", "draft"),
+        )
+
+    def test_config_source_precedence(self):
+        from shit import config
+
+        policy = config.queue_providers(
+            {"queue_providers": {"instances": [], "caps": {}}}
+        )
+        with mock.patch.object(
+            dispatch.config_mod, "read_in", return_value={"dispatch": {"limit": 1}}
+        ) as read:
+            for name in ("a", "b"):
+                self.task(name)
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), provider_policy=policy
+            )
+            self.assertEqual(result["reason"], "item-limit")
+            read.assert_called()
+        with mock.patch.object(
+            dispatch.config_mod, "read_in", side_effect=AssertionError()
+        ):
+            result = dispatch.dispatch_pass(
+                self.proj,
+                lambda *_: None,
+                now=self.tick(),
+                config={},
+                provider_policy=policy,
+            )
+            self.assertFalse(result["stopped_early"])
+
     def test_documented_refusals_have_fixed_reasons(self):
         for name in ("a", "b"):
             self.task(name)
