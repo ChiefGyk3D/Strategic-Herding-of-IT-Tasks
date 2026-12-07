@@ -322,8 +322,16 @@ def _run(plan, interrupted_flag):
                         data[name].extend(chunk[: max(0, OUTPUT_CAP - len(data[name]))])
         child.wait()
         reaped = True
+    except BaseException:
+        signal_group(signal.SIGTERM)
+        time.sleep(GRACE)
+        signal_group(signal.SIGKILL)
+        child.wait()
+        raise
     finally:
         selector.close()
+        for stream in (child.stdin, child.stdout, child.stderr):
+            stream.close()
     return (
         child.returncode,
         timed_out,

@@ -80,6 +80,8 @@
 
 ## Unreleased
 
+- Clean up and reap launcher process groups when the I/O loop fails.
+
 - Save prune manifest paths as filesystem-byte hex with escaped display names; clean up safely after Unicode errors or report the remaining partial save.
 
 - Bound prune inventory and snapshot totals, use iterative traversal, and check state filesystem free space.

@@ -4,6 +4,8 @@
 
 The launcher accepts at most 1 MiB of JSON and a timeout of 1–86400 seconds. It passes only listed environment names that are set, executes the argument array without a shell in a new session, and closes standard input after sending the plan text. At timeout, or after the main child exits, it signals the process group with SIGTERM, then SIGKILL after 0.5 seconds. The `group_signaled` field is true when the launcher sent the cleanup signal to the process group because the group still existed at exit. This is normal and does not mean a leftover process was running; `timed_out` records whether the main child exceeded the deadline. It captures at most 262144 bytes per output stream, drains excess, and reports total bytes and truncation. Its JSON record contains the SHA-256 of the exact input bytes, adapter, exit status or signal, timeout, elapsed seconds and output counts. Output is omitted unless `--save-output PATH` creates a new owner-only file containing JSON strings; protect that file as sensitive. The launcher itself makes no network requests.
 
+If the read and write loop raises an exception, the launcher signals the child group with SIGTERM, waits 0.5 seconds, sends SIGKILL, and reaps the child before reporting the failure. SIGTERM, SIGINT, and SIGHUP interrupt the launch and restore the previous handlers.
+
 The executable in `argv[0]` is resolved using the minimal child environment: PATH is passed only when listed and set; otherwise the platform default search path is used. Inspect the record to determine the child's outcome. Exit 0 means a result record was written, even if the child failed or timed out. Refusals print exactly the fixed line shown below to standard error; they do not include plan content or paths.
 
 | Exit | Fixed message |

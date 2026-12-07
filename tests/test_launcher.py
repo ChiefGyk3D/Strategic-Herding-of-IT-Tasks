@@ -129,26 +129,124 @@ class LauncherTests(unittest.TestCase):
             launcher.run(self.plan)
         self.assertFalse(marker.exists())
 
-    def test_post_spawn_signals(self):
-        import importlib.util
-        import os
-        import signal
-        from unittest.mock import patch
+    def assert_child_gone(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        stat = Path(f"/proc/{pid}/stat")
+        self.assertTrue(stat.exists(), "live PID without readable proc status")
+        self.assertEqual(stat.read_text().split(") ")[1][0], "Z")
+        self.assertEqual(stat.stat().st_uid, os.getuid())
 
-        spec = importlib.util.spec_from_file_location("launcher", LAUNCHER)
-        launcher = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(launcher)
+    def test_post_spawn_signals(self):
+        import contextlib
+        import io
+        import signal
+
+        launcher = self.load_launcher()
         self.plan["argv"] = [sys.executable, "-c", "import time; time.sleep(30)"]
-        for sig in (signal.SIGTERM, signal.SIGINT):
+        real_popen = subprocess.Popen
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            children = []
+            previous = {
+                s: signal.getsignal(s)
+                for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+            }
+
+            def spawn(*args, children=children, **kwargs):
+                child = real_popen(*args, **kwargs)
+                children.append(child)
+                return child
+
             with (
                 self.subTest(signal=sig),
+                patch.object(launcher.subprocess, "Popen", side_effect=spawn),
                 patch.object(
                     launcher,
                     "after_spawn",
                     side_effect=lambda sig=sig: os.kill(os.getpid(), sig),
                 ),
+                patch.object(launcher, "read_plan", return_value=b"{}"),
+                patch.object(launcher, "validate", return_value=self.plan),
+                patch.object(sys, "argv", ["launcher", "-"]),
+                contextlib.redirect_stderr(io.StringIO()) as err,
             ):
-                self.assertTrue(launcher.run(self.plan)[-1])
+                self.assertEqual(launcher.main(), 30)
+                self.assertEqual(err.getvalue(), "interrupted\n")
+            self.assertEqual({s: signal.getsignal(s) for s in previous}, previous)
+            self.assertEqual(len(children), 1)
+            self.assert_child_gone(children[0].pid)
+
+    def test_signal_before_spawn(self):
+        import signal
+
+        launcher = self.load_launcher()
+        marker = self.root / "marker"
+        self.plan["argv"] = [
+            sys.executable,
+            "-c",
+            "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()",
+            str(marker),
+        ]
+        with (
+            patch.object(
+                launcher,
+                "after_open_cwd",
+                side_effect=lambda: os.kill(os.getpid(), signal.SIGTERM),
+            ),
+            patch.object(launcher.subprocess, "Popen") as spawn,
+            self.assertRaises(launcher.Refusal) as error,
+        ):
+            launcher.run(self.plan)
+        self.assertEqual(error.exception.reason, "interrupted")
+        self.assertFalse(marker.exists())
+        spawn.assert_not_called()
+
+    def test_read_failure_cleans_child(self):
+        import contextlib
+        import io
+        import signal
+
+        launcher = self.load_launcher()
+        self.plan["argv"] = [
+            sys.executable,
+            "-c",
+            "import os,time; os.write(1,b'x'); time.sleep(30)",
+        ]
+        children = []
+        real_popen = subprocess.Popen
+
+        def spawn(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            children.append(child)
+            return child
+
+        def cleanup():
+            for child in children:
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+                for stream in (child.stdin, child.stdout, child.stderr):
+                    if stream:
+                        stream.close()
+
+        self.addCleanup(cleanup)
+        read_patch = patch.object(launcher.os, "read", side_effect=OSError("private"))
+        self.addCleanup(read_patch.stop)
+        with (
+            patch.object(launcher.subprocess, "Popen", side_effect=spawn),
+            patch.object(launcher, "after_spawn", side_effect=read_patch.start),
+            patch.object(launcher, "read_plan", return_value=b"{}"),
+            patch.object(launcher, "validate", return_value=self.plan),
+            patch.object(sys, "argv", ["launcher", "-"]),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(launcher.main(), 28)
+            self.assertEqual(err.getvalue(), "spawn-failed\n")
+        self.assertEqual(len(children), 1)
+        self.assert_child_gone(children[0].pid)
+        self.assertIsNotNone(children[0].returncode)
 
     def test_invalid_plans(self):
         for key, value, code in [
