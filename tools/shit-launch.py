@@ -2,11 +2,9 @@
 """Optional, standalone POSIX launcher for a reviewed SHIT plan."""
 
 import argparse
-import grp
 import hashlib
 import json
 import os
-import pwd
 import re
 import selectors
 import signal
@@ -172,20 +170,7 @@ def validate(raw):
     return plan
 
 
-def private_primary_group(gid):
-    try:
-        if gid != os.getgid():
-            return False
-        user = pwd.getpwuid(os.getuid()).pw_name
-        return all(name == user for name in grp.getgrgid(gid).gr_mem) and all(
-            entry.pw_gid != gid or entry.pw_uid == os.getuid()
-            for entry in pwd.getpwall()
-        )
-    except Exception:  # noqa: BLE001 - identity lookups must fail closed
-        return False
-
-
-def open_cwd(path):
+def open_cwd(path, executable):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = None
     try:
@@ -198,10 +183,10 @@ def open_cwd(path):
         info = os.fstat(fd)
         if info.st_uid not in (0, os.getuid()):
             raise Refusal("cwd-invalid")
-        if info.st_mode & stat.S_IWOTH or (
-            info.st_mode & stat.S_IWGRP and not private_primary_group(info.st_gid)
-        ):
+        if info.st_mode & stat.S_IWOTH:
             raise Refusal("cwd-writable")
+        if info.st_mode & stat.S_IWGRP and not os.path.isabs(executable):
+            raise Refusal("cwd-group-relative")
         result, fd = fd, None
         return result
     except OSError:
@@ -239,11 +224,17 @@ def run(plan):
 def _run(plan, interrupted_flag):
     start = time.monotonic()
     env = {name: os.environ[name] for name in plan["environment"] if name in os.environ}
-    cwd_fd = open_cwd(plan["cwd"])
+    cwd_fd = open_cwd(plan["cwd"], plan["argv"][0])
     child = None
     selector = None
     reaped = False
     try:
+        if (
+            "/" not in plan["argv"][0]
+            and "PATH" in env
+            and any(not os.path.isabs(entry) for entry in env["PATH"].split(os.pathsep))
+        ):
+            raise Refusal("cwd-path-relative")
         after_open_cwd()
         if interrupted_flag():
             raise Refusal("interrupted")
@@ -462,6 +453,12 @@ def main():
         if reason == "cwd-writable":
             reason = "cwd-invalid"
             message = "cwd-invalid: directory is writable by others (chmod go-w DIR)"
+        if reason == "cwd-group-relative":
+            reason = "cwd-invalid"
+            message = "cwd-invalid: relative executable in a group-writable directory (use an absolute path or chmod g-w DIR)"
+        if reason == "cwd-path-relative":
+            reason = "cwd-invalid"
+            message = "cwd-invalid: PATH is relative; use an absolute executable path"
         if message == "plan-writable-by-others":
             message += ": do not reuse this file; copy the reviewed plan to a new file created owner-only (umask 077) and launch that"
         print(message, file=sys.stderr)

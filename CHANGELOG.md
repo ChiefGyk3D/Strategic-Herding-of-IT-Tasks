@@ -1,12 +1,11 @@
 # Changelog
 
 - Clean up the child process group and pipes when post-spawn setup fails.
-- Check launcher private-group decisions against the local identity databases and clarify mocked test limits.
 - Pin reviewed launcher plans with an optional SHA-256 digest, detect changes during reads, and replace unsafe permission-change advice.
 
 - Refuse unsafe working directories, install signal handlers before spawn, bound overrides, clean up on exceptions, and start the timeout after spawn.
 
-- Add regression coverage for writable working directories and private group checks.
+- Reject relative executables in group-writable working directories and unsafe PATH entries for bare executable names.
 
 - Arm launcher signal handlers before spawning, restrict writable working directories, and bound overrides.
 

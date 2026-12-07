@@ -1,11 +1,9 @@
 """Integration checks for the optional external launcher."""
 
-import grp
 import hashlib
 import importlib.util
 import json
 import os
-import pwd
 import subprocess
 import sys
 import tempfile
@@ -76,98 +74,69 @@ class LauncherTests(unittest.TestCase):
         self.root.chmod(0o777)
         self.assertEqual(self.run_plan().returncode, 24)
 
-    def test_nonprivate_group_writable_cwd_refused(self):
-        """A false predicate refuses the branch; it does not prove group privacy."""
-        launcher = self.load_launcher()
-        self.root.chmod(0o775)
-        with (
-            patch.object(launcher, "private_primary_group", return_value=False),
-            self.assertRaises(launcher.Refusal) as refusal,
-        ):
-            launcher.open_cwd(str(self.root))
-        self.assertEqual(refusal.exception.reason, "cwd-writable")
-
-    def test_true_group_predicate_permits_cwd_branch(self):
-        """A true predicate permits this branch; it does not prove group privacy."""
-        launcher = self.load_launcher()
-        self.root.chmod(0o775)
-        with patch.object(launcher, "private_primary_group", return_value=True):
-            fd = launcher.open_cwd(str(self.root))
-            os.close(fd)
-
-    def real_group_is_private(self):
-        gid = os.getgid()
-        uid = os.getuid()
-        try:
-            username = pwd.getpwuid(uid).pw_name
-            members = grp.getgrgid(gid).gr_mem
-            accounts = pwd.getpwall()
-        except (KeyError, OSError):
-            return False
-        return not any(name != username for name in members) and not any(
-            account.pw_gid == gid and account.pw_uid != uid for account in accounts
-        )
-
-    def test_private_primary_group_real_identity_databases(self):
-        launcher = self.load_launcher()
-        self.assertEqual(
-            launcher.private_primary_group(os.getgid()), self.real_group_is_private()
-        )
-
-    def test_group_writable_cwd_real_identity_databases(self):
-        launcher = self.load_launcher()
-        self.root.chmod(0o775)
-        self.assertEqual(self.root.stat().st_gid, os.getgid())
-        try:
-            fd = launcher.open_cwd(str(self.root))
-        except launcher.Refusal as refusal:
-            self.assertEqual(refusal.reason, "cwd-writable")
-            accepted = False
-        else:
-            os.close(fd)
-            accepted = True
-        self.assertEqual(accepted, self.real_group_is_private())
-
-    def test_private_primary_group_identity_checks(self):
-        """Exercise synthetic identities; this does not prove real database behavior."""
-        launcher = self.load_launcher()
-        account = SimpleNamespace(pw_name="caller", pw_uid=101, pw_gid=202)
-        other = SimpleNamespace(pw_uid=102, pw_gid=303)
-        group = SimpleNamespace(gr_mem=["caller"])
-        with (
-            patch.object(launcher.os, "getgid", return_value=202),
-            patch.object(launcher.os, "getuid", return_value=101),
-            patch.object(launcher.pwd, "getpwuid", return_value=account),
-            patch.object(
-                launcher.pwd, "getpwall", return_value=[account, other]
-            ) as users,
-            patch.object(launcher.grp, "getgrgid", return_value=group) as lookup,
-        ):
-            self.assertTrue(launcher.private_primary_group(202))
-            self.assertFalse(launcher.private_primary_group(303))
-            users.return_value = [account, SimpleNamespace(pw_uid=102, pw_gid=202)]
-            self.assertFalse(launcher.private_primary_group(202))
-            users.return_value = [account, other]
-            group.gr_mem = ["caller", "other"]
-            self.assertFalse(launcher.private_primary_group(202))
-            lookup.side_effect = KeyError
-            self.assertFalse(launcher.private_primary_group(202))
-
-    def test_nonprivate_group_runner_refused_before_exec(self):
-        """A false predicate blocks execution; it does not establish group privacy."""
-        launcher = self.load_launcher()
-        marker = self.root / "marker"
+    def make_runner(self):
         runner = self.root / "runner"
-        runner.write_text(f"#!{sys.executable}\nopen({str(marker)!r}, 'w').close()\n")
+        runner.write_text(f"#!{sys.executable}\nopen('marker', 'w').close()\n")
         runner.chmod(0o755)
+        return runner
+
+    def test_group_writable_relative_runner_refused(self):
+        self.make_runner()
         self.root.chmod(0o775)
         self.plan["argv"] = ["./runner"]
-        with (
-            patch.object(launcher, "private_primary_group", return_value=False),
-            self.assertRaises(launcher.Refusal),
-        ):
-            launcher.run(self.plan)
-        self.assertFalse(marker.exists())
+        result = self.run_plan()
+        self.assertEqual(
+            (result.returncode, result.stderr),
+            (
+                24,
+                "cwd-invalid: relative executable in a group-writable directory (use an absolute path or chmod g-w DIR)\n",
+            ),
+        )
+        self.assertFalse((self.root / "marker").exists())
+
+    def test_group_writable_absolute_runner_allowed(self):
+        runner = self.make_runner()
+        self.root.chmod(0o775)
+        self.plan["argv"] = [str(runner)]
+        self.assertEqual(self.run_plan().returncode, 0)
+        self.assertTrue((self.root / "marker").exists())
+
+    def test_group_writable_bare_runner_refused(self):
+        self.make_runner()
+        self.root.chmod(0o775)
+        self.plan["argv"] = ["runner"]
+        result = self.run_plan()
+        self.assertEqual(
+            (result.returncode, result.stderr),
+            (
+                24,
+                "cwd-invalid: relative executable in a group-writable directory (use an absolute path or chmod g-w DIR)\n",
+            ),
+        )
+        self.assertFalse((self.root / "marker").exists())
+
+    def test_private_cwd_relative_runner_allowed(self):
+        self.make_runner()
+        self.root.chmod(0o755)
+        self.plan["argv"] = ["./runner"]
+        self.assertEqual(self.run_plan().returncode, 0)
+        self.assertTrue((self.root / "marker").exists())
+
+    def test_bare_runner_rejects_relative_path_entries(self):
+        self.make_runner()
+        self.plan["argv"] = ["runner"]
+        self.plan["environment"] = ["PATH"]
+        for value in (".", "relative", ":/bin", "/bin:", "/bin::/usr/bin"):
+            with self.subTest(value=value), patch.dict(os.environ, {"PATH": value}):
+                result = self.run_plan()
+                self.assertEqual(
+                    (result.returncode, result.stderr),
+                    (
+                        24,
+                        "cwd-invalid: PATH is relative; use an absolute executable path\n",
+                    ),
+                )
+                self.assertFalse((self.root / "marker").exists())
 
     def process_dead(self, pid):
         try:
@@ -826,9 +795,7 @@ class LauncherTests(unittest.TestCase):
             (24, "cwd-invalid: directory is writable by others (chmod go-w DIR)\n"),
         )
         directory.chmod(0o775)
-        self.assertEqual(
-            self.run_plan().returncode, 0 if self.real_group_is_private() else 24
-        )
+        self.assertEqual(self.run_plan().returncode, 0)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "needs procfs")
     def test_group_signals_precede_reap(self):

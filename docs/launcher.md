@@ -22,7 +22,7 @@ The executable in `argv[0]` is resolved using the minimal child environment: PAT
 | 21 | `plan-format-version` |
 | 22 | `argv-invalid` |
 | 23 | `environment-invalid` |
-| 24 | `cwd-invalid` or `cwd-invalid: directory is writable by others (chmod go-w DIR)` |
+| 24 | `cwd-invalid`, `cwd-invalid: directory is writable by others (chmod go-w DIR)`, `cwd-invalid: relative executable in a group-writable directory (use an absolute path or chmod g-w DIR)`, or `cwd-invalid: PATH is relative; use an absolute executable path` |
 | 25 | `stdin-invalid` |
 | 26 | `timeout-invalid` |
 | 27 | `save-output-invalid` |
@@ -32,7 +32,7 @@ The executable in `argv[0]` is resolved using the minimal child environment: PAT
 | 31 | `digest-invalid` |
 | 32 | `plan-digest-mismatch` |
 
-The exported `cwd` must be a real path (for example, the output of `realpath`): every component is opened without following symlinks. The final directory must belong to the caller or root and must not be world-writable, including with the sticky bit; group write is allowed only for the caller’s private primary group. A private primary group has no other named member or account with that primary group; failed identity lookups are refused. The launcher pins this directory by descriptor until the child changes into it. The standalone launcher is single-threaded, so its `preexec_fn` can safely call `fchdir` before execution.
+The exported `cwd` must be a real path (for example, the output of `realpath`): every component is opened without following symlinks. The final directory must belong to the caller or root and must not be world-writable, including with the sticky bit. A group-writable directory is refused when `argv[0]` is relative, including a bare name; an absolute executable path is accepted. For a bare name, a listed and set PATH must contain only absolute, nonempty entries. The launcher pins this directory by descriptor until the child changes into it. The standalone launcher is single-threaded, so its `preexec_fn` can safely call `fchdir` before execution.
 
 The main child is observed with `waitid` without reaping; its zombie reserves the process group ID until SIGTERM and SIGKILL cleanup is complete. Remaining streams are drained for at most the 0.5-second cleanup grace plus a fixed 2-second interval after cleanup starts. If still open, they are closed, `streams_abandoned` is true, and each affected stream is marked truncated. A descendant that calls `setsid` escapes group signals and is not killed; its streams are cut off. SIGTERM, SIGINT, or SIGHUP to the launcher starts group cleanup and exits 30 (`interrupted`) without a result record.
 
@@ -44,10 +44,9 @@ This is not a sandbox: a reviewed command can access the caller's files, network
 
 ## Residual risks
 
-A child can escape cleanup by creating a new session with `setsid`. Same-UID attackers are outside the threat model. Relative executables and PATH entries are not pinned, nor are executable contents. When using a relative executable or a PATH-resolved name, the caller must ensure the cwd and every PATH directory used are writable only by the caller.
+A child can escape cleanup by creating a new session with `setsid`. Same-UID attackers are outside the threat model. Executables and their directories are not verified or pinned. Other users who can write an accepted group-writable cwd can still alter files the program reads there; the launcher cannot protect those files. A process can retain supplementary group credentials after its user is removed from a group in the identity databases, so the rule does not depend on those databases. The caller must ensure executable and PATH directories are trusted.
 
 The wall-clock timeout starts after a successful spawn. A filesystem that never answers a lookup, such as a caller-created FUSE mount, can block spawning indefinitely. The caller must use trusted filesystems for cwd and PATH directories. SIGTERM, SIGINT, and SIGHUP set an interruption flag during spawn, which is honored when Popen returns.
 
-Overrides are limited to 64 entries of at most 256 characters each. A directory writable by others is refused with `cwd-invalid: directory is writable by others (chmod go-w DIR)`.
+Overrides are limited to 64 entries of at most 256 characters each.
 
-The launcher tests compare the private-group decision and a group-writable directory against the local identity databases; mocked branch tests alone do not establish group privacy.
