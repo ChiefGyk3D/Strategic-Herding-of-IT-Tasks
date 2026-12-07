@@ -6,7 +6,7 @@ Apply and review steps are claimed by their own commands.
 import time
 
 from . import config as config_mod
-from . import routing, store, store_queue
+from . import queue_records, routing, store, store_queue
 from .errors import ContractError
 
 
@@ -59,12 +59,8 @@ def dispatch_pass(
     busy_timeout_ms=None,
 ):
     """Claim and export up to limit ready tasks in queue order."""
-    settings = dict(config or {})
-    if config is None:
-        project_config = config_mod.read_in(project) or {}
-    else:
-        project_config = config
-    settings = dict(project_config)
+    project_config = config_mod.read_in(project) if config is None else config
+    settings = dict(project_config or {})
     bounds = settings.pop("dispatch", {})
     if not isinstance(bounds, dict):
         raise config_mod.rejected("dispatch: must be a table")
@@ -83,7 +79,16 @@ def dispatch_pass(
     if capacity is not None and (type(capacity) is not int or capacity < 1):
         raise ValueError("capacity must be a positive integer")
     started = clock()
-    options = {"now": now, "config": settings, "busy_timeout_ms": busy_timeout_ms}
+    queue_settings = (
+        {
+            key: value
+            for key, value in settings.items()
+            if key in queue_records.CONFIG_DEFAULTS
+        }
+        if config is None
+        else settings
+    )
+    options = {"now": now, "config": queue_settings, "busy_timeout_ms": busy_timeout_ms}
     snapshot = store_queue.status(project, **options)
     entries = []
     ready = [task for task, state in snapshot.items() if state["state"] == "ready"]

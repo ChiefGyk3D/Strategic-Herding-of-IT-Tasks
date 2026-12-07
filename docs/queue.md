@@ -29,6 +29,8 @@ Provider caps coordinate cooperating callers sharing one store and the same poli
 
 ## Dispatch pass
 
+When no configuration dictionary is supplied, `dispatch_pass` reads the validated project `config.toml`, including `[routing]` and `[dispatch]`. An unconfigured non-security class degrades to any model; security and web-read restrictions still apply.
+
 `dispatch_pass` visits ready tasks in queue order up to its limit. For each item it claims a lease, checks routing with `dispatch.task_class`, records the running intent with `start`, then calls the exporter with the task ID and lease. The claim uses the queue provider policy. Task records have no per-task class; that is future work. A refusal ends the lease on owner hold before start or export. Successful exports remain running. The launcher result is intended to return through the report import tracked in issue 234; that import is not implemented by this pass.
 
 A successful claim is serialized by the store and a competing claim cannot claim the same live lease. Recording `running` before export means an interruption leaves the task running until expiry, which moves it to failed rather than automatically launching it again. An operator must explicitly retry failed work; expiry does not stop an already running launcher, so check it before retrying. This at-most-once protection applies to automatic dispatch, not an operator retry while an earlier launcher is still active.

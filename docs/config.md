@@ -242,7 +242,7 @@ A pull request can add a sibling module that shadows an import and exits success
 
 ## `[dispatch]`
 
-The dispatcher checks elapsed monotonic time between items; an individual exporter can run longer than the limit.
+The dispatcher reads this table and `[routing]` from the validated project `config.toml` when no configuration dictionary is supplied. The dispatcher checks elapsed monotonic time between items; an individual exporter can run longer than the limit.
 
 | Key | Default | Effect |
 |---|---|---|

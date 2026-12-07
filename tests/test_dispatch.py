@@ -11,6 +11,74 @@ from shit import dispatch, store_queue, store_tasks
 
 
 class DispatchTests(AdapterCase):
+    def test_file_routing_security_route_is_used(self):
+        self.task("a")
+        (self.repo / "config.toml").write_text(
+            GOOD
+            + '\n[dispatch]\ntask_class = "adversarial-security-review"\n'
+            + '\n[routing]\nmodels = ["model-a"]\ncyber_model = "model-a"\n'
+            + '\n[routing.tasks.adversarial-security-review]\nmodels = ["model-a"]\n',
+            encoding="utf-8",
+        )
+        export = mock.Mock()
+        result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "exported", None),))
+        export.assert_called_once()
+
+    def test_file_routing_refuses_before_start(self):
+        self.task("a")
+        (self.repo / "config.toml").write_text(
+            GOOD
+            + '\n[dispatch]\ntask_class = "web-read"\n[routing]\nweb_read_roles = []\n',
+            encoding="utf-8",
+        )
+        export = mock.Mock()
+        with mock.patch.object(store_queue, "start") as start:
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "held", "routing-refused"),))
+        export.assert_not_called()
+        start.assert_not_called()
+
+    def test_file_without_routing_and_dispatch_bounds(self):
+        for task in ("a", "b"):
+            self.task(task)
+        (self.repo / "config.toml").write_text(
+            GOOD
+            + "\n[dispatch]\nlimit = 1\nmax_seconds = 7\nlease_seconds = 120\n"
+            + 'task_class = "lead"\n',
+            encoding="utf-8",
+        )
+        export = mock.Mock()
+        with mock.patch(
+            "shit.routing.resolve", wraps=dispatch.routing.resolve
+        ) as resolve:
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["reason"], "item-limit")
+        self.assertEqual(result["entries"], (("a", "exported", None),))
+        self.assertEqual(resolve.call_args.args[1], "lead")
+        lease = export.call_args.args[1]
+        self.assertEqual(
+            lease["expires_at"], dispatch.store._plus(lease["claimed_at"], 120)
+        )
+        with mock.patch.object(store_queue, "status", wraps=store_queue.status):
+            result = dispatch.dispatch_pass(
+                self.proj, export, now=self.tick(), clock=iter([0, 7]).__next__
+            )
+        self.assertEqual(result["reason"], "time-limit")
+
+    def test_file_malformed_routing_rejected_before_claim(self):
+        self.task("a")
+        (self.repo / "config.toml").write_text(
+            GOOD + "\n[routing]\nmodels = 42\n", encoding="utf-8"
+        )
+        with (
+            mock.patch.object(store_queue, "claim") as claim,
+            self.assertRaises(dispatch.config_mod.ContractError),
+        ):
+            dispatch.dispatch_pass(self.proj, mock.Mock(), now=self.tick())
+        claim.assert_not_called()
+        self.assertEqual(self.status()["a"]["state"], "ready")
+
     def test_routing_refused_before_start(self):
         self.task("a")
         events = []

@@ -1,5 +1,6 @@
 # Changelog
 
+- Load project routing settings for dispatch when no configuration dictionary is supplied.
 - Check configured task-class routing after a dispatch claim and hold refused tasks before launch.
 
 
