@@ -39,6 +39,42 @@ class LauncherTests(unittest.TestCase):
             check=False,
         )
 
+    def test_override_limits(self):
+        for overrides in (["x"] * 65, ["x" * 257]):
+            self.assertEqual(
+                self.run_plan(dict(self.plan, overrides=overrides)).returncode, 20
+            )
+
+    def test_world_writable_cwd_refused(self):
+        for mode in (0o777, 0o1777):
+            self.root.chmod(mode)
+            result = self.run_plan()
+            self.assertEqual(
+                (result.returncode, result.stderr),
+                (24, "cwd-invalid: directory is writable by others (chmod go-w DIR)\n"),
+            )
+
+    def test_post_spawn_signals(self):
+        import importlib.util
+        import os
+        import signal
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location("launcher", LAUNCHER)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        self.plan["argv"] = [sys.executable, "-c", "import time; time.sleep(30)"]
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with (
+                self.subTest(signal=sig),
+                patch.object(
+                    launcher,
+                    "after_spawn",
+                    side_effect=lambda sig=sig: os.kill(os.getpid(), sig),
+                ),
+            ):
+                self.assertTrue(launcher.run(self.plan)[-1])
+
     def test_invalid_plans(self):
         for key, value, code in [
             ("format", 2, 21),
@@ -114,6 +150,7 @@ class LauncherTests(unittest.TestCase):
         time.sleep(3)
         self.assertFalse(marker.exists())
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc")
     def test_exited_child_cleans_pipe_holding_grandchild(self):
         self.plan["argv"] = [
             sys.executable,
@@ -299,10 +336,14 @@ class LauncherTests(unittest.TestCase):
         self.plan["cwd"] = str(directory)
         directory.chmod(0o777)
         result = self.run_plan()
-        self.assertEqual((result.returncode, result.stderr), (24, "cwd-invalid\n"))
+        self.assertEqual(
+            (result.returncode, result.stderr),
+            (24, "cwd-invalid: directory is writable by others (chmod go-w DIR)\n"),
+        )
         directory.chmod(0o775)
         self.assertEqual(self.run_plan().returncode, 0)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc")
     def test_group_signals_precede_reap(self):
         import importlib.util
         import os

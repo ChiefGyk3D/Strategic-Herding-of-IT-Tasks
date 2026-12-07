@@ -2,9 +2,11 @@
 """Optional, standalone POSIX launcher for a reviewed SHIT plan."""
 
 import argparse
+import grp
 import hashlib
 import json
 import os
+import pwd
 import re
 import selectors
 import signal
@@ -145,13 +147,28 @@ def validate(raw):
         or plan["stdin_bytes"] != len((content or "").encode())
     ):
         raise Refusal("stdin-invalid")
-    if not isinstance(plan["overrides"], list) or any(
-        not isinstance(x, str) for x in plan["overrides"]
+    if (
+        not isinstance(plan["overrides"], list)
+        or len(plan["overrides"]) > 64
+        or any(not isinstance(x, str) or len(x) > 256 for x in plan["overrides"])
     ):
         raise Refusal("plan-schema")
     if type(plan["timeout"]) is not int or not 1 <= plan["timeout"] <= TIMEOUT_CAP:
         raise Refusal("timeout-invalid")
     return plan
+
+
+def private_primary_group(gid):
+    try:
+        if gid != os.getgid():
+            return False
+        user = pwd.getpwuid(os.getuid()).pw_name
+        return all(name == user for name in grp.getgrgid(gid).gr_mem) and all(
+            entry.pw_gid != gid or entry.pw_uid == os.getuid()
+            for entry in pwd.getpwall()
+        )
+    except Exception:  # noqa: BLE001 - identity lookups must fail closed
+        return False
 
 
 def open_cwd(path):
@@ -165,10 +182,12 @@ def open_cwd(path):
                 os.close(fd)
                 fd = next_fd
         info = os.fstat(fd)
-        if info.st_uid not in (0, os.getuid()) or (
-            info.st_mode & stat.S_IWOTH and not info.st_mode & stat.S_ISVTX
-        ):
+        if info.st_uid not in (0, os.getuid()):
             raise Refusal("cwd-invalid")
+        if info.st_mode & stat.S_IWOTH or (
+            info.st_mode & stat.S_IWGRP and not private_primary_group(info.st_gid)
+        ):
+            raise Refusal("cwd-writable")
         result, fd = fd, None
         return result
     except OSError:
@@ -182,12 +201,36 @@ def after_open_cwd():
     """Test-only hook after the working directory descriptor is opened."""
 
 
+def after_spawn():
+    """Test-only hook immediately after Popen returns; never set from a plan."""
+
+
 def run(plan):
+    interrupted = False
+
+    def terminate(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            previous[sig] = signal.signal(sig, terminate)
+        return _run(plan, lambda: interrupted)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _run(plan, interrupted_flag):
     start = time.monotonic()
     env = {name: os.environ[name] for name in plan["environment"] if name in os.environ}
     cwd_fd = open_cwd(plan["cwd"])
     try:
         after_open_cwd()
+        if interrupted_flag():
+            raise Refusal("interrupted")
+        # Python resets caught signal handlers to default on exec in the child.
         # This standalone launcher is single-threaded; fchdir pins relative argv[0].
         child = subprocess.Popen(
             plan["argv"],
@@ -199,8 +242,10 @@ def run(plan):
             pass_fds=(cwd_fd,),
             preexec_fn=lambda: os.fchdir(cwd_fd),  # noqa: PLW1509
         )
+        after_spawn()
     finally:
         os.close(cwd_fd)
+    start = time.monotonic()  # Timeout starts after successful spawn.
     selector = selectors.DefaultSelector()
     streams = {"stdout": child.stdout, "stderr": child.stderr}
     data = {name: bytearray() for name in streams}
@@ -217,17 +262,10 @@ def run(plan):
     deadline = start + plan["timeout"]
     timed_out = False
     group_signaled = False
-    interrupted = False
     reaped = False
     cleanup_at = None
     kill_at = None
     abandoned = set()
-
-    def terminate(signum, frame):
-        nonlocal interrupted
-        interrupted = True
-
-    previous_handler = signal.signal(signal.SIGTERM, terminate)
 
     def signal_group(sig):
         if reaped:
@@ -240,6 +278,7 @@ def run(plan):
 
     try:
         while True:
+            interrupted = interrupted_flag()
             now = time.monotonic()
             exited = (
                 os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
@@ -284,8 +323,7 @@ def run(plan):
         child.wait()
         reaped = True
     finally:
-        signal.signal(signal.SIGTERM, previous_handler)
-    selector.close()
+        selector.close()
     return (
         child.returncode,
         timed_out,
@@ -362,10 +400,14 @@ def main():
         return 0
     except Refusal as exc:
         message = exc.reason
+        reason = exc.reason
+        if reason == "cwd-writable":
+            reason = "cwd-invalid"
+            message = "cwd-invalid: directory is writable by others (chmod go-w DIR)"
         if message == "plan-writable-by-others":
             message += ": chmod go-w PLAN_FILE"
         print(message, file=sys.stderr)
-        return REASONS[exc.reason]
+        return REASONS[reason]
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
         print("internal", file=sys.stderr)
         return REASONS["internal"]

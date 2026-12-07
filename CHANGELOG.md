@@ -1,5 +1,7 @@
 # Changelog
 
+- Arm launcher signal handlers before spawning, restrict writable working directories, and bound overrides.
+
 - Report `group_signaled` when the launcher sends the cleanup signal; this does not indicate a leftover process.
 
 - Pin the launcher working directory, reserve process IDs through cleanup, and bound post-exit stream draining.

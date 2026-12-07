@@ -26,12 +26,20 @@ The executable in `argv[0]` is resolved using the minimal child environment: PAT
 | 29 | `internal` |
 | 30 | `interrupted` |
 
-The exported `cwd` must be a real path (for example, the output of `realpath`): every component is opened without following symlinks. The final directory must belong to the caller or root and must not be world-writable without the sticky bit; group write is allowed. The launcher pins this directory by descriptor until the child changes into it. The standalone launcher is single-threaded, so its `preexec_fn` can safely call `fchdir` before execution.
+The exported `cwd` must be a real path (for example, the output of `realpath`): every component is opened without following symlinks. The final directory must belong to the caller or root and must not be world-writable, including with the sticky bit; group write is allowed only for the caller’s private primary group. The launcher pins this directory by descriptor until the child changes into it. The standalone launcher is single-threaded, so its `preexec_fn` can safely call `fchdir` before execution.
 
 The main child is observed with `waitid` without reaping; its zombie reserves the process group ID until SIGTERM and SIGKILL cleanup is complete. Remaining streams are drained for at most the 0.5-second cleanup grace plus a fixed 2-second interval after cleanup starts. If still open, they are closed, `streams_abandoned` is true, and each affected stream is marked truncated. A descendant that calls `setsid` escapes group signals and is not killed; its streams are cut off. SIGTERM to the launcher starts group cleanup and exits 30 (`interrupted`) without a result record.
 
 ## Threat model
 
-Assets include environment values, plan contents, output, and the caller's files. An attacker may supply a hostile plan or task title, attempt shell injection, introduce malformed JSON, substitute a plan symlink, or exhaust memory with output. The launcher treats arguments as individual elements, rejects unsafe plan files and malformed input, filters the environment and bounds capture and time. A plan file must be a regular file owned by the caller and not group or world writable; stdin is trusted to the caller. Duplicate JSON keys are refused.
+Assets include environment values, plan contents, output, and the caller's files. An attacker may supply a hostile plan or task title, attempt shell injection, introduce malformed JSON, substitute a plan symlink, or exhaust memory with output. The launcher treats arguments as individual elements, rejects unsafe plan files and malformed input, filters the environment and bounds capture and post-spawn time. A plan file must be a regular file owned by the caller and not group or world writable; stdin is trusted to the caller. Duplicate JSON keys are refused.
 
 This is not a sandbox: a reviewed command can access the caller's files, network and inherited privileges, pass secrets to descendants, create a new session that escapes group termination, or change its own working directory. A malicious executable can do the same. Review the command, environment names and working directory before execution; never execute an untrusted plan. The launcher cannot guarantee cleanup after its own abrupt termination or system failure.
+
+## Residual risks
+
+A child can escape cleanup by creating a new session with `setsid`. Same-UID attackers are outside the threat model. Executable contents are not pinned: the caller must ensure the cwd and every PATH directory in the plan are writable only by the caller when using a relative executable or a PATH-resolved name.
+
+The wall-clock timeout starts after a successful spawn. A filesystem that never answers a lookup, such as a caller-created FUSE mount, can block spawning indefinitely; cwd and PATH directories are assumed to be on trusted local filesystems. SIGTERM, SIGINT, and SIGHUP set an interruption flag during spawn, which is honored when Popen returns.
+
+Overrides are limited to 64 entries of at most 256 characters each. A directory writable by others is refused with `cwd-invalid: directory is writable by others (chmod go-w DIR)`.
