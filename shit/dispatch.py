@@ -133,15 +133,27 @@ def dispatch_pass(
             "worker": "dispatcher",
             "worker_kind": "script",
         }
-        if provider_policy is not None and len(provider_policy.instances) == 1:
-            request["provider"] = provider_policy.instances[0]
         try:
-            lease = store_queue.claim(
-                project, request, provider_policy=provider_policy, **options
+            providers = (
+                (provider_policy.instances or (None,))
+                if provider_policy is not None
+                else (None,)
             )
+            for provider in providers:
+                if provider is not None:
+                    request["provider"] = provider
+                try:
+                    lease = store_queue.claim(
+                        project, request, provider_policy=provider_policy, **options
+                    )
+                    break
+                except store.ProviderCapacityError:
+                    continue
+            else:
+                raise store.ProviderCapacityError()
         except store.ProviderCapacityError:
             entries.append((task_id, "held-for-capacity", "capacity"))
-            stop_reason = "capacity" if len(entries) < len(ready) else None
+            stop_reason = "capacity"
             break
         except Exception:  # noqa: BLE001 - isolate each task without exposing exception text
             entries.append((task_id, "failed", "queue"))
@@ -172,10 +184,15 @@ def dispatch_pass(
             entries.append((task_id, "failed", "queue"))
             continue
         try:
-            filename = exporter(task_id, lease)
+            if getattr(exporter, "_dispatch_exporter", False) is True:
+                filename = exporter(task_id, lease, task_class, settings)
+            else:
+                filename = exporter(task_id, lease)
         except Exception as exc:  # noqa: BLE001 - isolate each task without exposing exception text
             if isinstance(exc, PlanRefused):
-                outcome_reason = "plan-refused"
+                outcome_reason = (
+                    "plan-exists" if str(exc) == "plan-exists" else "plan-refused"
+                )
             elif isinstance(exc, AdapterMissing):
                 outcome_reason = "adapter-missing"
             else:
@@ -211,9 +228,9 @@ def dispatch_pass(
 exporter_factory_hook = None
 
 
-def plan_exporter(project, output_dir):
+def plan_exporter(project, output_dir, settings=None):
     """Build an exporter confined to a private directory beneath project state."""
-    settings = config_mod.read_in(project) or {}
+    settings = (config_mod.read_in(project) or {}) if settings is None else settings
     adapter = settings.get("run", {}).get("adapter")
     if not adapter:
         raise ShitError(PRECONDITION, "dispatch: no adapter is configured")
@@ -252,9 +269,15 @@ def plan_exporter(project, output_dir):
                 os.fchmod(fd, 0o700)
                 os.fsync(project._fd)
             info = os.fstat(fd)
-            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            if info.st_uid != os.getuid():
                 os.close(fd)
                 raise OSError()
+            if info.st_mode & 0o077:
+                os.close(fd)
+                raise ShitError(
+                    PRECONDITION,
+                    "dispatch: the export directory is not private (chmod 700)",
+                )
             return fd
         except OSError:
             raise ShitError(
@@ -265,7 +288,7 @@ def plan_exporter(project, output_dir):
     fd = open_directory(True)
     os.close(fd)
 
-    def export(task_id, lease):
+    def export(task_id, lease, task_class=None, snapshot=None):
         if (
             not isinstance(task_id, str)
             or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", task_id)
@@ -274,7 +297,14 @@ def plan_exporter(project, output_dir):
         ):
             raise PlanRefused()
         try:
-            plan = run.resolve_plan(project, task_id, adapter, [])
+            plan = run.resolve_plan(
+                project,
+                task_id,
+                adapter,
+                [],
+                task_class=task_class,
+                settings=snapshot if snapshot is not None else settings,
+            )
             data = (
                 json.dumps(
                     run.plan_data(plan, project.repo), ensure_ascii=False
@@ -287,7 +317,16 @@ def plan_exporter(project, output_dir):
         try:
             directory = open_directory(False)
             try:
-                temporary = ".plan-" + secrets.token_hex(16)
+                pattern = re.compile(re.escape(task_id) + r"-[0-9]+\.json\Z")
+                if any(
+                    pattern.fullmatch(entry)
+                    or re.fullmatch(
+                        r"\.plan-" + re.escape(task_id) + r"-[0-9a-f]{32}", entry
+                    )
+                    for entry in os.listdir(directory)
+                ):
+                    raise PlanRefused("plan-exists")
+                temporary = ".plan-" + task_id + "-" + secrets.token_hex(16)
                 fd = os.open(
                     temporary,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -317,14 +356,26 @@ def plan_exporter(project, output_dir):
                         dst_dir_fd=directory,
                         follow_symlinks=False,
                     )
+                except BaseException:
+                    try:
+                        os.unlink(temporary, dir_fd=directory)
+                    except OSError:
+                        pass
+                    raise
+                try:
                     os.fsync(directory)
-                finally:
                     os.unlink(temporary, dir_fd=directory)
                     os.fsync(directory)
+                except BaseException:  # noqa: BLE001, S110 - publication already succeeded
+                    pass
             finally:
-                os.close(directory)
+                try:
+                    os.close(directory)
+                except BaseException:  # noqa: BLE001, S110 - publication is final
+                    pass
         except (OSError, ShitError):
             raise PlanRefused() from None
         return filename
 
+    export._dispatch_exporter = True
     return export

@@ -262,3 +262,5 @@ is an absolute path to a directory directly under the project's `.shit` director
 the default is `.shit/exports`. The directory must be owned by the caller and
 must not be a symlink or writable by group or others. Exported plans are as
 sensitive as their briefs.
+
+Dispatch uses one validated configuration snapshot for routing and plan export. Provider instances are tried in their configured order.

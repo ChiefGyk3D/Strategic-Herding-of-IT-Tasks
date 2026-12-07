@@ -602,7 +602,7 @@ class DispatchCLITests(AdapterCase):
                     stdout=out,
                     stderr=err,
                 ),
-                0,
+                14,
             )
             self.assertIn("a failed plan-refused", out.getvalue())
             self.assertIn("reason=item-limit untouched=1", out.getvalue())
@@ -766,6 +766,7 @@ class PlanExporterTests(AdapterCase):
                     (path.read_bytes(), path.stat().st_mtime_ns), (before, mtime)
                 )
                 self.assertNotIn("recognizable-value", json.dumps(json.loads(before)))
+                path.unlink()
             out, err = io.StringIO(), io.StringIO()
             cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
             self.assertNotIn("recognizable-value", out.getvalue() + err.getvalue())
@@ -788,7 +789,7 @@ class PlanExporterTests(AdapterCase):
         result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
         self.assertEqual(
             result["entries"],
-            (("a", "failed", "plan-refused"), ("b", "failed", "plan-refused")),
+            (("a", "failed", "plan-exists"), ("b", "failed", "plan-exists")),
         )
         self.assertEqual(
             [self.status()[x]["state"] for x in ("a", "b")], ["failed", "failed"]
@@ -846,7 +847,12 @@ class PlanExporterTests(AdapterCase):
                         cli_dispatch.main([], cwd=str(self.repo), stderr=err), 9
                     )
                     self.assertIn(
-                        "dispatch: the export directory is not usable", err.getvalue()
+                        (
+                            "dispatch: the export directory is not private (chmod 700)"
+                            if kind in ("group", "world")
+                            else "dispatch: the export directory is not usable"
+                        ),
+                        err.getvalue(),
                     )
                 self.assertEqual(self.status()["a"]["state"], "ready")
                 if folder.is_symlink() or folder.is_file():
@@ -983,3 +989,104 @@ class PlanExporterTests(AdapterCase):
         os.chmod(target, 0o777)
         with self.assertRaises(ShitError):
             dispatch.plan_exporter(self.proj, None)
+
+
+class RoundOneTests(AdapterCase):
+    def test_real_export_uses_route_snapshot(self):
+        import json
+
+        from _helpers import BRIEF
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        (self.repo / ".shit" / "briefs").mkdir(exist_ok=True)
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        (self.repo / "config.toml").write_text(
+            GOOD
+            + '\n[run]\nadapter = "codex"\n[dispatch]\ntask_class = "adversarial-security-review"\n[routing]\nmodels = ["cyber-model-x"]\ncyber_model = "cyber-model-x"\n[routing.tasks.adversarial-security-review]\nmodels = ["cyber-model-x"]\n'
+        )
+        self.assertEqual(cli_dispatch.main([], cwd=str(self.repo)), 0)
+        data = json.loads((self.repo / ".shit/exports/a-1.json").read_text())
+        self.assertIn("cyber-model-x", data["argv"])
+
+    def test_private_directory_mode(self):
+        from shit.errors import ShitError
+
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        folder = self.repo / ".shit/exports"
+        folder.mkdir(mode=0o700)
+        folder.chmod(0o755)
+        with self.assertRaises(ShitError):
+            dispatch.plan_exporter(self.proj, None)
+
+    def test_post_link_fsync_keeps_running(self):
+        import os
+
+        from _helpers import BRIEF
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit" / "briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        real_link, real_fsync = os.link, os.fsync
+        published = False
+
+        def link(*args, **kwargs):
+            nonlocal published
+            real_link(*args, **kwargs)
+            published = True
+
+        def fsync(fd):
+            if published:
+                raise OSError("failure")
+            return real_fsync(fd)
+
+        with (
+            mock.patch.object(os, "link", side_effect=link),
+            mock.patch.object(os, "fsync", side_effect=fsync),
+        ):
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["counts"]["exported"], 1)
+        self.assertEqual(self.status()["a"]["state"], "running")
+        self.assertTrue((self.repo / ".shit/exports/a-1.json").exists())
+
+    def test_existing_plan_blocks_retry(self):
+        from _helpers import BRIEF
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit" / "briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        folder = self.repo / ".shit/exports"
+        (folder / "a-1.json").write_text("{}")
+        result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-exists"),))
+        store_queue.retry_task(self.proj, "a", now=self.tick())
+        result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-exists"),))
+        self.assertEqual([p.name for p in folder.iterdir()], ["a-1.json"])
+
+    def test_multiple_providers_in_order(self):
+        from shit import config
+
+        for task in ("a", "b", "c"):
+            self.task(task)
+        policy = config.queue_providers(
+            {"queue_providers": {"instances": ["p1", "p2"], "caps": {"p1": 1, "p2": 1}}}
+        )
+        result = dispatch.dispatch_pass(
+            self.proj,
+            lambda *_: None,
+            now=self.tick(),
+            config={},
+            provider_policy=policy,
+        )
+        self.assertEqual(
+            [entry[1] for entry in result["entries"]],
+            ["exported", "exported", "held-for-capacity"],
+        )
+        self.assertEqual(result["reason"], "capacity")
+        self.assertEqual(self.status()["c"]["state"], "ready")

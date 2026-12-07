@@ -23,7 +23,7 @@ Apply slots are advisory coordination for cooperating callers. Target validation
 
 `shit queue status`, `graph`, and `list` inspect the existing store without maintenance. They refuse a missing or busy store. Add `--json` for machine output. Status JSON contains `counts` (every queue state to integer) and `failure_counts` (`total` and `by_task`, counting failed entries, dispatch failures, and running lease expirations). Graph JSON contains `edges`, an array of objects with `task_id`, `needs_id`, and `type`. List JSON contains `tasks`, an array of `task_id` and `state` objects sorted by ID. `--state` filters this list. `--limit` defaults to 100 and accepts 1 through 1000. Filtering is by state and limit only; the store has no task role field.
 
-`shit queue enqueue TASK --actor {human,wrapper,model}` adds an open task to the queue as `ready` when its dependencies are met, or `waiting` otherwise. Enqueue requires a human or wrapper actor; model returns exit 10. Output contains only the task ID and state. An unknown task returns exit 9, a task that is not open returns exit 4, and an already queued task returns exit 3.
+`shit queue enqueue TASK --actor {human,wrapper,model}` adds an open task to the queue as `ready` when its dependencies are met, or `waiting` otherwise. Enqueue requires a human or wrapper actor; model returns exit 10. The `--actor` value is self-asserted provenance, as for other commands. Output contains only the task ID and the state recorded by the enqueue transaction. An unknown task returns exit 9, a task that is not open returns exit 4, and an already queued task returns exit 3.
 
 `shit queue hold TASK --reason TEXT` places a dispatched, running, or review task on owner hold. The reason is required, limited to 500 UTF-8 bytes, and cannot contain control characters. `shit queue retry TASK` reopens only a failed or held task, subject to the existing dependency and human-decision rules. Mutation output contains the task ID and resulting state.
 
@@ -43,14 +43,14 @@ A dispatch pass checks its configured item and elapsed-time bounds before each i
 
 Set `dispatch.lease_seconds` (default 900, maximum 86400 seconds) longer than the expected launcher run time so the running lease remains valid. If it expires, the next queue mutation fails the running task; an operator can use `shit queue retry TASK` to reopen it. Expiry does not stop a launcher that is still running.
 
-The dispatcher claims the first `draft` step as the `dispatcher` script; apply and review steps are claimed by their own commands. With a single configured provider, a provider capacity refusal leaves the task ready, records `held-for-capacity`, and ends the pass. A start failure after a claim triggers a best-effort release; expiry remains the recovery path if release fails. Per-task failure reasons do not indicate that a pass stopped early.
+The dispatcher claims the first `draft` step as the `dispatcher` script; apply and review steps are claimed by their own commands. Providers are tried in configured order; when all are at capacity, the refusal leaves the task ready, records `held-for-capacity`, and ends the pass. A start failure after a claim triggers a best-effort release; expiry remains the recovery path if release fails. Per-task failure reasons do not indicate that a pass stopped early.
 
 | Dispatch reason class | Meaning |
 |---|---|
 | `routing-refused` | Routing rejected the configured task class. |
 | `routing-error` | Routing failed unexpectedly; details are not recorded. |
 | `queue` | A queue operation failed; lease expiry is the recovery path. |
-| `plan-refused`, `adapter-missing`, `exporter-error` | Exporter failure categories. |
+| `plan-refused`, `plan-exists`, `adapter-missing`, `exporter-error` | Exporter failure categories. |
 | `capacity` | Provider capacity prevented the claim. |
 
 Counts include `exported`, `failed`, `held`, and `held-for-capacity`.
@@ -60,4 +60,4 @@ A `shit dispatch --dry-run` previews routing and export outcomes from the curren
 
 ### Plan files
 
-Dispatch writes plans under `.shit/exports` by default, or an explicitly configured single child of `.shit`. The directory must be owned by the user and not group- or world-writable; newly created directories have mode 0700. Plans are named `TASK-GENERATION.json`, have mode 0600, and are never overwritten. A private temporary file is synced before an atomic link publishes the plan; the directory is synced as well. Treat plans as sensitive as their briefs.
+Dispatch writes plans under `.shit/exports` by default, or an explicitly configured single child of `.shit`. The directory must be owned by the user and inaccessible to group and others; newly created directories have mode 0700. Plans are named `TASK-GENERATION.json`, have mode 0600, and are never overwritten. An existing plan or temporary plan for the task blocks export; after checking it was not run, move or archive it outside the export directory before retrying. A private temporary file is synced before an atomic link publishes the plan; the directory is synced as well. Treat plans as sensitive as their briefs.

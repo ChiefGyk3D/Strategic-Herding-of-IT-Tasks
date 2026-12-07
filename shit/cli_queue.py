@@ -69,11 +69,8 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
         ns = argparse.Namespace(cwd=cwd or os.getcwd())
         project = cli_tasks._open(ns)
         if args.action == "enqueue":
-            store_queue.enqueue(project, args.task, args.actor)
-            result = {
-                "task_id": args.task,
-                "state": _read(project)[0][args.task]["state"],
-            }
+            state = store_queue.enqueue(project, args.task, args.actor)
+            result = {"task_id": args.task, "state": state}
         elif args.action == "hold":
             store_queue.hold_task(project, args.task, args.reason)
             result = {"task_id": args.task, "state": "hold-owner"}

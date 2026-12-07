@@ -2243,8 +2243,9 @@ def queue_enqueue(conn, task_id, actor, now, *, config=None, met=None, key=None)
     _slug_or_reject(task_id)
     _options(now, config, key)
     with write_transaction(conn):
-        if _keyed(conn, key, task_id, ("enqueued",)) is not None:
-            return
+        previous = _keyed(conn, key, task_id, ("enqueued",))
+        if previous is not None:
+            return conn.execute("SELECT state_after FROM queue_entries WHERE seq = ?", (previous,)).fetchone()[0]
         _begin(conn, now, met)
         if _queued(conn, task_id) is not None:
             raise ShitError(REJECTED)
@@ -2257,6 +2258,7 @@ def queue_enqueue(conn, task_id, actor, now, *, config=None, met=None, key=None)
         unmet = _unmet(conn, task_id, met)
         _append_entry(conn, {"task_id": task_id, "actor": actor, "kind": "enqueued",
                              "state_after": "waiting" if unmet else "ready"}, now, key)
+        return "waiting" if unmet else "ready"
 
 
 class ProviderCapacityError(ShitError):

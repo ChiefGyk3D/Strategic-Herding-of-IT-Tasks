@@ -27,6 +27,8 @@ For privacy scan findings, output contains only the file path and line number. I
 | 12 | lease_refused | `lease refused` | A queue operation presented a missing, wrong, stale, expired, inconsistent, or over-renewed lease. |
 | 13 | store_busy | `store busy` | The SQLite store (docs/store.md) could not take its write lock within the configured wait because another process holds it. Nothing was written (a rollback that itself fails is exit code 8 instead and the connection is closed). The operation is safe to retry. |
 
+| 14 | dispatch_failed | `dispatch completed with failed tasks` | A dispatch pass completed with one or more failed tasks. |
+
 ## Per-command exit codes
 
 | Command | Code | Meaning for this command |
@@ -36,7 +38,8 @@ For privacy scan findings, output contains only the file path and line number. I
 | `queue enqueue` | 4 | The task is not open. |
 | `queue enqueue` | 9 | The task or store was not found. |
 | `queue enqueue` | 10 | The actor cannot enqueue tasks. |
-| `dispatch` | 0 | The pass completed, including any individual failures, or the dry run completed. |
+| `dispatch` | 0 | The pass completed without failed tasks, or the dry run completed. |
+| `dispatch` | 14 | Dispatch completed with failed tasks. |
 | `dispatch` | 2 | Arguments are invalid or outside the dispatch bounds. |
 | `dispatch` | 9 | A required project or store is missing, or the exporter is not yet available. |
 | `dispatch` | 8 | Store verification failed closed. |

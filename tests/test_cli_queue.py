@@ -361,3 +361,13 @@ class EnqueueCliTests(unittest.TestCase):
             self.command("queue", "enqueue", "closed", "--actor", "human")[0],
             errors.ILLEGAL_TRANSITION,
         )
+
+    def test_enqueue_does_not_read_snapshot(self):
+        self.create("atomic")
+        with mock.patch.object(
+            cli_queue, "_read", side_effect=AssertionError("snapshot read")
+        ):
+            self.assertEqual(
+                self.command("queue", "enqueue", "atomic", "--actor", "human")[:2],
+                (0, "atomic ready\n"),
+            )

@@ -6,7 +6,7 @@ import os
 import sys
 
 from . import cli_tasks, config, dispatch
-from .errors import MESSAGES, OK, PRECONDITION, USAGE, ShitError
+from .errors import DISPATCH_FAILED, MESSAGES, OK, PRECONDITION, USAGE, ShitError
 
 
 def main(argv=None, *, cwd=None, stdout=None, stderr=None):
@@ -33,7 +33,11 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
         exporter = None
         if not args.dry_run:
             factory = dispatch.exporter_factory_hook or dispatch.plan_exporter
-            exporter = factory(project, None)
+            exporter = (
+                factory(project, None)
+                if dispatch.exporter_factory_hook
+                else factory(project, None, settings)
+            )
         result = dispatch.dispatch_pass(
             project,
             exporter,
@@ -67,7 +71,12 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
                 f"{json.dumps(task, ensure_ascii=True)[1:-1]} {outcome} {reason or 'none'}",
                 file=out,
             )
-        return OK
+        if any(reason == "plan-exists" for _, _, reason in result["entries"]):
+            print(
+                "dispatch: a plan for this task already exists in the export directory",
+                file=err,
+            )
+        return DISPATCH_FAILED if counts["failed"] else OK
     except SystemExit as exc:
         return exc.code
     except (
@@ -82,6 +91,7 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
         if isinstance(exc, ShitError) and exc.message in (
             "dispatch: no adapter is configured",
             "dispatch: the export directory is not usable",
+            "dispatch: the export directory is not private (chmod 700)",
         ):
             print(exc.message, file=err)
         print(f"shit: {MESSAGES[code]}", file=err)

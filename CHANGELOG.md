@@ -1,5 +1,8 @@
 # Changelog
 - Publish dispatch plans atomically and refuse unsafe task IDs.
+- Dispatch uses one routing snapshot, respects provider order, preserves published plans and reports failed tasks.
+- Queue enqueue reports the state recorded by its transaction.
+
 - Dispatch exports private, exclusive plan files using the configured run adapter.
 
 
