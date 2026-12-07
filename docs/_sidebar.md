@@ -18,6 +18,7 @@
 - [task](task.md)
 - [Attach](attach.md)
 - [run](run.md)
+- [External launcher](launcher.md)
 - [Records](records.md)
 - [close](close.md)
 - [privacy-scan](privacy-scan.md)

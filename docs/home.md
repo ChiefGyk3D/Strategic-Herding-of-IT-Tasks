@@ -10,6 +10,7 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [Team testing](team-testing.md): run a small coworker pilot and report feedback.
 - [Doctor](doctor.md): check local readiness without writing.
 - [Command reference](commands.md): every `shit` command.
+- [External launcher](launcher.md): run an exported plan.
 - [Configuration](config.md): every setting, its default and its effect.
 - [FAQ](faq.md): common questions and errors.
 - [Task lifecycle](lifecycle.md): states and the legal moves between them.

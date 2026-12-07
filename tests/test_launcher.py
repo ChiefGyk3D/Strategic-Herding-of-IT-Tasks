@@ -46,6 +46,31 @@ class LauncherTests(unittest.TestCase):
             check=False,
         )
 
+    def test_umask_fixture_from_repo_directory_without_pythonpath(self):
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "unittest",
+                "discover",
+                "-s",
+                str(ROOT / "tests"),
+                "-p",
+                "test_launcher.py",
+                "-k",
+                "test_fixture_umask_hermeticity",
+            ],
+            cwd=ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_fixture_umask_hermeticity(self):
         names = [
             "test_cwd_race_pins_open_directory",
@@ -67,11 +92,9 @@ class LauncherTests(unittest.TestCase):
                         "-c",
                         script,
                         mask,
-                        *(
-                            f"tests.test_launcher.LauncherTests.{name}"
-                            for name in names
-                        ),
+                        *(f"test_launcher.LauncherTests.{name}" for name in names),
                     ],
+                    env={**os.environ, "PYTHONPATH": str(ROOT / "tests")},
                     capture_output=True,
                     text=True,
                     timeout=60,

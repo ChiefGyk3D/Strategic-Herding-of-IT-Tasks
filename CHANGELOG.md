@@ -1,29 +1,8 @@
 # Changelog
 
-- Close the pinned working-directory descriptor in the child before exec.
-
-- Make launcher permission tests independent of the caller’s umask.
-
-- Refuse symlinks in plan path components, honor late captured signals, and clarify metadata comparison limits.
-
-- Clean up the child process group and pipes when post-spawn setup fails.
-- Pin reviewed launcher plans with an optional SHA-256 digest, detect changes during reads, and replace unsafe permission-change advice.
-
-- Refuse unsafe working directories, install signal handlers before spawn, bound overrides, clean up on exceptions, and start the timeout after spawn.
-
-- Reject relative executables in group-writable working directories and unsafe PATH entries for bare executable names.
-
-- Arm launcher signal handlers before spawning, restrict writable working directories, and bound overrides.
-
-- Report `group_signaled` when the launcher sends the cleanup signal; this does not indicate a leftover process.
-
-- Pin the launcher working directory, reserve process IDs through cleanup, and bound post-exit stream draining.
-
-- The optional launcher reports specific fixed refusal reasons and cleans up remaining process-group members after the main child exits.
-
-- Add an optional, separately reviewed external launcher for exported plans.
-
-- Include the adapter, standard input text and text-only prompt in versioned JSON plan exports.
+- Add an optional external launcher (tools/shit-launch.py) that runs an exported plan with bounded output and process cleanup.
+- Add --expect-digest to bind a launcher plan to its SHA-256 digest.
+- Include adapter and text input details in versioned JSON plan exports.
 
 - Refuse overlapping prune state paths before creating directories in the project.
 
@@ -90,8 +69,6 @@
 - Report ambiguous merge outcomes separately and print allowances only after success.
 
 ## Unreleased
-
-- Clean up and reap launcher process groups when the I/O loop fails.
 
 - Save prune manifest paths as filesystem-byte hex with escaped display names; clean up safely after Unicode errors or report the remaining partial save.
 

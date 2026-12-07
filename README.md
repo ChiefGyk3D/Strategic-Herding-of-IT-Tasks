@@ -44,7 +44,7 @@ The confined SQLite store, schema, fingerprint, error mapping, and operations ar
 
 The [threat model](docs/threat-model.md) states the same-user boundary and residual risks. [Bounded work](docs/bounded-work.md), the [task lifecycle](docs/lifecycle.md), and [exit codes](docs/exit-codes.md) complete the store documentation set.
 
-The [`run` command](docs/run.md) exports an adapter plan for a launcher you control.
+The [`run` command](docs/run.md) exports an adapter plan for a launcher you control; see the optional [external launcher](docs/launcher.md).
 
 ## Review threads
 
@@ -78,6 +78,3 @@ See the [gate workflow grammar design](docs/design/gate-workflow-grammar.md) and
 
 Install the optional [repository privacy hook](docs/hooks.md) with `shit init --hooks`.
 Check local readiness with [doctor](docs/doctor.md).
-
-
-An optional, separate plan launcher is described in [docs/launcher.md](docs/launcher.md); it is not installed with SHIT.
