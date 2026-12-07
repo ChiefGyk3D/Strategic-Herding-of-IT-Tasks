@@ -526,6 +526,55 @@ class DispatchCLITests(AdapterCase):
         self.assertIn("a exported none", out.getvalue())
         self.assertNotIn("SECRET", out.getvalue() + err.getvalue())
 
+    def test_dry_run_read_only_and_reports_routing(self):
+        import io
+
+        from shit import cli_dispatch, store
+
+        self.task("a")
+        self.task("b")
+        db = self.repo / ".shit" / store.DB_NAME
+        before = (db.read_bytes(), db.stat().st_mtime_ns)
+        out = io.StringIO()
+        with mock.patch.object(
+            store_queue, "claim", side_effect=AssertionError("mutation")
+        ):
+            code = cli_dispatch.main(
+                ["--dry-run", "--limit", "1"], cwd=str(self.repo), stdout=out
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual((db.read_bytes(), db.stat().st_mtime_ns), before)
+        self.assertIn("a would-export none", out.getvalue())
+        self.assertIn("reason=item-limit untouched=1", out.getvalue())
+
+    def test_dry_run_preserves_store_bytes(self):
+        import io
+
+        from shit import cli_dispatch, store
+
+        self.task("a")
+        db = self.repo / ".shit" / store.DB_NAME
+        before = (db.read_bytes(), db.stat().st_mtime_ns)
+        cli_dispatch.main(["--dry-run"], cwd=str(self.repo), stdout=io.StringIO())
+        self.assertEqual((db.read_bytes(), db.stat().st_mtime_ns), before)
+
+    def test_dry_run_reports_routing_refusal(self):
+        import io
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(
+            GOOD
+            + '\n[dispatch]\ntask_class = "web-read"\n[routing]\nweb_read_roles = []\n',
+            encoding="utf-8",
+        )
+        out = io.StringIO()
+        self.assertEqual(
+            cli_dispatch.main(["--dry-run"], cwd=str(self.repo), stdout=out), 0
+        )
+        self.assertIn("a would-hold routing-refused", out.getvalue())
+
     def test_cli_limits_failures_and_dry_run(self):
         import io
 

@@ -57,6 +57,7 @@ def dispatch_pass(
     config=None,
     provider_policy=None,
     busy_timeout_ms=None,
+    dry_run=False,
 ):
     """Claim and export up to limit ready tasks in queue order."""
     project_config = config_mod.read_in(project) if config is None else config
@@ -89,7 +90,12 @@ def dispatch_pass(
         else settings
     )
     options = {"now": now, "config": queue_settings, "busy_timeout_ms": busy_timeout_ms}
-    snapshot = store_queue.status(project, **options)
+    if dry_run:
+        from .cli_queue import _read
+
+        snapshot = _read(project)[0]
+    else:
+        snapshot = store_queue.status(project, **options)
     entries = []
     ready = [task for task, state in snapshot.items() if state["state"] == "ready"]
     active = sum(
@@ -106,6 +112,20 @@ def dispatch_pass(
         if capacity is not None and active >= capacity:
             stop_reason = "capacity"
             break
+        if dry_run:
+            try:
+                routing.resolve(settings, task_class)
+            except Exception as exc:  # noqa: BLE001 - report only fixed reason classes
+                reason = (
+                    "routing-refused"
+                    if isinstance(exc, ContractError)
+                    else "routing-error"
+                )
+                entries.append((task_id, "held", reason))
+            else:
+                entries.append((task_id, "exported", None))
+                active += 1
+            continue
         request = {
             "task_id": task_id,
             "step": "draft",  # Apply and review are claimed by their own commands.

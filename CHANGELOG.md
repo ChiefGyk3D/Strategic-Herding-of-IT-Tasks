@@ -1,6 +1,6 @@
 # Changelog
 
-- Add a bounded dispatch command with a read-only dry run and content-free outcome reporting.
+- Preview bounded dispatch routing and export outcomes without mutating the queue.
 
 - Load project routing settings for dispatch when no configuration dictionary is supplied.
 - Check configured task-class routing after a dispatch claim and hold refused tasks before launch.

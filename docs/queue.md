@@ -52,3 +52,5 @@ The dispatcher claims the first `draft` step as the `dispatcher` script; apply a
 | `capacity` | Provider capacity prevented the claim. |
 
 Counts include `exported`, `failed`, `held`, and `held-for-capacity`.
+
+A `shit dispatch --dry-run` previews routing and export outcomes from the current read-only queue snapshot without claiming or maintaining the store. Its results may change before a real pass. The preview does not yet account for configured provider capacity and cannot predict maintenance or export failures. The production exporter and `tools/shit-launch.py` are not present in this checkout; export directory and permissions, plan digest pinning, and report import are not yet available. Treat a plan as sensitive as its brief.

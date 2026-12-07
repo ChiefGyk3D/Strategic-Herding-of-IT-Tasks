@@ -5,7 +5,7 @@ import json
 import os
 import sys
 
-from . import cli_tasks, config, dispatch, store_queue
+from . import cli_tasks, config, dispatch
 from .errors import MESSAGES, OK, PRECONDITION, USAGE, ShitError
 
 
@@ -30,32 +30,22 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
         project = cli_tasks._open(argparse.Namespace(cwd=cwd or os.getcwd()))
         settings = config.read_in(project) or {}
         now = cli_tasks.commands._now()
-        if args.dry_run:
-            snapshot = store_queue.status(project, now=now)
-            ready = sum(row["state"] == "ready" for row in snapshot.values())
-            result = {
-                "counts": {
-                    k: 0 for k in ("exported", "failed", "held", "held-for-capacity")
-                },
-                "stopped_early": False,
-                "reason": None,
-                "untouched": ready,
-                "entries": (),
-            }
-        else:
+        exporter = None
+        if not args.dry_run:
             factory = dispatch.exporter_factory_hook or dispatch.plan_exporter
             exporter = factory(project, None)
-            result = dispatch.dispatch_pass(
-                project,
-                exporter,
-                limit=args.limit,
-                max_seconds=args.max_seconds,
-                now=now,
-                config=settings,
-                provider_policy=config.queue_providers(settings)
-                if "queue_providers" in settings
-                else None,
-            )
+        result = dispatch.dispatch_pass(
+            project,
+            exporter,
+            limit=args.limit,
+            max_seconds=args.max_seconds,
+            now=now,
+            config=settings,
+            provider_policy=config.queue_providers(settings)
+            if "queue_providers" in settings
+            else None,
+            dry_run=args.dry_run,
+        )
         counts = result["counts"]
         print(
             " ".join(
@@ -67,6 +57,12 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
             file=out,
         )
         for task, outcome, reason in result["entries"]:
+            if args.dry_run:
+                outcome = {
+                    "held": "would-hold",
+                    "exported": "would-export",
+                    "held-for-capacity": "would-stay-ready",
+                }.get(outcome, outcome)
             print(
                 f"{json.dumps(task, ensure_ascii=True)[1:-1]} {outcome} {reason or 'none'}",
                 file=out,
