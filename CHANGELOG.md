@@ -1,5 +1,6 @@
 # Changelog
 
+- Clean up the child process group and pipes when post-spawn setup fails.
 - Pin reviewed launcher plans with an optional SHA-256 digest, detect changes during reads, and replace unsafe permission-change advice.
 
 - Refuse unsafe working directories, install signal handlers before spawn, bound overrides, clean up on exceptions, and start the timeout after spawn.

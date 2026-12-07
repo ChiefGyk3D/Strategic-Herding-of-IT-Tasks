@@ -240,12 +240,14 @@ def _run(plan, interrupted_flag):
     start = time.monotonic()
     env = {name: os.environ[name] for name in plan["environment"] if name in os.environ}
     cwd_fd = open_cwd(plan["cwd"])
+    child = None
+    selector = None
+    reaped = False
     try:
         after_open_cwd()
         if interrupted_flag():
             raise Refusal("interrupted")
-        # Python resets caught signal handlers to default on exec in the child.
-        # This standalone launcher is single-threaded; fchdir pins relative argv[0].
+        # Pin relative argv[0] to the opened directory in the child.
         child = subprocess.Popen(
             plan["argv"],
             env=env,
@@ -257,40 +259,39 @@ def _run(plan, interrupted_flag):
             preexec_fn=lambda: os.fchdir(cwd_fd),  # noqa: PLW1509
         )
         after_spawn()
-    finally:
         os.close(cwd_fd)
-    start = time.monotonic()  # Timeout starts after successful spawn.
-    selector = selectors.DefaultSelector()
-    streams = {"stdout": child.stdout, "stderr": child.stderr}
-    data = {name: bytearray() for name in streams}
-    counts = dict.fromkeys(streams, 0)
-    for name, stream in streams.items():
-        os.set_blocking(stream.fileno(), False)
-        selector.register(stream, selectors.EVENT_READ, name)
-    pending = (plan["stdin_text"] or "").encode()
-    os.set_blocking(child.stdin.fileno(), False)
-    if pending:
-        selector.register(child.stdin, selectors.EVENT_WRITE, "stdin")
-    else:
-        child.stdin.close()
-    deadline = start + plan["timeout"]
-    timed_out = False
-    group_signaled = False
-    reaped = False
-    cleanup_at = None
-    kill_at = None
-    abandoned = set()
+        cwd_fd = None
+        start = time.monotonic()  # Timeout starts after successful spawn.
+        selector = selectors.DefaultSelector()
+        streams = {"stdout": child.stdout, "stderr": child.stderr}
+        data = {name: bytearray() for name in streams}
+        counts = dict.fromkeys(streams, 0)
+        for name, stream in streams.items():
+            os.set_blocking(stream.fileno(), False)
+            selector.register(stream, selectors.EVENT_READ, name)
+        pending = (plan["stdin_text"] or "").encode()
+        os.set_blocking(child.stdin.fileno(), False)
+        if pending:
+            selector.register(child.stdin, selectors.EVENT_WRITE, "stdin")
+        else:
+            child.stdin.close()
+        deadline = start + plan["timeout"]
+        timed_out = False
+        group_signaled = False
+        reaped = False
+        cleanup_at = None
+        kill_at = None
+        abandoned = set()
 
-    def signal_group(sig):
-        if reaped:
-            return False
-        try:
-            os.killpg(child.pid, sig)
-            return True
-        except (ProcessLookupError, PermissionError):
-            return False
+        def signal_group(sig):
+            if reaped:
+                return False
+            try:
+                os.killpg(child.pid, sig)
+                return True
+            except (ProcessLookupError, PermissionError):
+                return False
 
-    try:
         while True:
             interrupted = interrupted_flag()
             now = time.monotonic()
@@ -336,16 +337,43 @@ def _run(plan, interrupted_flag):
                         data[name].extend(chunk[: max(0, OUTPUT_CAP - len(data[name]))])
         child.wait()
         reaped = True
+
     except BaseException:
-        signal_group(signal.SIGTERM)
-        time.sleep(GRACE)
-        signal_group(signal.SIGKILL)
-        child.wait()
+        if child is not None and not reaped:
+            # Cleanup failures must not replace the original exception.
+            for action in (
+                lambda: os.killpg(child.pid, signal.SIGTERM),
+                lambda: time.sleep(GRACE),
+                lambda: os.killpg(child.pid, signal.SIGKILL),
+                lambda: child.wait(timeout=GRACE + DRAIN_INTERVAL),
+            ):
+                try:
+                    action()
+                except BaseException:  # noqa: BLE001, S110
+                    pass
         raise
     finally:
-        selector.close()
-        for stream in (child.stdin, child.stdout, child.stderr):
-            stream.close()
+        # Preserve any active exception even if a descriptor close fails.
+        active_error = sys.exc_info()[0] is not None
+        close_error = None
+        for resource in (
+            selector,
+            *((child.stdin, child.stdout, child.stderr) if child else ()),
+        ):
+            if resource is not None:
+                try:
+                    resource.close()
+                except BaseException as exc:  # noqa: BLE001
+                    if close_error is None:
+                        close_error = exc
+        if cwd_fd is not None:
+            try:
+                os.close(cwd_fd)
+            except OSError as exc:
+                if close_error is None:
+                    close_error = exc
+        if close_error is not None and not active_error:
+            raise close_error
     return (
         child.returncode,
         timed_out,

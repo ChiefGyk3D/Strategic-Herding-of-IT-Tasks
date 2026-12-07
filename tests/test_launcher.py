@@ -266,6 +266,100 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(len(children), 1)
             self.assert_child_gone(children[0].pid)
 
+    def test_post_spawn_setup_failure_cleans_child(self):
+        import contextlib
+        import io
+        import signal
+
+        launcher = self.load_launcher()
+        self.plan.update(
+            argv=[sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin_text="input",
+        )
+        real_popen = subprocess.Popen
+        real_selector = launcher.selectors.DefaultSelector
+        real_blocking = os.set_blocking
+        for point in ("hook", "selector", "blocking", "register", "stdin"):
+            with self.subTest(point=point):
+                children = []
+                previous = {
+                    s: signal.getsignal(s)
+                    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+                }
+                before = set(os.listdir("/proc/self/fd"))
+
+                def spawn(*args, children=children, **kwargs):
+                    child = real_popen(*args, **kwargs)
+                    children.append(child)
+                    return child
+
+                def selector_factory(point=point):
+                    if point == "selector":
+                        raise OSError("original")
+                    selector = real_selector()
+                    register = selector.register
+
+                    def register_checked(fileobj, events, data=None):
+                        if point == "register" or (
+                            point == "stdin" and data == "stdin"
+                        ):
+                            raise OSError("original")
+                        return register(fileobj, events, data)
+
+                    selector.register = register_checked
+                    return selector
+
+                def blocking(fd, value, point=point):
+                    if point == "blocking":
+                        raise OSError("original")
+                    return real_blocking(fd, value)
+
+                try:
+                    with (
+                        patch.object(launcher.subprocess, "Popen", side_effect=spawn),
+                        patch.object(
+                            launcher,
+                            "after_spawn",
+                            side_effect=OSError("original")
+                            if point == "hook"
+                            else None,
+                        ),
+                        patch.object(
+                            launcher.selectors,
+                            "DefaultSelector",
+                            side_effect=selector_factory,
+                        ),
+                        patch.object(launcher.os, "set_blocking", side_effect=blocking),
+                        patch.object(launcher, "read_plan", return_value=b"{}"),
+                        patch.object(launcher, "validate", return_value=self.plan),
+                        patch.object(sys, "argv", ["launcher", "-"]),
+                        contextlib.redirect_stderr(io.StringIO()) as err,
+                    ):
+                        self.assertEqual(launcher.main(), 28)
+                        self.assertEqual(err.getvalue(), "spawn-failed\n")
+                    self.assertEqual(
+                        {s: signal.getsignal(s) for s in previous}, previous
+                    )
+                    self.assertEqual(len(children), 1)
+                    child = children[0]
+                    self.assert_child_gone(child.pid)
+                    with self.assertRaises(ProcessLookupError):
+                        os.killpg(child.pid, 0)
+                    self.assertTrue(
+                        all(
+                            stream.closed
+                            for stream in (child.stdin, child.stdout, child.stderr)
+                        )
+                    )
+                    self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+                finally:
+                    for child in children:
+                        if child.poll() is None:
+                            os.killpg(child.pid, signal.SIGKILL)
+                            child.wait()
+                        for stream in (child.stdin, child.stdout, child.stderr):
+                            stream.close()
+
     def test_signal_before_spawn(self):
         import signal
 
