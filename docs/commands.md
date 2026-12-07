@@ -5,6 +5,7 @@
 | Command | What it does | Page |
 |---|---|---|
 | `shit run` | export a task plan through an adapter | [run.md](run.md) |
+| `shit dispatch` | run one bounded dispatch pass | [Dispatch](#dispatch) |
 | `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
 | `shit queue` | inspect the queue, hold tasks or retry failed tasks | [queue.md](queue.md) |
 | `shit queue status` | show queue state and failure counts | [queue.md](queue.md) |
@@ -51,3 +52,9 @@ Settings for every command live in [config.md](config.md).
 ## Doctor
 
 Run `shit doctor` for read-only readiness checks; see [doctor](doctor.md).
+
+## Dispatch
+
+`shit dispatch [--limit N] [--max-seconds S] [--dry-run]` runs one pass. Limits default to the configured `dispatch.limit` and `dispatch.max_seconds`; accepted ranges are 1–1000 and 1–3600 respectively. A dry run reads the queue without claiming tasks and reports all ready tasks as untouched. The production exporter is not yet implemented; a normal pass currently refuses before claiming work. Tests can inject an in-process factory through `shit.dispatch.exporter_factory_hook`; no command-line, environment or file setting selects it.
+
+The first line is `exported=N failed=N held=N held-for-capacity=N stopped-early=yes|no reason=CLASS untouched=N`; `none` means no stop reason. Each subsequent line is `TASK_ID OUTCOME REASON`, with `none` for a successful export. Task IDs are ASCII escaped; task titles and exception messages are never printed. A completed pass exits 0 even when individual entries failed.

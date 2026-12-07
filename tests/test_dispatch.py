@@ -490,3 +490,122 @@ class DispatchTests(AdapterCase):
         )
         self.assertEqual((result["reason"], result["untouched"]), ("capacity", 1))
         self.assertEqual(self.status()["b"]["state"], "ready")
+
+
+class DispatchCLITests(AdapterCase):
+    def test_cli_exports_and_hides_title(self):
+        import io
+
+        from shit import cli_dispatch
+
+        store_tasks.create_task(
+            self.proj,
+            task_id="a",
+            title="SECRET hostile $(title)",
+            summary="Summary",
+            owner="human",
+            actor="human",
+            now=self.tick(),
+        )
+        store_queue.enqueue(self.proj, "a", "human", now=self.tick())
+        self.task("b")
+        seen = []
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            dispatch,
+            "exporter_factory_hook",
+            lambda p, d: lambda t, lease: seen.append(t),
+        ):
+            code = cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
+            code2 = cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
+        self.assertEqual((code, code2, seen), (0, 0, ["a", "b"]))
+        self.assertIn(
+            "exported=2 failed=0 held=0 held-for-capacity=0 stopped-early=no reason=none untouched=0",
+            out.getvalue(),
+        )
+        self.assertIn("a exported none", out.getvalue())
+        self.assertNotIn("SECRET", out.getvalue() + err.getvalue())
+
+    def test_cli_limits_failures_and_dry_run(self):
+        import io
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        self.task("b")
+        out, err = io.StringIO(), io.StringIO()
+
+        def fail(task, lease):
+            raise dispatch.PlanRefused("SECRET")
+
+        with mock.patch.object(dispatch, "exporter_factory_hook", lambda p, d: fail):
+            self.assertEqual(
+                cli_dispatch.main(
+                    ["--dry-run"], cwd=str(self.repo), stdout=out, stderr=err
+                ),
+                0,
+            )
+            self.assertEqual(self.status()["a"]["state"], "ready")
+            self.assertEqual(
+                cli_dispatch.main(
+                    ["--limit", "1", "--max-seconds", "1"],
+                    cwd=str(self.repo),
+                    stdout=out,
+                    stderr=err,
+                ),
+                0,
+            )
+            self.assertIn("a failed plan-refused", out.getvalue())
+            self.assertIn("reason=item-limit untouched=1", out.getvalue())
+            for args in (
+                ["--limit", "0"],
+                ["--limit", "1001"],
+                ["--max-seconds", "3601"],
+                ["--max-seconds", "-1"],
+            ):
+                self.assertEqual(
+                    cli_dispatch.main(args, cwd=str(self.repo), stdout=out, stderr=err),
+                    2,
+                )
+        self.assertNotIn("SECRET", out.getvalue() + err.getvalue())
+
+    def test_cli_time_bound_help_and_placeholder(self):
+        import contextlib
+        import io
+
+        from shit import cli, cli_dispatch
+
+        self.task("a")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(dispatch.time, "monotonic", side_effect=[0, 2]):
+            # The default clock is bound at definition; inject it explicitly at the seam.
+            original = dispatch.dispatch_pass
+            with (
+                mock.patch.object(
+                    dispatch,
+                    "dispatch_pass",
+                    side_effect=lambda *a, **kw: original(
+                        *a, **kw, clock=iter([0, 2]).__next__
+                    ),
+                ),
+                mock.patch.object(
+                    dispatch, "exporter_factory_hook", lambda p, d: lambda *_: None
+                ),
+            ):
+                self.assertEqual(
+                    cli_dispatch.main(
+                        ["--max-seconds", "1"],
+                        cwd=str(self.repo),
+                        stdout=out,
+                        stderr=err,
+                    ),
+                    0,
+                )
+        self.assertIn("reason=time-limit untouched=1", out.getvalue())
+        self.assertEqual(
+            cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err), 9
+        )
+        self.assertEqual(self.status()["a"]["state"], "ready")
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(["--help"]), 0)
+        self.assertIn("dispatch", out.getvalue())

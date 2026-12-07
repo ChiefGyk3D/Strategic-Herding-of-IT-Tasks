@@ -182,3 +182,12 @@ def dispatch_pass(
         stop_reason,
         len(ready) - len(entries),
     )
+
+
+# Tests may replace this in-process factory; no external configuration selects it.
+exporter_factory_hook = None
+
+
+def plan_exporter(project, output_dir):
+    """Build the production exporter (implemented in the next dispatch step)."""
+    raise NotImplementedError("dispatch exporter is not implemented")
