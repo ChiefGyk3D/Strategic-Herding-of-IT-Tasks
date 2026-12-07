@@ -658,3 +658,126 @@ class DispatchCLITests(AdapterCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli.main(["--help"]), 0)
         self.assertIn("dispatch", out.getvalue())
+
+
+class PlanExporterTests(AdapterCase):
+    def test_no_adapter_leaves_ready(self):
+        import io
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        err = io.StringIO()
+        self.assertEqual(cli_dispatch.main([], cwd=str(self.repo), stderr=err), 9)
+        self.assertIn("dispatch: no adapter is configured", err.getvalue())
+        self.assertEqual(self.status()["a"]["state"], "ready")
+        self.assertFalse((self.repo / ".shit" / "exports").exists())
+
+    def test_export_does_not_overwrite(self):
+        import json
+
+        from _helpers import BRIEF
+
+        from shit import run
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit" / "briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        filename = export("a", {"generation": 1})
+        path = self.repo / ".shit" / "exports" / filename
+        before = path.read_bytes()
+        self.assertEqual(
+            json.loads(before),
+            run.plan_data(run.resolve_plan(self.proj, "a", "prompt", []), self.repo),
+        )
+        with self.assertRaises(dispatch.PlanRefused):
+            export("a", {"generation": 1})
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_real_cli_export(self):
+        import contextlib
+        import io
+        import json
+        import os
+
+        from _helpers import BRIEF
+
+        from shit import cli
+
+        self.proj.close()
+        # Start from a separate uninitialized project, using the real CLI routes.
+        import tempfile
+        from pathlib import Path
+
+        from _bootstrap import make_git_dir
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            make_git_dir(root / ".git")
+            old = os.getcwd()
+            os.chdir(root)
+            self.addCleanup(os.chdir, old)
+
+            def command(*args):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli.main(list(args))
+                return code, out.getvalue(), err.getvalue()
+
+            self.assertEqual(command("init")[0], 0)
+            self.assertEqual(
+                command(
+                    "task",
+                    "create",
+                    "a",
+                    "--title",
+                    "Title",
+                    "--summary",
+                    "Summary",
+                    "--owner",
+                    "human",
+                    "--actor",
+                    "human",
+                )[0],
+                0,
+            )
+            self.assertEqual(command("queue", "enqueue", "a", "--actor", "human")[0], 0)
+            code, _, err = command("dispatch")
+            self.assertEqual(code, 9)
+            self.assertIn("dispatch: no adapter is configured", err)
+            self.assertIn("ready: 1", command("queue", "status")[1])
+            (root / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+            (root / ".shit" / "briefs").mkdir()
+            (root / ".shit" / "briefs" / "a.md").write_text(BRIEF)
+            code, expected, _ = command("run", "a", "--adapter", "prompt", "--json")
+            self.assertEqual(code, 0)
+            code, out, err = command("dispatch")
+            self.assertEqual(code, 0, (out, err))
+            self.assertIn("exported=1", out)
+            files = list((root / ".shit" / "exports").iterdir())
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+            before = files[0].read_bytes()
+            self.assertEqual(json.loads(before), json.loads(expected))
+            self.assertIn("running: 1", command("queue", "status")[1])
+            self.assertIn("exported=0", command("dispatch")[1])
+            self.assertEqual(before, files[0].read_bytes())
+            os.chdir(old)
+
+    def test_export_directory_refused(self):
+        import os
+
+        from shit.errors import ShitError
+
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        target = self.repo / ".shit" / "exports"
+        target.symlink_to(self.repo / ".shit", target_is_directory=True)
+        with self.assertRaises(ShitError):
+            dispatch.plan_exporter(self.proj, None)
+        target.unlink()
+        target.mkdir(mode=0o777)
+        os.chmod(target, 0o777)
+        with self.assertRaises(ShitError):
+            dispatch.plan_exporter(self.proj, None)

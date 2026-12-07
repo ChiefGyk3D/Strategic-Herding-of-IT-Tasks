@@ -40,8 +40,11 @@ def resolve_plan(project, task_id, adapter, overrides, task_class=None):
     )
 
 
-def show_plan(plan, root, as_json, show_brief=False):
-    data = {
+def plan_data(plan, root):
+    return {
+        "format": 1,
+        "adapter": plan.adapter,
+        "stdin_text": plan.stdin,
         "argv": list(plan.argv) if plan.argv is not None else None,
         "environment": list(dict.fromkeys((*BASE_ENV, *plan.env_allow))),
         "cwd": str(root),
@@ -50,6 +53,10 @@ def show_plan(plan, root, as_json, show_brief=False):
         "overrides": list(plan.overrides),
         "timeout": plan.timeout,
     }
+
+
+def show_plan(plan, root, as_json, show_brief=False):
+    data = plan_data(plan, root)
     if as_json:
         print(json.dumps(data, ensure_ascii=False))
     else:

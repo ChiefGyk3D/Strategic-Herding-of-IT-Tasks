@@ -79,6 +79,11 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
         NotImplementedError,
     ) as exc:
         code = exc.code if isinstance(exc, ShitError) else PRECONDITION
+        if isinstance(exc, ShitError) and exc.message in (
+            "dispatch: no adapter is configured",
+            "dispatch: the export directory is not usable",
+        ):
+            print(exc.message, file=err)
         print(f"shit: {MESSAGES[code]}", file=err)
         return code
     finally:

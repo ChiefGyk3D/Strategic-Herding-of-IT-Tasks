@@ -1,4 +1,6 @@
 # Changelog
+- Dispatch exports private, exclusive plan files using the configured run adapter.
+
 
 - Add a queue enqueue command for open tasks, with dependency-aware readiness.
 

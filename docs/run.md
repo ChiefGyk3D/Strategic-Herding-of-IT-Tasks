@@ -7,3 +7,12 @@ Codex and Claude carry the validated prompt, including the brief, on standard in
 The plan includes the project root working directory, accepted overrides, and the recommended timeout. An adapter may allow individual extra arguments with `--override=NAME`; other overrides are refused. Supply `--class CLASS` to apply model routing; a configured cyber model requires a class.
 
 The minimal environment allowlist is exported as data too: it names the variables the launcher should pass. Environment values are never printed. Set `[run]` `timeout` in `config.toml` to recommend 1 through 86400 seconds; the default is 600. The launcher is responsible for applying it.
+
+`shit dispatch` uses `[run] adapter` to select the adapter and writes each plan
+under `.shit/exports` by default. `[dispatch] export_dir` can select an absolute
+path to a single directory directly under the project's `.shit` state directory.
+The directory must be owned by the caller and not group or world writable, and
+must not be a symlink. Plans are created exclusively with owner-only permissions;
+the filename contains the task ID and lease generation. Plan files contain the
+brief and are as sensitive as the brief itself. Create the validated task brief
+before dispatching. The dispatcher reports the filename for each export.

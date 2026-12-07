@@ -164,12 +164,13 @@ SCHEMA = {
     },
     "yardstick": {name: "weight" for name in WEIGHT_KEYS},
     "store": {"backend": "backend", "busy_timeout_ms": "timeout"},
-    "run": {"timeout": "run_timeout"},
+    "run": {"timeout": "run_timeout", "adapter": "run_adapter"},
     "dispatch": {
         "limit": "dispatch_limit",
         "max_seconds": "dispatch_seconds",
         "lease_seconds": "dispatch_lease_seconds",
         "task_class": "dispatch_task_class",
+        "export_dir": "dispatch_export_dir",
     },
     "idle": {
         "mode": "idlemode",
@@ -448,6 +449,18 @@ def _check_value(kind, value):
             raise rejected(
                 "dispatch: lease_seconds must be an integer from 60 to 86400"
             )
+        return value
+    if kind == "run_adapter":
+        if value not in ("prompt", "codex", "claude", "copilot"):
+            raise rejected("run: unknown adapter")
+        return value
+    if kind == "dispatch_export_dir":
+        if (
+            not isinstance(value, str)
+            or not os.path.isabs(value)
+            or ".." in value.split("/")
+        ):
+            raise rejected("dispatch: export_dir must be an absolute path")
         return value
     if kind == "run_timeout":
         if type(value) is not int or not 1 <= value <= 86400:

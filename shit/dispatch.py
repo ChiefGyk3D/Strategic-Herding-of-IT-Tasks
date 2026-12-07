@@ -3,11 +3,15 @@
 Apply and review steps are claimed by their own commands.
 """
 
+import json
+import os
+import re
 import time
+from pathlib import Path
 
+from . import adapters, queue_records, routing, run, store, store_queue
 from . import config as config_mod
-from . import queue_records, routing, store, store_queue
-from .errors import ContractError
+from .errors import PRECONDITION, ContractError, ShitError
 
 
 class PlanRefused(Exception):
@@ -80,15 +84,11 @@ def dispatch_pass(
     if capacity is not None and (type(capacity) is not int or capacity < 1):
         raise ValueError("capacity must be a positive integer")
     started = clock()
-    queue_settings = (
-        {
-            key: value
-            for key, value in settings.items()
-            if key in queue_records.CONFIG_DEFAULTS
-        }
-        if config is None
-        else settings
-    )
+    queue_settings = {
+        key: value
+        for key, value in settings.items()
+        if key in queue_records.CONFIG_DEFAULTS
+    }
     options = {"now": now, "config": queue_settings, "busy_timeout_ms": busy_timeout_ms}
     if dry_run:
         from .cli_queue import _read
@@ -171,7 +171,7 @@ def dispatch_pass(
             entries.append((task_id, "failed", "queue"))
             continue
         try:
-            exporter(task_id, lease)
+            filename = exporter(task_id, lease)
         except Exception as exc:  # noqa: BLE001 - isolate each task without exposing exception text
             if isinstance(exc, PlanRefused):
                 outcome_reason = "plan-refused"
@@ -185,7 +185,9 @@ def dispatch_pass(
                 outcome_reason = "queue"
             entries.append((task_id, "failed", outcome_reason))
         else:
-            entries.append((task_id, "exported", None))
+            entries.append(
+                (task_id, "exported", filename if isinstance(filename, str) else None)
+            )
             active += 1
     counts = {
         outcome: sum(entry[1] == outcome for entry in entries)
@@ -209,5 +211,102 @@ exporter_factory_hook = None
 
 
 def plan_exporter(project, output_dir):
-    """Build the production exporter (implemented in the next dispatch step)."""
-    raise NotImplementedError("dispatch exporter is not implemented")
+    """Build an exporter confined to a private directory beneath project state."""
+    settings = config_mod.read_in(project) or {}
+    adapter = settings.get("run", {}).get("adapter")
+    if not adapter:
+        raise ShitError(PRECONDITION, "dispatch: no adapter is configured")
+    try:
+        adapters.get(adapter)
+    except ContractError:
+        raise ShitError(PRECONDITION, "dispatch: no adapter is configured") from None
+    path = (
+        output_dir
+        or settings.get("dispatch", {}).get("export_dir")
+        or os.path.join(project._root, "exports")
+    )
+    # A single child of the already validated state directory avoids path races.
+    candidate = Path(path)
+    if (
+        not candidate.is_absolute()
+        or str(candidate.parent) != project._root
+        or not re.fullmatch(r"[A-Za-z0-9_-]+", candidate.name)
+    ):
+        raise ShitError(PRECONDITION, "dispatch: the export directory is not usable")
+    name = candidate.name
+
+    def open_directory(create):
+        try:
+            created = False
+            if create:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=project._fd)
+                    created = True
+                except FileExistsError:
+                    pass
+            fd = os.open(
+                name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=project._fd
+            )
+            if created:
+                os.fchmod(fd, 0o700)
+                os.fsync(project._fd)
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                os.close(fd)
+                raise OSError()
+            return fd
+        except OSError:
+            raise ShitError(
+                PRECONDITION, "dispatch: the export directory is not usable"
+            ) from None
+
+    # Validate before claiming, without creating the directory for absent adapters.
+    fd = open_directory(True)
+    os.close(fd)
+
+    def export(task_id, lease):
+        if (
+            not isinstance(task_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", task_id)
+            or type(lease.get("generation")) is not int
+            or lease["generation"] < 1
+        ):
+            raise PlanRefused()
+        try:
+            plan = run.resolve_plan(project, task_id, adapter, [])
+            data = (
+                json.dumps(
+                    run.plan_data(plan, project.repo), ensure_ascii=False
+                ).encode("utf-8")
+                + b"\n"
+            )
+        except (ContractError, ShitError, OSError, ValueError, TypeError):
+            raise PlanRefused() from None
+        filename = f"{task_id}-{lease['generation']}.json"
+        try:
+            directory = open_directory(False)
+            try:
+                fd = os.open(
+                    filename,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=directory,
+                )
+                try:
+                    os.fchmod(fd, 0o600)
+                    with os.fdopen(fd, "wb") as stream:
+                        fd = None
+                        stream.write(data)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except (OSError, ShitError):
+            raise PlanRefused() from None
+        return filename
+
+    return export
