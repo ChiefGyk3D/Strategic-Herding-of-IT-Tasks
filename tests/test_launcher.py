@@ -1,11 +1,15 @@
 """Integration checks for the optional external launcher."""
 
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 LAUNCHER = ROOT / "tools" / "shit-launch.py"
@@ -53,6 +57,77 @@ class LauncherTests(unittest.TestCase):
                 (result.returncode, result.stderr),
                 (24, "cwd-invalid: directory is writable by others (chmod go-w DIR)\n"),
             )
+
+    def load_launcher(self):
+        spec = importlib.util.spec_from_file_location("launcher_cwd", LAUNCHER)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        return launcher
+
+    def test_sticky_world_writable_cwd_refused(self):
+        self.root.chmod(0o1777)
+        self.assertEqual(self.run_plan().returncode, 24)
+
+    def test_nonsticky_world_writable_cwd_refused(self):
+        self.root.chmod(0o777)
+        self.assertEqual(self.run_plan().returncode, 24)
+
+    def test_nonprivate_group_writable_cwd_refused(self):
+        launcher = self.load_launcher()
+        self.root.chmod(0o775)
+        with (
+            patch.object(launcher, "private_primary_group", return_value=False),
+            self.assertRaises(launcher.Refusal) as refusal,
+        ):
+            launcher.open_cwd(str(self.root))
+        self.assertEqual(refusal.exception.reason, "cwd-writable")
+
+    def test_private_group_writable_cwd_accepted(self):
+        """For an accepted private-group directory the caller is the only writer."""
+        launcher = self.load_launcher()
+        self.root.chmod(0o775)
+        with patch.object(launcher, "private_primary_group", return_value=True):
+            fd = launcher.open_cwd(str(self.root))
+            os.close(fd)
+
+    def test_private_primary_group_identity_checks(self):
+        launcher = self.load_launcher()
+        account = SimpleNamespace(pw_name="caller", pw_uid=101, pw_gid=202)
+        other = SimpleNamespace(pw_uid=102, pw_gid=303)
+        group = SimpleNamespace(gr_mem=["caller"])
+        with (
+            patch.object(launcher.os, "getgid", return_value=202),
+            patch.object(launcher.os, "getuid", return_value=101),
+            patch.object(launcher.pwd, "getpwuid", return_value=account),
+            patch.object(
+                launcher.pwd, "getpwall", return_value=[account, other]
+            ) as users,
+            patch.object(launcher.grp, "getgrgid", return_value=group) as lookup,
+        ):
+            self.assertTrue(launcher.private_primary_group(202))
+            self.assertFalse(launcher.private_primary_group(303))
+            users.return_value = [account, SimpleNamespace(pw_uid=102, pw_gid=202)]
+            self.assertFalse(launcher.private_primary_group(202))
+            users.return_value = [account, other]
+            group.gr_mem = ["caller", "other"]
+            self.assertFalse(launcher.private_primary_group(202))
+            lookup.side_effect = KeyError
+            self.assertFalse(launcher.private_primary_group(202))
+
+    def test_nonprivate_group_runner_refused_before_exec(self):
+        launcher = self.load_launcher()
+        marker = self.root / "marker"
+        runner = self.root / "runner"
+        runner.write_text(f"#!{sys.executable}\nopen({str(marker)!r}, 'w').close()\n")
+        runner.chmod(0o755)
+        self.root.chmod(0o775)
+        self.plan["argv"] = ["./runner"]
+        with (
+            patch.object(launcher, "private_primary_group", return_value=False),
+            self.assertRaises(launcher.Refusal),
+        ):
+            launcher.run(self.plan)
+        self.assertFalse(marker.exists())
 
     def test_post_spawn_signals(self):
         import importlib.util

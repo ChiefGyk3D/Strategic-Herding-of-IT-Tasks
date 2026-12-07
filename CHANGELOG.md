@@ -1,5 +1,7 @@
 # Changelog
 
+- Add regression coverage for writable working directories and private group checks.
+
 - Arm launcher signal handlers before spawning, restrict writable working directories, and bound overrides.
 
 - Report `group_signaled` when the launcher sends the cleanup signal; this does not indicate a leftover process.
