@@ -42,6 +42,8 @@ REASONS = {
             "spawn-failed",
             "internal",
             "interrupted",
+            "digest-invalid",
+            "plan-digest-mismatch",
         ),
         14,
     )
@@ -63,6 +65,10 @@ def reject_duplicates(pairs):
     return result
 
 
+def after_plan_read():
+    """Test-only hook between read and fstat; never set from plan or environment."""
+
+
 def read_plan(path):
     if path == "-":
         return sys.stdin.buffer.read(PLAN_CAP + 1)
@@ -81,7 +87,15 @@ def read_plan(path):
         if info.st_mode & 0o022:
             raise Refusal("plan-writable-by-others")
         with os.fdopen(fd, "rb", closefd=False) as stream:
-            return stream.read(PLAN_CAP + 1)
+            raw = stream.read(PLAN_CAP + 1)
+        after_plan_read()
+        after = os.fstat(fd)
+        if any(
+            getattr(info, key) != getattr(after, key)
+            for key in ("st_size", "st_mtime_ns", "st_ctime_ns")
+        ):
+            raise Refusal("plan-unreadable")
+        return raw
     except OSError:
         raise Refusal("plan-unreadable") from None
     finally:
@@ -353,9 +367,17 @@ def main():
     parser = SafeParser()
     parser.add_argument("plan")
     parser.add_argument("--save-output")
+    parser.add_argument("--expect-digest")
     try:
         args = parser.parse_args()
+        if args.expect_digest is not None and not re.fullmatch(
+            r"[0-9a-f]{64}", args.expect_digest
+        ):
+            raise Refusal("digest-invalid")
         raw = read_plan(args.plan)
+        digest = hashlib.sha256(raw).hexdigest()
+        if args.expect_digest is not None and digest != args.expect_digest:
+            raise Refusal("plan-digest-mismatch")
         plan = validate(raw)
         output_fd = None
         if args.save_output:
@@ -392,7 +414,7 @@ def main():
                     stream,
                 )
         result = {
-            "plan_digest": hashlib.sha256(raw).hexdigest(),
+            "plan_digest": digest,
             "adapter": plan["adapter"],
             "exit_status": code if code >= 0 else None,
             "signal": -code if code < 0 else None,
@@ -413,7 +435,7 @@ def main():
             reason = "cwd-invalid"
             message = "cwd-invalid: directory is writable by others (chmod go-w DIR)"
         if message == "plan-writable-by-others":
-            message += ": chmod go-w PLAN_FILE"
+            message += ": do not reuse this file; copy the reviewed plan to a new file created owner-only (umask 077) and launch that"
         print(message, file=sys.stderr)
         return REASONS[reason]
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError):

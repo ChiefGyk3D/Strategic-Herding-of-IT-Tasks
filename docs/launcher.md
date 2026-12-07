@@ -1,6 +1,8 @@
 # Optional external launcher
 
-`python3 tools/shit-launch.py PLAN` runs a reviewed format 1 JSON export; use `-` to read it from standard input. This POSIX-only script is a convenience to review before use. It is not part of the installed package. It does not claim or update a task, prevent duplicate launches, or provide recovery records. Keep the plan owner-only: it can contain a brief.
+`python3 tools/shit-launch.py PLAN` runs a reviewed format 1 JSON export; use `-` to read it from standard input. This POSIX-only script is a convenience to review before use. It is not part of the installed package. It does not claim or update a task, prevent duplicate launches, or provide recovery records. Create plan files owner-only from the start (use `umask 077`) in a directory only you can write: a plan can contain a brief. Never reuse a file that was ever writable by another user; a writable descriptor can remain open after permissions change. Copy the reviewed plan to a new owner-only file instead.
+
+Review the plan, run `sha256sum PLAN` on it, then launch with `--expect-digest HEX` using that value. A pinned digest detects a change to the bytes read between review and launch, including a rewrite through an already-open writable descriptor. Protect the digest itself when recording or passing it. Without a pinned digest, a previously opened writer can replace the plan after review.
 
 The launcher accepts at most 1 MiB of JSON and a timeout of 1–86400 seconds. It passes only listed environment names that are set, executes the argument array without a shell in a new session, and closes standard input after sending the plan text. At timeout, or after the main child exits, it signals the process group with SIGTERM, then SIGKILL after 0.5 seconds. The `group_signaled` field is true when the launcher sent the cleanup signal to the process group because the group still existed at exit. This is normal and does not mean a leftover process was running; `timed_out` records whether the main child exceeded the deadline. It captures at most 262144 bytes per output stream, drains excess, and reports total bytes and truncation. Its JSON record contains the SHA-256 of the exact input bytes, adapter, exit status or signal, timeout, elapsed seconds and output counts. Output is omitted unless `--save-output PATH` creates a new owner-only file containing JSON strings; protect that file as sensitive. The launcher itself makes no network requests.
 
@@ -13,7 +15,7 @@ The executable in `argv[0]` is resolved using the minimal child environment: PAT
 | 14 | `plan-unreadable` |
 | 15 | `plan-not-regular-or-symlink` |
 | 16 | `plan-wrong-owner` |
-| 17 | `plan-writable-by-others: chmod go-w PLAN_FILE` |
+| 17 | `plan-writable-by-others: do not reuse this file; copy the reviewed plan to a new file created owner-only (umask 077) and launch that` |
 | 18 | `plan-too-large` |
 | 19 | `plan-malformed-json` |
 | 20 | `plan-schema` |
@@ -27,6 +29,8 @@ The executable in `argv[0]` is resolved using the minimal child environment: PAT
 | 28 | `spawn-failed` |
 | 29 | `internal` |
 | 30 | `interrupted` |
+| 31 | `digest-invalid` |
+| 32 | `plan-digest-mismatch` |
 
 The exported `cwd` must be a real path (for example, the output of `realpath`): every component is opened without following symlinks. The final directory must belong to the caller or root and must not be world-writable, including with the sticky bit; group write is allowed only for the caller’s private primary group. A private primary group has no other named member or account with that primary group; failed identity lookups are refused. The launcher pins this directory by descriptor until the child changes into it. The standalone launcher is single-threaded, so its `preexec_fn` can safely call `fchdir` before execution.
 
@@ -34,7 +38,7 @@ The main child is observed with `waitid` without reaping; its zombie reserves th
 
 ## Threat model
 
-Assets include environment values, plan contents, output, and the caller's files. An attacker may supply a hostile plan or task title, attempt shell injection, introduce malformed JSON, substitute a plan symlink, or exhaust memory with output. The launcher treats arguments as individual elements, rejects unsafe plan files and malformed input, filters the environment and bounds capture and post-spawn time. A plan file must be a regular file owned by the caller and not group or world writable; stdin is trusted to the caller. Duplicate JSON keys are refused.
+Assets include environment values, plan contents, output, and the caller's files. An attacker may supply a hostile plan or task title, attempt shell injection, introduce malformed JSON, substitute a plan symlink, or exhaust memory with output. The launcher treats arguments as individual elements, rejects unsafe plan files and malformed input, filters the environment and bounds capture and post-spawn time. A plan file must be a regular file owned by the caller and not group or world writable; stdin is trusted to the caller. Duplicate JSON keys are refused. `--expect-digest` accepts exactly 64 lowercase hexadecimal characters and compares SHA-256 before plan validation or execution. Changes to file size, modification time or change time during a read cause `plan-unreadable`.
 
 This is not a sandbox: a reviewed command can access the caller's files, network and inherited privileges, pass secrets to descendants, create a new session that escapes group termination, or change its own working directory. A malicious executable can do the same. Review the command, environment names and working directory before execution; never execute an untrusted plan. The launcher cannot guarantee cleanup after its own abrupt termination or system failure.
 

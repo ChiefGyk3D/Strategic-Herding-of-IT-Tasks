@@ -1,11 +1,13 @@
 """Integration checks for the optional external launcher."""
 
+import hashlib
 import importlib.util
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -455,8 +457,98 @@ class LauncherTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 17)
         self.assertEqual(
-            result.stderr, "plan-writable-by-others: chmod go-w PLAN_FILE\n"
+            result.stderr,
+            "plan-writable-by-others: do not reuse this file; copy the reviewed plan to a new file created owner-only (umask 077) and launch that\n",
         )
+
+    def test_digest_match_mismatch_and_invalid(self):
+        marker = self.root / "marker"
+        plan = dict(
+            self.plan,
+            argv=[sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"],
+        )
+        raw = json.dumps(plan).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+
+        def invoke(value, data=raw):
+            return subprocess.run(
+                [sys.executable, str(LAUNCHER), "-", "--expect-digest", value],
+                input=data,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+
+        bad = invoke("0" * 64)
+        self.assertEqual((bad.returncode, bad.stderr), (32, b"plan-digest-mismatch\n"))
+        self.assertFalse(marker.exists())
+        for value in ("A" * 64, "a" * 63, "g" * 64, ""):
+            invalid = invoke(value)
+            self.assertEqual(
+                (invalid.returncode, invalid.stderr), (31, b"digest-invalid\n")
+            )
+        good = invoke(digest)
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertEqual(json.loads(good.stdout)["plan_digest"], digest)
+        self.assertTrue(marker.exists())
+
+    def test_digest_rejects_swap_through_held_writable_descriptor(self):
+        """Without a pinned digest a swapped plan runs: historical writers remain a risk."""
+        path = self.root / "plan"
+        marker = self.root / "marker"
+        path.write_text(json.dumps(self.plan))
+        path.chmod(0o660)
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        fd = os.open(path, os.O_RDWR)
+        try:
+            path.chmod(0o600)
+            swapped = dict(
+                self.plan,
+                argv=[sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"],
+            )
+            os.ftruncate(fd, 0)
+            os.write(fd, json.dumps(swapped).encode())
+
+            def invoke(*args):
+                return subprocess.run(
+                    [sys.executable, str(LAUNCHER), str(path), *args],
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+
+            refused = invoke("--expect-digest", digest)
+            self.assertEqual(
+                (refused.returncode, refused.stderr), (32, b"plan-digest-mismatch\n")
+            )
+            self.assertFalse(marker.exists())
+            self.assertEqual(invoke().returncode, 0)
+            self.assertTrue(marker.exists())
+        finally:
+            os.close(fd)
+
+    def test_plan_modified_during_read(self):
+        launcher = self.load_launcher()
+        path = self.root / "plan"
+        path.write_text(json.dumps(self.plan))
+        path.chmod(0o600)
+
+        def append():
+            with path.open("ab") as stream:
+                stream.write(b" ")
+
+        def hook():
+            thread = threading.Thread(target=append)
+            thread.start()
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive())
+
+        with (
+            patch.object(launcher, "after_plan_read", hook),
+            self.assertRaises(launcher.Refusal) as refusal,
+        ):
+            launcher.read_plan(str(path))
+        self.assertEqual(refusal.exception.reason, "plan-unreadable")
 
     def test_stdin_size_limit(self):
         result = subprocess.run(
