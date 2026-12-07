@@ -1,5 +1,7 @@
 # Changelog
 
+- Export queued tasks after recording running intent, leaving successful leases for later reporting.
+
 - Refuse overlapping prune state paths before creating directories in the project.
 
 - Refuse FIFO entries in prune saves without blocking verification.

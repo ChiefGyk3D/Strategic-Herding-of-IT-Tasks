@@ -5,6 +5,7 @@
 | Module | Responsibility |
 |---|---|
 | `shit/store.py` | Schema, `BEGIN IMMEDIATE` transactions, graph operations, queue entries, leases, apply slots, replay-backed validation, and invariant checks. |
+| `shit/dispatch.py` | Claims ready tasks, records running intent, and exports plans to a caller. |
 | `shit/store_queue.py` | Project adapter, record-backed dependency milestones, audit-export guard, and bounded ambiguous-commit retry. |
 | `shit/queue.py` | Compatibility imports that expose the database queue adapter. |
 | `shit/queue_records.py` | Pure queue-entry and lease validation and replay. |
@@ -25,3 +26,5 @@ Apply slots are advisory coordination for cooperating callers. Target validation
 `shit queue hold TASK --reason TEXT` places a dispatched, running, or review task on owner hold. The reason is required, limited to 500 UTF-8 bytes, and cannot contain control characters. `shit queue retry TASK` reopens only a failed or held task, subject to the existing dependency and human-decision rules. Mutation output contains the task ID and resulting state.
 
 Provider caps coordinate cooperating callers sharing one store and the same policy; they are not authentication. Claims count live leases inside the write transaction. Expiry is lazy and rolls back when a claim is refused. A backward clock fails closed; a forward-skewed clock can expire work early. Lowering a cap does not revoke or prevent renewal of existing leases.
+
+`dispatch_pass` visits ready tasks in queue order up to its limit. It starts each lease before calling the exporter with the task ID and lease; successful exports remain running for a later report. Its immutable summary contains outcome counts and task ID, outcome, and reason-class entries. An exporter failure leaves the running lease for recovery.
