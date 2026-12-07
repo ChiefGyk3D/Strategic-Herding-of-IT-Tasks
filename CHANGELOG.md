@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse unsafe working directories, install signal handlers before spawn, bound overrides, clean up on exceptions, and start the timeout after spawn.
+
 - Add regression coverage for writable working directories and private group checks.
 
 - Arm launcher signal handlers before spawning, restrict writable working directories, and bound overrides.

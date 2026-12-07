@@ -129,15 +129,101 @@ class LauncherTests(unittest.TestCase):
             launcher.run(self.plan)
         self.assertFalse(marker.exists())
 
-    def assert_child_gone(self, pid):
+    def process_dead(self, pid):
         try:
             os.kill(pid, 0)
         except ProcessLookupError:
-            return
-        stat = Path(f"/proc/{pid}/stat")
-        self.assertTrue(stat.exists(), "live PID without readable proc status")
-        self.assertEqual(stat.read_text().split(") ")[1][0], "Z")
-        self.assertEqual(stat.stat().st_uid, os.getuid())
+            return True
+        except PermissionError:
+            return False
+        status = subprocess.run(
+            ["ps", "-o", "uid=", "-o", "stat=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        fields = status.stdout.split()
+        return (
+            status.returncode == 0
+            and len(fields) == 2
+            and fields[0] == str(os.getuid())
+            and fields[1].startswith("Z")
+        )
+
+    def assert_child_gone(self, pid):
+        self.assertTrue(
+            self.process_dead(pid), "child remains alive or state is unknown"
+        )
+
+    def test_process_state_missing_status_is_not_dead(self):
+        with (
+            patch("os.kill"),
+            patch(
+                "subprocess.run", return_value=SimpleNamespace(returncode=1, stdout="")
+            ),
+        ):
+            self.assertFalse(self.process_dead(12345))
+
+    def test_portable_group_signals_precede_reap(self):
+        import signal
+
+        launcher = self.load_launcher()
+        self.plan["argv"] = [sys.executable, "-c", "pass"]
+        events = []
+        real_killpg = os.killpg
+        real_wait = subprocess.Popen.wait
+
+        def killpg(pid, sig):
+            events.append(("signal", sig))
+            return real_killpg(pid, sig)
+
+        def wait(child, *args, **kwargs):
+            events.append(("reap",))
+            return real_wait(child, *args, **kwargs)
+
+        with (
+            patch.object(launcher.os, "killpg", side_effect=killpg),
+            patch.object(subprocess.Popen, "wait", wait),
+        ):
+            launcher.run(self.plan)
+        self.assertEqual(
+            events, [("signal", signal.SIGTERM), ("signal", signal.SIGKILL), ("reap",)]
+        )
+
+    def test_portable_exited_child_cleans_pipe_holding_grandchild(self):
+        import time
+
+        marker = self.root / "alive"
+        code = (
+            f"import pathlib,time; time.sleep(2); pathlib.Path({str(marker)!r}).touch()"
+        )
+        self.plan["argv"] = [
+            sys.executable,
+            "-c",
+            "import subprocess,sys; p=subprocess.Popen([sys.executable,'-c',sys.argv[1]]); print(p.pid, flush=True)",
+            code,
+        ]
+        output = self.root / "output"
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), "-", "--save-output", str(output)],
+            input=json.dumps(self.plan),
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["group_signaled"])
+        pid = int(json.loads(output.read_text())["stdout"].strip())
+        for _ in range(100):
+            if self.process_dead(pid):
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("grandchild remains running")
+        time.sleep(2)
+        self.assertFalse(marker.exists())
 
     def test_post_spawn_signals(self):
         import contextlib
@@ -323,7 +409,7 @@ class LauncherTests(unittest.TestCase):
         time.sleep(3)
         self.assertFalse(marker.exists())
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs procfs")
     def test_exited_child_cleans_pipe_holding_grandchild(self):
         self.plan["argv"] = [
             sys.executable,
@@ -516,7 +602,7 @@ class LauncherTests(unittest.TestCase):
         directory.chmod(0o775)
         self.assertEqual(self.run_plan().returncode, 0)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux /proc")
+    @unittest.skipUnless(sys.platform.startswith("linux"), "needs procfs")
     def test_group_signals_precede_reap(self):
         import importlib.util
         import os

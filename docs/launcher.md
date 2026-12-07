@@ -4,7 +4,7 @@
 
 The launcher accepts at most 1 MiB of JSON and a timeout of 1–86400 seconds. It passes only listed environment names that are set, executes the argument array without a shell in a new session, and closes standard input after sending the plan text. At timeout, or after the main child exits, it signals the process group with SIGTERM, then SIGKILL after 0.5 seconds. The `group_signaled` field is true when the launcher sent the cleanup signal to the process group because the group still existed at exit. This is normal and does not mean a leftover process was running; `timed_out` records whether the main child exceeded the deadline. It captures at most 262144 bytes per output stream, drains excess, and reports total bytes and truncation. Its JSON record contains the SHA-256 of the exact input bytes, adapter, exit status or signal, timeout, elapsed seconds and output counts. Output is omitted unless `--save-output PATH` creates a new owner-only file containing JSON strings; protect that file as sensitive. The launcher itself makes no network requests.
 
-If the read and write loop raises an exception, the launcher signals the child group with SIGTERM, waits 0.5 seconds, sends SIGKILL, and reaps the child before reporting the failure. SIGTERM, SIGINT, and SIGHUP interrupt the launch and restore the previous handlers.
+If the read and write loop raises an exception, the launcher signals the child group with SIGTERM, waits 0.5 seconds, sends SIGKILL, and reaps the child before reporting the failure. Handlers for SIGTERM, SIGINT, and SIGHUP are installed before opening the working directory and spawning the child, and the previous handlers are restored afterward. A signal before spawn prevents it; a signal during spawn sets a flag that starts group cleanup once the spawn returns, with exit 30 and no result record.
 
 The executable in `argv[0]` is resolved using the minimal child environment: PATH is passed only when listed and set; otherwise the platform default search path is used. Inspect the record to determine the child's outcome. Exit 0 means a result record was written, even if the child failed or timed out. Refusals print exactly the fixed line shown below to standard error; they do not include plan content or paths.
 
@@ -20,7 +20,7 @@ The executable in `argv[0]` is resolved using the minimal child environment: PAT
 | 21 | `plan-format-version` |
 | 22 | `argv-invalid` |
 | 23 | `environment-invalid` |
-| 24 | `cwd-invalid` |
+| 24 | `cwd-invalid` or `cwd-invalid: directory is writable by others (chmod go-w DIR)` |
 | 25 | `stdin-invalid` |
 | 26 | `timeout-invalid` |
 | 27 | `save-output-invalid` |
@@ -30,7 +30,7 @@ The executable in `argv[0]` is resolved using the minimal child environment: PAT
 
 The exported `cwd` must be a real path (for example, the output of `realpath`): every component is opened without following symlinks. The final directory must belong to the caller or root and must not be world-writable, including with the sticky bit; group write is allowed only for the caller’s private primary group. A private primary group has no other named member or account with that primary group; failed identity lookups are refused. The launcher pins this directory by descriptor until the child changes into it. The standalone launcher is single-threaded, so its `preexec_fn` can safely call `fchdir` before execution.
 
-The main child is observed with `waitid` without reaping; its zombie reserves the process group ID until SIGTERM and SIGKILL cleanup is complete. Remaining streams are drained for at most the 0.5-second cleanup grace plus a fixed 2-second interval after cleanup starts. If still open, they are closed, `streams_abandoned` is true, and each affected stream is marked truncated. A descendant that calls `setsid` escapes group signals and is not killed; its streams are cut off. SIGTERM to the launcher starts group cleanup and exits 30 (`interrupted`) without a result record.
+The main child is observed with `waitid` without reaping; its zombie reserves the process group ID until SIGTERM and SIGKILL cleanup is complete. Remaining streams are drained for at most the 0.5-second cleanup grace plus a fixed 2-second interval after cleanup starts. If still open, they are closed, `streams_abandoned` is true, and each affected stream is marked truncated. A descendant that calls `setsid` escapes group signals and is not killed; its streams are cut off. SIGTERM, SIGINT, or SIGHUP to the launcher starts group cleanup and exits 30 (`interrupted`) without a result record.
 
 ## Threat model
 
@@ -40,8 +40,8 @@ This is not a sandbox: a reviewed command can access the caller's files, network
 
 ## Residual risks
 
-A child can escape cleanup by creating a new session with `setsid`. Same-UID attackers are outside the threat model. Executable contents are not pinned: the caller must ensure the cwd and every PATH directory in the plan are writable only by the caller when using a relative executable or a PATH-resolved name.
+A child can escape cleanup by creating a new session with `setsid`. Same-UID attackers are outside the threat model. Relative executables and PATH entries are not pinned, nor are executable contents. When using a relative executable or a PATH-resolved name, the caller must ensure the cwd and every PATH directory used are writable only by the caller.
 
-The wall-clock timeout starts after a successful spawn. A filesystem that never answers a lookup, such as a caller-created FUSE mount, can block spawning indefinitely; cwd and PATH directories are assumed to be on trusted local filesystems. SIGTERM, SIGINT, and SIGHUP set an interruption flag during spawn, which is honored when Popen returns.
+The wall-clock timeout starts after a successful spawn. A filesystem that never answers a lookup, such as a caller-created FUSE mount, can block spawning indefinitely. The caller must use trusted filesystems for cwd and PATH directories. SIGTERM, SIGINT, and SIGHUP set an interruption flag during spawn, which is honored when Popen returns.
 
 Overrides are limited to 64 entries of at most 256 characters each. A directory writable by others is refused with `cwd-invalid: directory is writable by others (chmod go-w DIR)`.
