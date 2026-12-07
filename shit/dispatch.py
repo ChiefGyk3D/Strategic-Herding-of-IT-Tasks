@@ -6,6 +6,7 @@ Apply and review steps are claimed by their own commands.
 import json
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 
@@ -267,7 +268,7 @@ def plan_exporter(project, output_dir):
     def export(task_id, lease):
         if (
             not isinstance(task_id, str)
-            or not re.fullmatch(r"[A-Za-z0-9_-]+", task_id)
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", task_id)
             or type(lease.get("generation")) is not int
             or lease["generation"] < 1
         ):
@@ -286,23 +287,40 @@ def plan_exporter(project, output_dir):
         try:
             directory = open_directory(False)
             try:
+                temporary = ".plan-" + secrets.token_hex(16)
                 fd = os.open(
-                    filename,
+                    temporary,
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                     0o600,
                     dir_fd=directory,
                 )
                 try:
                     os.fchmod(fd, 0o600)
-                    with os.fdopen(fd, "wb") as stream:
-                        fd = None
-                        stream.write(data)
-                        stream.flush()
-                        os.fsync(stream.fileno())
+                    remaining = memoryview(data)
+                    while remaining:
+                        written = os.write(fd, remaining)
+                        if written <= 0:
+                            raise OSError()
+                        remaining = remaining[written:]
+                    os.fsync(fd)
+                except BaseException:
+                    os.unlink(temporary, dir_fd=directory)
+                    os.fsync(directory)
+                    raise
                 finally:
-                    if fd is not None:
-                        os.close(fd)
-                os.fsync(directory)
+                    os.close(fd)
+                try:
+                    os.link(
+                        temporary,
+                        filename,
+                        src_dir_fd=directory,
+                        dst_dir_fd=directory,
+                        follow_symlinks=False,
+                    )
+                    os.fsync(directory)
+                finally:
+                    os.unlink(temporary, dir_fd=directory)
+                    os.fsync(directory)
             finally:
                 os.close(directory)
         except (OSError, ShitError):

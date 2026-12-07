@@ -696,6 +696,208 @@ class PlanExporterTests(AdapterCase):
             export("a", {"generation": 1})
         self.assertEqual(path.read_bytes(), before)
 
+    def test_partial_write_fails_without_final_plan(self):
+        import os
+
+        from _helpers import BRIEF
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit" / "briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+
+        def fail_write(task, lease):
+            with mock.patch.object(os, "write", side_effect=OSError("failure")):
+                return export(task, lease)
+
+        result = dispatch.dispatch_pass(self.proj, fail_write, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
+        self.assertEqual(self.status()["a"]["state"], "failed")
+        self.assertEqual(list((self.repo / ".shit" / "exports").iterdir()), [])
+
+    def test_invalid_export_ids_refused_before_resolve(self):
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        export = dispatch.plan_exporter(self.proj, None)
+        for task_id in ("a/b", "..", "-bad", "a b", "a\x00b"):
+            with (
+                self.subTest(task_id=task_id),
+                mock.patch.object(
+                    dispatch.run, "resolve_plan", side_effect=AssertionError("resolved")
+                ),
+                self.assertRaises(dispatch.PlanRefused),
+            ):
+                export(task_id, {"generation": 1})
+        self.assertEqual(list((self.repo / ".shit" / "exports").iterdir()), [])
+
+    def test_plan_modes_collisions_and_secret(self):
+        import io
+        import json
+        import os
+
+        from _helpers import BRIEF
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "copilot"\n')
+        (self.repo / ".shit" / "briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        folder = self.repo / ".shit" / "exports"
+        with mock.patch.dict(
+            os.environ,
+            {"LANG": "recognizable-value", "EXAMPLE_SECRET": "recognizable-value"},
+        ):
+            for generation, mask in enumerate((0, 2, 0o22, 0o77), 1):
+                previous = os.umask(mask)
+                try:
+                    name = export("a", {"generation": generation})
+                finally:
+                    os.umask(previous)
+                path = folder / name
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn(b"recognizable-value", path.read_bytes())
+                self.assertIn("LANG", json.loads(path.read_bytes())["environment"])
+                before, mtime = path.read_bytes(), path.stat().st_mtime_ns
+                with self.assertRaises(dispatch.PlanRefused):
+                    export("a", {"generation": generation})
+                self.assertEqual(
+                    (path.read_bytes(), path.stat().st_mtime_ns), (before, mtime)
+                )
+                self.assertNotIn("recognizable-value", json.dumps(json.loads(before)))
+            out, err = io.StringIO(), io.StringIO()
+            cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
+            self.assertNotIn("recognizable-value", out.getvalue() + err.getvalue())
+
+    def test_preexisting_plan_and_symlink_fail_lease(self):
+        from _helpers import BRIEF
+
+        for task in ("a", "b"):
+            self.task(task)
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit" / "briefs").mkdir()
+        for task in ("a", "b"):
+            self.proj.create_exclusive(f"briefs/{task}.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        folder = self.repo / ".shit" / "exports"
+        target = self.repo / "untouched"
+        target.write_bytes(b"untouched")
+        (folder / "a-1.json").write_bytes(b"original")
+        (folder / "b-1.json").symlink_to(target)
+        result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(
+            result["entries"],
+            (("a", "failed", "plan-refused"), ("b", "failed", "plan-refused")),
+        )
+        self.assertEqual(
+            [self.status()[x]["state"] for x in ("a", "b")], ["failed", "failed"]
+        )
+        self.assertEqual((folder / "a-1.json").read_bytes(), b"original")
+        self.assertEqual(target.read_bytes(), b"untouched")
+        self.assertTrue((folder / "b-1.json").is_symlink())
+
+    def test_directory_refusals_preserve_ready(self):
+        import io
+        import os
+
+        from shit import cli_dispatch
+        from shit.errors import ShitError
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        folder = self.repo / ".shit" / "exports"
+        for kind in ("symlink", "file", "group", "world", "owner"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    folder.symlink_to(self.repo, target_is_directory=True)
+                elif kind == "file":
+                    folder.write_text("original")
+                else:
+                    folder.mkdir(mode=0o700)
+                    if kind in ("group", "world"):
+                        folder.chmod(0o720 if kind == "group" else 0o702)
+                err = io.StringIO()
+                # fstat is the ownership seam; the real directory remains on disk.
+                real_fstat = os.fstat
+
+                def foreign(fd, stat_fn=real_fstat):
+                    info = stat_fn(fd)
+                    if (
+                        info.st_ino == folder.stat().st_ino
+                        and info.st_dev == folder.stat().st_dev
+                    ):
+                        return mock.Mock(st_uid=os.getuid() + 1, st_mode=info.st_mode)
+                    return info
+
+                if kind == "owner":
+                    with (
+                        mock.patch.object(dispatch.os, "fstat", side_effect=foreign),
+                        self.assertRaises(ShitError) as caught,
+                    ):
+                        dispatch.plan_exporter(self.proj, None)
+                    self.assertEqual(caught.exception.code, 9)
+                    self.assertEqual(
+                        caught.exception.message,
+                        "dispatch: the export directory is not usable",
+                    )
+                else:
+                    self.assertEqual(
+                        cli_dispatch.main([], cwd=str(self.repo), stderr=err), 9
+                    )
+                    self.assertIn(
+                        "dispatch: the export directory is not usable", err.getvalue()
+                    )
+                self.assertEqual(self.status()["a"]["state"], "ready")
+                if folder.is_symlink() or folder.is_file():
+                    folder.unlink()
+                else:
+                    self.assertEqual(list(folder.iterdir()), [])
+                    folder.rmdir()
+        for path in (
+            self.repo / "outside",
+            self.repo / ".shit" / "missing" / "exports",
+        ):
+            with self.assertRaises(ShitError) as caught:
+                dispatch.plan_exporter(self.proj, str(path))
+            self.assertEqual(caught.exception.code, 9)
+            self.assertEqual(
+                caught.exception.message, "dispatch: the export directory is not usable"
+            )
+            self.assertFalse(path.exists())
+        self.assertEqual(self.status()["a"]["state"], "ready")
+
+    def test_hostile_brief_is_one_argument(self):
+        import json
+
+        from _helpers import BRIEF
+
+        title = "-\"; $(touch marker) 'quoted'"
+        store_tasks.create_task(
+            self.proj,
+            task_id="a",
+            title=title,
+            summary="Summary",
+            owner="human",
+            actor="human",
+            now=self.tick(),
+        )
+        store_queue.enqueue(self.proj, "a", "human", now=self.tick())
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "copilot"\n')
+        (self.repo / ".shit" / "briefs").mkdir()
+        self.proj.create_exclusive(
+            "briefs/a.md", BRIEF.replace("Do the thing.", title).encode()
+        )
+        export = dispatch.plan_exporter(self.proj, None)
+        name = export("a", {"generation": 1})
+        folder = self.repo / ".shit" / "exports"
+        data = json.loads((folder / name).read_bytes())
+        self.assertEqual(name, "a-1.json")
+        self.assertEqual(sum(title in arg for arg in data["argv"]), 1)
+        self.assertIn(title.encode(), data["argv"][-1].encode())
+        self.assertEqual([p.name for p in folder.iterdir()], [name])
+        self.assertFalse((self.repo / "marker").exists())
+
     def test_real_cli_export(self):
         import contextlib
         import io

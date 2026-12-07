@@ -1,4 +1,5 @@
 # Changelog
+- Publish dispatch plans atomically and refuse unsafe task IDs.
 - Dispatch exports private, exclusive plan files using the configured run adapter.
 
 
