@@ -21,6 +21,7 @@ class RunTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name) / "repo"
         self.repo.mkdir()
+        self.repo.chmod(0o755)
         _bootstrap.make_git_dir(self.repo / ".git")
         self.proj = project.Project.init(self.repo)
         self.addCleanup(self.proj.close)
@@ -34,6 +35,7 @@ class RunTests(unittest.TestCase):
             actor="human",
         )
         (self.repo / ".shit" / "briefs").mkdir()
+        (self.repo / ".shit" / "briefs").chmod(0o755)
         self.proj.create_exclusive("briefs/t1.md", BRIEF.encode())
 
     def test_validated_brief_and_refusals(self):

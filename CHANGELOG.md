@@ -1,5 +1,7 @@
 # Changelog
 
+- Make launcher permission tests independent of the caller’s umask.
+
 - Refuse symlinks in plan path components, honor late captured signals, and clarify metadata comparison limits.
 
 - Clean up the child process group and pipes when post-spawn setup fails.

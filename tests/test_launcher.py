@@ -22,6 +22,7 @@ class LauncherTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=ROOT, prefix=".proof-001-")
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.root.chmod(0o755)
         self.plan = {
             "format": 1,
             "adapter": "example",
@@ -44,6 +45,39 @@ class LauncherTests(unittest.TestCase):
             timeout=10,
             check=False,
         )
+
+    def test_fixture_umask_hermeticity(self):
+        names = [
+            "test_cwd_race_pins_open_directory",
+            "test_cwd_permissions",
+            "test_writable_plan_has_specific_refusal",
+            "test_plan_path_components",
+            "test_digest_match_mismatch_and_invalid",
+            "test_digest_rejects_swap_through_held_writable_descriptor",
+        ]
+        script = (
+            "import os,sys,unittest; os.umask(int(sys.argv[1], 8)); "
+            "unittest.main(module=None, argv=[sys.argv[0], *sys.argv[2:]])"
+        )
+        for mask in ("002", "022", "077"):
+            with self.subTest(umask=mask):
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        script,
+                        mask,
+                        *(
+                            f"tests.test_launcher.LauncherTests.{name}"
+                            for name in names
+                        ),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_override_limits(self):
         for overrides in (["x"] * 65, ["x" * 257]):
@@ -634,6 +668,8 @@ class LauncherTests(unittest.TestCase):
         launcher = self.load_launcher()
         directory = self.root / "real" / "deep"
         directory.mkdir(parents=True)
+        directory.parent.chmod(0o755)
+        directory.chmod(0o755)
         path = directory / "plan"
         path.write_text("{}")
         path.chmod(0o600)
@@ -801,14 +837,16 @@ class LauncherTests(unittest.TestCase):
         original = self.root / "original"
         evil = self.root / "evil"
         original.mkdir()
+        original.chmod(0o755)
         evil.mkdir()
+        evil.chmod(0o755)
         marker = self.root / "marker"
         for directory, value in ((original, "original"), (evil, "evil")):
             runner = directory / "runner"
             runner.write_text(
                 f"#!{sys.executable}\nopen({str(marker)!r}, 'w').write({value!r})\n"
             )
-            runner.chmod(0o700)
+            runner.chmod(0o755)
 
         def swap():
             original.rename(self.root / "moved")

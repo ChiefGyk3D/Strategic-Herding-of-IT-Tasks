@@ -52,3 +52,5 @@ The wall-clock timeout starts after a successful spawn. A filesystem that never 
 
 Overrides are limited to 64 entries of at most 256 characters each.
 
+
+Launcher fixture tests set permissions explicitly and exercise representative cases under umasks 002, 022, and 077.
