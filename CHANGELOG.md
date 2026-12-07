@@ -1,5 +1,7 @@
 # Changelog
 
+- Bound dispatch passes by configurable item and elapsed-time limits, reporting untouched work and stop reasons.
+
 
 - End failed exporter leases with fixed, content-free reason classes; retry remains an explicit operator action.
 - Export queued tasks after recording running intent, leaving successful leases for later reporting.

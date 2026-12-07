@@ -239,3 +239,12 @@ A pull request can add a sibling module that shadows an import and exits success
 ## `[run]`
 
 `[run]` accepts `timeout`, a recommended launcher timeout in seconds from 1 to 86400 (default 600). SHIT exports this value and never launches the tool.
+
+## `[dispatch]`
+
+The dispatcher checks elapsed monotonic time between items; an individual exporter can run longer than the limit.
+
+| Key | Default | Effect |
+|---|---|---|
+| `limit` | `100` | Maximum items per pass, 1 to 1000. |
+| `max_seconds` | `60` | Maximum elapsed seconds before starting another item, 1 to 3600. |

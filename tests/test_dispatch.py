@@ -101,3 +101,60 @@ class DispatchTests(AdapterCase):
         self.assertEqual(
             store_queue.status(self.proj, now=self.tick(100000))["a"]["state"], "failed"
         )
+
+    def test_bounded_pass_continues_without_duplicate_exports(self):
+        for name in ("a", "b", "c"):
+            self.task(name)
+        seen = []
+        export = lambda task, lease: seen.append(task)
+        first = dispatch.dispatch_pass(
+            self.proj, export, now=self.tick(), config={"dispatch": {"limit": 2}}
+        )
+        self.assertEqual(
+            (first["stopped_early"], first["reason"], first["untouched"]),
+            (True, "item-limit", 1),
+        )
+        self.assertEqual(self.status()["c"]["state"], "ready")
+        second = dispatch.dispatch_pass(
+            self.proj, export, now=self.tick(), config={"dispatch": {"limit": 2}}
+        )
+        self.assertEqual(seen, ["a", "b", "c"])
+        self.assertFalse(second["stopped_early"])
+
+    def test_time_limit_uses_monotonic_clock(self):
+        for name in ("a", "b"):
+            self.task(name)
+        times = iter([0, 0, 2])
+        result = dispatch.dispatch_pass(
+            self.proj,
+            lambda *_: None,
+            now=self.tick(),
+            max_seconds=1,
+            clock=lambda: next(times),
+        )
+        self.assertEqual((result["reason"], result["untouched"]), ("time-limit", 1))
+        self.assertEqual(self.status()["b"]["state"], "ready")
+
+    def test_dispatch_bounds_rejected(self):
+        from shit import config
+
+        for key, ceiling in (("limit", 1000), ("max_seconds", 3600)):
+            for value in (0, -1, ceiling + 1):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(config.ContractError):
+                        config.parse(
+                            f"schema_version = 1\n[dispatch]\n{key} = {value}\n"
+                        )
+                    with self.assertRaises(config.ContractError):
+                        dispatch.dispatch_pass(
+                            self.proj, lambda *_: None, now=self.tick(), **{key: value}
+                        )
+
+    def test_capacity_leaves_remaining_ready(self):
+        for name in ("a", "b"):
+            self.task(name)
+        result = dispatch.dispatch_pass(
+            self.proj, lambda *_: None, now=self.tick(), capacity=1
+        )
+        self.assertEqual((result["reason"], result["untouched"]), ("capacity", 1))
+        self.assertEqual(self.status()["b"]["state"], "ready")

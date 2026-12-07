@@ -1,5 +1,8 @@
 """Export queue work after recording its running intent."""
 
+import time
+
+from . import config as config_mod
 from . import store_queue
 
 
@@ -14,11 +17,21 @@ class AdapterMissing(Exception):
 class _Summary(tuple):
     """A small immutable, string-keyed result."""
 
-    def __new__(cls, counts, entries):
-        return super().__new__(cls, (counts, entries))
+    def __new__(cls, counts, entries, reason, untouched):
+        return super().__new__(
+            cls, (counts, entries, reason is not None, reason, untouched)
+        )
 
     def __getitem__(self, key):
-        return super().__getitem__({"counts": 0, "entries": 1}[key])
+        return super().__getitem__(
+            {
+                "counts": 0,
+                "entries": 1,
+                "stopped_early": 2,
+                "reason": 3,
+                "untouched": 4,
+            }[key]
+        )
 
 
 class _Counts(tuple):
@@ -30,22 +43,45 @@ def dispatch_pass(
     project,
     exporter,
     *,
-    limit,
+    limit=None,
     now,
+    max_seconds=None,
+    clock=time.monotonic,
+    capacity=None,
     config=None,
     provider_policy=None,
     busy_timeout_ms=None,
 ):
     """Claim and export up to limit ready tasks in queue order."""
-    if type(limit) is not int or limit < 0:
-        raise ValueError("limit must be a non-negative integer")
-    options = {"now": now, "config": config, "busy_timeout_ms": busy_timeout_ms}
+    settings = dict(config or {})
+    project_config = config_mod.read_in(project) or {} if config is None else {}
+    bounds = settings.pop("dispatch", project_config.get("dispatch", {}))
+    if not isinstance(bounds, dict):
+        raise config_mod.rejected("dispatch: must be a table")
+    limit = bounds.get("limit", 100) if limit is None else limit
+    max_seconds = bounds.get("max_seconds", 60) if max_seconds is None else max_seconds
+    config_mod._check_value("dispatch_limit", limit)
+    config_mod._check_value("dispatch_seconds", max_seconds)
+    if capacity is not None and (type(capacity) is not int or capacity < 1):
+        raise ValueError("capacity must be a positive integer")
+    started = clock()
+    options = {"now": now, "config": settings, "busy_timeout_ms": busy_timeout_ms}
     snapshot = store_queue.status(project, **options)
     entries = []
-    for task_id in (
-        task for task, state in snapshot.items() if state["state"] == "ready"
-    ):
+    ready = [task for task, state in snapshot.items() if state["state"] == "ready"]
+    active = sum(
+        state["state"] in ("dispatched", "running") for state in snapshot.values()
+    )
+    reason = None
+    for task_id in ready:
         if len(entries) >= limit:
+            reason = "item-limit"
+            break
+        if clock() - started >= max_seconds:
+            reason = "time-limit"
+            break
+        if capacity is not None and active >= capacity:
+            reason = "capacity"
             break
         request = {
             "task_id": task_id,
@@ -80,8 +116,14 @@ def dispatch_pass(
             entries.append((task_id, "failed", reason))
         else:
             entries.append((task_id, "exported", None))
+            active += 1
     counts = {
         outcome: sum(entry[1] == outcome for entry in entries)
         for outcome in ("exported", "failed")
     }
-    return _Summary(_Counts((counts["exported"], counts["failed"])), tuple(entries))
+    return _Summary(
+        _Counts((counts["exported"], counts["failed"])),
+        tuple(entries),
+        reason,
+        len(ready) - len(entries),
+    )

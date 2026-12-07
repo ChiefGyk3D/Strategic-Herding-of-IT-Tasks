@@ -165,6 +165,7 @@ SCHEMA = {
     "yardstick": {name: "weight" for name in WEIGHT_KEYS},
     "store": {"backend": "backend", "busy_timeout_ms": "timeout"},
     "run": {"timeout": "run_timeout"},
+    "dispatch": {"limit": "dispatch_limit", "max_seconds": "dispatch_seconds"},
     "idle": {
         "mode": "idlemode",
         "capacity": "capacity",
@@ -224,6 +225,7 @@ REQUIRED = {
 DEFAULTS = {
     "approval": {"no_key_ack_days": 90},
     "run": {"timeout": 600},
+    "dispatch": {"limit": 100, "max_seconds": 60},
     "roles": {"names": ["implementer", "reviewer", "researcher", "planner"]},
     "privacy": {"scan": True},
     "limits": {"on_exceed": "warn"},
@@ -424,6 +426,13 @@ def _check_value(kind, value):
     if kind == "approval_days":
         if type(value) is not int or not 1 <= value <= 365:
             raise rejected("approval: no_key_ack_days must be an integer from 1 to 365")
+        return value
+    if kind in ("dispatch_limit", "dispatch_seconds"):
+        ceiling = 1000 if kind == "dispatch_limit" else 3600
+        if type(value) is not int or not 1 <= value <= ceiling:
+            raise rejected(
+                f"dispatch: {kind[9:]} must be an integer from 1 to {ceiling}"
+            )
         return value
     if kind == "run_timeout":
         if type(value) is not int or not 1 <= value <= 86400:
