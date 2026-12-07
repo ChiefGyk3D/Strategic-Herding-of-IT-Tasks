@@ -6,7 +6,8 @@ Apply and review steps are claimed by their own commands.
 import time
 
 from . import config as config_mod
-from . import store, store_queue
+from . import routing, store, store_queue
+from .errors import ContractError
 
 
 class PlanRefused(Exception):
@@ -39,7 +40,9 @@ class _Summary(tuple):
 
 class _Counts(tuple):
     def __getitem__(self, key):
-        return super().__getitem__({"exported": 0, "failed": 1}[key])
+        return super().__getitem__(
+            {"exported": 0, "failed": 1, "held": 2, "held-for-capacity": 3}[key]
+        )
 
 
 def dispatch_pass(
@@ -61,13 +64,16 @@ def dispatch_pass(
         project_config = config_mod.read_in(project) or {}
     else:
         project_config = config
-    bounds = settings.pop("dispatch", project_config.get("dispatch", {}))
+    settings = dict(project_config)
+    bounds = settings.pop("dispatch", {})
     if not isinstance(bounds, dict):
         raise config_mod.rejected("dispatch: must be a table")
     limit = bounds.get("limit", 100) if limit is None else limit
     max_seconds = bounds.get("max_seconds", 60) if max_seconds is None else max_seconds
     config_mod._check_value("dispatch_limit", limit)
     config_mod._check_value("dispatch_seconds", max_seconds)
+    task_class = bounds.get("task_class", "implementer-well-specified")
+    config_mod._check_value("dispatch_task_class", task_class)
     lease_seconds = bounds.get("lease_seconds", 900)
     config_mod._check_value("dispatch_lease_seconds", lease_seconds)
     settings["lease_ttl_seconds"] = lease_seconds
@@ -116,6 +122,21 @@ def dispatch_pass(
             continue
         presented = {key: lease[key] for key in ("task_id", "lease_id", "generation")}
         try:
+            routing.resolve(settings, task_class)
+        except Exception as exc:  # noqa: BLE001 - fail closed without exposing details
+            reason = (
+                "routing-refused" if isinstance(exc, ContractError) else "routing-error"
+            )
+            try:
+                store_queue.hold(
+                    project, presented, "owner", reason, "routing", **options
+                )
+            except Exception:  # noqa: BLE001 - expiry recovers the dispatched lease
+                entries.append((task_id, "failed", "queue"))
+            else:
+                entries.append((task_id, "held", reason))
+            continue
+        try:
             store_queue.start(project, presented, **options)
         except Exception:  # noqa: BLE001 - release a claimed lease on start failure
             try:
@@ -143,10 +164,15 @@ def dispatch_pass(
             active += 1
     counts = {
         outcome: sum(entry[1] == outcome for entry in entries)
-        for outcome in ("exported", "failed")
+        for outcome in ("exported", "failed", "held", "held-for-capacity")
     }
     return _Summary(
-        _Counts((counts["exported"], counts["failed"])),
+        _Counts(
+            tuple(
+                counts[name]
+                for name in ("exported", "failed", "held", "held-for-capacity")
+            )
+        ),
         tuple(entries),
         stop_reason,
         len(ready) - len(entries),

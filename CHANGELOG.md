@@ -1,5 +1,7 @@
 # Changelog
 
+- Check configured task-class routing after a dispatch claim and hold refused tasks before launch.
+
 
 - Correct dispatch stop reporting, provider capacity handling, lease release, and script worker attribution.
 - Document dispatch ordering, recovery, bounds, and report-import handoff.

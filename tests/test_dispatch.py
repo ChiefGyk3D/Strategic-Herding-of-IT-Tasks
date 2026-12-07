@@ -11,6 +11,97 @@ from shit import dispatch, store_queue, store_tasks
 
 
 class DispatchTests(AdapterCase):
+    def test_routing_refused_before_start(self):
+        self.task("a")
+        events = []
+        claim, hold = store_queue.claim, store_queue.hold
+
+        def record_claim(*args, **kwargs):
+            events.append("claim")
+            return claim(*args, **kwargs)
+
+        def record_hold(*args, **kwargs):
+            events.append("hold")
+            return hold(*args, **kwargs)
+
+        with (
+            mock.patch.object(store_queue, "claim", side_effect=record_claim),
+            mock.patch.object(store_queue, "hold", side_effect=record_hold),
+            mock.patch.object(store_queue, "start") as start,
+        ):
+            export = mock.Mock()
+            result = dispatch.dispatch_pass(
+                self.proj,
+                export,
+                now=self.tick(),
+                config={"dispatch": {"task_class": "security-review"}},
+            )
+        self.assertEqual(events, ["claim", "hold"])
+        start.assert_not_called()
+        export.assert_not_called()
+        self.assertEqual(result["entries"], (("a", "held", "routing-refused"),))
+        self.assertEqual(result["counts"]["held"], 1)
+        self.assertEqual(self.status()["a"]["state"], "hold-owner")
+
+    def test_routing_error_and_configured_class(self):
+        self.task("a")
+        with mock.patch("shit.routing.resolve", side_effect=RuntimeError("secret")):
+            result = dispatch.dispatch_pass(
+                self.proj, mock.Mock(), now=self.tick(), config={}
+            )
+        self.assertEqual(result["entries"], (("a", "held", "routing-error"),))
+        self.task("b")
+        result = dispatch.dispatch_pass(
+            self.proj,
+            mock.Mock(),
+            now=self.tick(),
+            config={"dispatch": {"task_class": "implementer-well-specified"}},
+        )
+        self.assertEqual(result["entries"], (("b", "exported", None),))
+
+    def test_routing_capacity_accounts_for_every_task(self):
+        for i in range(12):
+            self.task(f"t{i:02}")
+        from shit import routing
+
+        original = routing.resolve
+        calls = iter(range(12))
+
+        def resolve(*args, **kwargs):
+            if next(calls) % 2 == 0:
+                return original({}, "security-review")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(routing, "resolve", side_effect=resolve):
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), config={}, capacity=3
+            )
+        entries = {entry[0]: entry[1] for entry in result["entries"]}
+        states = self.status()
+        for task, state in states.items():
+            if task in entries:
+                self.assertIn(
+                    (entries[task], state["state"]),
+                    (
+                        ("held", "hold-owner"),
+                        ("exported", "running"),
+                        ("failed", "failed"),
+                        ("held-for-capacity", "ready"),
+                    ),
+                )
+            else:
+                self.assertEqual(
+                    (result["reason"], state["state"]), ("capacity", "ready")
+                )
+        self.assertEqual(result["counts"]["held"], 3)
+
+    def test_dispatch_task_class_config_validation(self):
+        from shit import config
+
+        config.parse(GOOD + '\n[dispatch]\ntask_class = "lead"\n')
+        with self.assertRaises(config.ContractError):
+            config.parse(GOOD + '\n[dispatch]\ntask_class = "unknown"\n')
+
     def test_export_follows_running_intent(self):
         self.task("a")
         seen = []

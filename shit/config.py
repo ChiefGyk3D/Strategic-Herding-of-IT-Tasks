@@ -169,6 +169,7 @@ SCHEMA = {
         "limit": "dispatch_limit",
         "max_seconds": "dispatch_seconds",
         "lease_seconds": "dispatch_lease_seconds",
+        "task_class": "dispatch_task_class",
     },
     "idle": {
         "mode": "idlemode",
@@ -437,6 +438,10 @@ def _check_value(kind, value):
             raise rejected(
                 f"dispatch: {kind[9:]} must be an integer from 1 to {ceiling}"
             )
+        return value
+    if kind == "dispatch_task_class":
+        if not isinstance(value, str) or value not in routing.TASK_CLASSES:
+            raise rejected("dispatch: task_class must be a known task class")
         return value
     if kind == "dispatch_lease_seconds":
         if type(value) is not int or not 60 <= value <= 86400:

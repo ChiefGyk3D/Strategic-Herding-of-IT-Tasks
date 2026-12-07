@@ -29,7 +29,7 @@ Provider caps coordinate cooperating callers sharing one store and the same poli
 
 ## Dispatch pass
 
-`dispatch_pass` visits ready tasks in queue order up to its limit. For each item it claims a lease, records the running intent with `start`, then calls the exporter with the task ID and lease. The claim uses the queue provider policy; this pass does not perform a separate model routing check. Successful exports remain running. The launcher result is intended to return through the report import tracked in issue 234; that import is not implemented by this pass.
+`dispatch_pass` visits ready tasks in queue order up to its limit. For each item it claims a lease, checks routing with `dispatch.task_class`, records the running intent with `start`, then calls the exporter with the task ID and lease. The claim uses the queue provider policy. Task records have no per-task class; that is future work. A refusal ends the lease on owner hold before start or export. Successful exports remain running. The launcher result is intended to return through the report import tracked in issue 234; that import is not implemented by this pass.
 
 A successful claim is serialized by the store and a competing claim cannot claim the same live lease. Recording `running` before export means an interruption leaves the task running until expiry, which moves it to failed rather than automatically launching it again. An operator must explicitly retry failed work; expiry does not stop an already running launcher, so check it before retrying. This at-most-once protection applies to automatic dispatch, not an operator retry while an earlier launcher is still active.
 
@@ -40,3 +40,13 @@ A dispatch pass checks its configured item and elapsed-time bounds before each i
 Set `dispatch.lease_seconds` (default 900, maximum 86400 seconds) longer than the expected launcher run time so the running lease remains valid. If it expires, the next queue mutation fails the running task; an operator can use `shit queue retry TASK` to reopen it. Expiry does not stop a launcher that is still running.
 
 The dispatcher claims the first `draft` step as the `dispatcher` script; apply and review steps are claimed by their own commands. With a single configured provider, a provider capacity refusal leaves the task ready, records `held-for-capacity`, and ends the pass. A start failure after a claim triggers a best-effort release; expiry remains the recovery path if release fails. Per-task failure reasons do not indicate that a pass stopped early.
+
+| Dispatch reason class | Meaning |
+|---|---|
+| `routing-refused` | Routing rejected the configured task class. |
+| `routing-error` | Routing failed unexpectedly; details are not recorded. |
+| `queue` | A queue operation failed; lease expiry is the recovery path. |
+| `plan-refused`, `adapter-missing`, `exporter-error` | Exporter failure categories. |
+| `capacity` | Provider capacity prevented the claim. |
+
+Counts include `exported`, `failed`, `held`, and `held-for-capacity`.
