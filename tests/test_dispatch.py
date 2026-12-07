@@ -1,5 +1,10 @@
 """Dispatch pass integration tests using the queue adapter's real store."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
+
+from test_config import GOOD
 from test_store_queue_adapter import AdapterCase
 
 from shit import dispatch, store_queue, store_tasks
@@ -149,6 +154,84 @@ class DispatchTests(AdapterCase):
                         dispatch.dispatch_pass(
                             self.proj, lambda *_: None, now=self.tick(), **{key: value}
                         )
+
+    def test_configured_lease_duration_and_bounds(self):
+        from shit import config, store
+
+        self.task("a")
+        leases = []
+        dispatch.dispatch_pass(
+            self.proj,
+            lambda task, lease: leases.append(lease),
+            now=self.tick(),
+            config={"dispatch": {"lease_seconds": 120}},
+        )
+        self.assertEqual(
+            leases[0]["expires_at"], store._plus(leases[0]["claimed_at"], 120)
+        )
+        for value in (0, 59, 86401, True):
+            with self.subTest(value=value), self.assertRaises(config.ContractError):
+                config.parse(
+                    GOOD + f"\n[dispatch]\nlease_seconds = {str(value).lower()}\n"
+                )
+        for value in (60, 86400):
+            config.parse(GOOD + f"\n[dispatch]\nlease_seconds = {value}\n")
+
+    def test_simultaneous_passes_export_only_claimed_tasks_once(self):
+        for i in range(12):
+            self.task(f"t{i:02}")
+        now = self.tick()
+        barrier = threading.Barrier(2, timeout=30)
+        lock = threading.Lock()
+        seen = []
+        claimed = {}
+        original_status = store_queue.status
+        original_claim = store_queue.claim
+
+        def snapshot(*args, **kwargs):
+            result = original_status(*args, **kwargs)
+            barrier.wait()
+            return result
+
+        def claim(*args, **kwargs):
+            lease = original_claim(*args, **kwargs)
+            with lock:
+                claimed[(threading.get_ident(), lease["task_id"])] = lease["lease_id"]
+            return lease
+
+        def export(task, lease):
+            with lock:
+                seen.append(
+                    (
+                        task,
+                        lease["lease_id"],
+                        claimed.get((threading.get_ident(), task)),
+                    )
+                )
+
+        with (
+            mock.patch.object(store_queue, "status", side_effect=snapshot),
+            mock.patch.object(store_queue, "claim", side_effect=claim),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            futures = [
+                pool.submit(
+                    dispatch.dispatch_pass,
+                    self.proj,
+                    export,
+                    now=now,
+                    config={},
+                    busy_timeout_ms=30000,
+                )
+                for _ in range(2)
+            ]
+            results = [future.result(timeout=60) for future in futures]
+        self.assertCountEqual(
+            [item[0] for item in seen], [f"t{i:02}" for i in range(12)]
+        )
+        self.assertTrue(all(lease_id == claimed_id for _, lease_id, claimed_id in seen))
+        self.assertEqual(sum(result["counts"]["exported"] for result in results), 12)
+        self.consistent()
 
     def test_capacity_leaves_remaining_ready(self):
         for name in ("a", "b"):

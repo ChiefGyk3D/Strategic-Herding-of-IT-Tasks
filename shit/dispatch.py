@@ -62,6 +62,12 @@ def dispatch_pass(
     max_seconds = bounds.get("max_seconds", 60) if max_seconds is None else max_seconds
     config_mod._check_value("dispatch_limit", limit)
     config_mod._check_value("dispatch_seconds", max_seconds)
+    lease_seconds = bounds.get("lease_seconds", 900)
+    config_mod._check_value("dispatch_lease_seconds", lease_seconds)
+    settings["lease_ttl_seconds"] = lease_seconds
+    settings["lease_max_seconds"] = max(
+        settings.get("lease_max_seconds", 14400), lease_seconds
+    )
     if capacity is not None and (type(capacity) is not int or capacity < 1):
         raise ValueError("capacity must be a positive integer")
     started = clock()

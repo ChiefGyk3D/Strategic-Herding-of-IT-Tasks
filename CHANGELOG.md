@@ -1,5 +1,7 @@
 # Changelog
 
+- Configure the lease duration requested for each dispatch claim.
+
 - Bound dispatch passes by configurable item and elapsed-time limits, reporting untouched work and stop reasons.
 
 

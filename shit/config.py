@@ -165,7 +165,11 @@ SCHEMA = {
     "yardstick": {name: "weight" for name in WEIGHT_KEYS},
     "store": {"backend": "backend", "busy_timeout_ms": "timeout"},
     "run": {"timeout": "run_timeout"},
-    "dispatch": {"limit": "dispatch_limit", "max_seconds": "dispatch_seconds"},
+    "dispatch": {
+        "limit": "dispatch_limit",
+        "max_seconds": "dispatch_seconds",
+        "lease_seconds": "dispatch_lease_seconds",
+    },
     "idle": {
         "mode": "idlemode",
         "capacity": "capacity",
@@ -225,7 +229,7 @@ REQUIRED = {
 DEFAULTS = {
     "approval": {"no_key_ack_days": 90},
     "run": {"timeout": 600},
-    "dispatch": {"limit": 100, "max_seconds": 60},
+    "dispatch": {"limit": 100, "max_seconds": 60, "lease_seconds": 900},
     "roles": {"names": ["implementer", "reviewer", "researcher", "planner"]},
     "privacy": {"scan": True},
     "limits": {"on_exceed": "warn"},
@@ -432,6 +436,12 @@ def _check_value(kind, value):
         if type(value) is not int or not 1 <= value <= ceiling:
             raise rejected(
                 f"dispatch: {kind[9:]} must be an integer from 1 to {ceiling}"
+            )
+        return value
+    if kind == "dispatch_lease_seconds":
+        if type(value) is not int or not 60 <= value <= 86400:
+            raise rejected(
+                "dispatch: lease_seconds must be an integer from 60 to 86400"
             )
         return value
     if kind == "run_timeout":

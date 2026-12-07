@@ -248,3 +248,4 @@ The dispatcher checks elapsed monotonic time between items; an individual export
 |---|---|---|
 | `limit` | `100` | Maximum items per pass, 1 to 1000. |
 | `max_seconds` | `60` | Maximum elapsed seconds before starting another item, 1 to 3600. |
+| `lease_seconds` | `900` | Duration requested for each claim, 60 to 86400 seconds. |
