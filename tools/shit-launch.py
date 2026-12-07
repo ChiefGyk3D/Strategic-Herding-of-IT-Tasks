@@ -274,6 +274,11 @@ def _run(plan, interrupted_flag):
         after_open_cwd()
         if interrupted_flag():
             raise Refusal("interrupted")
+
+        def enter_cwd():
+            os.fchdir(cwd_fd)
+            os.close(cwd_fd)
+
         # Pin relative argv[0] to the opened directory in the child.
         child = subprocess.Popen(
             plan["argv"],
@@ -283,7 +288,7 @@ def _run(plan, interrupted_flag):
             stderr=subprocess.PIPE,
             start_new_session=True,
             pass_fds=(cwd_fd,),
-            preexec_fn=lambda: os.fchdir(cwd_fd),  # noqa: PLW1509
+            preexec_fn=enter_cwd,  # noqa: PLW1509
         )
         after_spawn()
         os.close(cwd_fd)

@@ -828,6 +828,47 @@ class LauncherTests(unittest.TestCase):
         finally:
             cleanup_holder()
 
+    def test_cwd_descriptor_closed_after_exec(self):
+        cwd_stat = self.root.stat()
+        code = """
+import json, os, stat, sys
+device, inode = map(int, sys.argv[1:])
+os.chdir('/')
+found = []
+fds = os.listdir('/proc/self/fd') if sys.platform.startswith('linux') else range(3, 256)
+for entry in fds:
+    fd = int(entry)
+    if fd < 3:
+        continue
+    try:
+        target = os.readlink('/proc/self/fd/' + str(fd)) if sys.platform.startswith('linux') else ''
+        info = os.fstat(fd)
+    except OSError:
+        continue
+    if stat.S_ISDIR(info.st_mode) and (info.st_dev, info.st_ino) == (device, inode):
+        found.append([fd, target])
+print(json.dumps(found))
+"""
+        self.plan["argv"] = [
+            sys.executable,
+            "-c",
+            code,
+            str(cwd_stat.st_dev),
+            str(cwd_stat.st_ino),
+        ]
+        output = self.root / "output"
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), "-", "--save-output", str(output)],
+            input=json.dumps(self.plan),
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["exit_status"], 0)
+        self.assertEqual(json.loads(json.loads(output.read_text())["stdout"]), [])
+
     def test_cwd_race_pins_open_directory(self):
         import importlib.util
 

@@ -1,5 +1,7 @@
 # Changelog
 
+- Close the pinned working-directory descriptor in the child before exec.
+
 - Make launcher permission tests independent of the caller’s umask.
 
 - Refuse symlinks in plan path components, honor late captured signals, and clarify metadata comparison limits.
