@@ -61,3 +61,5 @@ A `shit dispatch --dry-run` previews routing and export outcomes from the curren
 ### Plan files
 
 Dispatch writes plans under `.shit/exports` by default, or an explicitly configured single child of `.shit`. The directory must be owned by the user and inaccessible to group and others; newly created directories have mode 0700. Plans are named `TASK-GENERATION.json`, have mode 0600, and are never overwritten. An existing plan or temporary plan for the task blocks export; after checking it was not run, move or archive it outside the export directory before retrying. A private temporary file is synced before an atomic link publishes the plan; the directory is synced as well. Treat plans as sensitive as their briefs.
+
+The export directory may contain at most 10,000 entries; a larger directory is refused and the task fails with `plan-refused`. Archive the earlier plan outside the export directory before retrying a task; otherwise an existing plan or temporary plan blocks a new generation.

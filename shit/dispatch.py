@@ -14,6 +14,9 @@ from . import adapters, queue_records, routing, run, store, store_queue
 from . import config as config_mod
 from .errors import PRECONDITION, ContractError, ShitError
 
+MAX_EXPORT_DIRECTORY_ENTRIES = 10000
+TOO_MANY_ENTRIES = "dispatch: the export directory has too many entries"
+
 
 class PlanRefused(Exception):
     """The exporter refused the plan."""
@@ -26,9 +29,17 @@ class AdapterMissing(Exception):
 class _Summary(tuple):
     """A small immutable, string-keyed result."""
 
-    def __new__(cls, counts, entries, reason, untouched):
+    def __new__(cls, counts, entries, reason, untouched, directory_overflow=False):
         return super().__new__(
-            cls, (counts, entries, reason is not None, reason, untouched)
+            cls,
+            (
+                counts,
+                entries,
+                reason is not None,
+                reason,
+                untouched,
+                directory_overflow,
+            ),
         )
 
     def __getitem__(self, key):
@@ -39,6 +50,7 @@ class _Summary(tuple):
                 "stopped_early": 2,
                 "reason": 3,
                 "untouched": 4,
+                "directory_overflow": 5,
             }[key]
         )
 
@@ -103,6 +115,7 @@ def dispatch_pass(
         state["state"] in ("dispatched", "running") for state in snapshot.values()
     )
     stop_reason = None
+    directory_overflow = False
     for task_id in ready:
         if len(entries) >= limit:
             stop_reason = "item-limit"
@@ -190,6 +203,7 @@ def dispatch_pass(
                 filename = exporter(task_id, lease)
         except Exception as exc:  # noqa: BLE001 - isolate each task without exposing exception text
             if isinstance(exc, PlanRefused):
+                directory_overflow |= str(exc) == TOO_MANY_ENTRIES
                 outcome_reason = (
                     "plan-exists" if str(exc) == "plan-exists" else "plan-refused"
                 )
@@ -221,6 +235,7 @@ def dispatch_pass(
         tuple(entries),
         stop_reason,
         len(ready) - len(entries),
+        directory_overflow,
     )
 
 
@@ -318,13 +333,17 @@ def plan_exporter(project, output_dir, settings=None):
             directory = open_directory(False)
             try:
                 pattern = re.compile(re.escape(task_id) + r"-[0-9]+\.json\Z")
-                if any(
-                    pattern.fullmatch(entry)
-                    or re.fullmatch(
-                        r"\.plan-" + re.escape(task_id) + r"-[0-9a-f]{32}", entry
-                    )
-                    for entry in os.listdir(directory)
-                ):
+                found = False
+                with os.scandir(directory) as entries:
+                    for count, entry in enumerate(entries, 1):
+                        if count > MAX_EXPORT_DIRECTORY_ENTRIES:
+                            raise PlanRefused(TOO_MANY_ENTRIES)
+                        if pattern.fullmatch(entry.name) or re.fullmatch(
+                            r"\.plan-" + re.escape(task_id) + r"-[0-9a-f]{32}",
+                            entry.name,
+                        ):
+                            found = True
+                if found:
                     raise PlanRefused("plan-exists")
                 temporary = ".plan-" + task_id + "-" + secrets.token_hex(16)
                 fd = os.open(

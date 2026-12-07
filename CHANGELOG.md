@@ -1,5 +1,7 @@
 # Changelog
 - Publish dispatch plans atomically and refuse unsafe task IDs.
+- Bound export directory scans and preserve existing plans across retries.
+
 - Dispatch uses one routing snapshot, respects provider order, preserves published plans and reports failed tasks.
 - Queue enqueue reports the state recorded by its transaction.
 

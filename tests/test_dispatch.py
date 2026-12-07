@@ -1090,3 +1090,164 @@ class RoundOneTests(AdapterCase):
         )
         self.assertEqual(result["reason"], "capacity")
         self.assertEqual(self.status()["c"]["state"], "ready")
+
+    def test_export_directory_entry_limit(self):
+        import os
+
+        from _helpers import BRIEF
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit/briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        folder = self.repo / ".shit/exports"
+        seed = self.repo / "seed"
+        seed.touch()
+        for number in range(10000):
+            os.link(seed, folder / f"entry-{number}")
+        name = export("a", {"generation": 1})
+        (folder / name).unlink()
+        os.link(seed, folder / "extra")
+        with self.assertRaises(dispatch.PlanRefused) as caught:
+            export("a", {"generation": 1})
+        self.assertEqual(
+            str(caught.exception), "dispatch: the export directory has too many entries"
+        )
+        import io
+
+        from shit import cli_dispatch
+
+        err = io.StringIO()
+        with mock.patch.object(
+            cli_dispatch.cli_tasks.commands, "_now", return_value=self.tick()
+        ):
+            self.assertEqual(cli_dispatch.main([], cwd=str(self.repo), stderr=err), 14)
+        self.assertIn(
+            "dispatch: the export directory has too many entries", err.getvalue()
+        )
+        self.assertEqual(self.status()["a"]["state"], "failed")
+
+    def test_snapshot_survives_configuration_edit(self):
+        import json
+
+        from _helpers import BRIEF
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        (self.repo / ".shit/briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        (self.repo / "config.toml").write_text(
+            GOOD
+            + '\n[run]\nadapter = "codex"\n[dispatch]\ntask_class = "adversarial-security-review"\n[routing]\nmodels = ["model-x"]\ncyber_model = "model-x"\n[routing.tasks.adversarial-security-review]\nmodels = ["model-x"]\n'
+        )
+        original = dispatch.config_mod.read_in
+
+        def edited(project):
+            result = original(project)
+            (self.repo / "config.toml").write_text(
+                GOOD + '\n[run]\nadapter = "prompt"\n'
+            )
+            return result
+
+        with mock.patch.object(
+            dispatch.config_mod, "read_in", side_effect=edited
+        ) as read:
+            self.assertEqual(cli_dispatch.main([], cwd=str(self.repo)), 0)
+        self.assertGreaterEqual(read.call_count, 1)
+        data = json.loads((self.repo / ".shit/exports/a-1.json").read_text())
+        self.assertIn("model-x", data["argv"])
+        self.assertEqual(data["adapter"], "codex")
+
+    def test_unlink_failure_after_publication(self):
+        import os
+
+        from _helpers import BRIEF
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit/briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        unlink = os.unlink
+
+        def fail_temp(path, *args, **kwargs):
+            if isinstance(path, str) and path.startswith(".plan-a-"):
+                raise OSError("failure")
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch.object(os, "unlink", side_effect=fail_temp):
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "exported", "a-1.json"),))
+        self.assertEqual(self.status()["a"]["state"], "running")
+        self.assertTrue((self.repo / ".shit/exports/a-1.json").exists())
+
+    def test_temporary_plan_blocks_export(self):
+        from _helpers import BRIEF
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit/briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        (self.repo / ".shit/exports" / (".plan-a-" + "a" * 32)).touch()
+        result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-exists"),))
+
+    def test_directory_mode_matrix(self):
+        import os
+
+        from shit.errors import ShitError
+
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        folder = self.repo / ".shit/exports"
+        folder.mkdir()
+        for mode in (0o755, 0o744, 0o711, 0o710, 0o701):
+            folder.chmod(mode)
+            with self.subTest(mode=mode), self.assertRaises(ShitError) as caught:
+                dispatch.plan_exporter(self.proj, None)
+            self.assertEqual(
+                caught.exception.message,
+                "dispatch: the export directory is not private (chmod 700)",
+            )
+        for mode in (0o700, 0o500):
+            folder.chmod(mode)
+            dispatch.plan_exporter(self.proj, None)
+        folder.chmod(0o700)
+        folder.rmdir()
+        for mask in (0, 0o2, 0o22, 0o77):
+            old = os.umask(mask)
+            try:
+                dispatch.plan_exporter(self.proj, None)
+            finally:
+                os.umask(old)
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+            folder.rmdir()
+
+    def test_second_generation_requires_archive(self):
+        from _helpers import BRIEF
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit/briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        folder = self.repo / ".shit/exports"
+        self.assertEqual(
+            dispatch.dispatch_pass(self.proj, export, now=self.tick())["counts"][
+                "exported"
+            ],
+            1,
+        )
+        first = folder / "a-1.json"
+        before = (first.read_bytes(), first.stat().st_mtime_ns)
+        store_queue.retry_task(self.proj, "a", now=self.tick(901))
+        result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-exists"),))
+        self.assertEqual([p.name for p in folder.iterdir()], ["a-1.json"])
+        self.assertEqual((first.read_bytes(), first.stat().st_mtime_ns), before)
+        first.rename(self.repo / "archived.json")
+        store_queue.retry_task(self.proj, "a", now=self.tick())
+        result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "exported", "a-3.json"),))
