@@ -1,5 +1,7 @@
 # Changelog
 
+- Report `group_signaled` when the launcher sends the cleanup signal; this does not indicate a leftover process.
+
 - Pin the launcher working directory, reserve process IDs through cleanup, and bound post-exit stream draining.
 
 - The optional launcher reports specific fixed refusal reasons and cleans up remaining process-group members after the main child exits.

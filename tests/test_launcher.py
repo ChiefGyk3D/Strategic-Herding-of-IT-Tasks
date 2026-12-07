@@ -132,7 +132,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         record = json.loads(result.stdout)
         self.assertFalse(record["timed_out"])
-        self.assertTrue(record["group_cleaned"])
+        self.assertTrue(record["group_signaled"])
         pid = int(json.loads(output.read_text())["stdout"].strip())
         import time
 
@@ -223,7 +223,8 @@ class LauncherTests(unittest.TestCase):
         link = self.root / "link"
         link.symlink_to(self.root)
         self.plan["cwd"] = str(link)
-        self.assertEqual(self.run_plan().returncode, 24)
+        result = self.run_plan()
+        self.assertEqual((result.returncode, result.stderr), (24, "cwd-invalid\n"))
 
     def test_escaped_pipe_holder_is_abandoned(self):
         import os
@@ -246,6 +247,15 @@ class LauncherTests(unittest.TestCase):
             timeout=3600,
         )
         start = time.monotonic()
+
+        def cleanup_holder():
+            if pidfile.exists():
+                try:
+                    os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        self.addCleanup(cleanup_holder)
         try:
             result = self.run_plan()
             self.assertLess(time.monotonic() - start, 5)
@@ -253,8 +263,118 @@ class LauncherTests(unittest.TestCase):
             self.assertTrue(record["streams_abandoned"])
             self.assertTrue(record["stdout_truncated"])
         finally:
+            cleanup_holder()
+
+    def test_cwd_race_pins_open_directory(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("launcher", LAUNCHER)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        original = self.root / "original"
+        evil = self.root / "evil"
+        original.mkdir()
+        evil.mkdir()
+        marker = self.root / "marker"
+        for directory, value in ((original, "original"), (evil, "evil")):
+            runner = directory / "runner"
+            runner.write_text(
+                f"#!{sys.executable}\nopen({str(marker)!r}, 'w').write({value!r})\n"
+            )
+            runner.chmod(0o700)
+
+        def swap():
+            original.rename(self.root / "moved")
+            original.symlink_to(evil)
+
+        launcher.after_open_cwd = swap
+        self.plan.update(cwd=str(original), argv=["./runner"])
+        launcher.run(self.plan)
+        self.assertTrue(original.is_symlink())
+        self.assertEqual(marker.read_text(), "original")
+
+    def test_cwd_permissions(self):
+        directory = self.root / "permissions"
+        directory.mkdir()
+        self.plan["cwd"] = str(directory)
+        directory.chmod(0o777)
+        result = self.run_plan()
+        self.assertEqual((result.returncode, result.stderr), (24, "cwd-invalid\n"))
+        directory.chmod(0o775)
+        self.assertEqual(self.run_plan().returncode, 0)
+
+    def test_group_signals_precede_reap(self):
+        import importlib.util
+        import os
+        import signal
+        from unittest.mock import patch
+
+        spec = importlib.util.spec_from_file_location("launcher", LAUNCHER)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        pidfile = self.root / "grandchild"
+        code = f"import os,time,pathlib; pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(30)"
+        self.plan["argv"] = [
+            sys.executable,
+            "-c",
+            "import subprocess,sys,pathlib,time; subprocess.Popen([sys.executable,'-c',sys.argv[1]]); exec('while not pathlib.Path(sys.argv[2]).exists(): time.sleep(.01)')",
+            code,
+            str(pidfile),
+        ]
+
+        def cleanup_grandchild():
             if pidfile.exists():
-                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                try:
+                    os.kill(int(pidfile.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+        self.addCleanup(cleanup_grandchild)
+        events = []
+        real_killpg = os.killpg
+        real_wait = subprocess.Popen.wait
+
+        def killpg(pid, sig):
+            events.append(
+                ("signal", sig, Path(f"/proc/{pid}/stat").read_text().split(") ")[1][0])
+            )
+            return real_killpg(pid, sig)
+
+        def wait(child, *args, **kwargs):
+            events.append(("reap",))
+            return real_wait(child, *args, **kwargs)
+
+        with (
+            patch.object(launcher.os, "killpg", side_effect=killpg),
+            patch.object(subprocess.Popen, "wait", wait),
+        ):
+            launcher.run(self.plan)
+        self.assertEqual(events[0], ("signal", signal.SIGTERM, "Z"))
+        self.assertEqual(events[-1], ("reap",))
+        pid = int(pidfile.read_text())
+        try:
+            state = Path(f"/proc/{pid}/stat").read_text().split(") ")[1][0]
+        except FileNotFoundError:
+            state = "Z"
+        self.assertEqual(state, "Z")
+
+    def test_sigterm_ignoring_child_is_killed(self):
+        import time
+
+        self.plan.update(
+            argv=[
+                sys.executable,
+                "-c",
+                "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+            ],
+            timeout=1,
+        )
+        start = time.monotonic()
+        result = self.run_plan()
+        self.assertLess(time.monotonic() - start, 4)
+        record = json.loads(result.stdout)
+        self.assertTrue(record["timed_out"])
+        self.assertEqual(record["signal"], 9)
 
     def test_environment_is_exact(self):
         import os

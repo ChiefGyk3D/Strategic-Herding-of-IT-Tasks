@@ -178,11 +178,16 @@ def open_cwd(path):
             os.close(fd)
 
 
+def after_open_cwd():
+    """Test-only hook after the working directory descriptor is opened."""
+
+
 def run(plan):
     start = time.monotonic()
     env = {name: os.environ[name] for name in plan["environment"] if name in os.environ}
     cwd_fd = open_cwd(plan["cwd"])
     try:
+        after_open_cwd()
         # This standalone launcher is single-threaded; fchdir pins relative argv[0].
         child = subprocess.Popen(
             plan["argv"],
@@ -211,7 +216,7 @@ def run(plan):
         child.stdin.close()
     deadline = start + plan["timeout"]
     timed_out = False
-    group_cleaned = False
+    group_signaled = False
     interrupted = False
     reaped = False
     cleanup_at = None
@@ -243,7 +248,7 @@ def run(plan):
             if cleanup_at is None and (exited or interrupted or now >= deadline):
                 timed_out = not exited and not interrupted and now >= deadline
                 cleanup_at = now
-                group_cleaned = signal_group(signal.SIGTERM)
+                group_signaled = signal_group(signal.SIGTERM)
                 kill_at = now + GRACE
             if kill_at is not None and now >= kill_at:
                 signal_group(signal.SIGKILL)
@@ -284,7 +289,7 @@ def run(plan):
     return (
         child.returncode,
         timed_out,
-        group_cleaned,
+        group_signaled,
         time.monotonic() - start,
         counts,
         data,
@@ -320,7 +325,7 @@ def main():
             (
                 code,
                 timed_out,
-                group_cleaned,
+                group_signaled,
                 duration,
                 counts,
                 data,
@@ -346,7 +351,7 @@ def main():
             "exit_status": code if code >= 0 else None,
             "signal": -code if code < 0 else None,
             "timed_out": timed_out,
-            "group_cleaned": group_cleaned,
+            "group_signaled": group_signaled,
             "streams_abandoned": bool(abandoned),
             "duration_seconds": round(duration, 3),
         }
