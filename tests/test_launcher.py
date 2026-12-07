@@ -219,6 +219,133 @@ class LauncherTests(unittest.TestCase):
             else:
                 os.environ["PATH"] = old
 
+    def test_cwd_symlink_component_refused(self):
+        link = self.root / "link"
+        link.symlink_to(self.root)
+        self.plan["cwd"] = str(link)
+        self.assertEqual(self.run_plan().returncode, 24)
+
+    def test_escaped_pipe_holder_is_abandoned(self):
+        import os
+        import signal
+        import time
+
+        pidfile = self.root / "pid"
+        code = f"import os,time,pathlib; os.setsid(); pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(30)"
+        self.plan.update(
+            argv=[
+                sys.executable,
+                "-c",
+                (
+                    "import subprocess,sys,pathlib,time; subprocess.Popen([sys.executable,'-c',sys.argv[1]]); "
+                    'exec("while not pathlib.Path(sys.argv[2]).exists(): time.sleep(.01)")'
+                ),
+                code,
+                str(pidfile),
+            ],
+            timeout=3600,
+        )
+        start = time.monotonic()
+        try:
+            result = self.run_plan()
+            self.assertLess(time.monotonic() - start, 5)
+            record = json.loads(result.stdout)
+            self.assertTrue(record["streams_abandoned"])
+            self.assertTrue(record["stdout_truncated"])
+        finally:
+            if pidfile.exists():
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+    def test_environment_is_exact(self):
+        import os
+        from unittest.mock import patch
+
+        target = self.root / "environment"
+        self.plan.update(
+            argv=[
+                sys.executable,
+                "-c",
+                "import os,sys; open(sys.argv[1], 'w').write('\\n'.join(sorted(os.environ)))",
+                str(target),
+            ],
+            environment=["ALLOWED", "ABSENT_EXAMPLE"],
+        )
+        with patch.dict(
+            os.environ, {"ALLOWED": "yes", "SECRET_ONE": "x", "SECRET_TWO": "y"}
+        ):
+            self.assertEqual(self.run_plan().returncode, 0)
+        self.assertEqual(target.read_text().splitlines(), ["ALLOWED", "LC_CTYPE"])
+
+    def test_saved_output_cap_and_flood_timeout(self):
+        output = self.root / "capture"
+        self.plan.update(
+            argv=[
+                sys.executable,
+                "-c",
+                "import os; os.write(1,b'x'*3000000); os.write(2,b'y'*3000000)",
+            ],
+            timeout=5,
+        )
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), "-", "--save-output", str(output)],
+            input=json.dumps(self.plan),
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        record = json.loads(result.stdout)
+        saved = json.loads(output.read_text())
+        for name in ("stdout", "stderr"):
+            self.assertEqual(len(saved[name]), 262144)
+            self.assertEqual(record[name + "_bytes"], 3000000)
+        self.plan.update(
+            argv=[
+                sys.executable,
+                "-c",
+                "import os; exec(\"while True: os.write(1,b'x'*65536)\")",
+            ],
+            timeout=1,
+        )
+        self.assertTrue(json.loads(self.run_plan().stdout)["timed_out"])
+
+    def test_interrupt_cleans_group(self):
+        import os
+        import signal
+        import time
+
+        pidfile = self.root / "child-pid"
+        self.plan.update(
+            argv=[
+                sys.executable,
+                "-c",
+                f"import os,pathlib,time; pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid())); time.sleep(30)",
+            ],
+            timeout=30,
+        )
+        proc = subprocess.Popen(
+            [sys.executable, str(LAUNCHER), "-"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        proc.stdin.write(json.dumps(self.plan))
+        proc.stdin.close()
+        for _ in range(100):
+            if pidfile.exists():
+                break
+            time.sleep(0.02)
+        self.assertTrue(pidfile.exists())
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=5), 30)
+        self.assertEqual(proc.stdout.read(), "")
+        self.assertEqual(proc.stderr.read(), "interrupted\n")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pidfile.read_text()), 0)
+        proc.stdout.close()
+        proc.stderr.close()
+
     def test_packaging_excludes_tools(self):
         import runpy
 

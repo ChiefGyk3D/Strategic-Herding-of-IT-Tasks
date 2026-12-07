@@ -24,9 +24,14 @@ The executable in `argv[0]` is resolved using the minimal child environment: PAT
 | 27 | `save-output-invalid` |
 | 28 | `spawn-failed` |
 | 29 | `internal` |
+| 30 | `interrupted` |
+
+The exported `cwd` must be a real path (for example, the output of `realpath`): every component is opened without following symlinks. The final directory must belong to the caller or root and must not be world-writable without the sticky bit; group write is allowed. The launcher pins this directory by descriptor until the child changes into it. The standalone launcher is single-threaded, so its `preexec_fn` can safely call `fchdir` before execution.
+
+The main child is observed with `waitid` without reaping; its zombie reserves the process group ID until SIGTERM and SIGKILL cleanup is complete. Remaining streams are drained for at most the 0.5-second cleanup grace plus a fixed 2-second interval after cleanup starts. If still open, they are closed, `streams_abandoned` is true, and each affected stream is marked truncated. A descendant that calls `setsid` escapes group signals and is not killed; its streams are cut off. SIGTERM to the launcher starts group cleanup and exits 30 (`interrupted`) without a result record.
 
 ## Threat model
 
 Assets include environment values, plan contents, output, and the caller's files. An attacker may supply a hostile plan or task title, attempt shell injection, introduce malformed JSON, substitute a plan symlink, or exhaust memory with output. The launcher treats arguments as individual elements, rejects unsafe plan files and malformed input, filters the environment and bounds capture and time. A plan file must be a regular file owned by the caller and not group or world writable; stdin is trusted to the caller. Duplicate JSON keys are refused.
 
-This is not a sandbox: a reviewed command can access the caller's files, network and inherited privileges, pass secrets to descendants, create a new session that escapes group termination, or change the working directory after validation. A malicious executable can do the same. Review the command, environment names and working directory before execution; never execute an untrusted plan. The launcher cannot guarantee cleanup after its own abrupt termination or system failure.
+This is not a sandbox: a reviewed command can access the caller's files, network and inherited privileges, pass secrets to descendants, create a new session that escapes group termination, or change its own working directory. A malicious executable can do the same. Review the command, environment names and working directory before execution; never execute an untrusted plan. The launcher cannot guarantee cleanup after its own abrupt termination or system failure.

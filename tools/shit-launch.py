@@ -17,6 +17,7 @@ PLAN_CAP = 1048576
 OUTPUT_CAP = 262144
 TIMEOUT_CAP = 86400
 GRACE = 0.5
+DRAIN_INTERVAL = 2.0
 
 REASONS = {
     name: code
@@ -38,6 +39,7 @@ REASONS = {
             "save-output-invalid",
             "spawn-failed",
             "internal",
+            "interrupted",
         ),
         14,
     )
@@ -131,12 +133,7 @@ def validate(raw):
     ):
         raise Refusal("environment-invalid")
     cwd = plan["cwd"]
-    if (
-        not isinstance(cwd, str)
-        or "\0" in cwd
-        or not os.path.isabs(cwd)
-        or not os.path.isdir(cwd)
-    ):
+    if not isinstance(cwd, str) or "\0" in cwd or not os.path.isabs(cwd):
         raise Refusal("cwd-invalid")
     content = plan["stdin_text"]
     if content is not None and not isinstance(content, str):
@@ -157,18 +154,48 @@ def validate(raw):
     return plan
 
 
+def open_cwd(path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = None
+    try:
+        fd = os.open("/", flags)
+        for component in path.split("/"):
+            if component:
+                next_fd = os.open(component, flags, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+        info = os.fstat(fd)
+        if info.st_uid not in (0, os.getuid()) or (
+            info.st_mode & stat.S_IWOTH and not info.st_mode & stat.S_ISVTX
+        ):
+            raise Refusal("cwd-invalid")
+        result, fd = fd, None
+        return result
+    except OSError:
+        raise Refusal("cwd-invalid") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def run(plan):
     start = time.monotonic()
     env = {name: os.environ[name] for name in plan["environment"] if name in os.environ}
-    child = subprocess.Popen(
-        plan["argv"],
-        cwd=plan["cwd"],
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    cwd_fd = open_cwd(plan["cwd"])
+    try:
+        # This standalone launcher is single-threaded; fchdir pins relative argv[0].
+        child = subprocess.Popen(
+            plan["argv"],
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            pass_fds=(cwd_fd,),
+            preexec_fn=lambda: os.fchdir(cwd_fd),  # noqa: PLW1509
+        )
+    finally:
+        os.close(cwd_fd)
     selector = selectors.DefaultSelector()
     streams = {"stdout": child.stdout, "stderr": child.stderr}
     data = {name: bytearray() for name in streams}
@@ -184,57 +211,75 @@ def run(plan):
         child.stdin.close()
     deadline = start + plan["timeout"]
     timed_out = False
-    kill_at = None
     group_cleaned = False
-    cleanup_started = False
-    while True:
-        now = time.monotonic()
-        exited = child.poll() is not None
-        if exited and not timed_out and not cleanup_started:
-            cleanup_started = True
-            try:
-                os.killpg(child.pid, signal.SIGTERM)
-                group_cleaned = True
+    interrupted = False
+    reaped = False
+    cleanup_at = None
+    kill_at = None
+    abandoned = set()
+
+    def terminate(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    previous_handler = signal.signal(signal.SIGTERM, terminate)
+
+    def signal_group(sig):
+        if reaped:
+            return False
+        try:
+            os.killpg(child.pid, sig)
+            return True
+        except (ProcessLookupError, PermissionError):
+            return False
+
+    try:
+        while True:
+            now = time.monotonic()
+            exited = (
+                os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                is not None
+            )
+            if cleanup_at is None and (exited or interrupted or now >= deadline):
+                timed_out = not exited and not interrupted and now >= deadline
+                cleanup_at = now
+                group_cleaned = signal_group(signal.SIGTERM)
                 kill_at = now + GRACE
-            except ProcessLookupError:
-                pass
-        if not exited and not timed_out and now >= deadline:
-            timed_out = True
-            try:
-                os.killpg(child.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            kill_at = now + GRACE
-        if kill_at is not None and now >= kill_at:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            kill_at = None
-        if (timed_out or cleanup_started) and now > max(deadline, start) + GRACE + 2:
-            break
-        if not selector.get_map() and exited and kill_at is None:
-            break
-        for key, _ in selector.select(0.05):
-            stream, name = key.fileobj, key.data
-            if name == "stdin":
-                try:
-                    written = os.write(stream.fileno(), pending[:65536])
-                    pending = pending[written:]
-                except BrokenPipeError:
-                    pending = b""
-                if not pending:
-                    selector.unregister(stream)
-                    stream.close()
-            else:
-                chunk = os.read(stream.fileno(), 65536)
-                if not chunk:
-                    selector.unregister(stream)
-                    stream.close()
+            if kill_at is not None and now >= kill_at:
+                signal_group(signal.SIGKILL)
+                kill_at = None
+            if cleanup_at is not None and now >= cleanup_at + GRACE + DRAIN_INTERVAL:
+                for key in list(selector.get_map().values()):
+                    if key.data != "stdin":
+                        abandoned.add(key.data)
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                break
+            if not selector.get_map() and exited and kill_at is None:
+                break
+            for key, _ in selector.select(0.05):
+                stream, name = key.fileobj, key.data
+                if name == "stdin":
+                    try:
+                        written = os.write(stream.fileno(), pending[:65536])
+                        pending = pending[written:]
+                    except BrokenPipeError:
+                        pending = b""
+                    if not pending:
+                        selector.unregister(stream)
+                        stream.close()
                 else:
-                    counts[name] += len(chunk)
-                    data[name].extend(chunk[: max(0, OUTPUT_CAP - len(data[name]))])
-    child.wait()
+                    chunk = os.read(stream.fileno(), 65536)
+                    if not chunk:
+                        selector.unregister(stream)
+                        stream.close()
+                    else:
+                        counts[name] += len(chunk)
+                        data[name].extend(chunk[: max(0, OUTPUT_CAP - len(data[name]))])
+        child.wait()
+        reaped = True
+    finally:
+        signal.signal(signal.SIGTERM, previous_handler)
     selector.close()
     return (
         child.returncode,
@@ -243,6 +288,8 @@ def run(plan):
         time.monotonic() - start,
         counts,
         data,
+        abandoned,
+        interrupted,
     )
 
 
@@ -270,7 +317,18 @@ def main():
             except OSError:
                 raise Refusal("save-output-invalid") from None
         try:
-            code, timed_out, group_cleaned, duration, counts, data = run(plan)
+            (
+                code,
+                timed_out,
+                group_cleaned,
+                duration,
+                counts,
+                data,
+                abandoned,
+                interrupted,
+            ) = run(plan)
+            if interrupted:
+                raise Refusal("interrupted")
         except OSError:
             raise Refusal("spawn-failed") from None
         if output_fd is not None:
@@ -289,11 +347,12 @@ def main():
             "signal": -code if code < 0 else None,
             "timed_out": timed_out,
             "group_cleaned": group_cleaned,
+            "streams_abandoned": bool(abandoned),
             "duration_seconds": round(duration, 3),
         }
         for name in ("stdout", "stderr"):
             result[name + "_bytes"] = counts[name]
-            result[name + "_truncated"] = counts[name] > OUTPUT_CAP
+            result[name + "_truncated"] = counts[name] > OUTPUT_CAP or name in abandoned
         print(json.dumps(result))
         return 0
     except Refusal as exc:

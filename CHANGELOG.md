@@ -1,5 +1,7 @@
 # Changelog
 
+- Pin the launcher working directory, reserve process IDs through cleanup, and bound post-exit stream draining.
+
 - The optional launcher reports specific fixed refusal reasons and cleans up remaining process-group members after the main child exits.
 
 - Add an optional, separately reviewed external launcher for exported plans.
