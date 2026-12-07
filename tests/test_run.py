@@ -106,6 +106,54 @@ class RunTests(unittest.TestCase):
         self.assertNotIn("SECRET_TEST", encoded)
         self.assertNotIn("secret-value", encoded + plain)
 
+    def test_json_plan_fields_for_each_adapter_and_text_stability(self):
+        hostile = "title ; $(touch nope) 'quoted' Ω"
+        for name in ("codex", "claude", "copilot", "prompt"):
+            with self.subTest(adapter=name):
+                plan = adapters.get(name).prepare(
+                    BRIEF.replace("Do the thing.", hostile)
+                )
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    run.show_plan(plan, self.repo, True)
+                data = json.loads(out.getvalue())
+                self.assertEqual(data["format"], 1)
+                self.assertEqual(data["adapter"], name)
+                self.assertEqual(data["stdin_text"], plan.stdin or None)
+                self.assertEqual(
+                    data["environment"],
+                    list(dict.fromkeys((*run.BASE_ENV, *plan.env_allow))),
+                )
+                if plan.stdin:
+                    self.assertIn(hostile, data["stdin_text"])
+                if name == "copilot":
+                    self.assertEqual(sum(hostile in arg for arg in data["argv"]), 1)
+                if plan.argv is None:
+                    self.assertEqual(data["prompt"], plan.prompt)
+                else:
+                    self.assertNotIn("prompt", data)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    run.show_plan(plan, self.repo, False)
+                args = [
+                    f"<brief: {len(arg.encode())} bytes>" if arg == plan.prompt else arg
+                    for arg in plan.argv or ()
+                ]
+                expected = "argv:\n" + "".join(
+                    json.dumps(arg, ensure_ascii=False) + "\n" for arg in args
+                )
+                expected += (
+                    "environment names: " + ", ".join(data["environment"]) + "\n"
+                )
+                expected += (
+                    "working directory: "
+                    + json.dumps(str(self.repo), ensure_ascii=False)
+                    + "\n"
+                )
+                expected += f"stdin: {'yes' if plan.stdin else 'no'} ({len(plan.stdin.encode())} bytes)\n"
+                expected += f"recommended timeout: {plan.timeout} seconds\n"
+                self.assertEqual(out.getvalue(), expected)
+
     def test_routing_settings_and_class(self):
         (self.repo / "config.toml").write_text(ROUTING_CONFIG)
         settings = run.config.read_in(self.proj)
