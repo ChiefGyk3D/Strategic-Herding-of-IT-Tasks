@@ -49,3 +49,5 @@ A child can escape cleanup by creating a new session with `setsid`. Same-UID att
 The wall-clock timeout starts after a successful spawn. A filesystem that never answers a lookup, such as a caller-created FUSE mount, can block spawning indefinitely. The caller must use trusted filesystems for cwd and PATH directories. SIGTERM, SIGINT, and SIGHUP set an interruption flag during spawn, which is honored when Popen returns.
 
 Overrides are limited to 64 entries of at most 256 characters each. A directory writable by others is refused with `cwd-invalid: directory is writable by others (chmod go-w DIR)`.
+
+The launcher tests compare the private-group decision and a group-writable directory against the local identity databases; mocked branch tests alone do not establish group privacy.

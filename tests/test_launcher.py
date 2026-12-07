@@ -1,9 +1,11 @@
 """Integration checks for the optional external launcher."""
 
+import grp
 import hashlib
 import importlib.util
 import json
 import os
+import pwd
 import subprocess
 import sys
 import tempfile
@@ -75,6 +77,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(self.run_plan().returncode, 24)
 
     def test_nonprivate_group_writable_cwd_refused(self):
+        """A false predicate refuses the branch; it does not prove group privacy."""
         launcher = self.load_launcher()
         self.root.chmod(0o775)
         with (
@@ -84,15 +87,49 @@ class LauncherTests(unittest.TestCase):
             launcher.open_cwd(str(self.root))
         self.assertEqual(refusal.exception.reason, "cwd-writable")
 
-    def test_private_group_writable_cwd_accepted(self):
-        """For an accepted private-group directory the caller is the only writer."""
+    def test_true_group_predicate_permits_cwd_branch(self):
+        """A true predicate permits this branch; it does not prove group privacy."""
         launcher = self.load_launcher()
         self.root.chmod(0o775)
         with patch.object(launcher, "private_primary_group", return_value=True):
             fd = launcher.open_cwd(str(self.root))
             os.close(fd)
 
+    def real_group_is_private(self):
+        gid = os.getgid()
+        uid = os.getuid()
+        try:
+            username = pwd.getpwuid(uid).pw_name
+            members = grp.getgrgid(gid).gr_mem
+            accounts = pwd.getpwall()
+        except (KeyError, OSError):
+            return False
+        return not any(name != username for name in members) and not any(
+            account.pw_gid == gid and account.pw_uid != uid for account in accounts
+        )
+
+    def test_private_primary_group_real_identity_databases(self):
+        launcher = self.load_launcher()
+        self.assertEqual(
+            launcher.private_primary_group(os.getgid()), self.real_group_is_private()
+        )
+
+    def test_group_writable_cwd_real_identity_databases(self):
+        launcher = self.load_launcher()
+        self.root.chmod(0o775)
+        self.assertEqual(self.root.stat().st_gid, os.getgid())
+        try:
+            fd = launcher.open_cwd(str(self.root))
+        except launcher.Refusal as refusal:
+            self.assertEqual(refusal.reason, "cwd-writable")
+            accepted = False
+        else:
+            os.close(fd)
+            accepted = True
+        self.assertEqual(accepted, self.real_group_is_private())
+
     def test_private_primary_group_identity_checks(self):
+        """Exercise synthetic identities; this does not prove real database behavior."""
         launcher = self.load_launcher()
         account = SimpleNamespace(pw_name="caller", pw_uid=101, pw_gid=202)
         other = SimpleNamespace(pw_uid=102, pw_gid=303)
@@ -117,6 +154,7 @@ class LauncherTests(unittest.TestCase):
             self.assertFalse(launcher.private_primary_group(202))
 
     def test_nonprivate_group_runner_refused_before_exec(self):
+        """A false predicate blocks execution; it does not establish group privacy."""
         launcher = self.load_launcher()
         marker = self.root / "marker"
         runner = self.root / "runner"
@@ -159,6 +197,7 @@ class LauncherTests(unittest.TestCase):
         )
 
     def test_process_state_missing_status_is_not_dead(self):
+        """Exercise missing status; this does not prove actual process state."""
         with (
             patch("os.kill"),
             patch(
@@ -386,6 +425,7 @@ class LauncherTests(unittest.TestCase):
         spawn.assert_not_called()
 
     def test_read_failure_cleans_child(self):
+        """Inject a read failure in the loop only; setup failures are tested separately."""
         import contextlib
         import io
         import signal
@@ -786,7 +826,9 @@ class LauncherTests(unittest.TestCase):
             (24, "cwd-invalid: directory is writable by others (chmod go-w DIR)\n"),
         )
         directory.chmod(0o775)
-        self.assertEqual(self.run_plan().returncode, 0)
+        self.assertEqual(
+            self.run_plan().returncode, 0 if self.real_group_is_private() else 24
+        )
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "needs procfs")
     def test_group_signals_precede_reap(self):
