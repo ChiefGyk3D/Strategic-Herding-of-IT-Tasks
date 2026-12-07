@@ -51,3 +51,5 @@ Settings for every command live in [config.md](config.md).
 ## Doctor
 
 Run `shit doctor` for read-only readiness checks; see [doctor](doctor.md).
+
+For the optional external plan launcher, see [launcher.md](launcher.md). It is not installed with the package.

@@ -79,3 +79,5 @@ See the [gate workflow grammar design](docs/design/gate-workflow-grammar.md) and
 Install the optional [repository privacy hook](docs/hooks.md) with `shit init --hooks`.
 Check local readiness with [doctor](docs/doctor.md).
 
+
+An optional, separate plan launcher is described in [docs/launcher.md](docs/launcher.md); it is not installed with SHIT.
