@@ -14,9 +14,6 @@ from . import adapters, queue_records, routing, run, store, store_queue
 from . import config as config_mod
 from .errors import PRECONDITION, ContractError, ShitError
 
-MAX_EXPORT_DIRECTORY_ENTRIES = 10000
-TOO_MANY_ENTRIES = "dispatch: the export directory has too many entries"
-
 
 class PlanRefused(Exception):
     """The exporter refused the plan."""
@@ -29,7 +26,7 @@ class AdapterMissing(Exception):
 class _Summary(tuple):
     """A small immutable, string-keyed result."""
 
-    def __new__(cls, counts, entries, reason, untouched, directory_overflow=False):
+    def __new__(cls, counts, entries, reason, untouched):
         return super().__new__(
             cls,
             (
@@ -38,7 +35,6 @@ class _Summary(tuple):
                 reason is not None,
                 reason,
                 untouched,
-                directory_overflow,
             ),
         )
 
@@ -50,7 +46,6 @@ class _Summary(tuple):
                 "stopped_early": 2,
                 "reason": 3,
                 "untouched": 4,
-                "directory_overflow": 5,
             }[key]
         )
 
@@ -102,20 +97,26 @@ def dispatch_pass(
         for key, value in settings.items()
         if key in queue_records.CONFIG_DEFAULTS
     }
-    options = {"now": now, "config": queue_settings, "busy_timeout_ms": busy_timeout_ms}
+
+    def options():
+        return {
+            "now": now() if callable(now) else now,
+            "config": queue_settings,
+            "busy_timeout_ms": busy_timeout_ms,
+        }
+
     if dry_run:
         from .cli_queue import _read
 
         snapshot = _read(project)[0]
     else:
-        snapshot = store_queue.status(project, **options)
+        snapshot = store_queue.status(project, **options())
     entries = []
     ready = [task for task, state in snapshot.items() if state["state"] == "ready"]
     active = sum(
         state["state"] in ("dispatched", "running") for state in snapshot.values()
     )
     stop_reason = None
-    directory_overflow = False
     for task_id in ready:
         if len(entries) >= limit:
             stop_reason = "item-limit"
@@ -157,7 +158,7 @@ def dispatch_pass(
                     request["provider"] = provider
                 try:
                     lease = store_queue.claim(
-                        project, request, provider_policy=provider_policy, **options
+                        project, request, provider_policy=provider_policy, **options()
                     )
                     break
                 except store.ProviderCapacityError:
@@ -180,7 +181,7 @@ def dispatch_pass(
             )
             try:
                 store_queue.hold(
-                    project, presented, "owner", reason, "routing", **options
+                    project, presented, "owner", reason, "routing", **options()
                 )
             except Exception:  # noqa: BLE001 - expiry recovers the dispatched lease
                 entries.append((task_id, "failed", "queue"))
@@ -188,10 +189,10 @@ def dispatch_pass(
                 entries.append((task_id, "held", reason))
             continue
         try:
-            store_queue.start(project, presented, **options)
+            store_queue.start(project, presented, **options())
         except Exception:  # noqa: BLE001 - release a claimed lease on start failure
             try:
-                store_queue.release(project, presented, **options)
+                store_queue.release(project, presented, **options())
             except Exception:  # noqa: BLE001, S110 - expiry remains the recovery path
                 pass
             entries.append((task_id, "failed", "queue"))
@@ -203,7 +204,6 @@ def dispatch_pass(
                 filename = exporter(task_id, lease)
         except Exception as exc:  # noqa: BLE001 - isolate each task without exposing exception text
             if isinstance(exc, PlanRefused):
-                directory_overflow |= str(exc) == TOO_MANY_ENTRIES
                 outcome_reason = (
                     "plan-exists" if str(exc) == "plan-exists" else "plan-refused"
                 )
@@ -212,11 +212,25 @@ def dispatch_pass(
             else:
                 outcome_reason = "exporter-error"
             try:
-                store_queue.fail(project, presented, **options)
+                store_queue.fail(project, presented, **options())
             except Exception:  # noqa: BLE001 - preserve isolation if queue failure cannot be recorded
                 outcome_reason = "queue"
             entries.append((task_id, "failed", outcome_reason))
         else:
+            try:
+                current = store_queue.status(
+                    project, include_lease_id=True, **options()
+                ).get(task_id, {})
+                current_lease = current.get("lease") or {}
+                valid = current.get("state") == "running" and all(
+                    current_lease.get(key) == presented[key]
+                    for key in ("lease_id", "generation")
+                )
+            except Exception:  # noqa: BLE001 - do not report an unverified export
+                valid = False
+            if not valid:
+                entries.append((task_id, "failed", "lease-lost"))
+                continue
             entries.append(
                 (task_id, "exported", filename if isinstance(filename, str) else None)
             )
@@ -235,12 +249,15 @@ def dispatch_pass(
         tuple(entries),
         stop_reason,
         len(ready) - len(entries),
-        directory_overflow,
     )
 
 
 # Tests may replace this in-process factory; no external configuration selects it.
 exporter_factory_hook = None
+
+
+def before_plan_link():
+    """In-process test seam immediately before publication."""
 
 
 def plan_exporter(project, output_dir, settings=None):
@@ -328,23 +345,10 @@ def plan_exporter(project, output_dir, settings=None):
             )
         except (ContractError, ShitError, OSError, ValueError, TypeError):
             raise PlanRefused() from None
-        filename = f"{task_id}-{lease['generation']}.json"
+        filename = f"{task_id}.json"
         try:
             directory = open_directory(False)
             try:
-                pattern = re.compile(re.escape(task_id) + r"-[0-9]+\.json\Z")
-                found = False
-                with os.scandir(directory) as entries:
-                    for count, entry in enumerate(entries, 1):
-                        if count > MAX_EXPORT_DIRECTORY_ENTRIES:
-                            raise PlanRefused(TOO_MANY_ENTRIES)
-                        if pattern.fullmatch(entry.name) or re.fullmatch(
-                            r"\.plan-" + re.escape(task_id) + r"-[0-9a-f]{32}",
-                            entry.name,
-                        ):
-                            found = True
-                if found:
-                    raise PlanRefused("plan-exists")
                 temporary = ".plan-" + task_id + "-" + secrets.token_hex(16)
                 fd = os.open(
                     temporary,
@@ -368,6 +372,7 @@ def plan_exporter(project, output_dir, settings=None):
                 finally:
                     os.close(fd)
                 try:
+                    before_plan_link()
                     os.link(
                         temporary,
                         filename,
@@ -375,11 +380,13 @@ def plan_exporter(project, output_dir, settings=None):
                         dst_dir_fd=directory,
                         follow_symlinks=False,
                     )
-                except BaseException:
+                except BaseException as exc:
                     try:
                         os.unlink(temporary, dir_fd=directory)
                     except OSError:
                         pass
+                    if isinstance(exc, FileExistsError):
+                        raise PlanRefused("plan-exists") from None
                     raise
                 try:
                     os.fsync(directory)

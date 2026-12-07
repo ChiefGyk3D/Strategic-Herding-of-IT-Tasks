@@ -784,8 +784,8 @@ class PlanExporterTests(AdapterCase):
         folder = self.repo / ".shit" / "exports"
         target = self.repo / "untouched"
         target.write_bytes(b"untouched")
-        (folder / "a-1.json").write_bytes(b"original")
-        (folder / "b-1.json").symlink_to(target)
+        (folder / "a.json").write_bytes(b"original")
+        (folder / "b.json").symlink_to(target)
         result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
         self.assertEqual(
             result["entries"],
@@ -794,9 +794,9 @@ class PlanExporterTests(AdapterCase):
         self.assertEqual(
             [self.status()[x]["state"] for x in ("a", "b")], ["failed", "failed"]
         )
-        self.assertEqual((folder / "a-1.json").read_bytes(), b"original")
+        self.assertEqual((folder / "a.json").read_bytes(), b"original")
         self.assertEqual(target.read_bytes(), b"untouched")
-        self.assertTrue((folder / "b-1.json").is_symlink())
+        self.assertTrue((folder / "b.json").is_symlink())
 
     def test_directory_refusals_preserve_ready(self):
         import io
@@ -898,7 +898,7 @@ class PlanExporterTests(AdapterCase):
         name = export("a", {"generation": 1})
         folder = self.repo / ".shit" / "exports"
         data = json.loads((folder / name).read_bytes())
-        self.assertEqual(name, "a-1.json")
+        self.assertEqual(name, "a.json")
         self.assertEqual(sum(title in arg for arg in data["argv"]), 1)
         self.assertIn(title.encode(), data["argv"][-1].encode())
         self.assertEqual([p.name for p in folder.iterdir()], [name])
@@ -1007,7 +1007,7 @@ class RoundOneTests(AdapterCase):
             + '\n[run]\nadapter = "codex"\n[dispatch]\ntask_class = "adversarial-security-review"\n[routing]\nmodels = ["cyber-model-x"]\ncyber_model = "cyber-model-x"\n[routing.tasks.adversarial-security-review]\nmodels = ["cyber-model-x"]\n'
         )
         self.assertEqual(cli_dispatch.main([], cwd=str(self.repo)), 0)
-        data = json.loads((self.repo / ".shit/exports/a-1.json").read_text())
+        data = json.loads((self.repo / ".shit/exports/a.json").read_text())
         self.assertIn("cyber-model-x", data["argv"])
 
     def test_private_directory_mode(self):
@@ -1050,7 +1050,7 @@ class RoundOneTests(AdapterCase):
             result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
         self.assertEqual(result["counts"]["exported"], 1)
         self.assertEqual(self.status()["a"]["state"], "running")
-        self.assertTrue((self.repo / ".shit/exports/a-1.json").exists())
+        self.assertTrue((self.repo / ".shit/exports/a.json").exists())
 
     def test_existing_plan_blocks_retry(self):
         from _helpers import BRIEF
@@ -1061,13 +1061,13 @@ class RoundOneTests(AdapterCase):
         self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
         export = dispatch.plan_exporter(self.proj, None)
         folder = self.repo / ".shit/exports"
-        (folder / "a-1.json").write_text("{}")
+        (folder / "a.json").write_text("{}")
         result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
         self.assertEqual(result["entries"], (("a", "failed", "plan-exists"),))
         store_queue.retry_task(self.proj, "a", now=self.tick())
         result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
         self.assertEqual(result["entries"], (("a", "failed", "plan-exists"),))
-        self.assertEqual([p.name for p in folder.iterdir()], ["a-1.json"])
+        self.assertEqual([p.name for p in folder.iterdir()], ["a.json"])
 
     def test_multiple_providers_in_order(self):
         from shit import config
@@ -1090,43 +1090,6 @@ class RoundOneTests(AdapterCase):
         )
         self.assertEqual(result["reason"], "capacity")
         self.assertEqual(self.status()["c"]["state"], "ready")
-
-    def test_export_directory_entry_limit(self):
-        import os
-
-        from _helpers import BRIEF
-
-        self.task("a")
-        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
-        (self.repo / ".shit/briefs").mkdir()
-        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
-        export = dispatch.plan_exporter(self.proj, None)
-        folder = self.repo / ".shit/exports"
-        seed = self.repo / "seed"
-        seed.touch()
-        for number in range(10000):
-            os.link(seed, folder / f"entry-{number}")
-        name = export("a", {"generation": 1})
-        (folder / name).unlink()
-        os.link(seed, folder / "extra")
-        with self.assertRaises(dispatch.PlanRefused) as caught:
-            export("a", {"generation": 1})
-        self.assertEqual(
-            str(caught.exception), "dispatch: the export directory has too many entries"
-        )
-        import io
-
-        from shit import cli_dispatch
-
-        err = io.StringIO()
-        with mock.patch.object(
-            cli_dispatch.cli_tasks.commands, "_now", return_value=self.tick()
-        ):
-            self.assertEqual(cli_dispatch.main([], cwd=str(self.repo), stderr=err), 14)
-        self.assertIn(
-            "dispatch: the export directory has too many entries", err.getvalue()
-        )
-        self.assertEqual(self.status()["a"]["state"], "failed")
 
     def test_snapshot_survives_configuration_edit(self):
         import json
@@ -1156,7 +1119,7 @@ class RoundOneTests(AdapterCase):
         ) as read:
             self.assertEqual(cli_dispatch.main([], cwd=str(self.repo)), 0)
         self.assertGreaterEqual(read.call_count, 1)
-        data = json.loads((self.repo / ".shit/exports/a-1.json").read_text())
+        data = json.loads((self.repo / ".shit/exports/a.json").read_text())
         self.assertIn("model-x", data["argv"])
         self.assertEqual(data["adapter"], "codex")
 
@@ -1179,11 +1142,11 @@ class RoundOneTests(AdapterCase):
 
         with mock.patch.object(os, "unlink", side_effect=fail_temp):
             result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
-        self.assertEqual(result["entries"], (("a", "exported", "a-1.json"),))
+        self.assertEqual(result["entries"], (("a", "exported", "a.json"),))
         self.assertEqual(self.status()["a"]["state"], "running")
-        self.assertTrue((self.repo / ".shit/exports/a-1.json").exists())
+        self.assertTrue((self.repo / ".shit/exports/a.json").exists())
 
-    def test_temporary_plan_blocks_export(self):
+    def test_temporary_plan_does_not_block_export(self):
         from _helpers import BRIEF
 
         self.task("a")
@@ -1193,7 +1156,7 @@ class RoundOneTests(AdapterCase):
         export = dispatch.plan_exporter(self.proj, None)
         (self.repo / ".shit/exports" / (".plan-a-" + "a" * 32)).touch()
         result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
-        self.assertEqual(result["entries"], (("a", "failed", "plan-exists"),))
+        self.assertEqual(result["entries"], (("a", "exported", "a.json"),))
 
     def test_directory_mode_matrix(self):
         import os
@@ -1240,14 +1203,105 @@ class RoundOneTests(AdapterCase):
             ],
             1,
         )
-        first = folder / "a-1.json"
+        first = folder / "a.json"
         before = (first.read_bytes(), first.stat().st_mtime_ns)
         store_queue.retry_task(self.proj, "a", now=self.tick(901))
         result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
         self.assertEqual(result["entries"], (("a", "failed", "plan-exists"),))
-        self.assertEqual([p.name for p in folder.iterdir()], ["a-1.json"])
+        self.assertEqual([p.name for p in folder.iterdir()], ["a.json"])
         self.assertEqual((first.read_bytes(), first.stat().st_mtime_ns), before)
         first.rename(self.repo / "archived.json")
         store_queue.retry_task(self.proj, "a", now=self.tick())
         result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
-        self.assertEqual(result["entries"], (("a", "exported", "a-3.json"),))
+        self.assertEqual(result["entries"], (("a", "exported", "a.json"),))
+
+
+class RoundTwoTests(AdapterCase):
+    def setup_export(self):
+        from _helpers import BRIEF
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit/briefs").mkdir()
+        self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
+        return dispatch.plan_exporter(self.proj, None)
+
+    def test_concurrent_generations_publish_one_plan(self):
+        export = self.setup_export()
+        barrier = threading.Barrier(2, timeout=10)
+
+        def invoke(generation):
+            try:
+                return export("a", {"generation": generation})
+            except dispatch.PlanRefused as exc:
+                return str(exc)
+
+        with (
+            mock.patch.object(dispatch, "before_plan_link", barrier.wait),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = list(pool.map(invoke, (1, 2)))
+        self.assertCountEqual(results, ["a.json", "plan-exists"])
+        self.assertEqual(
+            sorted(p.name for p in (self.repo / ".shit/exports").iterdir()), ["a.json"]
+        )
+
+    def test_export_expiry_reports_lease_lost(self):
+        export = self.setup_export()
+
+        def delayed(*args):
+            result = export(*args)
+            self.clock += 901
+            return result
+
+        result = dispatch.dispatch_pass(self.proj, delayed, now=self.tick)
+        self.assertEqual(result["entries"], (("a", "failed", "lease-lost"),))
+        self.assertTrue((self.repo / ".shit/exports/a.json").exists())
+
+    def test_overlap_retry_generations(self):
+        export = self.setup_export()
+        barrier = threading.Barrier(2, timeout=20)
+        reached = threading.Event()
+
+        def hook():
+            reached.set()
+            barrier.wait()
+
+        with (
+            mock.patch.object(dispatch, "before_plan_link", hook),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            first = pool.submit(
+                dispatch.dispatch_pass, self.proj, export, now=self.tick()
+            )
+            self.assertTrue(reached.wait(10))
+            store_queue.retry_task(self.proj, "a", now=self.tick(901))
+            second = pool.submit(
+                dispatch.dispatch_pass, self.proj, export, now=self.tick()
+            )
+            results = [first.result(), second.result()]
+        self.assertEqual(
+            sorted(p.name for p in (self.repo / ".shit/exports").iterdir()), ["a.json"]
+        )
+        self.assertEqual(
+            self.status()["a"]["state"],
+            "failed" if results[1]["counts"]["failed"] else "running",
+        )
+        self.assertEqual(
+            sum(r["counts"]["exported"] for r in results),
+            int(results[1]["counts"]["exported"]),
+        )
+
+    def test_later_claim_uses_fresh_time(self):
+        self.task("a")
+        self.task("b")
+        leases = []
+
+        def export(task, lease):
+            leases.append(lease)
+            self.clock += 30
+
+        result = dispatch.dispatch_pass(self.proj, export, now=self.tick)
+        self.assertEqual(result["counts"]["exported"], 2)
+        self.assertGreater(leases[1]["claimed_at"], leases[0]["claimed_at"])
+        self.assertGreater(leases[1]["expires_at"], leases[0]["expires_at"])

@@ -29,7 +29,7 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
                     raise ShitError(USAGE) from None
         project = cli_tasks._open(argparse.Namespace(cwd=cwd or os.getcwd()))
         settings = config.read_in(project) or {}
-        now = cli_tasks.commands._now()
+        now = cli_tasks.commands._now
         exporter = None
         if not args.dry_run:
             factory = dispatch.exporter_factory_hook or dispatch.plan_exporter
@@ -71,8 +71,6 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
                 f"{json.dumps(task, ensure_ascii=True)[1:-1]} {outcome} {reason or 'none'}",
                 file=out,
             )
-        if result["directory_overflow"]:
-            print(dispatch.TOO_MANY_ENTRIES, file=err)
         if any(reason == "plan-exists" for _, _, reason in result["entries"]):
             print(
                 "dispatch: a plan for this task already exists in the export directory",

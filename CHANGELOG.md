@@ -1,4 +1,7 @@
 # Changelog
+
+- Publish one dispatch plan per task using an atomic task-named file.
+- Refresh queue operation timestamps and report leases lost during export.
 - Publish dispatch plans atomically and refuse unsafe task IDs.
 - Bound export directory scans and preserve existing plans across retries.
 

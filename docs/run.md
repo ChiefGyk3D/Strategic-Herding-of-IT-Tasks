@@ -13,6 +13,6 @@ under `.shit/exports` by default. `[dispatch] export_dir` can select an absolute
 path to a single directory directly under the project's `.shit` state directory.
 The directory must be owned by the caller and not group or world writable, and
 must not be a symlink. Plans are created exclusively with owner-only permissions;
-the filename contains the task ID and lease generation. Plan files contain the
+the filename contains the task ID only (`TASK.json`). Plan files contain the
 brief and are as sensitive as the brief itself. Create the validated task brief
 before dispatching. The dispatcher reports the filename for each export.
