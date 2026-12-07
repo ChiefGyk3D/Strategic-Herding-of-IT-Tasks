@@ -3,6 +3,14 @@
 from . import store_queue
 
 
+class PlanRefused(Exception):
+    """The exporter refused the plan."""
+
+
+class AdapterMissing(Exception):
+    """The exporter cannot access the requested adapter."""
+
+
 class _Summary(tuple):
     """A small immutable, string-keyed result."""
 
@@ -58,8 +66,18 @@ def dispatch_pass(
             continue
         try:
             exporter(task_id, lease)
-        except Exception:  # noqa: BLE001 - isolate each task without exposing exception text
-            entries.append((task_id, "failed", "exporter"))
+        except Exception as exc:  # noqa: BLE001 - isolate each task without exposing exception text
+            if isinstance(exc, PlanRefused):
+                reason = "plan-refused"
+            elif isinstance(exc, AdapterMissing):
+                reason = "adapter-missing"
+            else:
+                reason = "exporter-error"
+            try:
+                store_queue.fail(project, presented, **options)
+            except Exception:  # noqa: BLE001 - preserve isolation if queue failure cannot be recorded
+                reason = "queue"
+            entries.append((task_id, "failed", reason))
         else:
             entries.append((task_id, "exported", None))
     counts = {

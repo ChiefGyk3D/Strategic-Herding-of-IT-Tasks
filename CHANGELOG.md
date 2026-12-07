@@ -1,5 +1,7 @@
 # Changelog
 
+
+- End failed exporter leases with fixed, content-free reason classes; retry remains an explicit operator action.
 - Export queued tasks after recording running intent, leaving successful leases for later reporting.
 
 - Refuse overlapping prune state paths before creating directories in the project.

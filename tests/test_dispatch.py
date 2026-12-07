@@ -2,7 +2,7 @@
 
 from test_store_queue_adapter import AdapterCase
 
-from shit import dispatch, store_queue
+from shit import dispatch, store_queue, store_tasks
 
 
 class DispatchTests(AdapterCase):
@@ -39,3 +39,65 @@ class DispatchTests(AdapterCase):
         again = dispatch.dispatch_pass(self.proj, export, limit=10, now=self.tick())
         self.assertEqual(again["counts"]["exported"], 0)
         self.assertEqual(len(seen), 1)
+
+    def test_export_failures_are_isolated_and_retry_is_explicit(self):
+        self.task("a")
+        store_tasks.create_task(
+            self.proj,
+            task_id="b",
+            title="SECRET hostile $(title)",
+            summary="Summary",
+            owner="human",
+            actor="human",
+            now=self.tick(),
+        )
+        store_queue.enqueue(self.proj, "b", "human", now=self.tick())
+        self.task("c")
+        seen = []
+
+        def export(task, lease):
+            seen.append(task)
+            if task == "b":
+                raise RuntimeError("SECRET hostile exception")
+
+        result = dispatch.dispatch_pass(self.proj, export, limit=3, now=self.tick())
+        self.assertEqual(seen, ["a", "b", "c"])
+        self.assertEqual(result["entries"][1], ("b", "failed", "exporter-error"))
+        self.assertNotIn("SECRET", repr(result["entries"]))
+        self.assertEqual(self.status()["b"]["state"], "failed")
+        self.assertIsNone(self.status()["b"]["lease"])
+        dispatch.dispatch_pass(self.proj, export, limit=3, now=self.tick())
+        self.assertEqual(seen, ["a", "b", "c"])
+        store_queue.retry_task(self.proj, "b", now=self.tick())
+        self.assertEqual(self.status()["b"]["state"], "ready")
+
+    def test_documented_refusals_have_fixed_reasons(self):
+        for name in ("a", "b"):
+            self.task(name)
+
+        def export(task, lease):
+            if task == "a":
+                raise dispatch.PlanRefused("SECRET hostile title and message")
+            raise dispatch.AdapterMissing("SECRET hostile title and message")
+
+        result = dispatch.dispatch_pass(self.proj, export, limit=2, now=self.tick())
+        self.assertEqual(
+            result["entries"],
+            (("a", "failed", "plan-refused"), ("b", "failed", "adapter-missing")),
+        )
+        self.assertEqual(
+            [self.status()[name]["state"] for name in ("a", "b")], ["failed", "failed"]
+        )
+
+    def test_system_exit_expires_running_to_failed(self):
+        self.task("a")
+
+        def export(task, lease):
+            raise SystemExit(1)
+
+        with self.assertRaises(SystemExit):
+            dispatch.dispatch_pass(self.proj, export, limit=1, now=self.tick())
+        self.assertEqual(self.status()["a"]["state"], "running")
+        self.assertEqual(
+            store_queue.status(self.proj, now=self.tick(100000))["a"]["state"], "failed"
+        )
