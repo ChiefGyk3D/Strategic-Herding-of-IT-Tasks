@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse symlinks in plan path components, honor late captured signals, and clarify metadata comparison limits.
+
 - Clean up the child process group and pipes when post-spawn setup fails.
 - Pin reviewed launcher plans with an optional SHA-256 digest, detect changes during reads, and replace unsafe permission-change advice.
 

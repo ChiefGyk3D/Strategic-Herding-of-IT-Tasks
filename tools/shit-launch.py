@@ -2,6 +2,7 @@
 """Optional, standalone POSIX launcher for a reviewed SHIT plan."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -71,9 +72,16 @@ def read_plan(path):
     if path == "-":
         return sys.stdin.buffer.read(PLAN_CAP + 1)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        parent, name = os.path.split(path)
+        parent_fd = walk_directories(parent or ".")
+        try:
+            fd = os.open(
+                name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd
+            )
+        finally:
+            os.close(parent_fd)
     except OSError as exc:
-        if exc.errno == __import__("errno").ELOOP:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
             raise Refusal("plan-not-regular-or-symlink") from None
         raise Refusal("plan-unreadable") from None
     try:
@@ -170,16 +178,27 @@ def validate(raw):
     return plan
 
 
-def open_cwd(path, executable):
+def walk_directories(path):
+    """Open each directory component without following symlinks."""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = None
+    fd = os.open("/" if os.path.isabs(path) else ".", flags)
     try:
-        fd = os.open("/", flags)
         for component in path.split("/"):
             if component:
                 next_fd = os.open(component, flags, dir_fd=fd)
                 os.close(fd)
                 fd = next_fd
+        result, fd = fd, None
+        return result
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def open_cwd(path, executable):
+    fd = None
+    try:
+        fd = walk_directories(path)
         info = os.fstat(fd)
         if info.st_uid not in (0, os.getuid()):
             raise Refusal("cwd-invalid")
@@ -204,6 +223,10 @@ def after_spawn():
     """Test-only hook immediately after Popen returns; never set from a plan."""
 
 
+def after_run():
+    """Test-only hook after execution; never set from a plan or environment."""
+
+
 def run(plan):
     interrupted = False
 
@@ -211,14 +234,27 @@ def run(plan):
         nonlocal interrupted
         interrupted = True
 
+    signals = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
     previous = {}
     try:
-        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        for sig in signals:
             previous[sig] = signal.signal(sig, terminate)
-        return _run(plan, lambda: interrupted)
+        result = _run(plan, lambda: interrupted)
+        after_run()
     finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        try:
+            # Consume signals already pending while our handlers still own them.
+            for sig in set(signals) & signal.sigpending() - set(old_mask):
+                signal.sigwait({sig})
+                interrupted = True
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+    if interrupted:
+        raise Refusal("interrupted")
+    return result
 
 
 def _run(plan, interrupted_flag):

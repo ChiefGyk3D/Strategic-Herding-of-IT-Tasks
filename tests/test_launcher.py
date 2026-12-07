@@ -630,6 +630,42 @@ class LauncherTests(unittest.TestCase):
         finally:
             os.close(fd)
 
+    def test_plan_path_components(self):
+        launcher = self.load_launcher()
+        directory = self.root / "real" / "deep"
+        directory.mkdir(parents=True)
+        path = directory / "plan"
+        path.write_text("{}")
+        path.chmod(0o600)
+        link = self.root / "link"
+        link.symlink_to(directory.parent)
+        final = self.root / "final"
+        final.symlink_to(path)
+        for unsafe in (link / "deep" / "plan", final):
+            with self.subTest(unsafe=unsafe):
+                with self.assertRaises(launcher.Refusal) as err:
+                    launcher.read_plan(str(unsafe))
+                self.assertEqual(err.exception.reason, "plan-not-regular-or-symlink")
+        self.assertEqual(launcher.read_plan(str(path)), b"{}")
+        self.assertEqual(launcher.read_plan(os.path.relpath(path)), b"{}")
+
+    def test_signal_after_run_refuses(self):
+        import signal
+
+        launcher = self.load_launcher()
+        with (
+            patch.object(
+                launcher,
+                "after_run",
+                lambda: os.kill(os.getpid(), signal.SIGTERM),
+                create=True,
+            ),
+            self.assertRaises(launcher.Refusal) as err,
+        ):
+            launcher.run(self.plan)
+        self.assertEqual(err.exception.reason, "interrupted")
+        self.assertEqual(launcher.REASONS[err.exception.reason], 30)
+
     def test_plan_modified_during_read(self):
         launcher = self.load_launcher()
         path = self.root / "plan"

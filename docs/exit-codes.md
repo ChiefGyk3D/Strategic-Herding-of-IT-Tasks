@@ -125,3 +125,5 @@ For privacy scan findings, output contains only the file path and line number. I
 | `hooks` | 9 | A required hook file or configuration was not found. |
 | `hooks` | 10 | The requested hook operation requires human approval. |
 | `hooks` | 11 | A required allowlisted hook subprocess or tool was unavailable. |
+
+The optional launcher uses its own codes: 15 (`plan-not-regular-or-symlink`) includes a symlink in any plan path component; 30 (`interrupted`) includes a signal captured after execution before handler restoration. See [launcher.md](launcher.md).
