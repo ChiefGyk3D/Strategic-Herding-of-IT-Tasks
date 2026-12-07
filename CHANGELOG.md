@@ -1,5 +1,7 @@
 # Changelog
 
+- The optional launcher reports specific fixed refusal reasons and cleans up remaining process-group members after the main child exits.
+
 - Add an optional, separately reviewed external launcher for exported plans.
 
 - Include the adapter, standard input text and text-only prompt in versioned JSON plan exports.

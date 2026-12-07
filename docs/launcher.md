@@ -2,9 +2,28 @@
 
 `python3 tools/shit-launch.py PLAN` runs a reviewed format 1 JSON export; use `-` to read it from standard input. This POSIX-only script is a convenience to review before use. It is not part of the installed package. It does not claim or update a task, prevent duplicate launches, or provide recovery records. Keep the plan owner-only: it can contain a brief.
 
-The launcher accepts at most 1 MiB of JSON and a timeout of 1–86400 seconds. It passes only listed environment names that are set, executes the argument array without a shell in a new session, and closes standard input after sending the plan text. At timeout it signals the process group with SIGTERM, then SIGKILL after 0.5 seconds. It captures at most 262144 bytes per output stream, drains excess, and reports total bytes and truncation. Its JSON record contains the SHA-256 of the exact input bytes, adapter, exit status or signal, timeout, elapsed seconds and output counts. Output is omitted unless `--save-output PATH` creates a new owner-only file containing JSON strings; protect that file as sensitive. The launcher itself makes no network requests.
+The launcher accepts at most 1 MiB of JSON and a timeout of 1–86400 seconds. It passes only listed environment names that are set, executes the argument array without a shell in a new session, and closes standard input after sending the plan text. At timeout, or after the main child exits while group members remain, it signals the process group with SIGTERM, then SIGKILL after 0.5 seconds. The `group_cleaned` field is true when remaining group members were signaled after the main child exited; `timed_out` records whether the main child exceeded the deadline. It captures at most 262144 bytes per output stream, drains excess, and reports total bytes and truncation. Its JSON record contains the SHA-256 of the exact input bytes, adapter, exit status or signal, timeout, elapsed seconds and output counts. Output is omitted unless `--save-output PATH` creates a new owner-only file containing JSON strings; protect that file as sensitive. The launcher itself makes no network requests.
 
-Launcher exit codes are independent of SHIT's CLI codes: 0 means a result record was written, even if the child failed or timed out; 2 means input was refused or the launch or output operation failed. Inspect the record to determine the child's outcome.
+The executable in `argv[0]` is resolved using the minimal child environment: PATH is passed only when listed and set; otherwise the platform default search path is used. Inspect the record to determine the child's outcome. Exit 0 means a result record was written, even if the child failed or timed out. Refusals print exactly the fixed line shown below to standard error; they do not include plan content or paths.
+
+| Exit | Fixed message |
+|---:|---|
+| 14 | `plan-unreadable` |
+| 15 | `plan-not-regular-or-symlink` |
+| 16 | `plan-wrong-owner` |
+| 17 | `plan-writable-by-others: chmod go-w PLAN_FILE` |
+| 18 | `plan-too-large` |
+| 19 | `plan-malformed-json` |
+| 20 | `plan-schema` |
+| 21 | `plan-format-version` |
+| 22 | `argv-invalid` |
+| 23 | `environment-invalid` |
+| 24 | `cwd-invalid` |
+| 25 | `stdin-invalid` |
+| 26 | `timeout-invalid` |
+| 27 | `save-output-invalid` |
+| 28 | `spawn-failed` |
+| 29 | `internal` |
 
 ## Threat model
 

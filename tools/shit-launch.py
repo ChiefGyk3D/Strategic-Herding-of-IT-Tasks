@@ -18,12 +18,43 @@ OUTPUT_CAP = 262144
 TIMEOUT_CAP = 86400
 GRACE = 0.5
 
+REASONS = {
+    name: code
+    for code, name in enumerate(
+        (
+            "plan-unreadable",
+            "plan-not-regular-or-symlink",
+            "plan-wrong-owner",
+            "plan-writable-by-others",
+            "plan-too-large",
+            "plan-malformed-json",
+            "plan-schema",
+            "plan-format-version",
+            "argv-invalid",
+            "environment-invalid",
+            "cwd-invalid",
+            "stdin-invalid",
+            "timeout-invalid",
+            "save-output-invalid",
+            "spawn-failed",
+            "internal",
+        ),
+        14,
+    )
+}
+
+
+class Refusal(Exception):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
 
 def reject_duplicates(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError
+            raise Refusal("plan-malformed-json")
         result[key] = value
     return result
 
@@ -31,25 +62,35 @@ def reject_duplicates(pairs):
 def read_plan(path):
     if path == "-":
         return sys.stdin.buffer.read(PLAN_CAP + 1)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        if exc.errno == __import__("errno").ELOOP:
+            raise Refusal("plan-not-regular-or-symlink") from None
+        raise Refusal("plan-unreadable") from None
     try:
         info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or info.st_mode & 0o022
-        ):
-            raise ValueError
+        if not stat.S_ISREG(info.st_mode):
+            raise Refusal("plan-not-regular-or-symlink")
+        if info.st_uid != os.getuid():
+            raise Refusal("plan-wrong-owner")
+        if info.st_mode & 0o022:
+            raise Refusal("plan-writable-by-others")
         with os.fdopen(fd, "rb", closefd=False) as stream:
             return stream.read(PLAN_CAP + 1)
+    except OSError:
+        raise Refusal("plan-unreadable") from None
     finally:
         os.close(fd)
 
 
 def validate(raw):
     if len(raw) > PLAN_CAP:
-        raise ValueError
-    plan = json.loads(raw, object_pairs_hook=reject_duplicates)
+        raise Refusal("plan-too-large")
+    try:
+        plan = json.loads(raw, object_pairs_hook=reject_duplicates)
+    except (ValueError, UnicodeError, RecursionError):
+        raise Refusal("plan-malformed-json") from None
     required = {
         "format",
         "adapter",
@@ -63,13 +104,13 @@ def validate(raw):
         "timeout",
     }
     if not isinstance(plan, dict) or set(plan) != required:
-        raise ValueError
+        raise Refusal("plan-schema")
     if type(plan["format"]) is not int or plan["format"] != 1:
-        raise ValueError
+        raise Refusal("plan-format-version")
     if not isinstance(plan["adapter"], str) or not re.fullmatch(
         r"[A-Za-z0-9_-]{1,64}", plan["adapter"]
     ):
-        raise ValueError
+        raise Refusal("plan-schema")
     argv = plan["argv"]
     if (
         not isinstance(argv, list)
@@ -78,7 +119,7 @@ def validate(raw):
         or any(not isinstance(x, str) or "\0" in x for x in argv)
         or not argv[0]
     ):
-        raise ValueError
+        raise Refusal("argv-invalid")
     env = plan["environment"]
     if (
         not isinstance(env, list)
@@ -88,7 +129,7 @@ def validate(raw):
             for x in env
         )
     ):
-        raise ValueError
+        raise Refusal("environment-invalid")
     cwd = plan["cwd"]
     if (
         not isinstance(cwd, str)
@@ -96,23 +137,23 @@ def validate(raw):
         or not os.path.isabs(cwd)
         or not os.path.isdir(cwd)
     ):
-        raise ValueError
+        raise Refusal("cwd-invalid")
     content = plan["stdin_text"]
     if content is not None and not isinstance(content, str):
-        raise ValueError
+        raise Refusal("stdin-invalid")
     if (
         type(plan["stdin"]) is not bool
         or type(plan["stdin_bytes"]) is not int
         or plan["stdin"] != bool(content)
         or plan["stdin_bytes"] != len((content or "").encode())
     ):
-        raise ValueError
+        raise Refusal("stdin-invalid")
     if not isinstance(plan["overrides"], list) or any(
         not isinstance(x, str) for x in plan["overrides"]
     ):
-        raise ValueError
+        raise Refusal("plan-schema")
     if type(plan["timeout"]) is not int or not 1 <= plan["timeout"] <= TIMEOUT_CAP:
-        raise ValueError
+        raise Refusal("timeout-invalid")
     return plan
 
 
@@ -144,9 +185,20 @@ def run(plan):
     deadline = start + plan["timeout"]
     timed_out = False
     kill_at = None
-    while selector.get_map() or child.poll() is None:
+    group_cleaned = False
+    cleanup_started = False
+    while True:
         now = time.monotonic()
-        if not timed_out and now >= deadline:
+        exited = child.poll() is not None
+        if exited and not timed_out and not cleanup_started:
+            cleanup_started = True
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                group_cleaned = True
+                kill_at = now + GRACE
+            except ProcessLookupError:
+                pass
+        if not exited and not timed_out and now >= deadline:
             timed_out = True
             try:
                 os.killpg(child.pid, signal.SIGTERM)
@@ -159,7 +211,9 @@ def run(plan):
             except ProcessLookupError:
                 pass
             kill_at = None
-        if timed_out and now > deadline + GRACE + 2:
+        if (timed_out or cleanup_started) and now > max(deadline, start) + GRACE + 2:
+            break
+        if not selector.get_map() and exited and kill_at is None:
             break
         for key, _ in selector.select(0.05):
             stream, name = key.fileobj, key.data
@@ -182,7 +236,14 @@ def run(plan):
                     data[name].extend(chunk[: max(0, OUTPUT_CAP - len(data[name]))])
     child.wait()
     selector.close()
-    return child.returncode, timed_out, time.monotonic() - start, counts, data
+    return (
+        child.returncode,
+        timed_out,
+        group_cleaned,
+        time.monotonic() - start,
+        counts,
+        data,
+    )
 
 
 class SafeParser(argparse.ArgumentParser):
@@ -200,12 +261,18 @@ def main():
         plan = validate(raw)
         output_fd = None
         if args.save_output:
-            output_fd = os.open(
-                args.save_output,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                0o600,
-            )
-        code, timed_out, duration, counts, data = run(plan)
+            try:
+                output_fd = os.open(
+                    args.save_output,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                )
+            except OSError:
+                raise Refusal("save-output-invalid") from None
+        try:
+            code, timed_out, group_cleaned, duration, counts, data = run(plan)
+        except OSError:
+            raise Refusal("spawn-failed") from None
         if output_fd is not None:
             with os.fdopen(output_fd, "w") as stream:
                 json.dump(
@@ -221,6 +288,7 @@ def main():
             "exit_status": code if code >= 0 else None,
             "signal": -code if code < 0 else None,
             "timed_out": timed_out,
+            "group_cleaned": group_cleaned,
             "duration_seconds": round(duration, 3),
         }
         for name in ("stdout", "stderr"):
@@ -228,9 +296,15 @@ def main():
             result[name + "_truncated"] = counts[name] > OUTPUT_CAP
         print(json.dumps(result))
         return 0
+    except Refusal as exc:
+        message = exc.reason
+        if message == "plan-writable-by-others":
+            message += ": chmod go-w PLAN_FILE"
+        print(message, file=sys.stderr)
+        return REASONS[exc.reason]
     except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
-        print("launcher refused or failed", file=sys.stderr)
-        return 2
+        print("internal", file=sys.stderr)
+        return REASONS["internal"]
 
 
 if __name__ == "__main__":

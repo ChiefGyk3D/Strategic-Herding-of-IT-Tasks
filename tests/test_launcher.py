@@ -40,16 +40,16 @@ class LauncherTests(unittest.TestCase):
         )
 
     def test_invalid_plans(self):
-        for key, value in [
-            ("format", 2),
-            ("argv", ["bad\0arg"]),
-            ("cwd", "relative"),
-            ("timeout", True),
-            ("environment", "PATH"),
+        for key, value, code in [
+            ("format", 2, 21),
+            ("argv", ["bad\0arg"], 22),
+            ("cwd", "relative", 24),
+            ("timeout", True, 26),
+            ("environment", "PATH", 23),
         ]:
             plan = dict(self.plan, **{key: value})
             with self.subTest(key=key):
-                self.assertEqual(self.run_plan(plan).returncode, 2)
+                self.assertEqual(self.run_plan(plan).returncode, code)
 
     def test_execution_and_output_cap(self):
         self.plan["argv"] = [
@@ -92,7 +92,7 @@ class LauncherTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(LAUNCHER), str(link)], capture_output=True, check=False
         )
-        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.returncode, 15)
 
     def test_timeout_kills_grandchild(self):
         marker = self.root / "late"
@@ -113,6 +113,111 @@ class LauncherTests(unittest.TestCase):
 
         time.sleep(3)
         self.assertFalse(marker.exists())
+
+    def test_exited_child_cleans_pipe_holding_grandchild(self):
+        self.plan["argv"] = [
+            sys.executable,
+            "-c",
+            "import subprocess,sys; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); print(p.pid, flush=True)",
+        ]
+        output = self.root / "output"
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), "-", "--save-output", str(output)],
+            input=json.dumps(self.plan),
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        record = json.loads(result.stdout)
+        self.assertFalse(record["timed_out"])
+        self.assertTrue(record["group_cleaned"])
+        pid = int(json.loads(output.read_text())["stdout"].strip())
+        import time
+
+        for _ in range(50):
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().split(") ")[1][0]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+            time.sleep(0.02)
+        else:
+            self.fail("grandchild remains running")
+
+    def test_writable_plan_has_specific_refusal(self):
+        path = self.root / "plan"
+        path.write_text(json.dumps(self.plan))
+        path.chmod(0o664)
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), str(path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 17)
+        self.assertEqual(
+            result.stderr, "plan-writable-by-others: chmod go-w PLAN_FILE\n"
+        )
+
+    def test_stdin_size_limit(self):
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), "-"],
+            input=b"x" * 1048577,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual((result.returncode, result.stderr), (18, b"plan-too-large\n"))
+
+    def test_save_output_is_private_and_exclusive(self):
+        import os
+
+        path = self.root / "capture"
+        old = os.umask(0)
+        try:
+            result = subprocess.run(
+                [sys.executable, str(LAUNCHER), "-", "--save-output", str(path)],
+                input=json.dumps(self.plan),
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+        finally:
+            os.umask(old)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        result = subprocess.run(
+            [sys.executable, str(LAUNCHER), "-", "--save-output", str(path)],
+            input=json.dumps(self.plan),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(
+            (result.returncode, result.stderr), (27, "save-output-invalid\n")
+        )
+
+    def test_path_resolution(self):
+        import os
+
+        binary = self.root / "only-here"
+        binary.write_text("#!/bin/sh\nexit 0\n")
+        binary.chmod(0o700)
+        self.plan["argv"] = [binary.name]
+        old = os.environ.get("PATH")
+        os.environ["PATH"] = str(self.root)
+        try:
+            self.plan["environment"] = []
+            self.assertEqual(self.run_plan().returncode, 28)
+            self.plan["environment"] = ["PATH"]
+            self.assertEqual(self.run_plan().returncode, 0)
+        finally:
+            if old is None:
+                del os.environ["PATH"]
+            else:
+                os.environ["PATH"] = old
 
     def test_packaging_excludes_tools(self):
         import runpy
