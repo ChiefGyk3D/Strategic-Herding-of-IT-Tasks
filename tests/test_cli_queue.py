@@ -218,3 +218,146 @@ class RealQueueCliTests(Base):
                     cli_queue.main([action], cwd=str(root), stdout=out, stderr=err), 0
                 )
                 self.assertFalse((root / ".shit").exists())
+
+
+class EnqueueCliTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+
+        from _bootstrap import make_git_dir
+
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / "repo"
+        self.repo.mkdir()
+        make_git_dir(self.repo / ".git")
+        self.assertEqual(self.command("init")[0], 0)
+
+    def command(self, *args):
+        import contextlib
+
+        from shit import cli
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch("os.getcwd", return_value=str(self.repo)),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            code = cli.main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def create(self, task, title="Title"):
+        self.assertEqual(
+            self.command(
+                "task",
+                "create",
+                task,
+                "--title",
+                title,
+                "--summary",
+                "Summary",
+                "--owner",
+                "human",
+                "--actor",
+                "human",
+            )[0],
+            0,
+        )
+
+    def test_end_to_end(self):
+        from shit import dispatch
+
+        self.create("task-1", "hostile $(touch example) ; secret-title")
+        code, out, err = self.command("queue", "enqueue", "task-1", "--actor", "human")
+        self.assertEqual((code, out, err), (0, "task-1 ready\n", ""))
+        self.assertNotIn("secret-title", out + err)
+        self.assertIn("ready: 1", self.command("queue", "status")[1])
+        db = self.repo / ".shit" / store.DB_NAME
+        before = db.read_bytes()
+        code, out, _ = self.command("dispatch", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn("task-1 would-export none", out)
+        self.assertEqual(before, db.read_bytes())
+        seen = []
+        with mock.patch.object(
+            dispatch,
+            "exporter_factory_hook",
+            lambda p, d: lambda task, lease: seen.append(task),
+        ):
+            self.assertEqual(self.command("dispatch")[0], 0)
+        self.assertEqual(seen, ["task-1"])
+        self.assertIn("running: 1", self.command("queue", "status")[1])
+
+    def test_refusals_and_waiting(self):
+        from shit import project, store_queue
+
+        self.create("a")
+        self.create("b")
+        proj = project.Project.open(self.repo)
+        try:
+            store_queue.add_edges(proj, [("a", "b", "draft")], "human")
+        finally:
+            proj.close()
+        self.assertEqual(
+            self.command("queue", "enqueue", "a", "--actor", "human")[:2],
+            (0, "a waiting\n"),
+        )
+        self.assertEqual(
+            self.command("queue", "enqueue", "a", "--actor", "human")[0],
+            errors.REJECTED,
+        )
+        self.assertEqual(
+            self.command("queue", "enqueue", "missing", "--actor", "human")[0],
+            errors.PRECONDITION,
+        )
+        self.assertEqual(
+            self.command(
+                "task",
+                "move",
+                "b",
+                "running",
+                "--actor",
+                "wrapper",
+                "--reason",
+                "start",
+            )[0],
+            0,
+        )
+        self.assertEqual(
+            self.command("queue", "enqueue", "b", "--actor", "human")[0],
+            errors.ILLEGAL_TRANSITION,
+        )
+
+    def test_closed_task_refused(self):
+        from shit import cli_tasks, project
+
+        self.create("closed")
+        proj = project.Project.open(self.repo)
+        try:
+            conn = store.connect(proj)
+            try:
+                for state, actor in (
+                    ("running", "wrapper"),
+                    ("review", "wrapper"),
+                    ("approved", "human"),
+                    ("closed", "human"),
+                ):
+                    store.transition_task(
+                        conn,
+                        "closed",
+                        state,
+                        actor,
+                        "reason",
+                        cli_tasks.commands._now(),
+                    )
+                audit_export.sync(proj, conn, accept=True)
+            finally:
+                conn.close()
+        finally:
+            proj.close()
+        self.assertEqual(
+            self.command("queue", "enqueue", "closed", "--actor", "human")[0],
+            errors.ILLEGAL_TRANSITION,
+        )

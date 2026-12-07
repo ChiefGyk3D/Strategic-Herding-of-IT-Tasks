@@ -8,6 +8,7 @@
 | `shit dispatch` | run one bounded dispatch pass | [Dispatch](#dispatch) |
 | `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
 | `shit queue` | inspect the queue, hold tasks or retry failed tasks | [queue.md](queue.md) |
+| `shit queue enqueue` | add an open task to the queue | [queue.md](queue.md) |
 | `shit queue status` | show queue state and failure counts | [queue.md](queue.md) |
 | `shit queue graph` | show task dependencies | [queue.md](queue.md) |
 | `shit queue list` | list tasks, optionally filtered by state | [queue.md](queue.md) |

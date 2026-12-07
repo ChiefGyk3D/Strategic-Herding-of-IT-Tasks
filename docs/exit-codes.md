@@ -31,6 +31,11 @@ For privacy scan findings, output contains only the file path and line number. I
 
 | Command | Code | Meaning for this command |
 |---|---:|---|
+| `queue enqueue` | 0 | The task was queued. |
+| `queue enqueue` | 3 | The task was already queued or its ID was rejected. |
+| `queue enqueue` | 4 | The task is not open. |
+| `queue enqueue` | 9 | The task or store was not found. |
+| `queue enqueue` | 10 | The actor cannot enqueue tasks. |
 | `dispatch` | 0 | The pass completed, including any individual failures, or the dry run completed. |
 | `dispatch` | 2 | Arguments are invalid or outside the dispatch bounds. |
 | `dispatch` | 9 | A required project or store is missing, or the exporter is not yet available. |

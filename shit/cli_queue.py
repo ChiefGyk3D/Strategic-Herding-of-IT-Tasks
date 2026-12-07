@@ -48,6 +48,9 @@ def _parser():
         if name == "list":
             p.add_argument("--state", choices=queue_records.STATES)
             p.add_argument("--limit", type=int, default=100)
+    p = sub.add_parser("enqueue")
+    p.add_argument("task")
+    p.add_argument("--actor", required=True, choices=("human", "wrapper", "model"))
     p = sub.add_parser("hold")
     p.add_argument("task")
     p.add_argument("--reason", required=True)
@@ -65,7 +68,13 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
             raise ShitError(USAGE)
         ns = argparse.Namespace(cwd=cwd or os.getcwd())
         project = cli_tasks._open(ns)
-        if args.action == "hold":
+        if args.action == "enqueue":
+            store_queue.enqueue(project, args.task, args.actor)
+            result = {
+                "task_id": args.task,
+                "state": _read(project)[0][args.task]["state"],
+            }
+        elif args.action == "hold":
             store_queue.hold_task(project, args.task, args.reason)
             result = {"task_id": args.task, "state": "hold-owner"}
         elif args.action == "retry":
@@ -111,6 +120,8 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
             print(f"failures: {result['failure_counts']['total']}", file=out)
             for task, count in result["failure_counts"]["by_task"].items():
                 print(f"  {_safe(task)}: {count}", file=out)
+        elif args.action == "enqueue":
+            print(f"{_safe(result['task_id'])} {result['state']}", file=out)
         else:
             print(json.dumps(result, ensure_ascii=True, sort_keys=True), file=out)
         return OK

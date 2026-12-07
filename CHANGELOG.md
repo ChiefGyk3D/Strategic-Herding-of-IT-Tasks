@@ -1,5 +1,7 @@
 # Changelog
 
+- Add a queue enqueue command for open tasks, with dependency-aware readiness.
+
 - Preview bounded dispatch routing and export outcomes without mutating the queue.
 
 - Load project routing settings for dispatch when no configuration dictionary is supplied.
