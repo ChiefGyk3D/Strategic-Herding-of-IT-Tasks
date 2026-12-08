@@ -2262,6 +2262,89 @@ class ConfiguredPassTests(AdapterCase):
 
 
 class ReportDispatchTests(AdapterCase):
+    def _failure_matrix(self, origin):
+        import io
+        import shutil
+        from contextlib import nullcontext
+
+        from shit import cli_tasks
+        from shit.errors import PRECONDITION, ShitError
+
+        self.task("a")
+        clock_patch = mock.patch(
+            "shit.commands._now", return_value="2026-11-27T11:00:00Z"
+        )
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        cfg = GOOD + '\n[run]\nadapter = "codex"\n[dispatch]\non_report = true\n'
+        (self.repo / "config.toml").write_text(cfg)
+        baseline = self.repo.parent / "baseline"
+        shutil.copytree(self.repo, baseline)
+        args = [
+            "report",
+            "add",
+            "a",
+            "r1",
+            "--outcome",
+            "success",
+            "--summary",
+            "done",
+            "--actor",
+            "human",
+        ]
+        out, err = io.StringIO(), io.StringIO()
+        code = cli_tasks.main(
+            args + ["--no-dispatch"], cwd=str(baseline), stdout=out, stderr=err
+        )
+        expected, expected_err = out.getvalue(), err.getvalue()
+        if origin == "exporter-unavailable":
+            exports = self.repo / ".shit" / "exports"
+            exports.mkdir(mode=0o700)
+            exports.chmod(0o755)
+        original_pass = dispatch.run_configured_pass
+
+        def invalid_config(*args, **kwargs):
+            (self.repo / "config.toml").write_text(cfg + "invalid_key = true\n")
+            return original_pass(*args, **kwargs)
+
+        patches = {
+            "config-invalid": mock.patch.object(
+                dispatch, "run_configured_pass", side_effect=invalid_config
+            ),
+            "queue-error": mock.patch.object(
+                store_queue,
+                "status",
+                side_effect=ShitError(PRECONDITION, "private exception"),
+            ),
+            "internal": mock.patch.object(
+                dispatch, "dispatch_pass", side_effect=RuntimeError("private exception")
+            ),
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with patches.get(origin, nullcontext()):
+            actual_code = cli_tasks.main(
+                args, cwd=str(self.repo), stdout=out, stderr=err
+            )
+        text = out.getvalue()
+        primary, line = text.rsplit("dispatch (report): ", 1)
+        self.assertEqual(
+            (actual_code, primary, err.getvalue()), (code, expected, expected_err)
+        )
+        self.assertEqual(line, f"not run (reason {origin})\n")
+        self.assertNotIn("private exception", text + err.getvalue())
+
+    def test_report_queue_error(self):
+        self._failure_matrix("queue-error")
+
+    def test_report_exporter_unavailable(self):
+        self._failure_matrix("exporter-unavailable")
+
+    def test_report_config_invalid(self):
+        self._failure_matrix("config-invalid")
+
+    def test_report_internal(self):
+        self._failure_matrix("internal")
+
     def test_real_cli_report_fanout_plans(self):
         import os
         import subprocess

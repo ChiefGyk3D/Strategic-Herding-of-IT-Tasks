@@ -255,6 +255,62 @@ class CliTests(AdapterCase):
         code = cli_tasks.main(list(argv), cwd=str(self.repo), stdout=out, stderr=err)
         return code, out.getvalue(), err.getvalue()
 
+    def _failure_matrix(self, origin):
+        from contextlib import nullcontext
+
+        from shit.errors import PRECONDITION
+
+        self.task("a")
+        base = GOOD + '\n[run]\nadapter = "codex"\n[idle]\ndispatch = false\n'
+        path = self.repo / "config.toml"
+        path.write_text(base)
+        expected_code, expected, expected_err = self.run_cli("idle", "check")
+        path.write_text(base.replace("dispatch = false", "dispatch = true"))
+        if origin == "exporter-unavailable":
+            exports = self.repo / ".shit" / "exports"
+            exports.mkdir(mode=0o700)
+            exports.chmod(0o755)
+        if origin == "config-invalid":
+            # The idle verdict reads valid settings first; the pass then reads the changed file.
+            original = idle.check
+
+            def change_config(*args, **kwargs):
+                result = original(*args, **kwargs)
+                path.write_text(path.read_text() + "\n[dispatch]\ninvalid_key = true\n")
+                return result
+
+            patch = mock.patch.object(idle, "check", side_effect=change_config)
+        elif origin == "queue-error":
+            patch = mock.patch.object(
+                store_queue,
+                "status",
+                side_effect=ShitError(PRECONDITION, "private exception"),
+            )
+        elif origin == "internal":
+            patch = mock.patch.object(
+                dispatch, "dispatch_pass", side_effect=RuntimeError("private exception")
+            )
+        else:
+            patch = nullcontext()
+        with patch:
+            code, text, err = self.run_cli("idle", "check")
+        primary, line = text.rsplit("dispatch (idle): ", 1)
+        self.assertEqual((code, primary, err), (expected_code, expected, expected_err))
+        self.assertEqual(line, f"not run (reason {origin})\n")
+        self.assertNotIn("private exception", text + err)
+
+    def test_idle_queue_error(self):
+        self._failure_matrix("queue-error")
+
+    def test_idle_exporter_unavailable(self):
+        self._failure_matrix("exporter-unavailable")
+
+    def test_idle_config_invalid(self):
+        self._failure_matrix("config-invalid")
+
+    def test_idle_internal(self):
+        self._failure_matrix("internal")
+
     def test_idle_dispatch_opt_in_bounds_and_inflight(self):
         for name in ("a", "b", "c"):
             self.task(name)

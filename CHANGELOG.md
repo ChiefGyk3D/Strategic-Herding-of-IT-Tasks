@@ -1,5 +1,7 @@
 # Changelog
 
+- Verify report and idle dispatch failure reasons against their real handlers.
+
 - Classify report and idle dispatch failures by their origin.
 
 - Reject idle dispatch with a file source and prevent dispatch if that combination reaches runtime.

@@ -89,3 +89,5 @@ When `[dispatch] on_report = true`, adding a report runs one pass after the repo
 Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.
 
 Report and idle dispatch failures use fixed reason classes based on where the failure occurred: exporter-unavailable, queue-error, config-invalid, or internal. Exception details are not printed.
+
+A dispatch failure leaves the report result or idle verdict and its exit code unchanged.
