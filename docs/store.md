@@ -12,7 +12,7 @@ The database is `.shit/store.sqlite3`. Bodies written by the store adapter remai
 
 Verified by `tests.test_store_tasks.AddRecordTests.test_each_kind_writes_the_index_row_and_its_event_together` and `tests.test_store_check.FailureTests.test_an_altered_indexed_body_is_named_and_the_check_is_read_only`.
 
-Schema version 3 has these tables:
+Schema version 3 has these base tables:
 
 | Table | Purpose |
 |---|---|
@@ -25,9 +25,22 @@ Schema version 3 has these tables:
 | `leases` | The current live lease for each claimed task. |
 | `edges` | Typed dependency edges. |
 | `apply_slots` | Current advisory target reservations. |
-| `gate_challenges` | Approval challenge bookkeeping. |
-| `gate_key_counters` | Last recorded counter per key fingerprint. |
-| `gate_actions` | Execution and reissue records for consumed challenges. |
+
+The migration from version 2 to version 3 atomically adds these gate tables:
+
+<!-- gate-schema-3 -->
+- `gate_challenges`: approval challenge bookkeeping.
+- `gate_key_counters`: last recorded counter per key fingerprint.
+- `gate_clock`: persisted clock floor, initialized to zero.
+<!-- /gate-schema-3 -->
+
+The migration from version 3 to version 4 atomically adds:
+
+<!-- gate-schema-4 -->
+- `gate_actions`: execution and reissue records for consumed challenges.
+<!-- /gate-schema-4 -->
+
+Each migration checks the existing schema, verifies integrity and retained data, and rolls back on failure.
 
 Foreign keys, checks, triggers, the application id, schema version, and a pinned schema fingerprint guard the shape and internal relationships of the database. Gate checks enforce challenge expiry, digest and nonce formats, consumption state, bounded counters, key fingerprint prefix, and a nonnegative clock floor. The pinned version 3 and 4 fingerprints change with these definitions; databases created with earlier fingerprints require restoration or an appropriate migration before use. `verify(deep=True)` also runs `PRAGMA integrity_check`. These checks detect inconsistency; they do not authenticate a database against a same-user writer.
 

@@ -3,6 +3,7 @@
 The checks take their text as arguments so each has a negative case proving it bites.
 """
 
+import ast
 import re
 import unittest
 from pathlib import Path
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 import _bootstrap  # noqa: F401  (puts the repository root on sys.path)
 
-from shit import cli, config, dispatch
+from shit import cli, config, dispatch, store
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
@@ -83,6 +84,57 @@ def broken_links(page_path, text):
 
 
 class Coverage(unittest.TestCase):
+    def test_gate_documented_reasons_match_code(self):
+        page = (DOCS / "design/hardware-key-gate-stage2-plan.md").read_text()
+        section = page.split("<!-- gate-reasons -->", 1)[1].split(
+            "<!-- /gate-reasons -->", 1
+        )[0]
+        documented = set(re.findall(r"`([^`]+)`", section))
+        reasons = set()
+        helper_reasons = set()
+        for path, name in (
+            (ROOT / "tools/verify_ssh_approval.py", "VerificationError"),
+            (ROOT / "shit/gate_verify.py", "GateVerifyError"),
+            (ROOT / "shit/gate_store.py", "GateStoreError"),
+            (ROOT / "shit/gate_signature.py", "SignatureError"),
+        ):
+            tree = ast.parse(path.read_text())
+            found = {
+                node.args[0].value
+                for node in ast.walk(tree)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == name
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            }
+            reasons.update(found)
+            if name == "VerificationError":
+                helper_reasons = found
+        self.assertTrue(documented)
+        self.assertEqual(documented - reasons, set())
+        self.assertEqual(helper_reasons - documented, set())
+        self.assertNotIn("`no-fd-exec`", page)
+
+    def test_gate_schema_version_lists_match_ddl(self):
+        page = (DOCS / "store.md").read_text()
+        for version, ddl in (
+            (3, store.gate_schema_statements()),
+            (4, [store.gate_actions_schema()]),
+        ):
+            section = page.split(f"<!-- gate-schema-{version} -->", 1)[1].split(
+                f"<!-- /gate-schema-{version} -->", 1
+            )[0]
+            documented = set(re.findall(r"`(gate_[a-z_]+)`", section))
+            actual = {
+                match.group(1)
+                for statement in ddl
+                if (match := re.match(r"CREATE TABLE (gate_[a-z_]+) ", statement))
+            }
+            self.assertTrue(actual)
+            self.assertEqual(documented, actual)
+
     def test_store_docs_distinguish_task_adoption_and_provider_capacity(self):
         page = (DOCS / "store.md").read_text(encoding="utf-8")
         self.assertIn(
