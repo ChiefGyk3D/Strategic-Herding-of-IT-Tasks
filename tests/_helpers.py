@@ -25,7 +25,9 @@ FAKE_GITHUB = "gh" + "p_" + "a1B2c3D4e5" * 4
 FAKE_AWS = "AK" + "IA" + "ABCDEFGHIJKLMNOP"
 FAKE_KEY_HEADER = "-----BEGIN " + "RSA PRIVATE KEY-----"
 FAKE_SLACK = "xo" + "xb-" + "1234567890-abcdefghij"
-FAKE_JWT = "ey" + "Jhbgc1234567890" + "." + "ey" + "Jzdwi1234567890" + "." + "sig1234567890abc"
+FAKE_JWT = (
+    "ey" + "Jhbgc1234567890" + "." + "ey" + "Jzdwi1234567890" + "." + "sig1234567890abc"
+)
 FAKE_SESSION = "https://claude" + ".ai/code/session_" + "01ABCDEFGHIJKLMN"
 
 BRIEF = """# Work brief
@@ -79,11 +81,20 @@ def run_main(main, argv):
 
 
 def git(*args, cwd, env=None):
-    base = {"PATH": os.environ["PATH"], "HOME": str(cwd), "GIT_CONFIG_GLOBAL": os.devnull,
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
-            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+    base = {
+        "PATH": os.environ["PATH"],
+        "HOME": str(cwd),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "t",
+        "GIT_AUTHOR_EMAIL": "t@example.invalid",
+        "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid",
+    }
     base.update(env or {})
-    return subprocess.run(["git", *args], cwd=cwd, env=base, capture_output=True, text=True, check=False)
+    return subprocess.run(
+        ["git", *args], cwd=cwd, env=base, capture_output=True, text=True, check=False
+    )
 
 
 class RepoCase(unittest.TestCase):
@@ -107,18 +118,40 @@ class RepoCase(unittest.TestCase):
     def new_task(self, tid="t1", state="open"):
         # The log enforces chronology, so each task continues after the last stamp used by an earlier one.
         base = getattr(self, "_next_minute", 0)
-        stamp = lambda n: f"2026-11-26T{15 + (30 + base + n) // 60:02d}:{(30 + base + n) % 60:02d}:00Z"
-        task_mod.create_task(self.proj, task_id=tid, title="Title", summary="Summary", owner="human",
-                             actor="human", now=stamp(0))
-        path = [("running", "wrapper"), ("review", "wrapper"), ("approved", "human"), ("closed", "human")]
+        stamp = lambda n: (
+            f"2026-11-26T{15 + (30 + base + n) // 60:02d}:{(30 + base + n) % 60:02d}:00Z"
+        )
+        task_mod.create_task(
+            self.proj,
+            task_id=tid,
+            title="Title",
+            summary="Summary",
+            owner="human",
+            actor="human",
+            now=stamp(0),
+        )
+        path = [
+            ("running", "wrapper"),
+            ("review", "wrapper"),
+            ("approved", "human"),
+            ("closed", "human"),
+        ]
         used = 0
         for n, (to, actor) in enumerate(path, start=1):
             if state == "open":
                 break
             if to == "approved":
-                commands.add_decision(self.proj, task_id=tid, decision_id=f"decision-{tid}", status="accepted",
-                                      question="Approve?", choice="Yes.", rationale="Reviewed.", actor="human",
-                                      now=stamp(n))
+                commands.add_decision(
+                    self.proj,
+                    task_id=tid,
+                    decision_id=f"decision-{tid}",
+                    status="accepted",
+                    question="Approve?",
+                    choice="Yes.",
+                    rationale="Reviewed.",
+                    actor="human",
+                    now=stamp(n),
+                )
                 self._next_minute = base + n + 1
                 task_mod.transition(self.proj, tid, to, actor, "step", now=stamp(n + 1))
                 used = n + 1

@@ -114,6 +114,7 @@ REFLECTORS = {"getattr", "hasattr", "setattr", "delattr", "attrgetter", "methodc
 STORE = "shit/store.py"
 # The exact functions of the store that may call each database method. C3 and later add to this list on purpose.
 ALLOWED_METHODS = {
+    "_verify_gate": {"execute"},
     "migration_add_gate_actions": {"execute"},
     "gate_mark_executed": {"execute"},
     "gate_reissue": {"execute"},
@@ -832,6 +833,16 @@ FUTURE = {**ALLOWED_METHODS, "f": {"execute"}}
 
 
 class BiteTests(unittest.TestCase):
+    def test_gate_verifier_accepts_only_literal_reads(self):
+        literal = 'def _verify_gate(conn):\n    conn.execute("SELECT 1")'
+        dynamic = "def _verify_gate(conn, sql):\n    conn.execute(sql)"
+        write = (
+            'def _verify_gate(conn):\n    conn.execute("DELETE FROM gate_challenges")'
+        )
+        self.assertEqual(access_findings(literal, STORE), [])
+        self.assertTrue(access_findings(dynamic, STORE))
+        self.assertTrue(access_findings(write, STORE))
+
     def test_descriptor_connect_shapes_are_allowed(self):
         for arg in (
             'f"/proc/self/fd/{fd}"',

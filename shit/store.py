@@ -1785,34 +1785,41 @@ def _verify_unmapped(conn, deep):
 
 
 def _verify_gate(conn, found, version):
-    checks = (
-        (
-            "gate_challenge_invalid",
-            "SELECT 1 FROM gate_challenges WHERE state NOT IN ('issued','consumed','revoked') OR expires_at <= issued_at OR (state IN ('issued','revoked') AND (consumed_at IS NOT NULL OR consumed_key_fingerprint IS NOT NULL OR consumed_counter IS NOT NULL)) OR (state = 'consumed' AND (consumed_at IS NULL OR consumed_key_fingerprint IS NULL OR consumed_counter IS NULL OR consumed_counter NOT BETWEEN 0 AND 4294967295)) LIMIT 1",
-        ),
-        (
-            "gate_challenge_digest",
-            "SELECT 1 FROM gate_challenges WHERE length(request_digest) != 64 OR length(CAST(request_digest AS BLOB)) != 64 OR request_digest GLOB '*[^0-9a-f]*' LIMIT 1",
-        ),
-        (
-            "gate_counter",
-            "SELECT 1 FROM gate_challenges c LEFT JOIN gate_key_counters k ON k.key_fingerprint = c.consumed_key_fingerprint WHERE c.state = 'consumed' AND (k.last_counter IS NULL OR c.consumed_counter IS NULL OR k.last_counter < c.consumed_counter) LIMIT 1",
-        ),
-        (
-            "gate_clock",
-            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM gate_clock WHERE id = 1 AND floor >= COALESCE((SELECT max(consumed_at) FROM gate_challenges WHERE state = 'consumed'), 0))",
-        ),
-    )
-    if version >= 4:
-        checks += (
-            (
-                "gate_action_state",
-                "SELECT 1 FROM gate_actions a LEFT JOIN gate_challenges c ON c.nonce = a.nonce WHERE c.state IS NULL OR c.state != 'consumed' LIMIT 1",
-            ),
-        )
-    for reason, sql in checks:
-        if conn.execute(sql).fetchone() is not None:
-            found.add(reason)
+    if (
+        conn.execute(
+            "SELECT 1 FROM gate_challenges WHERE state NOT IN ('issued','consumed','revoked') OR expires_at <= issued_at OR (state IN ('issued','revoked') AND (consumed_at IS NOT NULL OR consumed_key_fingerprint IS NOT NULL OR consumed_counter IS NOT NULL)) OR (state = 'consumed' AND (consumed_at IS NULL OR consumed_key_fingerprint IS NULL OR consumed_counter IS NULL OR consumed_counter NOT BETWEEN 0 AND 4294967295)) LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_challenge_invalid")
+    if (
+        conn.execute(
+            "SELECT 1 FROM gate_challenges WHERE length(request_digest) != 64 OR length(CAST(request_digest AS BLOB)) != 64 OR request_digest GLOB '*[^0-9a-f]*' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_challenge_digest")
+    if (
+        conn.execute(
+            "SELECT 1 FROM gate_challenges c LEFT JOIN gate_key_counters k ON k.key_fingerprint = c.consumed_key_fingerprint WHERE c.state = 'consumed' AND (k.last_counter IS NULL OR c.consumed_counter IS NULL OR k.last_counter < c.consumed_counter) LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_counter")
+    if (
+        conn.execute(
+            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM gate_clock WHERE id = 1 AND floor >= COALESCE((SELECT max(consumed_at) FROM gate_challenges WHERE state = 'consumed'), 0))"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_clock")
+    if version >= 4 and (
+        conn.execute(
+            "SELECT 1 FROM gate_actions a LEFT JOIN gate_challenges c ON c.nonce = a.nonce WHERE c.state IS NULL OR c.state != 'consumed' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_action_state")
 
 
 # == C3: tasks, events and the records index (issue 61, epic 57) =========================================

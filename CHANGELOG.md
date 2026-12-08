@@ -1,4 +1,6 @@
 # Changelog
+- Verify version 2 store backups against their pinned schema and recorded version.
+- Keep gate integrity queries within the store's literal, read-only SQL guard.
 - Reconcile gate challenge state, digest, action, counter and clock integrity during store checks.
 
 - Enforce gate bookkeeping constraints for challenge state, identifiers, counters and clock floor.

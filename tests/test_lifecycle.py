@@ -8,7 +8,9 @@ from shit import lifecycle
 from shit.errors import ShitError
 
 DOC = Path(__file__).resolve().parent.parent / "docs" / "lifecycle.md"
-ROW = re.compile(r"^\| (\w+) \| (\w+) \| (legal|illegal) \| ([^|]+)\| [^|]+\|$", re.MULTILINE)
+ROW = re.compile(
+    r"^\| (\w+) \| (\w+) \| (legal|illegal) \| ([^|]+)\| [^|]+\|$", re.MULTILINE
+)
 
 
 class LifecycleMatchesDoc(unittest.TestCase):
@@ -16,7 +18,11 @@ class LifecycleMatchesDoc(unittest.TestCase):
         rows = ROW.findall(DOC.read_text(encoding="utf-8"))
         self.assertEqual(len(rows), 49)
         for frm, to, verdict, who in rows:
-            allowed = set() if verdict == "illegal" else {w.strip() for w in who.split(" or ")}
+            allowed = (
+                set()
+                if verdict == "illegal"
+                else {w.strip() for w in who.split(" or ")}
+            )
             for actor in ("human", "wrapper", "model"):
                 try:
                     lifecycle.check_transition(frm, to, actor)
@@ -33,7 +39,11 @@ class LifecycleMatchesDoc(unittest.TestCase):
         lifecycle.check_transition("review", "approved", "human")
 
     def test_unknown_state_or_actor_rejected(self):
-        for args in (("open", "weird", "human"), ("weird", "open", "human"), ("failed", "open", "root")):
+        for args in (
+            ("open", "weird", "human"),
+            ("weird", "open", "human"),
+            ("failed", "open", "root"),
+        ):
             with self.assertRaises(ShitError):
                 lifecycle.check_transition(*args)
 

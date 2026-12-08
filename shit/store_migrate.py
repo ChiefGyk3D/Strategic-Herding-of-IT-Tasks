@@ -59,6 +59,14 @@ def precheck_v1(conn):
     _require(not store.verify(conn) and not store.verify_tasks(conn), "reconciliation")
 
 
+def precheck_v2(conn):
+    _require(store.migration_application(conn) == store.APPLICATION_ID, "application")
+    _require(store.migration_version(conn) == 2, "version")
+    _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT_V2, "schema")
+    _chains(conn)
+    _require(not store.verify(conn) and not store.verify_tasks(conn), "reconciliation")
+
+
 _precheck = precheck_v1
 
 
@@ -151,21 +159,10 @@ def migrate_v2_to_v3(conn, *, _after_statement=None):
     if conn.in_transaction:
         raise MigrationRefused(MESSAGES["transaction"])
 
-    def precheck():
-        _require(
-            store.migration_application(conn) == store.APPLICATION_ID, "application"
-        )
-        _require(store.migration_version(conn) == 2, "version")
-        _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT_V2, "schema")
-        _chains(conn)
-        _require(
-            not store.verify(conn) and not store.verify_tasks(conn), "reconciliation"
-        )
-
     try:
-        precheck()
+        precheck_v2(conn)
         store.migration_begin(conn)
-        precheck()
+        precheck_v2(conn)
         before = _snapshot(conn)
         store.migration_add_gate_tables(conn, _after_statement)
         _require(not store.migration_foreign_key_check(conn), "foreign_keys")

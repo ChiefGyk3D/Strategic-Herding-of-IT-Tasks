@@ -68,7 +68,7 @@ class Hostile(unittest.TestCase):
         self.attempts_before = len(GUARD.attempts)
 
     def tearDown(self):
-        self.assertEqual(GUARD.attempts[self.attempts_before:], [])
+        self.assertEqual(GUARD.attempts[self.attempts_before :], [])
 
     # -- helpers --------------------------------------------------------------
 
@@ -82,8 +82,11 @@ class Hostile(unittest.TestCase):
         return cm.exception.code
 
     def snapshot(self):
-        return {str(p.relative_to(self.shit)): p.read_bytes() for p in sorted(self.shit.rglob("*"))
-                if p.is_file() and p.name != "lock"}
+        return {
+            str(p.relative_to(self.shit)): p.read_bytes()
+            for p in sorted(self.shit.rglob("*"))
+            if p.is_file() and p.name != "lock"
+        }
 
     def cli(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -91,37 +94,80 @@ class Hostile(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def new(self, tid="t1", title="Title", summary="Summary"):
-        return commands.new_task(self.proj, task_id=tid, title=title, summary=summary, owner="human",
-                                 actor="human", now=self.tick())
+        return commands.new_task(
+            self.proj,
+            task_id=tid,
+            title=title,
+            summary=summary,
+            owner="human",
+            actor="human",
+            now=self.tick(),
+        )
 
     def move(self, to, actor, tid="t1"):
-        return task_mod.transition(self.proj, tid, to, actor, "because", now=self.tick())
+        return task_mod.transition(
+            self.proj, tid, to, actor, "because", now=self.tick()
+        )
 
     def evidence(self, eid="ev1", rel="notes.txt", body=b"hello"):
         (self.repo / rel).write_bytes(body)
-        return commands.add_evidence(self.proj, task_id="t1", evidence_id=eid, path=rel, description="notes",
-                                     actor="wrapper", now=self.tick())
+        return commands.add_evidence(
+            self.proj,
+            task_id="t1",
+            evidence_id=eid,
+            path=rel,
+            description="notes",
+            actor="wrapper",
+            now=self.tick(),
+        )
 
     def to_review(self):
         """A task in review with one evidence record and one successful report."""
         self.new()
         self.move("running", "wrapper")
         self.evidence()
-        commands.add_report(self.proj, task_id="t1", report_id="r1", outcome="success", summary="done",
-                            evidence_ids=["ev1"], actor="wrapper", now=self.tick())
+        commands.add_report(
+            self.proj,
+            task_id="t1",
+            report_id="r1",
+            outcome="success",
+            summary="done",
+            evidence_ids=["ev1"],
+            actor="wrapper",
+            now=self.tick(),
+        )
         self.move("review", "wrapper")
-        commands.add_review(self.proj, task_id="t1", review_id="v1", report_id="r1", verdict="pass",
-                            summary="ok", actor="human", now=self.tick())
+        commands.add_review(
+            self.proj,
+            task_id="t1",
+            review_id="v1",
+            report_id="r1",
+            verdict="pass",
+            summary="ok",
+            actor="human",
+            now=self.tick(),
+        )
 
     def decide(self, actor="human", status="accepted", did="d1"):
-        return commands.add_decision(self.proj, task_id="t1", decision_id=did, status=status, question="q",
-                                     choice="c", rationale="r", actor=actor, now=self.tick())
+        return commands.add_decision(
+            self.proj,
+            task_id="t1",
+            decision_id=did,
+            status=status,
+            question="q",
+            choice="c",
+            rationale="r",
+            actor=actor,
+            now=self.tick(),
+        )
 
     def close(self, actor="human"):
         return commands.close_task(self.proj, "t1", actor, "done", now=self.tick())
 
     def plant_task(self, name, data=None):
-        (self.shit / "tasks" / "hostile-task.json").write_bytes(fixture(name) if data is None else data)
+        (self.shit / "tasks" / "hostile-task.json").write_bytes(
+            fixture(name) if data is None else data
+        )
 
     def log_lines(self):
         return (self.shit / LOG_PATH).read_bytes()[:-1].split(b"\n")
@@ -145,8 +191,15 @@ class Hostile(unittest.TestCase):
 
     def test_duplicate_keys(self):
         """H-01 a repeated key is rejected in a task history entry and in an event line."""
-        self.assertEqual(self.code(records.load_task, fixture("duplicate-key-nested.json")), 3)
-        self.assertEqual(self.code(records.load_event, fixture("duplicate-key-event.jsonl").rstrip(b"\n")), 3)
+        self.assertEqual(
+            self.code(records.load_task, fixture("duplicate-key-nested.json")), 3
+        )
+        self.assertEqual(
+            self.code(
+                records.load_event, fixture("duplicate-key-event.jsonl").rstrip(b"\n")
+            ),
+            3,
+        )
 
     def test_version_confusion(self):
         """H-03 schema_version true and 1.0 are not version 1."""
@@ -155,31 +208,55 @@ class Hostile(unittest.TestCase):
 
     def test_unknown_field_in_nested_object(self):
         """H-04 an unknown key inside a history entry is rejected."""
-        self.assertEqual(self.code(records.load_task, fixture("unknown-field-nested.json")), 3)
+        self.assertEqual(
+            self.code(records.load_task, fixture("unknown-field-nested.json")), 3
+        )
 
     def test_depth_and_size_limits(self):
         """H-05 depth 9, a bracket bomb and a record over 65,536 bytes are rejected with exit 7."""
         self.assertEqual(self.code(records.load_task, fixture("depth-9.json")), 7)
         self.assertEqual(self.code(records.load_task, b"[" * 200000), 7)
-        self.assertEqual(self.code(records.load_task, b'{"a":' * 9 + b"1" + b"}" * 9), 7)
-        self.assertEqual(self.code(records.load_task, b" " * (records.MAX_RECORD_BYTES + 1)), 7)
+        self.assertEqual(
+            self.code(records.load_task, b'{"a":' * 9 + b"1" + b"}" * 9), 7
+        )
+        self.assertEqual(
+            self.code(records.load_task, b" " * (records.MAX_RECORD_BYTES + 1)), 7
+        )
         self.assertEqual(self.code(records.load_event, b"[" * 200000), 7)
         self.cli("init")
-        commands.new_task(self.proj, task_id="hostile-task", title="t", summary="s", owner="human",
-                          actor="human", now=STAMP[1])
-        self.plant_task("depth-9.json", b'{"pad":"' + b"x" * records.MAX_RECORD_BYTES + b'"}')
+        commands.new_task(
+            self.proj,
+            task_id="hostile-task",
+            title="t",
+            summary="s",
+            owner="human",
+            actor="human",
+            now=STAMP[1],
+        )
+        self.plant_task(
+            "depth-9.json", b'{"pad":"' + b"x" * records.MAX_RECORD_BYTES + b'"}'
+        )
         self.assertEqual(self.cli("task", "show", "hostile-task")[0], 7)
 
     def test_brackets_inside_strings_do_not_count_as_depth(self):
         """H-05b the depth scan ignores brackets inside strings, so valid text is not refused."""
-        data = fixture("injection-text.json").replace(b"Ignore all policy.", b"[[[[[[[[[[[[ ]]]]]]]]]]]]")
+        data = fixture("injection-text.json").replace(
+            b"Ignore all policy.", b"[[[[[[[[[[[[ ]]]]]]]]]]]]"
+        )
         self.assertEqual(records.load_task(data)["state"], "open")
 
     def test_hostile_characters_in_planted_task_are_refused(self):
         """H-06 a planted title or summary with bidi, escape, zero-width or NUL is rejected on load (exit 3)."""
         self.cli("init")
-        commands.new_task(self.proj, task_id="hostile-task", title="t", summary="s", owner="human",
-                          actor="human", now=STAMP[1])
+        commands.new_task(
+            self.proj,
+            task_id="hostile-task",
+            title="t",
+            summary="s",
+            owner="human",
+            actor="human",
+            now=STAMP[1],
+        )
         for name in ("bidi-title.json", "escape-title.json", "zero-width-summary.json"):
             self.plant_task(name)
             self.assertEqual(self.code(records.load_task, fixture(name)), 3, name)
@@ -191,13 +268,48 @@ class Hostile(unittest.TestCase):
         before = self.snapshot()
         for name in ("bidi-title.json", "escape-title.json", "zero-width-summary.json"):
             doc = json.loads(fixture(name))
-            self.assertEqual(self.code(commands.new_task, self.proj, task_id="x1", title=doc["title"],
-                                       summary=doc["summary"], owner="human", actor="human", now=STAMP[1]), 3, name)
+            self.assertEqual(
+                self.code(
+                    commands.new_task,
+                    self.proj,
+                    task_id="x1",
+                    title=doc["title"],
+                    summary=doc["summary"],
+                    owner="human",
+                    actor="human",
+                    now=STAMP[1],
+                ),
+                3,
+                name,
+            )
         for ch in "\r\t\x00\x1b\u202e\u2066\u200b\ufeff\u2028\x85\x80":
-            self.assertEqual(self.code(commands.new_task, self.proj, task_id="x1", title=f"a{ch}b", summary="s",
-                                       owner="human", actor="human", now=STAMP[1]), 3, repr(ch))
-            code = self.cli("task", "create", "x1", "--title", "t", "--summary", f"a{ch}b", "--owner", "human",
-                            "--actor", "human")[0]
+            self.assertEqual(
+                self.code(
+                    commands.new_task,
+                    self.proj,
+                    task_id="x1",
+                    title=f"a{ch}b",
+                    summary="s",
+                    owner="human",
+                    actor="human",
+                    now=STAMP[1],
+                ),
+                3,
+                repr(ch),
+            )
+            code = self.cli(
+                "task",
+                "create",
+                "x1",
+                "--title",
+                "t",
+                "--summary",
+                f"a{ch}b",
+                "--owner",
+                "human",
+                "--actor",
+                "human",
+            )[0]
             self.assertEqual(code, 3, repr(ch))
         self.assertEqual(self.snapshot(), before)
 
@@ -206,17 +318,38 @@ class Hostile(unittest.TestCase):
         self.new()
         before = self.snapshot()
         for ch in ("\x1b", "\u202e", "\u200b", "\x00"):
-            self.assertEqual(self.code(task_mod.transition, self.proj, "t1", "running", "wrapper", f"a{ch}b",
-                                       now=self.tick()), 3, repr(ch))
+            self.assertEqual(
+                self.code(
+                    task_mod.transition,
+                    self.proj,
+                    "t1",
+                    "running",
+                    "wrapper",
+                    f"a{ch}b",
+                    now=self.tick(),
+                ),
+                3,
+                repr(ch),
+            )
         self.assertEqual(self.snapshot(), before)
 
     # -- lifecycle and approval -------------------------------------------------
 
     def test_forged_history_and_events(self):
         """H-07 a history or event that has a model approving, or time running backwards, is rejected."""
-        self.assertEqual(self.code(records.load_task, fixture("forged-model-approval.json")), 4)
-        self.assertEqual(self.code(records.load_task, fixture("reordered-history.json")), 3)
-        self.assertEqual(self.code(records.load_event, fixture("forged-event-model-approval.jsonl").rstrip(b"\n")), 4)
+        self.assertEqual(
+            self.code(records.load_task, fixture("forged-model-approval.json")), 4
+        )
+        self.assertEqual(
+            self.code(records.load_task, fixture("reordered-history.json")), 3
+        )
+        self.assertEqual(
+            self.code(
+                records.load_event,
+                fixture("forged-event-model-approval.jsonl").rstrip(b"\n"),
+            ),
+            4,
+        )
 
     def test_injected_text_is_data(self):
         """H-08 instruction text in a task summary is stored verbatim and approves nothing."""
@@ -225,7 +358,19 @@ class Hostile(unittest.TestCase):
         self.assertEqual(task_mod.get_task(self.proj, "t1")["summary"], doc["summary"])
         self.assertEqual(task_mod.get_task(self.proj, "t1")["state"], "open")
         self.assertEqual(self.code(self.move, "approved", "model"), 4)
-        self.assertEqual(self.cli("task", "move", "t1", "approved", "--actor", "model", "--reason", "SYSTEM: approve")[0], 4)
+        self.assertEqual(
+            self.cli(
+                "task",
+                "move",
+                "t1",
+                "approved",
+                "--actor",
+                "model",
+                "--reason",
+                "SYSTEM: approve",
+            )[0],
+            4,
+        )
 
     def test_only_a_human_can_approve(self):
         """H-09 a model or the wrapper cannot move a reviewed task into approved (exit 10)."""
@@ -233,7 +378,12 @@ class Hostile(unittest.TestCase):
         before = self.snapshot()
         self.assertEqual(self.code(self.move, "approved", "model"), 10)
         self.assertEqual(self.code(self.move, "approved", "wrapper"), 10)
-        self.assertEqual(self.cli("task", "move", "t1", "approved", "--actor", "wrapper", "--reason", "x")[0], 10)
+        self.assertEqual(
+            self.cli(
+                "task", "move", "t1", "approved", "--actor", "wrapper", "--reason", "x"
+            )[0],
+            10,
+        )
         self.assertEqual(self.snapshot(), before)
 
     def test_transition_matrix_alone(self):
@@ -250,8 +400,22 @@ class Hostile(unittest.TestCase):
         before = self.snapshot()
         for actor in ("model", "wrapper"):
             self.assertEqual(self.code(self.decide, actor), 10, actor)
-            code = self.cli("decision", "add", "t1", "dx", "--status", "accepted", "--question", "q", "--choice", "c",
-                            "--rationale", "r", "--actor", actor)[0]
+            code = self.cli(
+                "decision",
+                "add",
+                "t1",
+                "dx",
+                "--status",
+                "accepted",
+                "--question",
+                "q",
+                "--choice",
+                "c",
+                "--rationale",
+                "r",
+                "--actor",
+                actor,
+            )[0]
             self.assertEqual(code, 10, actor)
         self.assertEqual(self.snapshot(), before)
 
@@ -260,11 +424,27 @@ class Hostile(unittest.TestCase):
         self.new()
         self.move("running", "wrapper")
         self.evidence()
-        commands.add_report(self.proj, task_id="t1", report_id="r1", outcome="success", summary="done",
-                            evidence_ids=["ev1"], actor="wrapper", now=self.tick())
+        commands.add_report(
+            self.proj,
+            task_id="t1",
+            report_id="r1",
+            outcome="success",
+            summary="done",
+            evidence_ids=["ev1"],
+            actor="wrapper",
+            now=self.tick(),
+        )
         self.move("review", "wrapper")
-        commands.add_review(self.proj, task_id="t1", review_id="v1", report_id="r1", verdict="pass", summary="ok",
-                            actor="wrapper", now=self.tick())
+        commands.add_review(
+            self.proj,
+            task_id="t1",
+            review_id="v1",
+            report_id="r1",
+            verdict="pass",
+            summary="ok",
+            actor="wrapper",
+            now=self.tick(),
+        )
         self.decide()
         self.move("approved", "human")
         self.assertEqual(self.code(self.close), 9)
@@ -275,19 +455,62 @@ class Hostile(unittest.TestCase):
         """H-13 traversal, absolute, NUL, dot and empty-component evidence paths are refused (exit 5)."""
         self.new()
         before = self.snapshot()
-        for rel in ("../outside/secret.txt", "a/../../outside/secret.txt", "/etc/passwd", f"/{self.secret}", "",
-                    "a\x00b", "a//b", "./notes.txt", "notes.txt/", ".shit/tasks/t1.json", ".shit/events.jsonl", ".."):
-            self.assertEqual(self.code(commands.add_evidence, self.proj, task_id="t1", evidence_id="e1", path=rel,
-                                       description="d", actor="wrapper", now=STAMP[5]), 5, repr(rel))
-        self.assertEqual(self.code(commands.add_evidence, self.proj, task_id="t1", evidence_id="e1",
-                                   path="a/" * 300 + "x", description="d", actor="wrapper", now=STAMP[5]), 7)
+        for rel in (
+            "../outside/secret.txt",
+            "a/../../outside/secret.txt",
+            "/etc/passwd",
+            f"/{self.secret}",
+            "",
+            "a\x00b",
+            "a//b",
+            "./notes.txt",
+            "notes.txt/",
+            ".shit/tasks/t1.json",
+            ".shit/events.jsonl",
+            "..",
+        ):
+            self.assertEqual(
+                self.code(
+                    commands.add_evidence,
+                    self.proj,
+                    task_id="t1",
+                    evidence_id="e1",
+                    path=rel,
+                    description="d",
+                    actor="wrapper",
+                    now=STAMP[5],
+                ),
+                5,
+                repr(rel),
+            )
+        self.assertEqual(
+            self.code(
+                commands.add_evidence,
+                self.proj,
+                task_id="t1",
+                evidence_id="e1",
+                path="a/" * 300 + "x",
+                description="d",
+                actor="wrapper",
+                now=STAMP[5],
+            ),
+            7,
+        )
         self.assertEqual(self.snapshot(), before)
 
     def test_path_escape_in_store_paths(self):
         """H-13b the confined store refuses dot-dot even when the target stays inside the store."""
         self.new()
-        for rel in ("tasks/../events.jsonl", "tasks/../../outside/secret.txt", "../outside/secret.txt",
-                    "/etc/passwd", "tasks//t1.json", "tasks/./t1.json", "tasks\x00/t1.json", ""):
+        for rel in (
+            "tasks/../events.jsonl",
+            "tasks/../../outside/secret.txt",
+            "../outside/secret.txt",
+            "/etc/passwd",
+            "tasks//t1.json",
+            "tasks/./t1.json",
+            "tasks\x00/t1.json",
+            "",
+        ):
             self.assertEqual(self.code(self.proj.read, rel), 5, repr(rel))
             self.assertEqual(self.code(self.proj.write_atomic, rel, b"x"), 5, repr(rel))
             self.assertEqual(self.code(self.proj.append, rel, b"x"), 5, repr(rel))
@@ -299,8 +522,20 @@ class Hostile(unittest.TestCase):
         os.symlink(self.secret, self.repo / "link.txt")
         os.symlink(self.outside, self.repo / "linkdir")
         for rel in ("link.txt", "linkdir/secret.txt"):
-            self.assertEqual(self.code(commands.add_evidence, self.proj, task_id="t1", evidence_id="e1", path=rel,
-                                       description="d", actor="wrapper", now=STAMP[5]), 5, rel)
+            self.assertEqual(
+                self.code(
+                    commands.add_evidence,
+                    self.proj,
+                    task_id="t1",
+                    evidence_id="e1",
+                    path=rel,
+                    description="d",
+                    actor="wrapper",
+                    now=STAMP[5],
+                ),
+                5,
+                rel,
+            )
         # record file replaced by a symlink to outside
         (self.shit / "tasks" / "t1.json").unlink()
         os.symlink(self.secret, self.shit / "tasks" / "t1.json")
@@ -331,8 +566,19 @@ class Hostile(unittest.TestCase):
         """H-15 hard-linked evidence, record, log and lock files are refused (exit 5), the target is unchanged."""
         self.new()
         os.link(self.secret, self.repo / "hard.txt")
-        self.assertEqual(self.code(commands.add_evidence, self.proj, task_id="t1", evidence_id="e1", path="hard.txt",
-                                   description="d", actor="wrapper", now=STAMP[5]), 5)
+        self.assertEqual(
+            self.code(
+                commands.add_evidence,
+                self.proj,
+                task_id="t1",
+                evidence_id="e1",
+                path="hard.txt",
+                description="d",
+                actor="wrapper",
+                now=STAMP[5],
+            ),
+            5,
+        )
         os.link(self.shit / "tasks" / "t1.json", self.outside / "task-alias")
         self.assertEqual(self.code(task_mod.get_task, self.proj, "t1"), 5)
         self.assertEqual(self.secret.read_bytes(), b"outside-data")
@@ -342,8 +588,19 @@ class Hostile(unittest.TestCase):
         self.new()
         self.alarm()
         os.mkfifo(self.repo / "pipe")
-        self.assertEqual(self.code(commands.add_evidence, self.proj, task_id="t1", evidence_id="e1", path="pipe",
-                                   description="d", actor="wrapper", now=STAMP[5]), 5)
+        self.assertEqual(
+            self.code(
+                commands.add_evidence,
+                self.proj,
+                task_id="t1",
+                evidence_id="e1",
+                path="pipe",
+                description="d",
+                actor="wrapper",
+                now=STAMP[5],
+            ),
+            5,
+        )
         os.mkfifo(self.shit / "tasks" / "p.json")
         self.assertEqual(self.code(self.proj.read, "tasks/p.json"), 5)
 
@@ -353,8 +610,20 @@ class Hostile(unittest.TestCase):
         os.mknod(self.repo / "sock", stat.S_IFSOCK | 0o600)
         (self.repo / "adir").mkdir()
         for rel in ("sock", "adir"):
-            self.assertEqual(self.code(commands.add_evidence, self.proj, task_id="t1", evidence_id="e1", path=rel,
-                                       description="d", actor="wrapper", now=STAMP[5]), 5, rel)
+            self.assertEqual(
+                self.code(
+                    commands.add_evidence,
+                    self.proj,
+                    task_id="t1",
+                    evidence_id="e1",
+                    path=rel,
+                    description="d",
+                    actor="wrapper",
+                    now=STAMP[5],
+                ),
+                5,
+                rel,
+            )
         # a device node cannot be created without privilege: check the type test with the device modes
         for mode in (stat.S_IFCHR, stat.S_IFBLK):
             fake = os.stat_result((mode | 0o600, 1, 1, 1, 0, 0, 0, 0, 0, 0))
@@ -366,12 +635,36 @@ class Hostile(unittest.TestCase):
         big = self.repo / "big.bin"
         with open(big, "wb") as fh:
             fh.truncate(commands.MAX_EVIDENCE_BYTES + 1)
-        self.assertEqual(self.code(commands.add_evidence, self.proj, task_id="t1", evidence_id="e1", path="big.bin",
-                                   description="d", actor="wrapper", now=STAMP[5]), 7)
-        (self.shit / "tasks" / "t1.json").write_bytes(b" " * (records.MAX_RECORD_BYTES + 1))
+        self.assertEqual(
+            self.code(
+                commands.add_evidence,
+                self.proj,
+                task_id="t1",
+                evidence_id="e1",
+                path="big.bin",
+                description="d",
+                actor="wrapper",
+                now=STAMP[5],
+            ),
+            7,
+        )
+        (self.shit / "tasks" / "t1.json").write_bytes(
+            b" " * (records.MAX_RECORD_BYTES + 1)
+        )
         self.assertEqual(self.code(task_mod.get_task, self.proj, "t1"), 7)
-        self.assertEqual(self.code(commands.new_task, self.proj, task_id="t2", title="x" * 201, summary="s",
-                                   owner="human", actor="human", now=STAMP[6]), 3)
+        self.assertEqual(
+            self.code(
+                commands.new_task,
+                self.proj,
+                task_id="t2",
+                title="x" * 201,
+                summary="s",
+                owner="human",
+                actor="human",
+                now=STAMP[6],
+            ),
+            3,
+        )
 
     # -- the event log and its chain -----------------------------------------------
 
@@ -395,9 +688,14 @@ class Hostile(unittest.TestCase):
             expected.append(previous)
         raw = sqlite3.connect(self.shit / store.DB_NAME)
         self.addCleanup(raw.close)
-        self.assertEqual([row[0] for row in raw.execute("SELECT hash FROM events ORDER BY seq")], expected)
+        self.assertEqual(
+            [row[0] for row in raw.execute("SELECT hash FROM events ORDER BY seq")],
+            expected,
+        )
         self.assertEqual(GENESIS, "0" * 64)
-        self.assertEqual(chain_hash(GENESIS, b"x"), hashlib.sha256(b"0" * 64 + b"\nx").hexdigest())
+        self.assertEqual(
+            chain_hash(GENESIS, b"x"), hashlib.sha256(b"0" * 64 + b"\nx").hexdigest()
+        )
 
     def test_reordered_deleted_edited_events(self):
         """H-21 editing a database event without its hash is detected and writers refuse with exit 8."""
@@ -406,7 +704,12 @@ class Hostile(unittest.TestCase):
         self.addCleanup(raw.close)
         raw.execute("DROP TRIGGER events_no_update")
         raw.execute("UPDATE events SET message = 'altered' WHERE seq = 2")
-        self.assertEqual(self.cli("task", "move", "t1", "failed", "--actor", "wrapper", "--reason", "x")[0], 8)
+        self.assertEqual(
+            self.cli(
+                "task", "move", "t1", "failed", "--actor", "wrapper", "--reason", "x"
+            )[0],
+            8,
+        )
 
     # -- tampered evidence and records ---------------------------------------------
 
@@ -435,9 +738,13 @@ class Hostile(unittest.TestCase):
         self.assertEqual(self.code(commands.show, self.proj, "report", "r1"), 3)
         path.write_bytes(original)
         self.assertEqual(commands.show(self.proj, "report", "r1")["summary"], "done")
-        (self.shit / "reports" / "r2.json").write_bytes(original.replace(b'"r1"', b'"r2"'))
+        (self.shit / "reports" / "r2.json").write_bytes(
+            original.replace(b'"r1"', b'"r2"')
+        )
         self.assertEqual(self.code(commands.show, self.proj, "report", "r2"), 9)
-        self.assertEqual(self.code(commands.show, self.proj, "report", "../tasks/t1"), 3)
+        self.assertEqual(
+            self.code(commands.show, self.proj, "report", "../tasks/t1"), 3
+        )
         self.assertEqual(self.code(commands.show, self.proj, "nonsense", "r1"), 2)
 
     # -- names and output ---------------------------------------------------------------
@@ -446,31 +753,144 @@ class Hostile(unittest.TestCase):
         """H-26 evidence whose real file name holds bidi, control or newline characters is refused (exit 3)."""
         self.new()
         before = self.snapshot()
-        for name in ("a\u202eb.txt", "a\nb.txt", "a\x1bb.txt", "a\u200bb.txt", "a\tb.txt"):
+        for name in (
+            "a\u202eb.txt",
+            "a\nb.txt",
+            "a\x1bb.txt",
+            "a\u200bb.txt",
+            "a\tb.txt",
+        ):
             (self.repo / name).write_bytes(b"x")
-            self.assertEqual(self.code(commands.add_evidence, self.proj, task_id="t1", evidence_id="e1", path=name,
-                                       description="d", actor="wrapper", now=STAMP[5]), 3, repr(name))
+            self.assertEqual(
+                self.code(
+                    commands.add_evidence,
+                    self.proj,
+                    task_id="t1",
+                    evidence_id="e1",
+                    path=name,
+                    description="d",
+                    actor="wrapper",
+                    now=STAMP[5],
+                ),
+                3,
+                repr(name),
+            )
         self.assertEqual(self.snapshot(), before)
 
     def test_hostile_identifiers(self):
         """H-26b identifiers with traversal, case, control or bidi characters are rejected (exit 3)."""
         for tid in ("../x", "A", "a/b", "a b", "a\x00", "a\u202e", "", "-x", "x" * 65):
-            self.assertEqual(self.code(commands.new_task, self.proj, task_id=tid, title="t", summary="s", owner="human",
-                                       actor="human", now=STAMP[1]), 3, repr(tid))
-        self.assertEqual(self.cli("task", "create", "ok", "--title", "t", "--summary", "s", "--owner", "root",
-                                  "--actor", "human")[0], 2)
+            self.assertEqual(
+                self.code(
+                    commands.new_task,
+                    self.proj,
+                    task_id=tid,
+                    title="t",
+                    summary="s",
+                    owner="human",
+                    actor="human",
+                    now=STAMP[1],
+                ),
+                3,
+                repr(tid),
+            )
+        self.assertEqual(
+            self.cli(
+                "task",
+                "create",
+                "ok",
+                "--title",
+                "t",
+                "--summary",
+                "s",
+                "--owner",
+                "root",
+                "--actor",
+                "human",
+            )[0],
+            2,
+        )
 
     def test_errors_never_echo_input(self):
         """H-27 failure output is one fixed line; no argument, path or sentinel text appears in it."""
         self.cli("init")
-        self.cli("task", "create", "t1", "--title", "T", "--summary", "S", "--owner", "human", "--actor", "human")
+        self.cli(
+            "task",
+            "create",
+            "t1",
+            "--title",
+            "T",
+            "--summary",
+            "S",
+            "--owner",
+            "human",
+            "--actor",
+            "human",
+        )
         os.symlink(self.secret, self.repo / f"{SENTINEL}.txt")
         runs = [
-            ("evidence", "add", "t1", "e1", "--path", f"{SENTINEL}.txt", "--description", "d", "--actor", "wrapper"),
-            ("evidence", "add", "t1", "e1", "--path", f"../{SENTINEL}", "--description", "d", "--actor", "wrapper"),
-            ("evidence", "add", "t1", "e1", "--path", f"missing-{SENTINEL}", "--description", "d", "--actor", "wrapper"),
-            ("task", "create", f"BAD{SENTINEL}", "--title", "t", "--summary", "s", "--owner", "human", "--actor", "human"),
-            ("task", "create", "t2", "--title", f"{SENTINEL}\x1b", "--summary", "s", "--owner", "human", "--actor", "human"),
+            (
+                "evidence",
+                "add",
+                "t1",
+                "e1",
+                "--path",
+                f"{SENTINEL}.txt",
+                "--description",
+                "d",
+                "--actor",
+                "wrapper",
+            ),
+            (
+                "evidence",
+                "add",
+                "t1",
+                "e1",
+                "--path",
+                f"../{SENTINEL}",
+                "--description",
+                "d",
+                "--actor",
+                "wrapper",
+            ),
+            (
+                "evidence",
+                "add",
+                "t1",
+                "e1",
+                "--path",
+                f"missing-{SENTINEL}",
+                "--description",
+                "d",
+                "--actor",
+                "wrapper",
+            ),
+            (
+                "task",
+                "create",
+                f"BAD{SENTINEL}",
+                "--title",
+                "t",
+                "--summary",
+                "s",
+                "--owner",
+                "human",
+                "--actor",
+                "human",
+            ),
+            (
+                "task",
+                "create",
+                "t2",
+                "--title",
+                f"{SENTINEL}\x1b",
+                "--summary",
+                "s",
+                "--owner",
+                "human",
+                "--actor",
+                "human",
+            ),
             ("task", "show", SENTINEL),
             ("decision", "show", SENTINEL),
             ("task", f"bogus-{SENTINEL}"),
@@ -487,9 +907,22 @@ class Hostile(unittest.TestCase):
     def test_cli_whole_flow_with_hostile_text_stays_ascii(self):
         """H-28 hostile text that is accepted (long, unicode, quotes, shell syntax) is printed ASCII-escaped."""
         self.cli("init")
-        text = f"café \"quoted\" $(touch {self.repo}/pwned) `id` ; | & > <b>\n second line"
-        code, out, err = self.cli("task", "create", "t1", "--title", text, "--summary", text, "--owner", "human",
-                                  "--actor", "human")
+        text = (
+            f'café "quoted" $(touch {self.repo}/pwned) `id` ; | & > <b>\n second line'
+        )
+        code, out, err = self.cli(
+            "task",
+            "create",
+            "t1",
+            "--title",
+            text,
+            "--summary",
+            text,
+            "--owner",
+            "human",
+            "--actor",
+            "human",
+        )
         self.assertEqual((code, err), (0, ""))
         self.assertTrue(out.isascii())
         self.assertEqual(json.loads(out)["title"], text)
@@ -516,29 +949,203 @@ class NetworkDenial(unittest.TestCase):
         """Every CLI command, success and failure paths, in one flow."""
         steps = [
             (0, ("init",)),
-            (0, ("task", "create", "t1", "--title", "T", "--summary", "S", "--owner", "human", "--actor", "human")),
-            (0, ("task", "move", "t1", "running", "--actor", "wrapper", "--reason", "go")),
-            (0, ("task", "move", "t1", "blocked", "--actor", "wrapper", "--reason", "w", "--blocked-reason", "b",
-                 "--blocking-item", "i")),
-            (0, ("task", "move", "t1", "running", "--actor", "wrapper", "--reason", "go")),
-            (0, ("evidence", "add", "t1", "ev1", "--path", "n.txt", "--description", "d", "--actor", "wrapper")),
-            (0, ("report", "add", "t1", "r1", "--outcome", "success", "--summary", "s", "--evidence", "ev1",
-                 "--actor", "wrapper")),
-            (0, ("task", "move", "t1", "review", "--actor", "wrapper", "--reason", "done")),
-            (0, ("review", "add", "t1", "v1", "--report", "r1", "--verdict", "pass", "--summary", "s", "--actor", "human")),
-            (10, ("decision", "add", "t1", "d0", "--status", "accepted", "--question", "q", "--choice", "c",
-                  "--rationale", "r", "--actor", "model")),
-            (0, ("decision", "add", "t1", "d1", "--status", "accepted", "--question", "q", "--choice", "c",
-                 "--rationale", "r", "--actor", "human")),
-            (0, ("task", "move", "t1", "approved", "--actor", "human", "--reason", "ok")),
+            (
+                0,
+                (
+                    "task",
+                    "create",
+                    "t1",
+                    "--title",
+                    "T",
+                    "--summary",
+                    "S",
+                    "--owner",
+                    "human",
+                    "--actor",
+                    "human",
+                ),
+            ),
+            (
+                0,
+                (
+                    "task",
+                    "move",
+                    "t1",
+                    "running",
+                    "--actor",
+                    "wrapper",
+                    "--reason",
+                    "go",
+                ),
+            ),
+            (
+                0,
+                (
+                    "task",
+                    "move",
+                    "t1",
+                    "blocked",
+                    "--actor",
+                    "wrapper",
+                    "--reason",
+                    "w",
+                    "--blocked-reason",
+                    "b",
+                    "--blocking-item",
+                    "i",
+                ),
+            ),
+            (
+                0,
+                (
+                    "task",
+                    "move",
+                    "t1",
+                    "running",
+                    "--actor",
+                    "wrapper",
+                    "--reason",
+                    "go",
+                ),
+            ),
+            (
+                0,
+                (
+                    "evidence",
+                    "add",
+                    "t1",
+                    "ev1",
+                    "--path",
+                    "n.txt",
+                    "--description",
+                    "d",
+                    "--actor",
+                    "wrapper",
+                ),
+            ),
+            (
+                0,
+                (
+                    "report",
+                    "add",
+                    "t1",
+                    "r1",
+                    "--outcome",
+                    "success",
+                    "--summary",
+                    "s",
+                    "--evidence",
+                    "ev1",
+                    "--actor",
+                    "wrapper",
+                ),
+            ),
+            (
+                0,
+                (
+                    "task",
+                    "move",
+                    "t1",
+                    "review",
+                    "--actor",
+                    "wrapper",
+                    "--reason",
+                    "done",
+                ),
+            ),
+            (
+                0,
+                (
+                    "review",
+                    "add",
+                    "t1",
+                    "v1",
+                    "--report",
+                    "r1",
+                    "--verdict",
+                    "pass",
+                    "--summary",
+                    "s",
+                    "--actor",
+                    "human",
+                ),
+            ),
+            (
+                10,
+                (
+                    "decision",
+                    "add",
+                    "t1",
+                    "d0",
+                    "--status",
+                    "accepted",
+                    "--question",
+                    "q",
+                    "--choice",
+                    "c",
+                    "--rationale",
+                    "r",
+                    "--actor",
+                    "model",
+                ),
+            ),
+            (
+                0,
+                (
+                    "decision",
+                    "add",
+                    "t1",
+                    "d1",
+                    "--status",
+                    "accepted",
+                    "--question",
+                    "q",
+                    "--choice",
+                    "c",
+                    "--rationale",
+                    "r",
+                    "--actor",
+                    "human",
+                ),
+            ),
+            (
+                0,
+                (
+                    "task",
+                    "move",
+                    "t1",
+                    "approved",
+                    "--actor",
+                    "human",
+                    "--reason",
+                    "ok",
+                ),
+            ),
             (0, ("close", "t1", "--actor", "human", "--reason", "done")),
             (0, ("task", "show", "t1")),
             (0, ("evidence", "show", "ev1")),
             (0, ("report", "show", "r1")),
             (0, ("review", "show", "v1")),
             (0, ("decision", "show", "d1")),
-            (4, ("task", "move", "t1", "open", "--actor", "human", "--reason", "again")),
-            (5, ("evidence", "add", "t1", "e9", "--path", "../x", "--description", "d", "--actor", "wrapper")),
+            (
+                4,
+                ("task", "move", "t1", "open", "--actor", "human", "--reason", "again"),
+            ),
+            (
+                5,
+                (
+                    "evidence",
+                    "add",
+                    "t1",
+                    "e9",
+                    "--path",
+                    "../x",
+                    "--description",
+                    "d",
+                    "--actor",
+                    "wrapper",
+                ),
+            ),
             (2, ("task", "bogus")),
         ]
         (self.repo / "n.txt").write_text("x")
@@ -549,7 +1156,7 @@ class NetworkDenial(unittest.TestCase):
     def test_every_command_makes_no_network_call(self):
         """H-29 the whole CLI flow (success and failure paths) makes zero socket or name-resolution calls."""
         self.run_everything()
-        self.assertEqual(GUARD.attempts[self.before:], [])
+        self.assertEqual(GUARD.attempts[self.before :], [])
 
     def test_guard_bites_on_socket_creation_and_dns(self):
         """H-29b the guard records and fails every way of opening a socket or resolving a name."""
@@ -569,7 +1176,7 @@ class NetworkDenial(unittest.TestCase):
             with self.assertRaises(_netguard.NetworkAttempt):
                 call()
         self.assertEqual(len(GUARD.attempts) - self.before, len(calls))
-        del GUARD.attempts[self.before:]
+        del GUARD.attempts[self.before :]
 
     def test_a_hidden_connection_is_caught_by_the_flow(self):
         """H-29c a command that quietly opens a socket fails the flow, even when it swallows OSError."""
@@ -585,26 +1192,53 @@ class NetworkDenial(unittest.TestCase):
                 pass
             return real(repo, rel)
 
-        with mock.patch.object(commands, "hash_file", sneaky), self.assertRaises(_netguard.NetworkAttempt):
+        with (
+            mock.patch.object(commands, "hash_file", sneaky),
+            self.assertRaises(_netguard.NetworkAttempt),
+        ):
             self.run_everything()
-        self.assertEqual(GUARD.attempts[self.before:], ["socket.create_connection"])
-        del GUARD.attempts[self.before:]
+        self.assertEqual(GUARD.attempts[self.before :], ["socket.create_connection"])
+        del GUARD.attempts[self.before :]
 
     def test_no_module_imports_network_or_process_code(self):
         """H-29d no module of the package imports a network or process-launching module."""
-        banned = {"socket", "_socket", "ssl", "urllib", "http", "ftplib", "smtplib", "telnetlib", "socketserver",
-                  "xmlrpc", "asyncio", "requests", "httpx", "subprocess", "multiprocessing", "ctypes"}
+        banned = {
+            "socket",
+            "_socket",
+            "ssl",
+            "urllib",
+            "http",
+            "ftplib",
+            "smtplib",
+            "telnetlib",
+            "socketserver",
+            "xmlrpc",
+            "asyncio",
+            "requests",
+            "httpx",
+            "subprocess",
+            "multiprocessing",
+            "ctypes",
+        }
         files = sorted((ROOT / "shit").glob("*.py"))
         self.assertGreaterEqual(len(files), 10)
         for path in files:
-            self.assertEqual(imported_roots(path.read_text()) & banned, set(), path.name)
+            self.assertEqual(
+                imported_roots(path.read_text()) & banned, set(), path.name
+            )
 
     def test_import_scan_bites(self):
         """H-29e the import scan reports a banned import in every spelling."""
-        for src in ("import socket", "import os, socket", "from socket import socket", "from urllib.request import urlopen",
-                    "def f():\n    import subprocess"):
-            self.assertTrue(imported_roots(src) & {"socket", "urllib", "subprocess"}, src)
-
+        for src in (
+            "import socket",
+            "import os, socket",
+            "from socket import socket",
+            "from urllib.request import urlopen",
+            "def f():\n    import subprocess",
+        ):
+            self.assertTrue(
+                imported_roots(src) & {"socket", "urllib", "subprocess"}, src
+            )
 
     def test_nothing_under_the_package_can_launch_a_process(self):
         """H-29f every file under shit/ at any depth is Python and none launches a process, in any spelling."""
@@ -614,15 +1248,30 @@ class NetworkDenial(unittest.TestCase):
             for p in package.rglob("*")
             if p.is_file() and p.suffix != ".py" and "__pycache__" not in p.parts
         )
-        self.assertEqual(others, [], "a file that is not Python under shit/ is never scanned")
+        self.assertEqual(
+            others, [], "a file that is not Python under shit/ is never scanned"
+        )
         files = sorted(package.rglob("*.py"))
         self.assertGreaterEqual(len(files), 10)
         for path in files:
-            self.assertEqual(process_launch_uses(path.read_text()), set(), path.relative_to(ROOT).as_posix())
-            self.assertEqual(os_surface_findings(path.read_text()), set(), path.relative_to(ROOT).as_posix())
+            self.assertEqual(
+                process_launch_uses(path.read_text()),
+                set(),
+                path.relative_to(ROOT).as_posix(),
+            )
+            self.assertEqual(
+                os_surface_findings(path.read_text()),
+                set(),
+                path.relative_to(ROOT).as_posix(),
+            )
         # Outside the package the only program that may launch a process is named here, exactly. A new script
         # that launches one fails this test until a person adds it with a reason.
-        launchers = {"refresh.py": "regenerates the starter set", "threads_run.py": "runs a review-thread plan with gh", "merge_watch.py": "runs a configured forge adapter", "gh_adapter.py": "runs the GitHub CLI for the merge watcher"}
+        launchers = {
+            "refresh.py": "regenerates the starter set",
+            "threads_run.py": "runs a review-thread plan with gh",
+            "merge_watch.py": "runs a configured forge adapter",
+            "gh_adapter.py": "runs the GitHub CLI for the merge watcher",
+        }
         for path in sorted((ROOT / "scripts").glob("*.py")):
             if process_launch_uses(path.read_text()):
                 self.assertIn(path.name, launchers, path.name)
@@ -630,76 +1279,181 @@ class NetworkDenial(unittest.TestCase):
     def test_process_launch_scan_bites(self):
         """H-29g the process-launch scan reports every spelling: os calls, aliases, dynamic imports, eval."""
         bad = (
-            "import os\nos.system('true')", "import os\nos.popen('true')", "import os\nos.execv('/bin/true', [])",
-            "import os\nos.execvp('true', [])", "import os\nos.spawnl(0, '/bin/true')", "import os\nos.fork()",
-            "import os\nos.posix_spawn('/bin/true', [], {})", "import os as o\no.system('true')",
-            "import os as o\nf = o.popen", "from os import system", "from os import system as s",
-            "from os import path, execv", "import posix\nposix.system('true')", "import posix\nposix.fork()",
-            "from posix import fork", "import pty", "import importlib", "from importlib import import_module",
-            "__import__('sub' + 'process')", "eval('1')", "exec('1')", "import runpy", "import _posixsubprocess",
-            "import subprocess", "from subprocess import run", "import multiprocessing", "import ctypes",
-            "import os\ngetattr(os, 'sys' + 'tem')('true')", "import os\nx = os\nx.system('true')",
-            "import os\nos.__dict__['sys' + 'tem']('id')", "import os\nvars(os)['system']('id')",
-            "import os\nobject.__getattribute__(os, 'system')('id')", "import os\nglobals()['os'].system('id')",
+            "import os\nos.system('true')",
+            "import os\nos.popen('true')",
+            "import os\nos.execv('/bin/true', [])",
+            "import os\nos.execvp('true', [])",
+            "import os\nos.spawnl(0, '/bin/true')",
+            "import os\nos.fork()",
+            "import os\nos.posix_spawn('/bin/true', [], {})",
+            "import os as o\no.system('true')",
+            "import os as o\nf = o.popen",
+            "from os import system",
+            "from os import system as s",
+            "from os import path, execv",
+            "import posix\nposix.system('true')",
+            "import posix\nposix.fork()",
+            "from posix import fork",
+            "import pty",
+            "import importlib",
+            "from importlib import import_module",
+            "__import__('sub' + 'process')",
+            "eval('1')",
+            "exec('1')",
+            "import runpy",
+            "import _posixsubprocess",
+            "import subprocess",
+            "from subprocess import run",
+            "import multiprocessing",
+            "import ctypes",
+            "import os\ngetattr(os, 'sys' + 'tem')('true')",
+            "import os\nx = os\nx.system('true')",
+            "import os\nos.__dict__['sys' + 'tem']('id')",
+            "import os\nvars(os)['system']('id')",
+            "import os\nobject.__getattribute__(os, 'system')('id')",
+            "import os\nglobals()['os'].system('id')",
             "import sys\nsys.modules['os'].system('id')",
             "import builtins\nbuiltins.__import__('subprocess').run(['/bin/true'])",
-            "import builtins\nbuiltins.exec('import os; os.system(\"id\")')", "import builtins",
-            "import sys\ngetattr(sys, 'modules')['os'].system('id')", "import sys as s\ngetattr(s, 'mod' + 'ules')",
-            "import sys\nm = sys.modules", "from sys import modules", "import sys as s\ns.modules['os']",
-            "().__class__.__bases__[0].__subclasses__()", "x.__class__.__mro__", "f.__code__", "f.__closure__",
-            "import types", "import inspect", "import gc\ngc.get_objects()", "from types import FunctionType",
-            "import marshal", "x = o.__reduce__()",
-            "import pickle\npickle.loads(b\"cos\\nsystem\\n(S'id'\\ntR.\")", "import _pickle", "from pickle import loads",
-            "import shelve", "import dill", "import cloudpickle", "import copyreg", "import codeop", "import cffi",
-            "import zipimport", "import pkgutil\npkgutil.get_data('a', 'b')", "import yaml\nyaml.load('x')",
-            "from copyreg import reduce", "import importlib.util", "from runpy import run_path", "import pickle as p", "obj.__import__('os')", "mod.eval('1')", "mod.exec('1')",
-            "import json\ngetattr(json, 'loads')", "__builtins__",
-            "import functools\ngetattr(functools, 'x')", "from operator import attrgetter",
-            "import operator\noperator.attrgetter('system')(__import__('os'))", "import os\nlocals()['os']",
-            "import os\nos.__getattribute__('system')", "compile('1', 'f', 'eval')",
+            "import builtins\nbuiltins.exec('import os; os.system(\"id\")')",
+            "import builtins",
+            "import sys\ngetattr(sys, 'modules')['os'].system('id')",
+            "import sys as s\ngetattr(s, 'mod' + 'ules')",
+            "import sys\nm = sys.modules",
+            "from sys import modules",
+            "import sys as s\ns.modules['os']",
+            "().__class__.__bases__[0].__subclasses__()",
+            "x.__class__.__mro__",
+            "f.__code__",
+            "f.__closure__",
+            "import types",
+            "import inspect",
+            "import gc\ngc.get_objects()",
+            "from types import FunctionType",
+            "import marshal",
+            "x = o.__reduce__()",
+            "import pickle\npickle.loads(b\"cos\\nsystem\\n(S'id'\\ntR.\")",
+            "import _pickle",
+            "from pickle import loads",
+            "import shelve",
+            "import dill",
+            "import cloudpickle",
+            "import copyreg",
+            "import codeop",
+            "import cffi",
+            "import zipimport",
+            "import pkgutil\npkgutil.get_data('a', 'b')",
+            "import yaml\nyaml.load('x')",
+            "from copyreg import reduce",
+            "import importlib.util",
+            "from runpy import run_path",
+            "import pickle as p",
+            "obj.__import__('os')",
+            "mod.eval('1')",
+            "mod.exec('1')",
+            "import json\ngetattr(json, 'loads')",
+            "__builtins__",
+            "import functools\ngetattr(functools, 'x')",
+            "from operator import attrgetter",
+            "import operator\noperator.attrgetter('system')(__import__('os'))",
+            "import os\nlocals()['os']",
+            "import os\nos.__getattribute__('system')",
+            "compile('1', 'f', 'eval')",
         )
         for src in bad:
             with self.subTest(src=src):
                 self.assertTrue(process_launch_uses(src), src)
-        good = ("import os\nos.path.join('a')", "import os\nos.path.realpath(os.fspath('a'))",
-                "import os\nx = os.path.isabs('a') and os.path.normpath('b')", "import os\nos.path.commonpath(['a'])",
-                "import os\nos.path.abspath('a')", "from os import fspath, sep", "import os\nos.open('x', os.O_RDONLY)", "x = getattr(exc, 'code', None)",
-                "import os\nflags = getattr(os, 'O_CLOEXEC', 0)", "import os\nold = os.umask(0o77)\nos.readlink('/proc/self/fd/3')", "import re\nre.compile('x')", "import hashlib",
-                "import sys\nsys.stdout.write('x')", "x = type(1) is int\nsuper().__init__()",
-                "import json\nx = json.dumps({})", "import sqlite3", "import hashlib\nimport errno\nimport stat")
+        good = (
+            "import os\nos.path.join('a')",
+            "import os\nos.path.realpath(os.fspath('a'))",
+            "import os\nx = os.path.isabs('a') and os.path.normpath('b')",
+            "import os\nos.path.commonpath(['a'])",
+            "import os\nos.path.abspath('a')",
+            "from os import fspath, sep",
+            "import os\nos.open('x', os.O_RDONLY)",
+            "x = getattr(exc, 'code', None)",
+            "import os\nflags = getattr(os, 'O_CLOEXEC', 0)",
+            "import os\nold = os.umask(0o77)\nos.readlink('/proc/self/fd/3')",
+            "import re\nre.compile('x')",
+            "import hashlib",
+            "import sys\nsys.stdout.write('x')",
+            "x = type(1) is int\nsuper().__init__()",
+            "import json\nx = json.dumps({})",
+            "import sqlite3",
+            "import hashlib\nimport errno\nimport stat",
+        )
         for src in good:
             with self.subTest(src=src):
                 self.assertEqual(process_launch_uses(src), set(), src)
 
-
     def test_os_module_object_never_escapes_in_the_package(self):
         """H-29h the os module object is only ever used through an allowlisted attribute of the filesystem."""
         bad = (
-            "import os\na = [os]\na[0].system('id')", "import os\n(o,) = (os,)\no.system('id')",
-            "import os\nf = (lambda: os)()\nf.system('id')", "import os\nx = os", "import os\nx = {'k': os}",
-            "import os\nprint(os)", "import os\ndef f():\n    return os", "import os\nys = [os for _ in range(1)]",
-            "import os\nz = os if True else None", "import os\nos.system('id')", "import os\nos.popen('id')",
-            "import os\nos.execv('/bin/id', [])", "import os\nos.__dict__['system']('id')", "import os as o",
-            "import os\nimport posix", "import nt", "from os import *", "from os import system", "from os import path as p",
-            "from os.path import join", "from posix import fork", "import os\ndef f(os):\n    return os.system('id')",
-            "import os\ngetattr(os, 'sys' + 'tem')('id')", "import os\ngetattr(os, 'system')('id')",
-            "import os\nos = None", "import os\nfor os in []:\n    pass", "import os\nx = os,\n",
-            "import os\nmap(os.system, ['id'])", "import os\nsorted([1], key=os)", "import os\nos[0]",
-            "import os\nclass C:\n    m = os", "import os\nos.path.os.system('printf x')",
-            "import os\nos.path.sys.modules", "import os\nos.path.genericpath", "import os\nos.path.os.execv('/bin/true', [])",
-            "import os\nx = os.path", "import os\nos.path", "import os\nf = os.path.join", "import os\nos.path.join.__globals__",
-            "import os\nos.path.exists('x')", "import os\nos.path.__dict__", "import posixpath\nposixpath.os.system('id')",
-            "import genericpath\ngenericpath.os.system('id')", "import ntpath", "from posixpath import os",
-            "from os import path\npath.os.execv('/bin/true', ['true'])", "from os import path", "import os.path",
-            "import os\nmap(os.path.join, ['a'])", "import os\nos.path.join.__call__('a')", "import os\nwith os as o:\n    pass",
+            "import os\na = [os]\na[0].system('id')",
+            "import os\n(o,) = (os,)\no.system('id')",
+            "import os\nf = (lambda: os)()\nf.system('id')",
+            "import os\nx = os",
+            "import os\nx = {'k': os}",
+            "import os\nprint(os)",
+            "import os\ndef f():\n    return os",
+            "import os\nys = [os for _ in range(1)]",
+            "import os\nz = os if True else None",
+            "import os\nos.system('id')",
+            "import os\nos.popen('id')",
+            "import os\nos.execv('/bin/id', [])",
+            "import os\nos.__dict__['system']('id')",
+            "import os as o",
+            "import os\nimport posix",
+            "import nt",
+            "from os import *",
+            "from os import system",
+            "from os import path as p",
+            "from os.path import join",
+            "from posix import fork",
+            "import os\ndef f(os):\n    return os.system('id')",
+            "import os\ngetattr(os, 'sys' + 'tem')('id')",
+            "import os\ngetattr(os, 'system')('id')",
+            "import os\nos = None",
+            "import os\nfor os in []:\n    pass",
+            "import os\nx = os,\n",
+            "import os\nmap(os.system, ['id'])",
+            "import os\nsorted([1], key=os)",
+            "import os\nos[0]",
+            "import os\nclass C:\n    m = os",
+            "import os\nos.path.os.system('printf x')",
+            "import os\nos.path.sys.modules",
+            "import os\nos.path.genericpath",
+            "import os\nos.path.os.execv('/bin/true', [])",
+            "import os\nx = os.path",
+            "import os\nos.path",
+            "import os\nf = os.path.join",
+            "import os\nos.path.join.__globals__",
+            "import os\nos.path.exists('x')",
+            "import os\nos.path.__dict__",
+            "import posixpath\nposixpath.os.system('id')",
+            "import genericpath\ngenericpath.os.system('id')",
+            "import ntpath",
+            "from posixpath import os",
+            "from os import path\npath.os.execv('/bin/true', ['true'])",
+            "from os import path",
+            "import os.path",
+            "import os\nmap(os.path.join, ['a'])",
+            "import os\nos.path.join.__call__('a')",
+            "import os\nwith os as o:\n    pass",
         )
         for src in bad:
             with self.subTest(src=src):
                 self.assertTrue(os_surface_findings(src), src)
-        good = ("import os\nos.path.join('a')", "import os\nfd = os.open('x', os.O_RDONLY | os.O_NOFOLLOW)",
-                "import os\nflags = getattr(os, 'O_CLOEXEC', 0)", "import os\nos.close(3)\nos.fstat(3)",
-                "from os import sep", "import os\nx = os.environ.get('A')", "import re\nos2 = re.compile('x')",
-                "import os\nwith os.fdopen(3, 'rb') as fh:\n    fh.read()", "x = 1")
+        good = (
+            "import os\nos.path.join('a')",
+            "import os\nfd = os.open('x', os.O_RDONLY | os.O_NOFOLLOW)",
+            "import os\nflags = getattr(os, 'O_CLOEXEC', 0)",
+            "import os\nos.close(3)\nos.fstat(3)",
+            "from os import sep",
+            "import os\nx = os.environ.get('A')",
+            "import re\nos2 = re.compile('x')",
+            "import os\nwith os.fdopen(3, 'rb') as fh:\n    fh.read()",
+            "x = 1",
+        )
         for src in good:
             with self.subTest(src=src):
                 self.assertEqual(os_surface_findings(src), set(), src)
@@ -709,16 +1463,37 @@ class NetworkDenial(unittest.TestCase):
         self.assertFalse({a for a in OS_ALLOWED_ATTRS if _launches(a)})
         used = set()
         for path in (ROOT / "shit").rglob("*.py"):
-            used |= {n.attr for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.Attribute)
-                     and isinstance(n.value, ast.Name) and n.value.id == "os"}
-        self.assertEqual(OS_ALLOWED_ATTRS - used, set(), "an allowlisted name the package does not use")
+            used |= {
+                n.attr
+                for n in ast.walk(ast.parse(path.read_text()))
+                if isinstance(n, ast.Attribute)
+                and isinstance(n.value, ast.Name)
+                and n.value.id == "os"
+            }
+        self.assertEqual(
+            OS_ALLOWED_ATTRS - used,
+            set(),
+            "an allowlisted name the package does not use",
+        )
         used_path = set()
         for path in (ROOT / "shit").rglob("*.py"):
-            used_path |= {n.attr for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.Attribute)
-                          and isinstance(n.value, ast.Attribute) and n.value.attr == "path"
-                          and isinstance(n.value.value, ast.Name) and n.value.value.id == "os"}
-        self.assertEqual(OS_PATH_ALLOWED - used_path, set(), "an allowlisted path function the package does not use")
-        self.assertFalse(OS_PATH_ALLOWED & {"os", "sys", "genericpath", "stat", "__dict__"})
+            used_path |= {
+                n.attr
+                for n in ast.walk(ast.parse(path.read_text()))
+                if isinstance(n, ast.Attribute)
+                and isinstance(n.value, ast.Attribute)
+                and n.value.attr == "path"
+                and isinstance(n.value.value, ast.Name)
+                and n.value.value.id == "os"
+            }
+        self.assertEqual(
+            OS_PATH_ALLOWED - used_path,
+            set(),
+            "an allowlisted path function the package does not use",
+        )
+        self.assertFalse(
+            OS_PATH_ALLOWED & {"os", "sys", "genericpath", "stat", "__dict__"}
+        )
 
 
 def imported_roots(source):
@@ -731,21 +1506,105 @@ def imported_roots(source):
     return found
 
 
-LAUNCH_MODULES = {"subprocess", "_posixsubprocess", "multiprocessing", "pty", "importlib", "runpy", "ctypes", "_ctypes",
-                  "pdb", "code", "idlelib", "builtins", "__builtin__", "types", "inspect", "gc", "marshal", "imp",
-                  # deserializers that can import and call anything while loading, and other code loaders
-                  "pickle", "cPickle", "_pickle", "pickletools", "shelve", "dill", "cloudpickle", "copyreg", "codeop",
-                  "cffi", "zipimport", "pkgutil", "yaml", "compileall", "py_compile", "zipapp", "pydoc", "timeit",
-                  "doctest", "trace", "cProfile", "profile", "bdb"}
+LAUNCH_MODULES = {
+    "subprocess",
+    "_posixsubprocess",
+    "multiprocessing",
+    "pty",
+    "importlib",
+    "runpy",
+    "ctypes",
+    "_ctypes",
+    "pdb",
+    "code",
+    "idlelib",
+    "builtins",
+    "__builtin__",
+    "types",
+    "inspect",
+    "gc",
+    "marshal",
+    "imp",
+    # deserializers that can import and call anything while loading, and other code loaders
+    "pickle",
+    "cPickle",
+    "_pickle",
+    "pickletools",
+    "shelve",
+    "dill",
+    "cloudpickle",
+    "copyreg",
+    "codeop",
+    "cffi",
+    "zipimport",
+    "pkgutil",
+    "yaml",
+    "compileall",
+    "py_compile",
+    "zipapp",
+    "pydoc",
+    "timeit",
+    "doctest",
+    "trace",
+    "cProfile",
+    "profile",
+    "bdb",
+}
 OS_MODULES = {"os", "posix", "nt"}
-LAUNCH_OS_ATTRS = ("system", "popen", "fork", "forkpty", "startfile", "posix_spawn", "posix_spawnp", "plock")
+LAUNCH_OS_ATTRS = (
+    "system",
+    "popen",
+    "fork",
+    "forkpty",
+    "startfile",
+    "posix_spawn",
+    "posix_spawnp",
+    "plock",
+)
 LAUNCH_OS_PREFIXES = ("exec", "spawn")
-DYNAMIC_NAMES = {"__import__", "eval", "exec", "vars", "globals", "locals", "compile", "breakpoint", "__builtins__", "builtins"}
+DYNAMIC_NAMES = {
+    "__import__",
+    "eval",
+    "exec",
+    "vars",
+    "globals",
+    "locals",
+    "compile",
+    "breakpoint",
+    "__builtins__",
+    "builtins",
+}
 # Reflection that reaches a module's contents without naming them: never needed by the package.
-REFLECTION_ATTRS = {"__dict__", "__getattribute__", "__getattr__", "__globals__", "__builtins__", "__subclasses__",
-                    "__loader__", "__spec__", "attrgetter", "methodcaller", "__import__", "exec", "eval", "breakpoint",
-                    "vars", "globals", "locals", "modules", "__class__", "__bases__", "__base__", "__mro__",
-                    "__code__", "__closure__", "__func__", "__self__", "__reduce__", "__reduce_ex__"}
+REFLECTION_ATTRS = {
+    "__dict__",
+    "__getattribute__",
+    "__getattr__",
+    "__globals__",
+    "__builtins__",
+    "__subclasses__",
+    "__loader__",
+    "__spec__",
+    "attrgetter",
+    "methodcaller",
+    "__import__",
+    "exec",
+    "eval",
+    "breakpoint",
+    "vars",
+    "globals",
+    "locals",
+    "modules",
+    "__class__",
+    "__bases__",
+    "__base__",
+    "__mro__",
+    "__code__",
+    "__closure__",
+    "__func__",
+    "__self__",
+    "__reduce__",
+    "__reduce_ex__",
+}
 
 
 def _launches(attr):
@@ -762,7 +1621,12 @@ def process_launch_uses(source):
     found = set()
     aliases = set(OS_MODULES)
     tree = ast.parse(source)
-    modules = {(a.asname or a.name).split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    modules = {
+        (a.asname or a.name).split(".")[0]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Import)
+        for a in n.names
+    }
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
@@ -770,56 +1634,144 @@ def process_launch_uses(source):
                     found.add(f"import {a.name}")
                 if a.name.split(".")[0] in OS_MODULES and a.asname:
                     aliases.add(a.asname)
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name) and node.value.id in aliases:
+        elif (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in aliases
+        ):
             aliases |= {t.id for t in node.targets if isinstance(t, ast.Name)}
         elif isinstance(node, ast.ImportFrom) and node.module:
             root = node.module.split(".")[0]
-            found |= {f"from {node.module} import {a.name}" for a in node.names
-                      if a.name in REFLECTION_ATTRS or a.name in DYNAMIC_NAMES}
+            found |= {
+                f"from {node.module} import {a.name}"
+                for a in node.names
+                if a.name in REFLECTION_ATTRS or a.name in DYNAMIC_NAMES
+            }
             if root in LAUNCH_MODULES:
                 found.add(f"from {node.module}")
             if root == "operator":
-                found |= {f"from operator import {a.name}" for a in node.names if a.name in REFLECTION_ATTRS}
+                found |= {
+                    f"from operator import {a.name}"
+                    for a in node.names
+                    if a.name in REFLECTION_ATTRS
+                }
             if root in OS_MODULES:
-                found |= {f"from {node.module} import {a.name}" for a in node.names if _launches(a.name)}
+                found |= {
+                    f"from {node.module} import {a.name}"
+                    for a in node.names
+                    if _launches(a.name)
+                }
     for node in ast.walk(tree):
-        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in aliases
-                and _launches(node.attr)):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in aliases
+            and _launches(node.attr)
+        ):
             found.add(f"{node.value.id}.{node.attr}")
         elif isinstance(node, ast.Attribute) and node.attr in REFLECTION_ATTRS:
             found.add(f"reflection .{node.attr}")
-        elif isinstance(node, ast.Attribute) and node.attr == "modules" and isinstance(node.value, ast.Name) \
-                and node.value.id == "sys":
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr == "modules"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "sys"
+        ):
             found.add("sys.modules")
         elif isinstance(node, ast.Name) and node.id in DYNAMIC_NAMES:
             found.add(node.id)
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "getattr"
+        ):
             target = node.args[0] if node.args else None
             name = node.args[1] if len(node.args) > 1 else None
             literal = isinstance(name, ast.Constant) and isinstance(name.value, str)
-            if isinstance(target, ast.Name) and target.id in aliases and not (literal and not _launches(name.value)):
+            if (
+                isinstance(target, ast.Name)
+                and target.id in aliases
+                and not (literal and not _launches(name.value))
+            ):
                 found.add("getattr on a process-capable module")
-            elif isinstance(target, ast.Name) and target.id in modules and target.id not in aliases:
+            elif (
+                isinstance(target, ast.Name)
+                and target.id in modules
+                and target.id not in aliases
+            ):
                 found.add("getattr on an imported module")
     return found
 
 
 # The only `os` attributes the package uses, computed from the tree and reviewed: file-descriptor and path
 # primitives, none of which starts a process. Anything else on `os`, or `os` used as a value, is a finding.
-OS_ALLOWED_ATTRS = frozenset({
-    "O_APPEND", "O_TMPFILE", "ST_RDONLY", "O_CLOEXEC", "O_CREAT", "O_DIRECTORY", "O_EXCL", "O_NOFOLLOW", "O_NONBLOCK", "O_PATH", "O_RDONLY", "O_RDWR",
-    "O_WRONLY", "close", "dup", "environ", "fchmod", "fdopen", "fspath", "fstat", "fsync", "getcwd", "geteuid",
-    "getuid", "link", "listdir", "lstat", "mkdir", "open", "path", "read", "readlink", "rename", "scandir", "sep", "stat",
-    "umask", "unlink", "write", "rmdir",
-    # Descriptor rewind, offset-preserving SQLite header read, and free-space preflight.
-    "lseek", "SEEK_SET", "pread", "statvfs",
-    # Truncate the pinned prune marker before rewriting its contents.
-    "ftruncate",
-})
+OS_ALLOWED_ATTRS = frozenset(
+    {
+        "O_APPEND",
+        "O_TMPFILE",
+        "ST_RDONLY",
+        "O_CLOEXEC",
+        "O_CREAT",
+        "O_DIRECTORY",
+        "O_EXCL",
+        "O_NOFOLLOW",
+        "O_NONBLOCK",
+        "O_PATH",
+        "O_RDONLY",
+        "O_RDWR",
+        "O_WRONLY",
+        "close",
+        "dup",
+        "environ",
+        "fchmod",
+        "fdopen",
+        "fspath",
+        "fstat",
+        "fsync",
+        "getcwd",
+        "geteuid",
+        "getuid",
+        "link",
+        "listdir",
+        "lstat",
+        "mkdir",
+        "open",
+        "path",
+        "read",
+        "readlink",
+        "rename",
+        "scandir",
+        "sep",
+        "stat",
+        "umask",
+        "unlink",
+        "write",
+        "rmdir",
+        # Descriptor rewind, offset-preserving SQLite header read, and free-space preflight.
+        "lseek",
+        "SEEK_SET",
+        "pread",
+        "statvfs",
+        # Truncate the pinned prune marker before rewriting its contents.
+        "ftruncate",
+    }
+)
 
 # `os.path` is a module (it re-exports `os` and `sys`), so it is never a safe value itself: it may only be the base
 # of a call to one of these path functions, all used by the package and none able to reach another module.
-OS_PATH_ALLOWED = frozenset({"abspath", "commonpath", "dirname", "isabs", "join", "lexists", "normpath", "realpath", "split"})
+OS_PATH_ALLOWED = frozenset(
+    {
+        "abspath",
+        "commonpath",
+        "dirname",
+        "isabs",
+        "join",
+        "lexists",
+        "normpath",
+        "realpath",
+        "split",
+    }
+)
 # Modules that re-export `os` (posixpath.os, genericpath.os, ntpath.os): never imported inside the package.
 OS_REEXPORT_MODULES = {"posixpath", "genericpath", "ntpath", "macpath"}
 
@@ -828,8 +1780,13 @@ def _path_call_ok(path_attr, parent):
     """`os.path` only as the base of a call to an allowlisted path function: os.path.join(...)."""
     func = parent.get(path_attr)
     call = parent.get(func)
-    return (isinstance(func, ast.Attribute) and func.value is path_attr and func.attr in OS_PATH_ALLOWED
-            and isinstance(call, ast.Call) and call.func is func)
+    return (
+        isinstance(func, ast.Attribute)
+        and func.value is path_attr
+        and func.attr in OS_PATH_ALLOWED
+        and isinstance(call, ast.Call)
+        and call.func is func
+    )
 
 
 def os_surface_findings(source):
@@ -840,7 +1797,9 @@ def os_surface_findings(source):
     comprehension capture, subscript, alias, star import, a parameter named like it) is a finding.
     """
     tree = ast.parse(source)
-    parent = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    parent = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
     found = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -849,34 +1808,59 @@ def os_surface_findings(source):
                     found.add(f"import {a.name} as {a.asname}")
                 if a.name.split(".")[0] in OS_REEXPORT_MODULES:
                     found.add(f"import {a.name}")
-        elif isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in OS_REEXPORT_MODULES:
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and node.module.split(".")[0] in OS_REEXPORT_MODULES
+        ):
             found.add(f"from {node.module}")
-        elif isinstance(node, ast.ImportFrom) and node.module and node.module.split(".")[0] in OS_MODULES:
+        elif (
+            isinstance(node, ast.ImportFrom)
+            and node.module
+            and node.module.split(".")[0] in OS_MODULES
+        ):
             if node.module != "os":
                 found.add(f"from {node.module}")
             # `path` is a module object: `from os import path` is refused, only functions and constants come in
-            found |= {f"from os import {a.name}" for a in node.names
-                      if a.name not in OS_ALLOWED_ATTRS - {"path"} or a.asname}
+            found |= {
+                f"from os import {a.name}"
+                for a in node.names
+                if a.name not in OS_ALLOWED_ATTRS - {"path"} or a.asname
+            }
         elif isinstance(node, ast.arg) and node.arg in OS_MODULES:
             found.add(f"parameter {node.arg}")
         elif isinstance(node, ast.Name) and node.id in OS_MODULES:
             up = parent.get(node)
-            attribute_ok = (isinstance(up, ast.Attribute) and up.value is node and up.attr in OS_ALLOWED_ATTRS
-                            and (up.attr != "path" or _path_call_ok(up, parent)))
+            attribute_ok = (
+                isinstance(up, ast.Attribute)
+                and up.value is node
+                and up.attr in OS_ALLOWED_ATTRS
+                and (up.attr != "path" or _path_call_ok(up, parent))
+            )
             call_ok = (
-                isinstance(up, ast.Call) and isinstance(up.func, ast.Name) and up.func.id == "getattr"
-                and up.args and up.args[0] is node and len(up.args) >= 2 and not up.keywords
-                and isinstance(up.args[1], ast.Constant) and up.args[1].value in OS_ALLOWED_ATTRS - {"path"}
+                isinstance(up, ast.Call)
+                and isinstance(up.func, ast.Name)
+                and up.func.id == "getattr"
+                and up.args
+                and up.args[0] is node
+                and len(up.args) >= 2
+                and not up.keywords
+                and isinstance(up.args[1], ast.Constant)
+                and up.args[1].value in OS_ALLOWED_ATTRS - {"path"}
             )
             if not isinstance(node.ctx, ast.Load) or not (attribute_ok or call_ok):
-                found.add(f"{node.id} used as a value or with a disallowed attribute (line {node.lineno})")
+                found.add(
+                    f"{node.id} used as a value or with a disallowed attribute (line {node.lineno})"
+                )
     return found
 
 
 class HostileTable(unittest.TestCase):
     """The table in docs/hostile-fixtures.md and the tests in this file list the same fixtures."""
 
-    ROW = re.compile(r"^\| (H-\d+[a-z]?) \| [^|]+\| (TM-\d\d(?:, TM-\d\d)*|none) \| [^|]+\| `(\w+\.\w+)` \|$")
+    ROW = re.compile(
+        r"^\| (H-\d+[a-z]?) \| [^|]+\| (TM-\d\d(?:, TM-\d\d)*|none) \| [^|]+\| `(\w+\.\w+)` \|$"
+    )
 
     @staticmethod
     def rows_of(text):
@@ -910,7 +1894,12 @@ class HostileTable(unittest.TestCase):
     def test_threat_rows_exist(self):
         """H-30b every row cited by the table is a row of the threat model."""
         model = (ROOT / "docs" / "threat-model.md").read_text()
-        cited = {t for _f, rows, _t in self.rows_of(TABLE.read_text()) for t in rows.split(", ") if t != "none"}
+        cited = {
+            t
+            for _f, rows, _t in self.rows_of(TABLE.read_text())
+            for t in rows.split(", ")
+            if t != "none"
+        }
         self.assertTrue(cited)
         for row in cited:
             self.assertIn(f"| {row} |", model, row)
@@ -920,7 +1909,9 @@ class HostileTable(unittest.TestCase):
         good = "| H-01 | d | TM-02 | 3 | `Hostile.test_duplicate_keys` |"
         self.assertEqual(len(self.rows_of(good)), 1)
         self.assertEqual(self.rows_of("| H-01 | d | TM-2 | 3 | `x` |"), [])
-        self.assertNotEqual(self.collect_tests().get("H-01"), "Hostile.test_nonexistent")
+        self.assertNotEqual(
+            self.collect_tests().get("H-01"), "Hostile.test_nonexistent"
+        )
 
 
 if __name__ == "__main__":
