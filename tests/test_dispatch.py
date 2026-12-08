@@ -657,7 +657,7 @@ class DispatchCLITests(AdapterCase):
         def invoke():
             out, err = io.StringIO(), io.StringIO()
             code = cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
-            return code, out.getvalue()
+            return code, out.getvalue(), err.getvalue()
 
         with (
             mock.patch.object(dispatch, "after_initial_status", barrier.wait),
@@ -668,11 +668,15 @@ class DispatchCLITests(AdapterCase):
                 future.result(timeout=60)
                 for future in (pool.submit(invoke), pool.submit(invoke))
             ]
-        self.assertEqual([result[0] for result in results], [0, 0])
-        self.assertCountEqual(seen, [f"t{i}" for i in range(4)])
-        self.assertTrue(all("failed=0" in result[1] for result in results))
+        self.assertEqual([result[0] for result in results], [0, 0], msg=repr(results))
+        self.assertCountEqual(seen, [f"t{i}" for i in range(4)], msg=repr(results))
+        self.assertTrue(
+            all("failed=0" in result[1] for result in results), msg=repr(results)
+        )
         self.assertEqual(
-            sum(result[1].count("contended claimed-elsewhere") for result in results), 4
+            sum(result[1].count("contended claimed-elsewhere") for result in results),
+            4,
+            msg=repr(results),
         )
 
     def test_restrictive_umask_refuses_before_claim(self):
