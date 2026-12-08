@@ -50,7 +50,7 @@ _PRIVATE_FILE = stat.S_IRUSR | stat.S_IWUSR
 _PRIVATE_DIR = stat.S_IRWXU
 # ASCII "SHIT". A different application id in the header means this is not our database.
 APPLICATION_ID = 0x53484954
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_BUSY_TIMEOUT_MS = 60000
 MAX_BUSY_TIMEOUT_MS = 600000
 MIN_SQLITE = (3, 37, 0)  # STRICT tables
@@ -563,10 +563,26 @@ def schema_statements():
         _queue_guards(),
         _lease_guards(),
 
+        *gate_schema_statements(),
         "PRAGMA application_id = " + str(int(APPLICATION_ID)),
         "PRAGMA user_version = " + str(int(SCHEMA_VERSION)),
     ]))
 
+
+
+def gate_schema_statements():
+    """Version 3 approval bookkeeping tables; no authorization behavior."""
+    return [
+        ("CREATE TABLE gate_challenges (nonce TEXT NOT NULL PRIMARY KEY "
+        "CHECK (length(nonce) = 32 AND nonce NOT GLOB '*[^0-9a-f]*'), "
+        "action_class TEXT NOT NULL, request_digest TEXT NOT NULL, issued_at INTEGER NOT NULL, "
+        "expires_at INTEGER NOT NULL, consumed_at INTEGER, consumed_key_fingerprint TEXT, "
+        "state TEXT NOT NULL DEFAULT 'issued' CHECK (state IN ('issued','consumed','revoked')), "
+        "created_by TEXT NOT NULL DEFAULT '') STRICT, WITHOUT ROWID"),
+        ("CREATE TABLE gate_key_counters (key_fingerprint TEXT NOT NULL PRIMARY KEY, "
+        "last_counter INTEGER NOT NULL CHECK (last_counter >= 0), updated_at INTEGER NOT NULL) "
+        "STRICT, WITHOUT ROWID"),
+    ]
 
 def _flatten(statements):
     for item in statements:
@@ -601,7 +617,8 @@ def fingerprint(conn):
 # updated on purpose, in the same change and with the schema review.
 PINNED_FINGERPRINT_V1 = "63962044ba8ad8c8fa97a8e7119b0382aa1dd11a4572b5c6d81191ee3dbbb7ca"
 # Reviewed schema version 2 fingerprint.
-PINNED_FINGERPRINT = "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
+PINNED_FINGERPRINT_V2 = "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
+PINNED_FINGERPRINT = "6100541fb818f6a231ccc415d6ce17def473a5dcfcdd37654f554daed108e70e"
 
 
 @functools.lru_cache(maxsize=1)
@@ -3018,6 +3035,20 @@ def migration_rebuild(conn, after_statement):
             after_statement(index)
     return index
 
+
+
+def migration_add_gate_tables(conn, after_statement=None):
+    index = 0
+    for sql in schema_statements():
+        if sql.startswith(('CREATE TABLE gate_challenges ', 'CREATE TABLE gate_key_counters ')):
+            conn.execute(sql)
+            index += 1
+            if after_statement is not None:
+                after_statement(index)
+
+
+def migration_set_v3(conn):
+    conn.execute('PRAGMA user_version = 3')
 
 def migration_set_version(conn, after_statement, index):
     conn.execute('PRAGMA user_version = 2')

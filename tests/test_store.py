@@ -1701,7 +1701,7 @@ class FingerprintTests(Base):
         self.assertEqual(code_of(store.connect, self.proj), errors.FAILED_CLOSED)
 
     def test_other_user_version_is_refused(self):
-        for version in (0, 3):
+        for version in (0, 4):
             with self.subTest(version=version):
                 self.tamper(f"PRAGMA user_version = {version}")
                 self.assertEqual(code_of(store.connect, self.proj), errors.FAILED_CLOSED)
@@ -1997,7 +1997,7 @@ class SchemaV2Tests(Base):
 
     def test_version_and_header_refusals(self):
         self.v1()
-        for version in (0, -1, 3):
+        for version in (0, -1, 4):
             with self.subTest(version=version):
                 conn = self.raw()
                 conn.execute('PRAGMA user_version = ' + str(version))
@@ -2005,7 +2005,7 @@ class SchemaV2Tests(Base):
                 with self.assertRaises(ShitError) as caught:
                     store.connect(self.proj)
                 self.assertEqual(caught.exception.code, 8)
-                if version == 3:
+                if version == 4:
                     self.assertEqual(caught.exception.message, 'store: schema is newer than supported')
                 else:
                     self.assertNotIsInstance(caught.exception, store.SchemaVersionError)

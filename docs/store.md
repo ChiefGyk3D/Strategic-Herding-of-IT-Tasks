@@ -12,7 +12,7 @@ The database is `.shit/store.sqlite3`. Bodies written by the store adapter remai
 
 Verified by `tests.test_store_tasks.AddRecordTests.test_each_kind_writes_the_index_row_and_its_event_together` and `tests.test_store_check.FailureTests.test_an_altered_indexed_body_is_named_and_the_check_is_read_only`.
 
-Schema version 2 has these tables:
+Schema version 3 has these tables:
 
 | Table | Purpose |
 |---|---|
@@ -25,6 +25,8 @@ Schema version 2 has these tables:
 | `leases` | The current live lease for each claimed task. |
 | `edges` | Typed dependency edges. |
 | `apply_slots` | Current advisory target reservations. |
+| `gate_challenges` | Approval challenge bookkeeping. |
+| `gate_key_counters` | Last recorded counter per key fingerprint. |
 
 Foreign keys, checks, triggers, the application id, schema version, and a pinned schema fingerprint guard the shape and internal relationships of the database. `verify(deep=True)` also runs `PRAGMA integrity_check`. These checks detect inconsistency; they do not authenticate a database against a same-user writer.
 
@@ -106,7 +108,7 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 | 8 | `migrate: committed, but the backup could not be verified afterwards; copy the store now` | Migration committed, but the backup failed its final verification. |
 | 8 | `migrate: post-migration verification failed; restore the backup` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
 
-`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Claims may carry a configured provider identity when the caller supplies a validated provider policy; caps are not yet enforced (stage 4).
+`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v3. Claims may carry a configured provider identity when the caller supplies a validated provider policy; caps are not yet enforced (stage 4).
 
 ## Prune save support
 

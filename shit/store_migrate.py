@@ -65,7 +65,7 @@ def snapshot_digest(snapshot):
 def _checks(conn, before):
     _require(not store.migration_foreign_key_check(conn), 'foreign_keys')
     _require(store.migration_integrity_check(conn) == [('ok',)], 'integrity')
-    _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT, 'fingerprint')
+    _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT_V2, 'fingerprint')
     after = _snapshot(conn, {name: item[2] for name, item in before.items()})
     _require({k: v[0] for k, v in before.items()} == {k: v[0] for k, v in after.items()}, 'counts')
     _require({k: v[1] for k, v in before.items()} == {k: v[1] for k, v in after.items()}, 'digests')
@@ -116,3 +116,41 @@ def migrate_v1_to_v2(conn, *, expect_snapshot_sha256=None, before_commit=None, _
                 if committed:
                     raise MigrationCommitted(MESSAGES['committed']) from None
                 raise
+
+
+def migrate_v2_to_v3(conn, *, _after_statement=None):
+    """Add approval bookkeeping atomically to a verified version 2 store."""
+    if conn.in_transaction:
+        raise MigrationRefused(MESSAGES['transaction'])
+
+    def precheck():
+        _require(store.migration_application(conn) == store.APPLICATION_ID, 'application')
+        _require(store.migration_version(conn) == 2, 'version')
+        _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT_V2, 'schema')
+        _chains(conn)
+        _require(not store.verify(conn) and not store.verify_tasks(conn), 'reconciliation')
+
+    try:
+        precheck()
+        store.migration_begin(conn)
+        precheck()
+        before = _snapshot(conn)
+        store.migration_add_gate_tables(conn, _after_statement)
+        _require(not store.migration_foreign_key_check(conn), 'foreign_keys')
+        _require(store.migration_integrity_check(conn) == [('ok',)], 'integrity')
+        _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT, 'fingerprint')
+        after = _snapshot(conn)
+        _require(all(after.get(name) == value for name, value in before.items()), 'digests')
+        _chains(conn)
+        _require(not store.verify(conn) and not store.verify_tasks(conn), 'reconciliation')
+        store.migration_set_v3(conn)
+        store.migration_commit(conn)
+    except BaseException as exc:
+        if conn.in_transaction:
+            try:
+                store.migration_rollback(conn)
+            except BaseException:  # noqa: BLE001, S110
+                pass
+        if isinstance(exc, MigrationRefused):
+            raise
+        raise MigrationRefused(MESSAGES['unexpected']) from None

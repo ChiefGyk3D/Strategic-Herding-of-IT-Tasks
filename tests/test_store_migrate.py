@@ -28,7 +28,8 @@ class MigrationTests(unittest.TestCase):
         store_migrate.migrate_v2_to_v3(self.conn)
         self.assertEqual(self.conn.execute('PRAGMA user_version').fetchone()[0], 3)
         self.assertEqual(store.fingerprint(self.conn), store.PINNED_FINGERPRINT)
-        self.assertEqual(before, store_migrate._snapshot(self.conn))
+        after = store_migrate._snapshot(self.conn)
+        self.assertEqual(before, {name: after[name] for name in before})
         sql = ('INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, state) '
                'VALUES (?, ?, ?, ?, ?, ?)')
         for nonce, state in (('z' * 32, 'issued'), ('a' * 32, 'invalid')):
@@ -44,7 +45,7 @@ class MigrationTests(unittest.TestCase):
         indices = []
         store_migrate.migrate_v1_to_v2(self.conn, _after_statement=indices.append)
         self.assertEqual(self.conn.execute('PRAGMA user_version').fetchone()[0], 2)
-        self.assertEqual(store.fingerprint(self.conn), store.PINNED_FINGERPRINT)
+        self.assertEqual(store.fingerprint(self.conn), store.PINNED_FINGERPRINT_V2)
         self.assertEqual(before, store_migrate._snapshot(self.conn, {k: v[2] for k, v in before.items()}))
         self.assertTrue(indices)
         for table in ('leases', 'queue_entries'):
@@ -73,6 +74,7 @@ class MigrationTests(unittest.TestCase):
         build_v1_store(path)
         with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as raw:
             store_migrate.migrate_v1_to_v2(raw)
+            store_migrate.migrate_v2_to_v3(raw)
         with contextlib.closing(store.connect(project)) as conn:
             def presented(task):
                 row = conn.execute('SELECT task_id, lease_id, generation FROM leases WHERE task_id = ?',
@@ -105,7 +107,8 @@ class MigrationTests(unittest.TestCase):
             self.assertEqual(self.conn.execute('SELECT count(*) FROM ' + name + ' WHERE provider IS NOT NULL').fetchone()[0], 0)
         with contextlib.closing(sqlite3.connect(':memory:', isolation_level=None)) as fresh:
             for statement in store.schema_statements():
-                fresh.execute(statement)
+                if not statement.startswith(('CREATE TABLE gate_challenges ', 'CREATE TABLE gate_key_counters ')):
+                    fresh.execute(statement)
             self.assertEqual(store.fingerprint(self.conn), store.fingerprint(fresh))
             query = 'SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name, tbl_name, sql'
             self.assertEqual(self.conn.execute(query).fetchall(), fresh.execute(query).fetchall())
@@ -156,7 +159,7 @@ class MigrationTests(unittest.TestCase):
 
         def altered(conn):
             value = real(conn)
-            return 'invalid' if value == store.PINNED_FINGERPRINT else value
+            return 'invalid' if value == store.PINNED_FINGERPRINT_V2 else value
 
         with (mock.patch.object(store, 'fingerprint', side_effect=altered),
               self.assertRaises(store_migrate.MigrationRefused) as caught):
@@ -176,7 +179,7 @@ class MigrationTests(unittest.TestCase):
 
             def execute(self, sql, *args):
                 if (key == 'foreign_keys' and sql == 'PRAGMA foreign_key_check'
-                        and store.fingerprint(real) == store.PINNED_FINGERPRINT):
+                        and store.fingerprint(real) == store.PINNED_FINGERPRINT_V2):
                     return real.execute('SELECT 1')
                 if key == 'integrity' and sql == 'PRAGMA integrity_check':
                     return real.execute("SELECT 'invalid'")
@@ -205,7 +208,7 @@ class MigrationTests(unittest.TestCase):
         real = store_migrate.audit_export.verify_bytes
 
         def altered(data):
-            if store.fingerprint(self.conn) == store.PINNED_FINGERPRINT:
+            if store.fingerprint(self.conn) == store.PINNED_FINGERPRINT_V2:
                 raise ValueError('injected')
             return real(data)
 
@@ -222,7 +225,7 @@ class MigrationTests(unittest.TestCase):
         real = store.verify
 
         def altered(conn, *args, **kwargs):
-            if store.fingerprint(conn) == store.PINNED_FINGERPRINT:
+            if store.fingerprint(conn) == store.PINNED_FINGERPRINT_V2:
                 return ['injected']
             return real(conn, *args, **kwargs)
 
