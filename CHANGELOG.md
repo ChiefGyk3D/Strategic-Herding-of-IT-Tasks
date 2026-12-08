@@ -1,5 +1,7 @@
 # Changelog
 
+- Verify ordinary SSHSIG signatures after a positive and negative capability self-test.
+
 - Add an experimental SSHSIG capability check; it does not authorize actions.
 
 - Add preliminary canonical challenge encoding; it does not authorize actions.

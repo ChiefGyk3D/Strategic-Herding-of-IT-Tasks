@@ -1,7 +1,11 @@
 """External SSHSIG verifier capability and rejection tests."""
 
+import base64
 import importlib.util
 import pathlib
+import shutil
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -13,18 +17,110 @@ verifier = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verifier)
 
 
+def key_from_signature(signature):
+    raw = base64.b64decode(b"".join(signature.splitlines()[1:-1]))
+    size = int.from_bytes(raw[10:14], "big")
+    return raw[14 : 14 + size]
+
+
+@unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen unavailable")
 class VerifierTests(unittest.TestCase):
-    def test_capability_accepts_fixture_and_rejects_mutation(self):
-        self.assertTrue(verifier.capability())
+    def test_fixture_and_mutations(self):
+        sig = verifier._FIXTURE.read_bytes()
+        key = key_from_signature(sig)
+        self.assertTrue(
+            verifier.verify_signature(key, "shit-approval", verifier._MESSAGE, sig)
+        )
+        self.assertFalse(
+            verifier.verify_signature(key, "shit-approval", b"different", sig)
+        )
+        self.assertFalse(
+            verifier.verify_signature(
+                key, "shit-approval", verifier._MESSAGE, verifier._flip(sig)
+            )
+        )
+        self.assertFalse(
+            verifier.verify_signature(b"wrong", "shit-approval", verifier._MESSAGE, sig)
+        )
 
-    def test_capability_rejects_indeterminate_second_check(self):
-        with mock.patch.object(verifier, "_check", side_effect=[True, None]):
-            self.assertFalse(verifier.capability())
+    def test_generated_ed25519(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            key = pathlib.Path(directory) / "key"
+            message = pathlib.Path(directory) / "message"
+            message.write_bytes(b"test message")
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                [
+                    "ssh-keygen",
+                    "-Y",
+                    "sign",
+                    "-n",
+                    "shit-approval",
+                    "-f",
+                    str(key),
+                    str(message),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            sig = message.with_suffix(".sig").read_bytes()
+            self.assertTrue(
+                verifier.verify_signature(
+                    key_from_signature(sig), "shit-approval", b"test message", sig
+                )
+            )
 
-    def test_missing_tool_is_fixed_failure(self):
-        self.assertFalse(verifier.capability("/nonexistent/ssh-keygen"))
+    def test_capability_failure_refuses(self):
+        sig = verifier._FIXTURE.read_bytes()
+        with (
+            mock.patch.object(verifier, "_check", return_value=0),
+            self.assertRaisesRegex(
+                verifier.VerificationError, "^ssh-keygen-capability$"
+            ),
+        ):
+            verifier.verify_signature(
+                key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
+            )
 
-    def test_synthetic_invalid_signature_is_refused(self):
-        from test_gate_signature import fixture
+    def test_missing_and_timeout(self):
+        sig = verifier._FIXTURE.read_bytes()
+        args = (key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig)
+        with (
+            mock.patch.object(verifier.shutil, "which", return_value=None),
+            self.assertRaisesRegex(
+                verifier.VerificationError, "^ssh-keygen-capability$"
+            ),
+        ):
+            verifier.verify_signature(*args)
+        with (
+            mock.patch.object(
+                verifier,
+                "_check",
+                side_effect=[0, 1, subprocess.TimeoutExpired("x", 1)],
+            ),
+            self.assertRaisesRegex(verifier.VerificationError, "^ssh-keygen-timeout$"),
+        ):
+            verifier.verify_signature(*args)
 
-        self.assertFalse(verifier.verify_signature(b"message", fixture(), b"not a key"))
+    def test_garbage_output_is_irrelevant(self):
+        sig = verifier._FIXTURE.read_bytes()
+        with mock.patch.object(
+            verifier.subprocess,
+            "run",
+            side_effect=[
+                subprocess.CompletedProcess([], 0, b"garbage"),
+                subprocess.CompletedProcess([], 1, b"garbage"),
+                subprocess.CompletedProcess([], 1, b"garbage"),
+            ],
+        ):
+            self.assertFalse(
+                verifier.verify_signature(
+                    key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
+                )
+            )
