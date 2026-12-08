@@ -218,3 +218,41 @@ class AtomicConsumeTests(IssuePruneTests):
         self.assertEqual(
             gate_store.get_challenge(self.conn, "b" * 32)["state"], "consumed"
         )
+
+
+class RecoveryTests(ConsumeTests):
+    def test_crash_reissue_and_execute(self):
+        self.issue()
+        self.consume()
+        new = gate_store.reissue_after_crash(self.conn, "a" * 32, 201, 100)
+        self.assertEqual(
+            (new["action_class"], new["request_digest"]), ("apply", "digest")
+        )
+        self.refused("already-consumed", counter=1)
+        self.assertTrue(self.consume(nonce=new["nonce"], counter=1, now=202)["ok"])
+        gate_store.mark_executed(self.conn, new["nonce"], 203)
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^already-executed$"):
+            gate_store.mark_executed(self.conn, new["nonce"], 204)
+
+    def test_reissue_refusals(self):
+        for nonce in ("a" * 32, "b" * 32):
+            with self.assertRaisesRegex(gate_store.GateStoreError, "^not-consumed$"):
+                gate_store.reissue_after_crash(self.conn, nonce, 201, 100)
+        self.issue("d" * 32)
+        gate_store.revoke_challenge(self.conn, "d" * 32)
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^not-consumed$"):
+            gate_store.mark_executed(self.conn, "d" * 32, 201)
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^not-consumed$"):
+            gate_store.reissue_after_crash(self.conn, "d" * 32, 201, 100)
+        self.issue()
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^not-consumed$"):
+            gate_store.mark_executed(self.conn, "a" * 32, 201)
+        self.consume()
+        gate_store.mark_executed(self.conn, "a" * 32, 201)
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^already-executed$"):
+            gate_store.reissue_after_crash(self.conn, "a" * 32, 202, 100)
+        self.issue("c" * 32)
+        self.consume(nonce="c" * 32, counter=1)
+        gate_store.reissue_after_crash(self.conn, "c" * 32, 201, 100)
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^already-reissued$"):
+            gate_store.reissue_after_crash(self.conn, "c" * 32, 202, 100)

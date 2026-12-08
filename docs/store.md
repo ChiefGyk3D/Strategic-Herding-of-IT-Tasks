@@ -27,6 +27,7 @@ Schema version 3 has these tables:
 | `apply_slots` | Current advisory target reservations. |
 | `gate_challenges` | Approval challenge bookkeeping. |
 | `gate_key_counters` | Last recorded counter per key fingerprint. |
+| `gate_actions` | Execution and reissue records for consumed challenges. |
 
 Foreign keys, checks, triggers, the application id, schema version, and a pinned schema fingerprint guard the shape and internal relationships of the database. `verify(deep=True)` also runs `PRAGMA integrity_check`. These checks detect inconsistency; they do not authenticate a database against a same-user writer.
 

@@ -1,5 +1,7 @@
 # Changelog
 
+- Add durable challenge execution and crash-reissue bookkeeping.
+
 - Exercise concurrent challenge consumption and rollback after a counter update failure.
 
 - Atomically consume approval challenges and enforce increasing key counters.

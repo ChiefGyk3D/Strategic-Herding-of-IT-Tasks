@@ -1,6 +1,7 @@
 """Issue, inspect, revoke and prune persistent approval challenges."""
 
 import re
+import secrets
 
 from . import store
 
@@ -68,6 +69,32 @@ def consume_challenge(conn, nonce, key_fingerprint, counter, now, skew):
     ):
         raise GateStoreError("invalid challenge")
     result = store.gate_consume(conn, nonce, key_fingerprint, counter, now, skew)
+    if isinstance(result, str):
+        raise GateStoreError(result)
+    return result
+
+
+def mark_executed(conn, nonce, now):
+    """Record execution of a consumed challenge once."""
+    if type(now) is not int or not 0 <= now <= 9223372036854775807:
+        raise GateStoreError("invalid challenge")
+    result = store.gate_mark_executed(conn, nonce, now)
+    if result:
+        raise GateStoreError(result)
+
+
+def reissue_after_crash(conn, nonce, now, lifetime_seconds):
+    """Reissue an unexecuted consumed challenge under one write lock."""
+    if (
+        type(now) is not int
+        or type(lifetime_seconds) is not int
+        or not 1 <= lifetime_seconds <= 3600
+        or not 0 <= now <= 9223372036854775807 - lifetime_seconds
+    ):
+        raise GateStoreError("invalid challenge")
+    result = store.gate_reissue(
+        conn, nonce, secrets.token_hex(16), now, lifetime_seconds
+    )
     if isinstance(result, str):
         raise GateStoreError(result)
     return result

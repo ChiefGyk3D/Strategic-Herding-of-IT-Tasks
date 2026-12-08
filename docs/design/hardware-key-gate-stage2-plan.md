@@ -52,6 +52,8 @@ Add `approval_challenges` in the existing SQLite store: unique nonce digest, cha
 
 Propose `migrate_v2_to_v3` in `shit/store_migrate.py`, with backup, v2 pinned fingerprint precheck, transactional DDL, integrity, foreign-key, snapshot and chain checks, rollback and post-commit verification matching existing conventions. Preserve v2 fingerprint as `PINNED_FINGERPRINT_V2`, pin the reviewed v3 fingerprint and update `FingerprintTests.test_the_pinned_fingerprint_equals_what_the_ddl_generates`, migration and refusal tests. Review how older versions migrate through v2 and how backups recover interrupted migrations.
 
+Recovery bookkeeping uses schema v4: a consumed challenge may be reissued once only when execution has not been recorded. Reissue and its record commit together; the old challenge remains consumed. An uncertain external effect still requires human assessment before reissue.
+
 ## Offline tests and revert proofs
 
 Build parser fixtures offline with `struct`: lengths, envelope, key and signature fields, flags and counter. These synthetic blobs prove bounded parsing and flag policy only, never cryptographic validity or authentic hardware. An ordinary throwaway software Ed25519 key can produce a real SSHSIG with `ssh-keygen -Y sign`; combining its bytes with a hand-built sk envelope exercises parsing and rejection, not a valid sk signature or touch. A software-key SSHSIG also tests cryptographic verification and rejection of non-sk enrollment separately. `ssh-keygen -t ed25519-sk` cannot make a real sk signature without a device.
