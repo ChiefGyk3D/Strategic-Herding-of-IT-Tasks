@@ -1027,17 +1027,13 @@ def schema_statements():
                 _shards_guard(),
                 _queue_guards(),
                 _lease_guards(),
-<<<<<<< HEAD
                 *gate_schema_statements(),
                 gate_actions_schema(),
-=======
->>>>>>> origin/main
                 "PRAGMA application_id = " + str(int(APPLICATION_ID)),
                 "PRAGMA user_version = " + str(int(SCHEMA_VERSION)),
             ]
         )
     )
-<<<<<<< HEAD
 
 
 def gate_schema_statements():
@@ -1077,8 +1073,6 @@ def gate_actions_schema():
         "CREATE TABLE gate_actions (nonce TEXT NOT NULL PRIMARY KEY REFERENCES gate_challenges(nonce), "
         "executed_at INTEGER, reissued_as TEXT REFERENCES gate_challenges(nonce)) STRICT, WITHOUT ROWID"
     )
-=======
->>>>>>> origin/main
 
 
 def _flatten(statements):
@@ -4505,7 +4499,6 @@ def migration_commit(conn):
 
 def migration_rollback(conn):
     conn.execute("ROLLBACK")
-<<<<<<< HEAD
 
 
 def gate_issue(
@@ -4709,5 +4702,3 @@ def gate_reissue(conn, nonce, issue):
             (nonce, new_nonce),
         )
         return result
-=======
->>>>>>> origin/main

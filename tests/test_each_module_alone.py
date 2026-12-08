@@ -1,10 +1,12 @@
-<<<<<<< HEAD
 """Check that package modules can be imported in fresh interpreters."""
 
+import concurrent.futures
+import os
 import pkgutil
 import subprocess
 import sys
 import unittest
+from pathlib import Path
 
 import _bootstrap
 
@@ -49,15 +51,7 @@ class ModuleIsolationTests(unittest.TestCase):
         self.assertEqual(
             failed_imports(["shit.no_such_module"]), ["shit.no_such_module"]
         )
-=======
-"""Check that test modules can be imported from a clean tests directory."""
 
-import concurrent.futures
-import os
-import subprocess
-import sys
-import unittest
-from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 DEFAULT = (
@@ -127,4 +121,3 @@ class EachModuleAlone(unittest.TestCase):
         if other:
             print("Non-import failures: " + ", ".join(other), file=sys.stderr)
         self.assertEqual([name for name, _, bad in results if bad], [])
->>>>>>> origin/main

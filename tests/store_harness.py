@@ -631,15 +631,9 @@ MUTATIONS = (
     ),
     Mutation(
         "commit-between-entry-and-lease-row",
-<<<<<<< HEAD
-        '    _require_transaction(conn)\n    conn.execute("INSERT INTO leases (task_id,',
-        '    _require_transaction(conn)\n    conn.execute("COMMIT")\n    conn.execute("BEGIN IMMEDIATE")\n'
-        '    conn.execute("INSERT INTO leases (task_id,',
-=======
         '    _require_transaction(conn)\n    conn.execute(\n        "INSERT INTO leases (task_id,',
         '    _require_transaction(conn)\n    conn.execute("COMMIT")\n    conn.execute("BEGIN IMMEDIATE")\n'
         '    conn.execute(\n        "INSERT INTO leases (task_id,',
->>>>>>> origin/main
         "sweep",
         "claim_without_lease",
     ),
