@@ -85,6 +85,56 @@ def after_initial_status():
     """In-process test hook after the initial queue snapshot."""
 
 
+def run_configured_pass(
+    project,
+    *,
+    trigger,
+    limit=None,
+    max_seconds=None,
+    dry_run=False,
+    now=None,
+    exporter=None,
+):
+    """Run one configured pass; exporter is an in-process test seam."""
+    if trigger not in ("cli", "report", "idle"):
+        raise ValueError("invalid dispatch trigger")
+    settings = config_mod.read_in(project) or {}
+    bounds = settings.get("dispatch", {})
+    for value, kind in ((limit, "dispatch_limit"), (max_seconds, "dispatch_seconds")):
+        if value is not None:
+            config_mod._check_value(kind, value)
+    limit = (
+        min(limit, bounds.get("limit", 100))
+        if limit is not None
+        else bounds.get("limit", 100)
+    )
+    max_seconds = (
+        min(max_seconds, bounds.get("max_seconds", 60))
+        if max_seconds is not None
+        else bounds.get("max_seconds", 60)
+    )
+    if now is None:
+        from .commands import _now
+
+        now = _now
+    if exporter is None and not dry_run:
+        factory = exporter_factory_hook or plan_exporter
+        exporter = (
+            factory(project, None)
+            if exporter_factory_hook
+            else factory(project, None, settings)
+        )
+    return dispatch_pass(
+        project,
+        exporter,
+        limit=limit,
+        max_seconds=max_seconds,
+        now=now,
+        config=settings,
+        dry_run=dry_run,
+    )
+
+
 def dispatch_pass(
     project,
     exporter,

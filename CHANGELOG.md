@@ -1,5 +1,7 @@
 # Changelog
 
+- Route CLI dispatch through one configured, bounded pass.
+
 - Dispatch uses one provider policy snapshot and routes using valid brief roles and models.
 - Count claimed leases until their release, hold or failure is confirmed.
 

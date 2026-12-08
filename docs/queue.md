@@ -29,6 +29,10 @@ Apply slots are advisory coordination for cooperating callers. Target validation
 
 Provider caps coordinate cooperating callers sharing one store and the same policy; they are not authentication. Claims count live leases inside the write transaction. Expiry is lazy and rolls back when a claim is refused. A backward clock fails closed; a forward-skewed clock can expire work early. Lowering a cap does not revoke or prevent renewal of existing leases.
 
+## Entry points
+
+`shit dispatch` calls `run_configured_pass`, which reads configuration once, applies configured ceilings, and exports plans. Its optional exporter argument is an in-process test seam.
+
 ## Dispatch pass
 
 When no configuration dictionary is supplied, `dispatch_pass` reads the validated project `config.toml`, including `[routing]` and `[dispatch]`. An unconfigured non-security class degrades to any model; security and web-read restrictions still apply.

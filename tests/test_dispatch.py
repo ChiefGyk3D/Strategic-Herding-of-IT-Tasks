@@ -2076,3 +2076,78 @@ class BatchTwoTests(AdapterCase):
             )
         self.assertEqual(result["entries"], (("a", "held", "routing-refused"),))
         start.assert_not_called()
+
+
+class ConfiguredPassTests(AdapterCase):
+    def test_single_call_site(self):
+        import ast
+        from pathlib import Path
+
+        sites = []
+        for path in Path(dispatch.__file__).parent.glob("*.py"):
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "dispatch_pass"
+                    or isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "dispatch_pass"
+                ):
+                    sites.append(path.name)
+        self.assertEqual(sites, ["dispatch.py"])
+
+    def test_trigger_and_configured_bounds(self):
+        with self.assertRaises(ValueError):
+            dispatch.run_configured_pass(self.proj, trigger="invalid")
+        settings = {"dispatch": {"limit": 2, "max_seconds": 3}}
+        with (
+            mock.patch.object(
+                dispatch.config_mod, "read_in", return_value=settings
+            ) as read,
+            mock.patch.object(
+                dispatch, "dispatch_pass", return_value="summary"
+            ) as call,
+        ):
+            for trigger in ("cli", "report", "idle"):
+                self.assertEqual(
+                    dispatch.run_configured_pass(
+                        self.proj,
+                        trigger=trigger,
+                        limit=99,
+                        max_seconds=99,
+                        exporter=lambda *_: None,
+                        now=self.tick(),
+                    ),
+                    "summary",
+                )
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(call.call_count, 3)
+            self.assertEqual(call.call_args.kwargs["limit"], 2)
+            self.assertEqual(call.call_args.kwargs["max_seconds"], 3)
+
+    def test_cli_golden_output(self):
+        import io
+
+        from shit import cli_dispatch
+
+        for name in ("a", "b", "c"):
+            self.task(name)
+        header = "exported=3 failed=0 held=0 held-for-capacity=0 contended=0 stopped-early=no reason=none untouched=0\n"
+        for dry in (True, False):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(
+                dispatch, "exporter_factory_hook", lambda *_: lambda *_: None
+            ):
+                code = cli_dispatch.main(
+                    ["--dry-run"] if dry else [],
+                    cwd=str(self.repo),
+                    stdout=out,
+                    stderr=err,
+                )
+            self.assertEqual(code, 0)
+            verb = "would-export" if dry else "exported"
+            self.assertEqual(
+                out.getvalue(),
+                header + "".join(f"{name} {verb} none\n" for name in ("a", "b", "c")),
+            )
+            self.assertEqual(err.getvalue(), "")
