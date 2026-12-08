@@ -47,18 +47,34 @@ class AdapterCase(unittest.TestCase):
         return at(self.clock)
 
     def task(self, task_id, enqueue=True):
-        store_tasks.create_task(self.proj, task_id=task_id, title="Title", summary="Summary", owner="human",
-                                actor="human", now=self.tick())
+        store_tasks.create_task(
+            self.proj,
+            task_id=task_id,
+            title="Title",
+            summary="Summary",
+            owner="human",
+            actor="human",
+            now=self.tick(),
+        )
         if enqueue:
             store_queue.enqueue(self.proj, task_id, "human", now=self.tick())
 
     def claim(self, task_id, **kwargs):
-        request = {"task_id": task_id, "step": "draft", "worker": "w1", "worker_kind": "human"}
+        request = {
+            "task_id": task_id,
+            "step": "draft",
+            "worker": "w1",
+            "worker_kind": "human",
+        }
         return store_queue.claim(self.proj, request, now=self.tick(), **kwargs)
 
     @staticmethod
     def present(lease):
-        return {"task_id": lease["task_id"], "lease_id": lease["lease_id"], "generation": lease["generation"]}
+        return {
+            "task_id": lease["task_id"],
+            "lease_id": lease["lease_id"],
+            "generation": lease["generation"],
+        }
 
     def status(self, **kwargs):
         return store_queue.status(self.proj, now=self.tick(), **kwargs)
@@ -74,6 +90,62 @@ class AdapterCase(unittest.TestCase):
 
 
 class FlowTests(AdapterCase):
+    def test_task_lifecycle_clock_is_read_under_write_lock(self):
+        import contextlib
+
+        self.task("a", enqueue=False)
+        original = store.write_transaction
+        active = []
+        observed = []
+
+        @contextlib.contextmanager
+        def transaction(conn, **kwargs):
+            active.append(conn)
+            try:
+                with original(conn, **kwargs):
+                    yield conn
+            finally:
+                active.pop()
+
+        def clock():
+            observed.append(bool(active and active[-1].in_transaction))
+            return at(200)
+
+        for name, call in (
+            (
+                "create",
+                lambda: store_tasks.create_task(
+                    self.proj,
+                    task_id="b",
+                    title="Title",
+                    summary="Summary",
+                    owner="human",
+                    actor="human",
+                ),
+            ),
+            (
+                "transition",
+                lambda: store_tasks.transition(
+                    self.proj, "a", "running", "human", "start"
+                ),
+            ),
+            ("close", lambda: store_tasks.close_task(self.proj, "a", "human", "close")),
+        ):
+            with self.subTest(operation=name):
+                observed.clear()
+                with (
+                    mock.patch.object(store_tasks, "_now", side_effect=clock),
+                    mock.patch.object(
+                        store, "write_transaction", side_effect=transaction
+                    ),
+                    mock.patch.object(store_tasks, "_check_closable"),
+                ):
+                    try:
+                        call()
+                    except ShitError:
+                        pass
+                self.assertEqual(observed, [True])
+
     def test_queue_store_creation_refuses_every_file_protocol_artifact(self):
         state = self.repo / ".shit"
         for name in file_backend_state.FILE_ONLY_ARTIFACTS:
@@ -86,7 +158,10 @@ class FlowTests(AdapterCase):
                 else:
                     artifact.write_text("state")
                     marker = artifact
-                self.assertEqual(code_of(store_queue.status, self.proj, now=self.tick()), errors.PRECONDITION)
+                self.assertEqual(
+                    code_of(store_queue.status, self.proj, now=self.tick()),
+                    errors.PRECONDITION,
+                )
                 self.assertFalse((state / store.DB_NAME).exists())
                 marker.unlink()
                 if artifact.is_dir():
@@ -101,7 +176,9 @@ class FlowTests(AdapterCase):
         store_queue.renew(self.proj, self.present(lease), now=self.tick())
         store_queue.submit(self.proj, self.present(lease), now=self.tick())
         row = self.status()["t1"]
-        self.assertEqual((row["state"], row["lease"], row["attempts"]), ("review", None, 1))
+        self.assertEqual(
+            (row["state"], row["lease"], row["attempts"]), ("review", None, 1)
+        )
         self.assertEqual(store_tasks.get_task(self.proj, "t1")["state"], "review")
         self.consistent()
 
@@ -112,7 +189,14 @@ class FlowTests(AdapterCase):
         store_queue.release(self.proj, self.present(first), now=self.tick())
         second = self.claim("b")
         store_queue.start(self.proj, self.present(second), now=self.tick())
-        store_queue.hold(self.proj, self.present(second), "owner", "Waiting.", "item-1", now=self.tick())
+        store_queue.hold(
+            self.proj,
+            self.present(second),
+            "owner",
+            "Waiting.",
+            "item-1",
+            now=self.tick(),
+        )
         third = self.claim("c")
         store_queue.fail(self.proj, self.present(third), now=self.tick())
         store_queue.reopen(self.proj, "b", "human", "Answered.", now=self.tick())
@@ -128,12 +212,28 @@ class FlowTests(AdapterCase):
         self.task("a")
         lease = self.claim("a")
         bad = {**self.present(lease), "lease_id": "0" * 32}
-        self.assertEqual(code_of(store_queue.start, self.proj, bad, now=self.tick()), errors.LEASE_REFUSED)
-        self.assertEqual(code_of(store_queue.submit, self.proj, self.present(lease), now=self.tick()),
-                         errors.ILLEGAL_TRANSITION)
-        self.assertEqual(code_of(store_queue.enqueue, self.proj, "a", "human", now=self.tick()), errors.REJECTED)
-        self.assertEqual(code_of(store_queue.enqueue, self.proj, "a", "model", now=self.tick()), errors.HUMAN_APPROVAL)
-        self.assertEqual(code_of(store_queue.status, self.proj, now=self.tick(), config={"nope": 1}), errors.REJECTED)
+        self.assertEqual(
+            code_of(store_queue.start, self.proj, bad, now=self.tick()),
+            errors.LEASE_REFUSED,
+        )
+        self.assertEqual(
+            code_of(
+                store_queue.submit, self.proj, self.present(lease), now=self.tick()
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )
+        self.assertEqual(
+            code_of(store_queue.enqueue, self.proj, "a", "human", now=self.tick()),
+            errors.REJECTED,
+        )
+        self.assertEqual(
+            code_of(store_queue.enqueue, self.proj, "a", "model", now=self.tick()),
+            errors.HUMAN_APPROVAL,
+        )
+        self.assertEqual(
+            code_of(store_queue.status, self.proj, now=self.tick(), config={"nope": 1}),
+            errors.REJECTED,
+        )
         self.consistent()
 
     def test_apply_targets_refuse_existing_symlinks_and_hard_links(self):
@@ -144,7 +244,9 @@ class FlowTests(AdapterCase):
         (self.repo / "file-link").symlink_to(target)
         (self.repo / "dir-link").symlink_to(real, target_is_directory=True)
         (self.repo / "inside-link").symlink_to("real", target_is_directory=True)
-        (self.repo / "outside-link").symlink_to(self.repo.parent, target_is_directory=True)
+        (self.repo / "outside-link").symlink_to(
+            self.repo.parent, target_is_directory=True
+        )
         (self.repo / "chain-link").symlink_to("inside-link", target_is_directory=True)
         (self.repo / "hard-link").hardlink_to(target)
 
@@ -161,11 +263,22 @@ class FlowTests(AdapterCase):
             with self.subTest(path=path):
                 task_id = f"apply-{number}"
                 self.task(task_id)
-                request = {"task_id": task_id, "step": "apply", "worker": "w1", "worker_kind": "human"}
+                request = {
+                    "task_id": task_id,
+                    "step": "apply",
+                    "worker": "w1",
+                    "worker_kind": "human",
+                }
                 lease = store_queue.claim(self.proj, request, now=self.tick())
                 store_queue.start(self.proj, self.present(lease), now=self.tick())
                 self.assertEqual(
-                    code_of(store_queue.apply_start, self.proj, self.present(lease), [path], now=self.tick()),
+                    code_of(
+                        store_queue.apply_start,
+                        self.proj,
+                        self.present(lease),
+                        [path],
+                        now=self.tick(),
+                    ),
                     errors.CONFINEMENT,
                 )
 
@@ -176,13 +289,26 @@ class FlowTests(AdapterCase):
         leases = []
         for task_id in ("physical-a", "physical-b"):
             self.task(task_id)
-            request = {"task_id": task_id, "step": "apply", "worker": "w1", "worker_kind": "human"}
+            request = {
+                "task_id": task_id,
+                "step": "apply",
+                "worker": "w1",
+                "worker_kind": "human",
+            }
             lease = store_queue.claim(self.proj, request, now=self.tick())
             store_queue.start(self.proj, self.present(lease), now=self.tick())
             leases.append(lease)
-        store_queue.apply_start(self.proj, self.present(leases[0]), ["real/new.txt"], now=self.tick())
+        store_queue.apply_start(
+            self.proj, self.present(leases[0]), ["real/new.txt"], now=self.tick()
+        )
         self.assertEqual(
-            code_of(store_queue.apply_start, self.proj, self.present(leases[1]), ["alias/new.txt"], now=self.tick()),
+            code_of(
+                store_queue.apply_start,
+                self.proj,
+                self.present(leases[1]),
+                ["alias/new.txt"],
+                now=self.tick(),
+            ),
             errors.CONFINEMENT,
         )
 
@@ -191,14 +317,39 @@ class RecordRulesTests(AdapterCase):
     def record(self, task_id, kind, rid, **kwargs):
         stamp = self.tick()
         if kind == "report":
-            store_tasks.add_report(self.proj, task_id=task_id, report_id=rid, outcome="success", summary="ok",
-                                   evidence_ids=[], actor="human", now=stamp)
+            store_tasks.add_report(
+                self.proj,
+                task_id=task_id,
+                report_id=rid,
+                outcome="success",
+                summary="ok",
+                evidence_ids=[],
+                actor="human",
+                now=stamp,
+            )
         elif kind == "review":
-            store_tasks.add_review(self.proj, task_id=task_id, review_id=rid, report_id=kwargs["report"],
-                                   verdict="pass", summary="ok", actor="human", now=stamp)
+            store_tasks.add_review(
+                self.proj,
+                task_id=task_id,
+                review_id=rid,
+                report_id=kwargs["report"],
+                verdict="pass",
+                summary="ok",
+                actor="human",
+                now=stamp,
+            )
         else:
-            store_tasks.add_decision(self.proj, task_id=task_id, decision_id=rid, status="accepted", question="Q?",
-                                     choice="Yes.", rationale="Because.", actor="human", now=stamp)
+            store_tasks.add_decision(
+                self.proj,
+                task_id=task_id,
+                decision_id=rid,
+                status="accepted",
+                question="Q?",
+                choice="Yes.",
+                rationale="Because.",
+                actor="human",
+                now=stamp,
+            )
 
     def test_a_draft_edge_waits_for_a_success_report_and_promotion_follows(self):
         self.task("pre")
@@ -208,7 +359,9 @@ class RecordRulesTests(AdapterCase):
         self.assertEqual(self.status()["dep"]["state"], "waiting")
         self.assertEqual(code_of(self.claim, "dep"), errors.ILLEGAL_TRANSITION)
         self.record("pre", "report", "r1")
-        self.assertEqual(self.status()["dep"]["state"], "ready")  # promoted by the maintenance of `status`
+        self.assertEqual(
+            self.status()["dep"]["state"], "ready"
+        )  # promoted by the maintenance of `status`
         self.assertEqual(self.claim("dep")["generation"], 1)
         self.consistent()
 
@@ -220,17 +373,33 @@ class RecordRulesTests(AdapterCase):
 
     def test_complete_proves_the_close_rules_inside_its_transaction(self):
         self.reviewed("b")
-        store_tasks.transition(self.proj, "b", "approved", "human", "ok", now=self.tick())
-        self.assertEqual(code_of(store_queue.complete, self.proj, "b", "human", "Done.", now=self.tick()),
-                         errors.PRECONDITION)  # no success report
+        store_tasks.transition(
+            self.proj, "b", "approved", "human", "ok", now=self.tick()
+        )
+        self.assertEqual(
+            code_of(
+                store_queue.complete, self.proj, "b", "human", "Done.", now=self.tick()
+            ),
+            errors.PRECONDITION,
+        )  # no success report
         self.reviewed("a")
         self.record("a", "report", "r1")
         self.record("a", "review", "v1", report="r1")
-        self.assertEqual(code_of(store_queue.complete, self.proj, "a", "human", "Done.", now=self.tick()),
-                         errors.ILLEGAL_TRANSITION)  # not approved yet
-        store_tasks.transition(self.proj, "a", "approved", "human", "ok", now=self.tick())
-        self.assertEqual(code_of(store_queue.complete, self.proj, "a", "human", "Done.", now=self.tick()),
-                         errors.HUMAN_APPROVAL)  # no accepted human decision yet
+        self.assertEqual(
+            code_of(
+                store_queue.complete, self.proj, "a", "human", "Done.", now=self.tick()
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )  # not approved yet
+        store_tasks.transition(
+            self.proj, "a", "approved", "human", "ok", now=self.tick()
+        )
+        self.assertEqual(
+            code_of(
+                store_queue.complete, self.proj, "a", "human", "Done.", now=self.tick()
+            ),
+            errors.HUMAN_APPROVAL,
+        )  # no accepted human decision yet
         self.record("a", "decision", "d1")
         store_queue.complete(self.proj, "a", "human", "Done.", now=self.tick())
         self.assertEqual(store_tasks.get_task(self.proj, "a")["state"], "closed")
@@ -243,16 +412,30 @@ class RecordRulesTests(AdapterCase):
         lease = self.claim("a")
         store_queue.start(self.proj, self.present(lease), now=self.tick())
         store_queue.fail(self.proj, self.present(lease), now=self.tick())
-        self.assertEqual(code_of(store_queue.reopen, self.proj, "a", "human", "again", now=self.tick(), config=config),
-                         errors.HUMAN_APPROVAL)
+        self.assertEqual(
+            code_of(
+                store_queue.reopen,
+                self.proj,
+                "a",
+                "human",
+                "again",
+                now=self.tick(),
+                config=config,
+            ),
+            errors.HUMAN_APPROVAL,
+        )
         self.record("a", "decision", "d1")
-        store_queue.reopen(self.proj, "a", "human", "again", now=self.tick(), config=config)
+        store_queue.reopen(
+            self.proj, "a", "human", "again", now=self.tick(), config=config
+        )
         self.assertEqual(self.status()["a"]["state"], "ready")
         self.consistent()
 
 
 class AmbiguousCommitTests(AdapterCase):
-    def test_a_repeat_after_an_ambiguous_commit_returns_the_first_answer_and_writes_nothing_more(self):
+    def test_a_repeat_after_an_ambiguous_commit_returns_the_first_answer_and_writes_nothing_more(
+        self,
+    ):
         self.task("a")
         real = store.queue_claim
         calls = []
@@ -291,7 +474,10 @@ class AmbiguousCommitTests(AdapterCase):
         with mock.patch.object(store, "queue_claim", lost):
             lease = self.claim("a")
         self.assertEqual(lease["generation"], 1)
-        self.assertEqual(store_queue.entry_for_key(self.proj, calls[0])["lease_id"], lease["lease_id"])
+        self.assertEqual(
+            store_queue.entry_for_key(self.proj, calls[0])["lease_id"],
+            lease["lease_id"],
+        )
         self.consistent()
 
     def test_the_error_reaches_the_caller_after_the_last_attempt(self):

@@ -2030,21 +2030,23 @@ def _image(task, history):
 # -- writes: one helper, one transaction ------------------------------------------------------------------
 
 
-def create_task(conn, task, actor, body_sha256, body_size):
+def create_task(conn, task, actor, body_sha256, body_size, *, clock=None):
     """Create a task: its row, the index row of its body file and the `task_created` event, in one transaction.
 
     `task` is the validated image the body file holds (state open, no history, created equals updated)."""
-    records.validate_task(task)
-    if (
-        task["state"] != "open"
-        or task["history"]
-        or task["created_at"] != task["updated_at"]
-        or "blocked_reason" in task
-        or "blocking_item" in task
-    ):
-        raise ShitError(REJECTED)
-    _digest_or_reject(body_sha256, body_size)
-    with write_transaction(conn):
+    with write_transaction(conn, clock=clock):
+        if callable(task):
+            task, body_sha256, body_size = task(conn.locked_now)
+        records.validate_task(task)
+        if (
+            task["state"] != "open"
+            or task["history"]
+            or task["created_at"] != task["updated_at"]
+            or "blocked_reason" in task
+            or "blocking_item" in task
+        ):
+            raise ShitError(REJECTED)
+        _digest_or_reject(body_sha256, body_size)
         if (
             conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task["id"],)).fetchone()
             is not None
@@ -2099,13 +2101,16 @@ def transition_task(
     blocked_reason=None,
     blocking_item=None,
     precheck=None,
+    clock=None,
 ):
     """Move a task: the new state, the history row and the `state_transition` event, in one transaction.
 
     `precheck(current)` runs inside the transaction on the task row as read there (not the body file) and may raise.
     Returns the task row after the change."""
     _slug_or_reject(task_id)
-    with write_transaction(conn):
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
         current = _task_row(conn, task_id)
         if current is None:
             raise ShitError(PRECONDITION)
