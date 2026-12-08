@@ -1,5 +1,7 @@
 # Changelog
 
+- Harden the hands-on diagnostic against poisoned paths and environment variables.
+
 - Harden the experimental SSH signature verifier with trusted ownership checks and descriptor execution.
 
 - Pass the ASCII namespace and complete armored signature to the approval verification backend.

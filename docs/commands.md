@@ -71,4 +71,4 @@ Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items a
 
 ## Hardware-key diagnostic: needs the owner's key for the hands-on step
 
-After independent review of the diagnostic interface, run `sh tools/approval-hands-on.sh` from the repository root with a compatible physical key attached. It creates and cleans up throwaway keys and prints one line of non-secret signature facts. This is a diagnostic, not an authorization decision; see the [stage 2 plan](design/hardware-key-gate-stage2-plan.md#needs-the-owners-physical-key).
+After independent review of the diagnostic interface, run `sh tools/approval-hands-on.sh` from the repository root with a compatible physical key attached. It creates and cleans up throwaway keys and prints a notice and one line of non-secret signature facts. The output is not physical-key evidence unless the key type starts with `sk-`. This is a diagnostic, not an authorization decision; see the [stage 2 plan](design/hardware-key-gate-stage2-plan.md#needs-the-owners-physical-key).
