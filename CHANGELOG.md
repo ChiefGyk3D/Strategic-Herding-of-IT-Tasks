@@ -1,5 +1,7 @@
 # Changelog
 
+- Parse bounded security-key SSH signatures and refuse missing user presence; this does not verify signatures.
+
 - Plan the independent hardware-key verifier and challenge flow.
 
 - Verify report and idle dispatch failure reasons against their real handlers.

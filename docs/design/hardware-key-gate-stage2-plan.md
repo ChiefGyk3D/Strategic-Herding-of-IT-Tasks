@@ -2,6 +2,12 @@
 
 This is a proposed build, not an implemented gate. Stage 2 cannot be accepted until the physical-key experiment, enrollment and independent verifier are reviewed. Refuse protected actions until the independent administration and execution boundaries exist; a same-user store or helper is not that boundary.
 
+## Decisions made by the lead
+
+The verifier belongs in `tools/verify_ssh_approval.py`; package code is pure data only. Challenge v1 uses canonical UTF-8 JSON with sorted keys, no whitespace, duplicate keys or floats, a fixed field set with `v: 1`, integer UTC seconds and a 32-character lowercase hexadecimal nonce. The local clock is injectable; skew defaults to 30 seconds (range 0–120), lifetime to 300 seconds (range 30–3600). Expiry plus skew is a hard limit. Per enrolled key, the first signature counter is accepted and later counters must strictly increase; regressions are recorded and refused. The namespace is `shit-approval`. The intended minimum OpenSSH version is 8.2, still unverified until the physical-key experiment; the future helper must refuse older versions. Unspecified non-security behavior fails closed.
+
+The pure parser in `shit/gate_signature.py` accepts LF armor only, refuses unknown flag bits and requires user presence, including for no-touch-required signatures. It reports user verification separately. It does not verify signatures, enrollment, counters, device behavior or authorization. A key's no-touch enrollment option is not represented in its public key blob; enrollment must refuse that policy separately. Wire layout and hardware behavior remain subject to the physical-key experiment and review.
+
 ## Acceptance tests
 
 The design names these tests; stage 2 needs the applicable ones and the side-effect assertions:
