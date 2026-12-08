@@ -1,0 +1,80 @@
+"""Gate bookkeeping rejects inconsistent rows at the database boundary."""
+
+import sqlite3
+import unittest
+
+from shit import store
+
+
+class GateConstraintTests(unittest.TestCase):
+    def test_invalid_rows_are_rejected(self):
+        for version in (3, 4):
+            with self.subTest(version=version):
+                conn = sqlite3.connect(":memory:")
+                self.addCleanup(conn.close)
+                for statement in store.gate_schema_statements():
+                    conn.execute(statement)
+                if version == 4:
+                    conn.execute(store.gate_actions_schema())
+                base = ["a" * 32, "apply", "b" * 64, 1, 2, None, None, "issued", ""]
+                sql = "INSERT INTO gate_challenges VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                for index, value in (
+                    (0, "A" * 32),
+                    (0, "a" * 31),
+                    (0, "a" * 32 + "\0x"),
+                    (1, ""),
+                    (1, "é"),
+                    (1, "a" * 129),
+                    (2, "z" * 64),
+                    (2, "a" * 63),
+                    (2, "a" * 64 + "\0x"),
+                    (4, 1),
+                    (5, 2),
+                    (6, "SHA256:key"),
+                    (7, "consumed"),
+                ):
+                    row = base.copy()
+                    row[index] = value
+                    with (
+                        self.subTest(index=index, value=value),
+                        self.assertRaisesRegex(
+                            sqlite3.IntegrityError, "CHECK constraint failed"
+                        ),
+                    ):
+                        conn.execute(sql, row)
+                conn.execute(sql, base)
+                with self.assertRaisesRegex(
+                    sqlite3.IntegrityError, "CHECK constraint failed"
+                ):
+                    conn.execute("UPDATE gate_challenges SET state='consumed'")
+                for fingerprint, counter in (
+                    ("key", 0),
+                    ("SHA256:key", -1),
+                    ("SHA256:key", 4294967296),
+                ):
+                    with (
+                        self.subTest(counter=counter, fingerprint=fingerprint),
+                        self.assertRaisesRegex(
+                            sqlite3.IntegrityError, "CHECK constraint failed"
+                        ),
+                    ):
+                        conn.execute(
+                            "INSERT INTO gate_key_counters VALUES (?, ?, 1)",
+                            (fingerprint, counter),
+                        )
+                with self.assertRaisesRegex(
+                    sqlite3.IntegrityError, "CHECK constraint failed"
+                ):
+                    conn.execute("UPDATE gate_clock SET floor=-1")
+
+    def test_state_consistency_check(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        for statement in store.gate_schema_statements():
+            conn.execute(statement)
+        conn.execute(
+            "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            ("a" * 32, "apply", "b" * 64, 1, 2),
+        )
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "CHECK constraint failed"):
+            conn.execute("UPDATE gate_challenges SET state='consumed'")

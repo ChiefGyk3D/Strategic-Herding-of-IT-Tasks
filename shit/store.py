@@ -1023,18 +1023,25 @@ def gate_schema_statements():
     return [
         (
             "CREATE TABLE gate_challenges (nonce TEXT NOT NULL PRIMARY KEY "
-            "CHECK (length(nonce) = 32 AND nonce NOT GLOB '*[^0-9a-f]*'), "
-            "action_class TEXT NOT NULL, request_digest TEXT NOT NULL, issued_at INTEGER NOT NULL, "
+            "CHECK (length(nonce) = 32 AND length(CAST(nonce AS BLOB)) = 32 AND nonce NOT GLOB '*[^0-9a-f]*'), "
+            "action_class TEXT NOT NULL CHECK (length(action_class) BETWEEN 1 AND 128 AND "
+            "length(CAST(action_class AS BLOB)) = length(action_class) AND instr(action_class, char(0)) = 0), "
+            "request_digest TEXT NOT NULL CHECK (length(request_digest) = 64 AND length(CAST(request_digest AS BLOB)) = 64 AND "
+            "request_digest NOT GLOB '*[^0-9a-f]*'), issued_at INTEGER NOT NULL, "
             "expires_at INTEGER NOT NULL, consumed_at INTEGER, consumed_key_fingerprint TEXT, "
             "state TEXT NOT NULL DEFAULT 'issued' CHECK (state IN ('issued','consumed','revoked')), "
-            "created_by TEXT NOT NULL DEFAULT '') STRICT, WITHOUT ROWID"
+            "created_by TEXT NOT NULL DEFAULT '', CHECK (expires_at > issued_at), "
+            "CHECK ((state = 'issued' AND consumed_at IS NULL AND consumed_key_fingerprint IS NULL) OR "
+            "(state = 'consumed' AND consumed_at IS NOT NULL AND consumed_key_fingerprint IS NOT NULL) OR "
+            "state = 'revoked')) STRICT, WITHOUT ROWID"
         ),
         (
-            "CREATE TABLE gate_key_counters (key_fingerprint TEXT NOT NULL PRIMARY KEY, "
-            "last_counter INTEGER NOT NULL CHECK (last_counter >= 0), updated_at INTEGER NOT NULL) "
+            "CREATE TABLE gate_key_counters (key_fingerprint TEXT NOT NULL PRIMARY KEY "
+            "CHECK (substr(key_fingerprint, 1, 7) = 'SHA256:'), "
+            "last_counter INTEGER NOT NULL CHECK (last_counter BETWEEN 0 AND 4294967295), updated_at INTEGER NOT NULL) "
             "STRICT, WITHOUT ROWID"
         ),
-        "CREATE TABLE gate_clock (id INTEGER PRIMARY KEY CHECK (id = 1), floor INTEGER NOT NULL) STRICT",
+        "CREATE TABLE gate_clock (id INTEGER PRIMARY KEY CHECK (id = 1), floor INTEGER NOT NULL CHECK (floor >= 0)) STRICT",
         "INSERT INTO gate_clock (id, floor) VALUES (1, 0)",
     ]
 
@@ -1087,10 +1094,10 @@ PINNED_FINGERPRINT_V2 = (
     "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
 )
 PINNED_FINGERPRINT_V3 = (
-    "46370eb211cb2d6e47e4876ef50fa30ce5ab321a3cbfb35b0e2383d8507cec81"
+    "695f2aede917b6b7623a1a91d17f45924682e834639d6906fc9e6b4c10aab2a3"
 )
 
-PINNED_FINGERPRINT = "4df678d8d41fc999435d03f255364ce9025c9d827ea63379560c816f73a5332d"
+PINNED_FINGERPRINT = "aaafcc04a543fab1f1b1c2d4de17d59fa9c7b3d2aefaced0e90f9d976d33eeab"
 
 
 @functools.lru_cache(maxsize=1)

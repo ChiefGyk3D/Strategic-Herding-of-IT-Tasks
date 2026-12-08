@@ -1,5 +1,7 @@
 # Changelog
 
+- Enforce gate bookkeeping constraints for challenge state, identifiers, counters and clock floor.
+
 - Record verifier executable identity with each verification result.
 - Harden the hands-on diagnostic against poisoned paths and environment variables.
 

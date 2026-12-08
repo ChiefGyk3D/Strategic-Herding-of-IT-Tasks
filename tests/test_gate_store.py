@@ -10,7 +10,7 @@ class IssuePruneTests(Base):
         fields = {
             "nonce": nonce,
             "action_class": "apply",
-            "request_digest": "digest",
+            "request_digest": "d" * 64,
             "issued_at": 100,
             "expires_at": 200,
             "created_by": "worker",
@@ -54,7 +54,8 @@ class IssuePruneTests(Base):
         self.issue("b" * 32)
         self.issue("c" * 32, expires_at=400)
         self.conn.execute(
-            "UPDATE gate_challenges SET state = 'consumed' WHERE nonce = ?", ("b" * 32,)
+            "UPDATE gate_challenges SET state = 'consumed', consumed_at = 200, consumed_key_fingerprint = 'SHA256:key' WHERE nonce = ?",
+            ("b" * 32,),
         )
         self.assertEqual(gate_store.prune_expired(self.conn, 300, 50), 1)
         self.assertIsNone(gate_store.get_challenge(self.conn, "a" * 32))
@@ -109,7 +110,9 @@ class ConsumeTests(IssuePruneTests):
         self.assertIn("gate_challenge_invalid", store.verify(self.conn))
 
     def consume(self, nonce="a" * 32, counter=0, now=200, skew=0):
-        return gate_store.consume_challenge(self.conn, nonce, "key", counter, now, skew)
+        return gate_store.consume_challenge(
+            self.conn, nonce, "SHA256:key", counter, now, skew
+        )
 
     def refused(self, reason, **kwargs):
         before = list(self.conn.execute("SELECT * FROM gate_challenges ORDER BY nonce"))
@@ -137,7 +140,7 @@ class ConsumeTests(IssuePruneTests):
         self.issue()
         self.assertEqual(
             self.consume(),
-            {"ok": True, "action_class": "apply", "request_digest": "digest"},
+            {"ok": True, "action_class": "apply", "request_digest": "d" * 64},
         )
         self.assertEqual(
             gate_store.get_challenge(self.conn, "a" * 32)["consumed_at"], 200
@@ -179,7 +182,9 @@ class AtomicConsumeTests(IssuePruneTests):
                 conn = store.connect(self.proj, busy_timeout_ms=30000)
                 barrier.wait()
                 try:
-                    gate_store.consume_challenge(conn, nonce, "key", counter, 200, 0)
+                    gate_store.consume_challenge(
+                        conn, nonce, "SHA256:key", counter, 200, 0
+                    )
                     results[index] = "accepted"
                 except gate_store.GateStoreError as exc:
                     results[index] = str(exc)
@@ -213,7 +218,7 @@ class AtomicConsumeTests(IssuePruneTests):
             )
             self.assertEqual(
                 self.conn.execute(
-                    "SELECT last_counter FROM gate_key_counters WHERE key_fingerprint = 'key'"
+                    "SELECT last_counter FROM gate_key_counters WHERE key_fingerprint = 'SHA256:key'"
                 ).fetchone()[0],
                 winner,
             )
@@ -232,10 +237,10 @@ class AtomicConsumeTests(IssuePruneTests):
                 return self.conn.execute(sql, *args)
 
         self.issue()
-        self.conn.execute("INSERT INTO gate_key_counters VALUES ('key', 0, 100)")
+        self.conn.execute("INSERT INTO gate_key_counters VALUES ('SHA256:key', 0, 100)")
         with self.assertRaises(RuntimeError):
             gate_store.consume_challenge(
-                FailingCounterConnection(self.conn), "a" * 32, "key", 1, 200, 0
+                FailingCounterConnection(self.conn), "a" * 32, "SHA256:key", 1, 200, 0
             )
         self.assertEqual(
             gate_store.get_challenge(self.conn, "a" * 32)["state"], "issued"
@@ -255,7 +260,7 @@ class AtomicConsumeTests(IssuePruneTests):
         self.assertIn(results[0], ("accepted", "counter-regression"))
         self.assertEqual(
             self.conn.execute(
-                "SELECT last_counter FROM gate_key_counters WHERE key_fingerprint = 'key'"
+                "SELECT last_counter FROM gate_key_counters WHERE key_fingerprint = 'SHA256:key'"
             ).fetchone()[0],
             2,
         )
@@ -274,7 +279,7 @@ class RecoveryTests(ConsumeTests):
         self.consume()
         new = gate_store.reissue_after_crash(self.conn, "a" * 32, 201, 100)
         self.assertEqual(
-            (new["action_class"], new["request_digest"]), ("apply", "digest")
+            (new["action_class"], new["request_digest"]), ("apply", "d" * 64)
         )
         self.refused("already-consumed", counter=1)
         self.assertTrue(self.consume(nonce=new["nonce"], counter=1, now=202)["ok"])

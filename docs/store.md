@@ -29,7 +29,7 @@ Schema version 3 has these tables:
 | `gate_key_counters` | Last recorded counter per key fingerprint. |
 | `gate_actions` | Execution and reissue records for consumed challenges. |
 
-Foreign keys, checks, triggers, the application id, schema version, and a pinned schema fingerprint guard the shape and internal relationships of the database. `verify(deep=True)` also runs `PRAGMA integrity_check`. These checks detect inconsistency; they do not authenticate a database against a same-user writer.
+Foreign keys, checks, triggers, the application id, schema version, and a pinned schema fingerprint guard the shape and internal relationships of the database. Gate checks enforce challenge expiry, digest and nonce formats, consumption state, bounded counters, key fingerprint prefix, and a nonnegative clock floor. The pinned version 3 and 4 fingerprints change with these definitions; databases created with earlier fingerprints require restoration or an appropriate migration before use. `verify(deep=True)` also runs `PRAGMA integrity_check`. These checks detect inconsistency; they do not authenticate a database against a same-user writer.
 
 Verified by `tests.test_store.FingerprintTests.test_untouched_store_verifies_and_fingerprint_is_stable`, `tests.test_store.FingerprintTests.test_altered_table_is_refused`, and `tests.test_store.VerifyTests.test_deep_check_runs_integrity_check`.
 

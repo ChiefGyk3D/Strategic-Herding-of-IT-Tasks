@@ -43,14 +43,14 @@ class MigrationTests(unittest.TestCase):
                 self.subTest(nonce=nonce, state=state),
                 self.assertRaises(sqlite3.IntegrityError),
             ):
-                self.conn.execute(sql, (nonce, "apply", "digest", 1, 2, state))
+                self.conn.execute(sql, (nonce, "apply", "d" * 64, 1, 2, state))
         with self.assertRaises(sqlite3.IntegrityError):
             self.conn.execute(
-                "INSERT INTO gate_key_counters VALUES (?, ?, ?)", ("key", -1, 1)
+                "INSERT INTO gate_key_counters VALUES (?, ?, ?)", ("SHA256:key", -1, 1)
             )
-        self.conn.execute(sql, ("a" * 32, "apply", "digest", 1, 2, "issued"))
+        self.conn.execute(sql, ("a" * 32, "apply", "d" * 64, 1, 2, "issued"))
         self.conn.execute(
-            "INSERT INTO gate_key_counters VALUES (?, ?, ?)", ("key", 0, 1)
+            "INSERT INTO gate_key_counters VALUES (?, ?, ?)", ("SHA256:key", 0, 1)
         )
 
     def test_happy(self):
