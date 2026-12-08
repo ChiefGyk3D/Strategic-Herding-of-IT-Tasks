@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Add persistent challenge issue, revocation and expiry pruning.
 - Add schema v3 approval challenge and key counter tables.
 
 - Verify ordinary SSHSIG signatures after a positive and negative capability self-test.

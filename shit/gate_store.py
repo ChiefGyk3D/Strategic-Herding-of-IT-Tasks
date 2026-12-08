@@ -1,0 +1,54 @@
+"""Issue, inspect, revoke and prune persistent approval challenges."""
+
+import re
+
+from . import store
+
+
+class GateStoreError(Exception):
+    """A content-free challenge refusal."""
+
+
+def issue_challenge(
+    conn, *, nonce, action_class, request_digest, issued_at, expires_at, created_by
+):
+    """Create one issued challenge or refuse invalid and duplicate input."""
+    if (
+        not isinstance(nonce, str)
+        or re.fullmatch(r"[0-9a-f]{32}", nonce) is None
+        or not isinstance(action_class, str)
+        or not action_class
+        or not isinstance(request_digest, str)
+        or not request_digest
+        or not isinstance(created_by, str)
+        or type(issued_at) is not int
+        or type(expires_at) is not int
+        or not 0 <= issued_at < expires_at <= 9223372036854775807
+        or expires_at - issued_at > 3600
+    ):
+        raise GateStoreError("invalid challenge")
+    if not store.gate_issue(
+        conn, nonce, action_class, request_digest, issued_at, expires_at, created_by
+    ):
+        raise GateStoreError("invalid challenge")
+
+
+def get_challenge(conn, nonce):
+    """Return a challenge dictionary, or None."""
+    return store.gate_get(conn, nonce)
+
+
+def revoke_challenge(conn, nonce):
+    """Revoke an issued challenge once."""
+    return store.gate_revoke(conn, nonce)
+
+
+def prune_expired(conn, now, older_than_seconds):
+    """Delete expired, unconsumed challenges older than the retention period."""
+    if (
+        type(now) is not int
+        or type(older_than_seconds) is not int
+        or not 0 <= older_than_seconds <= now <= 9223372036854775807
+    ):
+        raise GateStoreError("invalid challenge")
+    return store.gate_prune(conn, now - older_than_seconds)

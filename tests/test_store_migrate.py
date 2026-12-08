@@ -75,6 +75,7 @@ class MigrationTests(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as raw:
             store_migrate.migrate_v1_to_v2(raw)
             store_migrate.migrate_v2_to_v3(raw)
+            store_migrate.migrate_v3_to_v4(raw)
         with contextlib.closing(store.connect(project)) as conn:
             def presented(task):
                 row = conn.execute('SELECT task_id, lease_id, generation FROM leases WHERE task_id = ?',
@@ -513,3 +514,15 @@ class MigrationTests(unittest.TestCase):
         self.conn.execute('PRAGMA user_version = 3')
         with self.assertRaisesRegex(store_migrate.MigrationRefused, store_migrate.MESSAGES['version']):
             store_migrate.migrate_v1_to_v2(self.conn)
+
+class GateRecoveryMigrationTests(unittest.TestCase):
+    def test_v3_to_v4_recovery(self):
+        import sqlite3
+        conn = sqlite3.connect(':memory:', isolation_level=None)
+        self.addCleanup(conn.close)
+        for sql in store.schema_statements():
+            conn.execute(sql)
+        conn.execute('PRAGMA user_version = 3')
+        store_migrate.migrate_v3_to_v4(conn)
+        self.assertEqual(store.migration_version(conn), 4)
+        self.assertEqual(store.fingerprint(conn), store.PINNED_FINGERPRINT)

@@ -48,6 +48,7 @@ REFLECTORS = {"getattr", "hasattr", "setattr", "delattr", "attrgetter", "methodc
 STORE = "shit/store.py"
 # The exact functions of the store that may call each database method. C3 and later add to this list on purpose.
 ALLOWED_METHODS = {
+    "gate_issue": {"execute"}, "gate_get": {"execute"}, "gate_revoke": {"execute"}, "gate_prune": {"execute"},
     "_open_once": {"execute", "setconfig"}, "_install_schema": {"execute"}, "_check_header": {"execute"},
     "_check_settings": {"execute"}, "fingerprint": {"execute"}, "expected_fingerprint": {"execute"},
     "write_transaction": {"execute"}, "_fail_transaction": {"execute"}, "_verify_unmapped": {"execute"},
@@ -60,7 +61,7 @@ ALLOWED_METHODS = {
     "migration_foreign_key_check": {"execute"}, "migration_integrity_check": {"execute"},
     "migration_queue_providers": {"execute"}, "migration_lease_providers": {"execute"},
     "migration_rebuild": {"execute"}, "migration_set_version": {"execute"},
-    "migration_add_gate_tables": {"execute"}, "migration_set_v3": {"execute"},
+    "migration_add_gate_tables": {"execute"}, "migration_set_v3": {"execute"}, "migration_set_v4": {"execute"},
     "migration_commit": {"execute"}, "migration_rollback": {"execute"},
     # C3 (issue 61): reads, the snapshot owner and the three write helpers. Every statement in a write helper is a
     # literal; the writes sit lexically inside `with write_transaction(conn)`.
@@ -101,7 +102,7 @@ BUILDERS = {(STORE, name) for name in (
 # Functions of the store that run their own BEGIN IMMEDIATE / pragmas / scratch in-memory database.
 TXN_OWNERS = {"_open_once", "_install_schema", "write_transaction", "_fail_transaction", "expected_fingerprint",
               "read_snapshot", "migration_foreign_keys", "migration_begin", "migration_rebuild",
-              "migration_set_version", "migration_set_v3", "migration_add_gate_tables", "migration_commit", "migration_rollback"}
+              "migration_set_version", "migration_set_v3", "migration_set_v4", "migration_add_gate_tables", "migration_commit", "migration_rollback"}
 # A variable may be passed to execute only as the loop variable over `schema_statements()` in these two functions.
 SCHEMA_CONSUMERS = {"_install_schema", "expected_fingerprint", "migration_rebuild", "migration_add_gate_tables"}
 

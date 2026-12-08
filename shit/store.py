@@ -50,7 +50,7 @@ _PRIVATE_FILE = stat.S_IRUSR | stat.S_IWUSR
 _PRIVATE_DIR = stat.S_IRWXU
 # ASCII "SHIT". A different application id in the header means this is not our database.
 APPLICATION_ID = 0x53484954
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_BUSY_TIMEOUT_MS = 60000
 MAX_BUSY_TIMEOUT_MS = 600000
 MIN_SQLITE = (3, 37, 0)  # STRICT tables
@@ -618,7 +618,9 @@ def fingerprint(conn):
 PINNED_FINGERPRINT_V1 = "63962044ba8ad8c8fa97a8e7119b0382aa1dd11a4572b5c6d81191ee3dbbb7ca"
 # Reviewed schema version 2 fingerprint.
 PINNED_FINGERPRINT_V2 = "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
-PINNED_FINGERPRINT = "6100541fb818f6a231ccc415d6ce17def473a5dcfcdd37654f554daed108e70e"
+PINNED_FINGERPRINT_V3 = "6100541fb818f6a231ccc415d6ce17def473a5dcfcdd37654f554daed108e70e"
+
+PINNED_FINGERPRINT = PINNED_FINGERPRINT_V3
 
 
 @functools.lru_cache(maxsize=1)
@@ -3067,3 +3069,32 @@ def migration_commit(conn):
 
 def migration_rollback(conn):
     conn.execute('ROLLBACK')
+
+
+def gate_issue(conn, nonce, action_class, request_digest, issued_at, expires_at, created_by):
+    with write_transaction(conn):
+        if conn.execute('SELECT 1 FROM gate_challenges WHERE nonce = ?', (nonce,)).fetchone():
+            return False
+        conn.execute('INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, created_by) VALUES (?, ?, ?, ?, ?, ?)',
+                     (nonce, action_class, request_digest, issued_at, expires_at, created_by))
+        return True
+
+
+def gate_get(conn, nonce):
+    result = conn.execute('SELECT nonce, action_class, request_digest, issued_at, expires_at, consumed_at, consumed_key_fingerprint, state, created_by FROM gate_challenges WHERE nonce = ?', (nonce,))
+    row = result.fetchone()
+    return None if row is None else dict(zip((col[0] for col in result.description), row))
+
+
+def gate_revoke(conn, nonce):
+    with write_transaction(conn):
+        return conn.execute("UPDATE gate_challenges SET state = 'revoked' WHERE nonce = ? AND state = 'issued'", (nonce,)).rowcount == 1
+
+
+def gate_prune(conn, cutoff):
+    with write_transaction(conn):
+        return conn.execute("DELETE FROM gate_challenges WHERE expires_at < ? AND state != 'consumed'", (cutoff,)).rowcount
+
+
+def migration_set_v4(conn):
+    conn.execute('PRAGMA user_version = 4')

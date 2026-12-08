@@ -138,12 +138,38 @@ def migrate_v2_to_v3(conn, *, _after_statement=None):
         store.migration_add_gate_tables(conn, _after_statement)
         _require(not store.migration_foreign_key_check(conn), 'foreign_keys')
         _require(store.migration_integrity_check(conn) == [('ok',)], 'integrity')
-        _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT, 'fingerprint')
+        _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT_V3, 'fingerprint')
         after = _snapshot(conn)
         _require(all(after.get(name) == value for name, value in before.items()), 'digests')
         _chains(conn)
         _require(not store.verify(conn) and not store.verify_tasks(conn), 'reconciliation')
         store.migration_set_v3(conn)
+        store.migration_commit(conn)
+    except BaseException as exc:
+        if conn.in_transaction:
+            try:
+                store.migration_rollback(conn)
+            except BaseException:  # noqa: BLE001, S110
+                pass
+        if isinstance(exc, MigrationRefused):
+            raise
+        raise MigrationRefused(MESSAGES['unexpected']) from None
+
+
+def migrate_v3_to_v4(conn):
+    """Advance a verified v3 store without changing its schema."""
+    if conn.in_transaction:
+        raise MigrationRefused(MESSAGES['transaction'])
+    try:
+        store.migration_begin(conn)
+        _require(store.migration_application(conn) == store.APPLICATION_ID, 'application')
+        _require(store.migration_version(conn) == 3, 'version')
+        _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT_V3, 'schema')
+        _require(not store.migration_foreign_key_check(conn), 'foreign_keys')
+        _require(store.migration_integrity_check(conn) == [('ok',)], 'integrity')
+        _chains(conn)
+        _require(not store.verify(conn) and not store.verify_tasks(conn), 'reconciliation')
+        store.migration_set_v4(conn)
         store.migration_commit(conn)
     except BaseException as exc:
         if conn.in_transaction:
