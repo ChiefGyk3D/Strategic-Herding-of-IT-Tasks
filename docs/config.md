@@ -238,4 +238,29 @@ A pull request can add a sibling module that shadows an import and exits success
 
 ## `[run]`
 
+| Key | Default | Effect |
+|---|---|---|
+| `adapter` | none | Adapter used by dispatch. |
+
 `[run]` accepts `timeout`, a recommended launcher timeout in seconds from 1 to 86400 (default 600). SHIT exports this value and never launches the tool.
+
+## `[dispatch]`
+
+The dispatcher reads this table and `[routing]` from the validated project `config.toml` when no configuration dictionary is supplied. The dispatcher checks elapsed monotonic time between items; an individual exporter can run longer than the limit.
+
+| Key | Default | Effect |
+|---|---|---|
+| `export_dir` | `.shit/exports` | Absolute path to a private directory directly under project state. |
+| `limit` | `100` | Maximum items per pass, 1 to 1000. |
+| `max_seconds` | `60` | Maximum elapsed seconds before starting another item, 1 to 3600. |
+| `lease_seconds` | `900` | Duration requested for each claim, 60 to 86400 seconds. |
+| `task_class` | `implementer-well-specified` | Known routing task class used for each dispatch. |
+
+`[run] adapter` selects the adapter for dispatch: `prompt`, `codex`, `claude`,
+or `copilot`. It has no default; dispatch requires one. `[dispatch] export_dir`
+is an absolute path to a directory directly under the project's `.shit` directory;
+the default is `.shit/exports`. The directory must be owned by the caller and
+must not be a symlink or writable by group or others. Exported plans are as
+sensitive as their briefs.
+
+Dispatch uses one validated configuration snapshot for routing and plan export. Provider instances are tried in their configured order.

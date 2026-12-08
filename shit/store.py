@@ -1936,10 +1936,25 @@ def queue_state(conn, task_id):
     return _queued(conn, task_id)
 
 
+def queue_lease(conn, task_id):
+    """Read one task's state and lease identity without building a snapshot."""
+    _slug_or_reject(task_id)
+    queued = _queued(conn, task_id)
+    if queued is None:
+        return None
+    lease = queued["lease"]
+    return {"state": queued["state"], "lease": None if lease is None else
+            {key: lease[key] for key in ("lease_id", "generation")}}
+
+
 def _latest_queue_state(conn, task_id):
     row = conn.execute("SELECT state_after FROM queue_entries WHERE task_id = ? AND state_after IS NOT NULL "
                        "ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()
     return None if row is None else row[0]
+
+
+def _entry_state(conn, seq):
+    return conn.execute("SELECT state_after FROM queue_entries WHERE seq = ?", (seq,)).fetchone()[0]
 
 
 def _queue_tip(conn):
@@ -2081,7 +2096,7 @@ def _waiting(conn):
         "q.task_id AND m.state_after IS NOT NULL) AND q.state_after = 'waiting' ORDER BY q.task_id").fetchall()]
 
 
-def queue_snapshot(conn, met=None):
+def queue_snapshot(conn, met=None, *, include_lease_id=False, include_seq=False):
     """Per queued task: the effective state, the stored state, attempts, generation, what it waits on, the lease.
 
     Read only (no expiry, no promotion): `queue_maintain` is the operation that applies them."""
@@ -2097,6 +2112,15 @@ def queue_snapshot(conn, met=None):
             "not_before": queued["not_before"],
             "lease": None if lease is None else {k: lease[k] for k in ("worker", "step", "generation", "expires_at", "provider") if k in lease},
         }
+    if include_seq:
+        for entry in queue_entries(conn):
+            state = out[entry["task_id"]]
+            if entry.get("state_after") == "ready" and entry["kind"] != "orphan_removed" or "seq" not in state and entry.get("state_after") is not None:
+                state["seq"] = int(entry["id"].removeprefix("queue-"))
+    if include_lease_id:
+        for task_id, state in out.items():
+            if state["lease"] is not None:
+                state["lease"]["lease_id"] = _queued(conn, task_id)["lease"]["lease_id"]
     return out
 
 
@@ -2243,8 +2267,9 @@ def queue_enqueue(conn, task_id, actor, now, *, config=None, met=None, key=None)
     _slug_or_reject(task_id)
     _options(now, config, key)
     with write_transaction(conn):
-        if _keyed(conn, key, task_id, ("enqueued",)) is not None:
-            return
+        previous = _keyed(conn, key, task_id, ("enqueued",))
+        if previous is not None:
+            return _entry_state(conn, previous)
         _begin(conn, now, met)
         if _queued(conn, task_id) is not None:
             raise ShitError(REJECTED)
@@ -2257,6 +2282,16 @@ def queue_enqueue(conn, task_id, actor, now, *, config=None, met=None, key=None)
         unmet = _unmet(conn, task_id, met)
         _append_entry(conn, {"task_id": task_id, "actor": actor, "kind": "enqueued",
                              "state_after": "waiting" if unmet else "ready"}, now, key)
+        return "waiting" if unmet else "ready"
+
+
+class ProviderCapacityError(ShitError):
+    """A provider cannot accept another lease."""
+
+    reason = "capacity"
+
+    def __init__(self):
+        super().__init__(ILLEGAL_TRANSITION)
 
 
 def queue_claim(conn, request, now, *, config=None, met=None, key=None, provider_policy=None):
@@ -2301,10 +2336,8 @@ def queue_claim(conn, request, now, *, config=None, met=None, key=None, provider
                 raise ShitError(USAGE)
             if kind != "human" and "provider" in request and request["provider"] in provider_policy.caps:
                 unidentified, count = _provider_capacity(conn, request["provider"])
-                if unidentified:
-                    raise ShitError(ILLEGAL_TRANSITION)
-                if count >= provider_policy.caps[request["provider"]]:
-                    raise ShitError(ILLEGAL_TRANSITION)
+                if unidentified or count >= provider_policy.caps[request["provider"]]:
+                    raise ProviderCapacityError()
         lease = {"schema": "lease", "schema_version": 1, "task_id": task_id, "step": step, "worker": worker,
                  "worker_kind": kind, "lease_id": _new_lease_id(), "generation": queued["generation"] + 1,
                  "claimed_at": now, "expires_at": _plus(now, config["lease_ttl_seconds"]), "renewals": 0}

@@ -18,6 +18,7 @@ from . import (
     assets,
     cli_approval,
     cli_attach,
+    cli_dispatch,
     cli_doctor,
     cli_queue,
     cli_store,
@@ -38,6 +39,7 @@ from .errors import OK, USAGE
 ROUTES = {
     "run": (run, False),
     "doctor": (cli_doctor, False),
+    "dispatch": (cli_dispatch, False),
     "queue": (cli_queue, False),
     "approval": (cli_approval, False),
     "store": (cli_store, False),
@@ -65,6 +67,7 @@ ROUTES = {
 SUMMARY = {
     "run": "export a task plan through an adapter",
     "doctor": "check local project readiness",
+    "dispatch": "run one bounded dispatch pass",
     "queue": "inspect the queue, hold tasks or retry failed tasks",
     "approval": "record or inspect the approval tier",
     "store": "migrate a verified store",

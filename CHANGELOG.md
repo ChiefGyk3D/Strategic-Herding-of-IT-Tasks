@@ -1,5 +1,60 @@
 # Changelog
 
+- Dispatch uses one provider policy snapshot and routes using valid brief roles and models.
+- Count claimed leases until their release, hold or failure is confirmed.
+
+- Check export filesystem capacity before claiming, verify leases per task, and clean up temporary plans after early failures.
+
+- Dispatch uses stable exit code 3 for failed tasks, preserves configuration error codes, and processes ready tasks in queue sequence.
+
+- Refuse newly created dispatch export directories when the umask prevents mode 0700.
+
+- Keep dispatch export access anchored to the validated state directory and preserve queued replay state.
+
+- Make dispatch exports match the JSON plan printed by run.
+
+- Dry runs include the contention count in the dispatch summary.
+
+- Dispatch reports tasks claimed elsewhere as contended without failing the pass.
+- Dispatch requires owner read, write and search access to the export directory before claiming tasks.
+
+- Preserve substituted objects during plan cleanup.
+- Keep verified plan exports successful when closing the written descriptor fails.
+- Fall back to named plan files when unnamed opens or links are unavailable.
+
+- Refuse substituted or corrupted dispatch plans on the portable publication path.
+
+
+- Verify the published plan inode and bytes before reporting an export.
+- Publish one dispatch plan per task using an atomic task-named file.
+- Refresh queue operation timestamps and report leases lost during export.
+- Publish dispatch plans atomically and refuse unsafe task IDs.
+- Bound export directory scans and preserve existing plans across retries.
+
+- Dispatch uses one routing snapshot, respects provider order, preserves published plans and reports failed tasks.
+- Queue enqueue reports the state recorded by its transaction.
+
+- Dispatch exports private, exclusive plan files using the configured run adapter.
+
+
+- Add a queue enqueue command for open tasks, with dependency-aware readiness.
+
+- Preview bounded dispatch routing and export outcomes without mutating the queue.
+
+- Load project routing settings for dispatch when no configuration dictionary is supplied.
+- Check configured task-class routing after a dispatch claim and hold refused tasks before launch.
+
+
+- Correct dispatch stop reporting, provider capacity handling, lease release, and script worker attribution.
+- Document dispatch ordering, recovery, bounds, and report-import handoff.
+
+- Configure the lease duration requested for each dispatch claim.
+
+- Bound dispatch passes by configurable item and elapsed-time limits, reporting untouched work and stop reasons.
+
+
+- End failed exporter leases with fixed, content-free reason classes; retry remains an explicit operator action.
+- Export queued tasks after recording running intent, leaving successful leases for later reporting.
 - Add an optional external launcher (tools/shit-launch.py) that runs an exported plan with bounded output and process cleanup.
 - Add --expect-digest to bind a launcher plan to its SHA-256 digest.
 - Include adapter and text input details in versioned JSON plan exports.

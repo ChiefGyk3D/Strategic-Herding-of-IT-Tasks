@@ -46,6 +46,7 @@ class ShitError(Exception):
         self.code = code
         self.message = message or MESSAGES[code]
 
+
 RECORD_REJECTED = 3
 CONFINEMENT_VIOLATION = 5
 INPUT_LIMIT = 7

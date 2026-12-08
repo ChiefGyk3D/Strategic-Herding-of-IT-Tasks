@@ -5,8 +5,10 @@
 | Command | What it does | Page |
 |---|---|---|
 | `shit run` | export a task plan through an adapter | [run.md](run.md) |
+| `shit dispatch` | run one bounded dispatch pass | [Dispatch](#dispatch) |
 | `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
 | `shit queue` | inspect the queue, hold tasks or retry failed tasks | [queue.md](queue.md) |
+| `shit queue enqueue` | add an open task to the queue | [queue.md](queue.md) |
 | `shit queue status` | show queue state and failure counts | [queue.md](queue.md) |
 | `shit queue graph` | show task dependencies | [queue.md](queue.md) |
 | `shit queue list` | list tasks, optionally filtered by state | [queue.md](queue.md) |
@@ -52,4 +54,11 @@ Settings for every command live in [config.md](config.md).
 
 Run `shit doctor` for read-only readiness checks; see [doctor](doctor.md).
 
+## Dispatch
+
+`shit dispatch [--limit N] [--max-seconds S] [--dry-run]` runs one pass. Limits default to the configured `dispatch.limit` and `dispatch.max_seconds`; accepted ranges are 1–1000 and 1–3600 respectively. A dry run reads the current queue without maintenance or claims, reporting predicted routing holds and exports up to the same item and time limits. Predictions are snapshots and may change before a real pass; provider capacity is not yet modeled. The provider policy is read once per pass from its settings snapshot. Routing uses the role and model from a readable valid brief. An invalid brief reports `brief-invalid`; an unconfirmed lease-ending operation reports `queue-unconfirmed`. A normal pass publishes each plan as `TASK.json` in the private export directory. An existing plan blocks publication; verify it was not run and archive it outside the directory before retrying.
+
+The first line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`; `none` means no stop reason. Each subsequent line is `TASK_ID OUTCOME REASON`, with `none` for a successful export. Task IDs are ASCII escaped; task titles and exception messages are never printed. A pass exits 3 if any entry failed; contended entries do not cause a nonzero exit. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
 For the optional external plan launcher, see [launcher.md](launcher.md). It is not installed with the package.
+
+Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.

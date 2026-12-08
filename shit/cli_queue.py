@@ -12,7 +12,7 @@ from .errors import MESSAGES, OK, PRECONDITION, USAGE, ShitError
 MAX_LIMIT = 1000
 
 
-def _read(project):
+def _read(project, *, include_seq=False):
     if not project.exists(store.DB_NAME):
         raise ShitError(PRECONDITION)
     store._refuse_file_protocol_state(project)
@@ -20,7 +20,9 @@ def _read(project):
     try:
         audit_export.guard(project, conn)
         with store.read_snapshot(conn):
-            snapshot = store.queue_snapshot(conn, store_queue._meter(project, conn))
+            snapshot = store.queue_snapshot(
+                conn, store_queue._meter(project, conn), include_seq=include_seq
+            )
             edges = store.list_edges(conn)
             failures = Counter(
                 e["task_id"]
@@ -48,6 +50,9 @@ def _parser():
         if name == "list":
             p.add_argument("--state", choices=queue_records.STATES)
             p.add_argument("--limit", type=int, default=100)
+    p = sub.add_parser("enqueue")
+    p.add_argument("task")
+    p.add_argument("--actor", required=True, choices=("human", "wrapper", "model"))
     p = sub.add_parser("hold")
     p.add_argument("task")
     p.add_argument("--reason", required=True)
@@ -65,7 +70,10 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
             raise ShitError(USAGE)
         ns = argparse.Namespace(cwd=cwd or os.getcwd())
         project = cli_tasks._open(ns)
-        if args.action == "hold":
+        if args.action == "enqueue":
+            state = store_queue.enqueue(project, args.task, args.actor)
+            result = {"task_id": args.task, "state": state}
+        elif args.action == "hold":
             store_queue.hold_task(project, args.task, args.reason)
             result = {"task_id": args.task, "state": "hold-owner"}
         elif args.action == "retry":
@@ -111,6 +119,8 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
             print(f"failures: {result['failure_counts']['total']}", file=out)
             for task, count in result["failure_counts"]["by_task"].items():
                 print(f"  {_safe(task)}: {count}", file=out)
+        elif args.action == "enqueue":
+            print(f"{_safe(result['task_id'])} {result['state']}", file=out)
         else:
             print(json.dumps(result, ensure_ascii=True, sort_keys=True), file=out)
         return OK

@@ -75,7 +75,7 @@ ALLOWED_METHODS = {
     "prerequisite_closure": {"execute"}, "_edges_plan": {"execute"},
     # queue operations (issue 61, C4): reads, the in-transaction writers, and the operations that hold a transaction.
     "queue_entries": {"execute"}, "_task_entries": {"execute"}, "_latest_queue_state": {"execute"},
-    "_queue_tip": {"execute"}, "_task_edges": {"execute"}, "_keyed": {"execute"}, "queue_entry_for_key": {"execute"},
+    "_queue_tip": {"execute"}, "_entry_state": {"execute"}, "_task_edges": {"execute"}, "_keyed": {"execute"}, "queue_entry_for_key": {"execute"},
     "_check_population": {"execute"}, "_due_leases": {"execute"}, "_provider_capacity": {"execute"}, "_waiting": {"execute"},
     "queue_snapshot": {"execute"}, "queue_apply_start": {"execute"}, "queue_add_edges": {"execute"},
     "queue_remove_edge": {"execute"},
@@ -846,8 +846,8 @@ class GraphLintTests(unittest.TestCase):
 C4_WRITERS = ("queue_maintain", "queue_enqueue", "queue_claim", "queue_start", "queue_renew", "queue_release",
               "queue_submit", "queue_fail", "queue_hold", "queue_reopen", "queue_complete", "queue_reclaim",
               "queue_apply_start", "queue_apply_finish", "queue_add_edges", "queue_remove_edge")
-C4_READS = ("queue_entries", "queue_state", "queue_snapshot", "queue_entry_for_key", "_task_entries", "_queue_tip",
-            "_latest_queue_state", "_task_edges", "_keyed", "_check_population", "_due_leases", "_waiting")
+C4_READS = ("queue_lease", "queue_entries", "queue_state", "queue_snapshot", "queue_entry_for_key", "_task_entries", "_queue_tip",
+            "_latest_queue_state", "_entry_state", "_task_edges", "_keyed", "_check_population", "_due_leases", "_waiting")
 
 
 def top_level(source):
@@ -876,6 +876,14 @@ class QueueOperationLintTests(unittest.TestCase):
                         statement = _text(call.args[0]) or ""
                         if not is_read_only(statement):
                             self.assertTrue(_in_write_transaction(call), (name, statement))
+
+    def test_entry_state_is_one_parameterized_read(self):
+        top = top_level((ROOT / STORE).read_text(encoding="utf-8"))
+        calls = [node for node in ast.walk(top["_entry_state"])
+                 if isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "execute"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(_text(calls[0].args[0]), "SELECT state_after FROM queue_entries WHERE seq = ?")
+        self.assertEqual(ALLOWED_METHODS["_entry_state"], {"execute"})
 
     def test_the_reads_never_write_and_never_call_a_writer(self):
         top = top_level((ROOT / STORE).read_text(encoding="utf-8"))

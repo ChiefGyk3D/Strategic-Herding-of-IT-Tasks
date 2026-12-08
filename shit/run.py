@@ -12,14 +12,15 @@ from .errors import OK, USAGE, ContractError
 BASE_ENV = ("PATH", "LANG", "LC_ALL", "TERM")
 
 
-def resolve_plan(project, task_id, adapter, overrides, task_class=None):
+def resolve_plan(project, task_id, adapter, overrides, task_class=None, settings=None):
     worker = adapters.get(adapter)
     if any(flag not in worker.safe_extra_args for flag in overrides):
         raise ContractError(USAGE, "unknown override")
     selected = backend.resolve(project)
     selected.tasks.get_task(project, task_id, busy_timeout_ms=selected.busy_timeout_ms)
     text = decode(project.read(f"briefs/{task_id}.md", limit=brief.MAX_BYTES))
-    settings = config.read_in(project) or {}
+    if settings is None:
+        settings = config.read_in(project) or {}
     timeout = settings.get("run", {}).get("timeout", 600)
     plan = worker.prepare(
         text,
@@ -40,8 +41,11 @@ def resolve_plan(project, task_id, adapter, overrides, task_class=None):
     )
 
 
-def show_plan(plan, root, as_json, show_brief=False):
+def plan_data(plan, root):
     data = {
+        "format": 1,
+        "adapter": plan.adapter,
+        "stdin_text": plan.stdin or None,
         "argv": list(plan.argv) if plan.argv is not None else None,
         "environment": list(dict.fromkeys((*BASE_ENV, *plan.env_allow))),
         "cwd": str(root),
@@ -50,10 +54,14 @@ def show_plan(plan, root, as_json, show_brief=False):
         "overrides": list(plan.overrides),
         "timeout": plan.timeout,
     }
+    if plan.argv is None:
+        data["prompt"] = plan.prompt
+    return data
+
+
+def show_plan(plan, root, as_json, show_brief=False):
+    data = plan_data(plan, root)
     if as_json:
-        data.update(format=1, adapter=plan.adapter, stdin_text=plan.stdin or None)
-        if plan.argv is None:
-            data["prompt"] = plan.prompt
         print(json.dumps(data, ensure_ascii=False))
     else:
         print("argv:")
