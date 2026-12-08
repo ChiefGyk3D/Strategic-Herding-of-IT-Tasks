@@ -136,3 +136,5 @@ Approval verification checks the canonical challenge and its expected action and
 Approval challenge issuance and consumption persist a shared clock floor in the same transaction as each successful operation. A time more than the allowed skew below that floor is refused as `clock-rollback`; consumption before issuance beyond the skew is refused as `not-yet-valid`. Failed operations do not advance the floor. The floor survives reopening the store.
 
 Gate integrity checks report fixed invariant names for invalid challenge state or digest, actions without consumed challenges, counter regressions, and a clock floor below a consumption time. Consumption records the counter alongside the challenge.
+
+Issued challenges retain the SHA-256 digest of their canonical bytes and the worker, policy and key identifiers parsed from those bytes. Issuance rejects noncanonical input and timestamps beyond the permitted clock skew.

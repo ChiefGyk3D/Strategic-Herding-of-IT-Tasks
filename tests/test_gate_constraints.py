@@ -16,8 +16,22 @@ class GateConstraintTests(unittest.TestCase):
                     conn.execute(statement)
                 if version == 4:
                     conn.execute(store.gate_actions_schema())
-                base = ["a" * 32, "apply", "b" * 64, 1, 2, None, None, "issued", ""]
-                sql = "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, consumed_at, consumed_key_fingerprint, state, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                base = [
+                    "a" * 32,
+                    "apply",
+                    "b" * 64,
+                    1,
+                    2,
+                    None,
+                    None,
+                    "issued",
+                    "",
+                    "c" * 64,
+                    "worker",
+                    "policy",
+                    "key",
+                ]
+                sql = "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, consumed_at, consumed_key_fingerprint, state, created_by, challenge_digest, worker, policy_id, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 for index, value in (
                     (0, "A" * 32),
                     (0, "a" * 31),
@@ -73,8 +87,8 @@ class GateConstraintTests(unittest.TestCase):
         for statement in store.gate_schema_statements():
             conn.execute(statement)
         conn.execute(
-            "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-            ("a" * 32, "apply", "b" * 64, 1, 2),
+            "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, challenge_digest, worker, policy_id, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("a" * 32, "apply", "b" * 64, 1, 2, "c" * 64, "worker", "policy", "key"),
         )
         with self.assertRaisesRegex(sqlite3.IntegrityError, "CHECK constraint failed"):
             conn.execute("UPDATE gate_challenges SET state='consumed'")

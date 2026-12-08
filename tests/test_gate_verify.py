@@ -19,12 +19,9 @@ class VerifyTests(Base):
         self.key = gate_signature.parse_signature(self.sig).public_key
         gate_store.issue_challenge(
             self.conn,
-            nonce=(b"a" * 16).hex(),
-            action_class="apply",
-            request_digest=self.digest,
-            issued_at=100,
-            expires_at=200,
+            challenge_bytes=self.message,
             created_by="worker",
+            now=100,
         )
 
     def strict_backend(

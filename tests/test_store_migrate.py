@@ -35,8 +35,8 @@ class MigrationTests(unittest.TestCase):
         after = store_migrate._snapshot(self.conn)
         self.assertEqual(before, {name: after[name] for name in before})
         sql = (
-            "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, state) "
-            "VALUES (?, ?, ?, ?, ?, ?)"
+            "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, state, challenge_digest, worker, policy_id, key_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'worker', 'policy', 'key')"
         )
         for nonce, state in (("z" * 32, "issued"), ("a" * 32, "invalid")):
             with (

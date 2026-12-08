@@ -1,50 +1,42 @@
 """Issue, inspect, revoke and prune persistent approval challenges."""
 
-import re
+import hashlib
 import secrets
 
-from . import store
+from . import gate_challenge, store
 
 
 class GateStoreError(Exception):
     """A content-free challenge refusal."""
 
 
-def issue_challenge(
-    conn,
-    *,
-    nonce,
-    action_class,
-    request_digest,
-    issued_at,
-    expires_at,
-    created_by,
-    skew=0,
-):
-    """Create one issued challenge or refuse invalid and duplicate input."""
+def issue_challenge(conn, *, challenge_bytes, created_by, now, skew=0):
+    """Create an issued challenge from its canonical bytes."""
+    try:
+        data = gate_challenge.parse_challenge(challenge_bytes)
+    except gate_challenge.ChallengeError:
+        raise GateStoreError("bad-challenge") from None
     if (
-        not isinstance(nonce, str)
-        or re.fullmatch(r"[0-9a-f]{32}", nonce) is None
-        or not isinstance(action_class, str)
-        or not action_class
-        or not isinstance(request_digest, str)
-        or not request_digest
-        or not isinstance(created_by, str)
+        not isinstance(created_by, str)
+        or type(now) is not int
+        or not 0 <= now <= 9223372036854775807
         or type(skew) is not int
         or not 0 <= skew <= 120
-        or type(issued_at) is not int
-        or type(expires_at) is not int
-        or not 0 <= issued_at < expires_at <= 9223372036854775807
-        or expires_at - issued_at > 3600
     ):
         raise GateStoreError("invalid challenge")
+    if data["issued_at"] > now + skew:
+        raise GateStoreError("not-yet-valid")
     result = store.gate_issue(
         conn,
-        nonce,
-        action_class,
-        request_digest,
-        issued_at,
-        expires_at,
+        data["nonce"],
+        data["action"],
+        data["request_sha256"],
+        hashlib.sha256(challenge_bytes).hexdigest(),
+        data["worker"],
+        data["policy_id"],
+        data["key_id"],
+        data["issued_at"],
+        data["expires_at"],
         created_by,
         skew,
     )
@@ -52,6 +44,7 @@ def issue_challenge(
         raise GateStoreError(result)
     if not result:
         raise GateStoreError("invalid challenge")
+    return result
 
 
 def get_challenge(conn, nonce):

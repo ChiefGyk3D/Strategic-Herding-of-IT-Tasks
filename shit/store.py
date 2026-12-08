@@ -1027,7 +1027,11 @@ def gate_schema_statements():
             "action_class TEXT NOT NULL CHECK (length(action_class) BETWEEN 1 AND 128 AND "
             "length(CAST(action_class AS BLOB)) = length(action_class) AND instr(action_class, char(0)) = 0), "
             "request_digest TEXT NOT NULL CHECK (length(request_digest) = 64 AND length(CAST(request_digest AS BLOB)) = 64 AND "
-            "request_digest NOT GLOB '*[^0-9a-f]*'), issued_at INTEGER NOT NULL, "
+            "request_digest NOT GLOB '*[^0-9a-f]*'), "
+            "challenge_digest TEXT NOT NULL CHECK (length(challenge_digest) = 64 AND length(CAST(challenge_digest AS BLOB)) = 64 AND challenge_digest NOT GLOB '*[^0-9a-f]*'), "
+            "worker TEXT NOT NULL CHECK (length(worker) BETWEEN 1 AND 128), "
+            "policy_id TEXT NOT NULL CHECK (length(policy_id) BETWEEN 1 AND 128), "
+            "key_id TEXT NOT NULL CHECK (length(key_id) BETWEEN 1 AND 128), issued_at INTEGER NOT NULL, "
             "expires_at INTEGER NOT NULL, consumed_at INTEGER, consumed_key_fingerprint TEXT, consumed_counter INTEGER, "
             "state TEXT NOT NULL DEFAULT 'issued' CHECK (state IN ('issued','consumed','revoked')), "
             "created_by TEXT NOT NULL DEFAULT '', CHECK (expires_at > issued_at), "
@@ -1094,10 +1098,10 @@ PINNED_FINGERPRINT_V2 = (
     "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
 )
 PINNED_FINGERPRINT_V3 = (
-    "05beea11231a01edbc16c29a26fd12a38b7e854c7e10dc07ece023edf7561479"
+    "ca46e23539fc26fedbae67726c8519be0e3d0f70d1ec4135ef80414d081bc18a"
 )
 
-PINNED_FINGERPRINT = "801f660235261aaac6547aaa3352f6ac5dd13f8fad2dca228bce738651b63545"
+PINNED_FINGERPRINT = "6666c2e8dfc214fced778672d98201f0eafaddadaace2dd2adb3fddecc301852"
 
 
 @functools.lru_cache(maxsize=1)
@@ -4463,7 +4467,18 @@ def migration_rollback(conn):
 
 
 def gate_issue(
-    conn, nonce, action_class, request_digest, issued_at, expires_at, created_by, skew=0
+    conn,
+    nonce,
+    action_class,
+    request_digest,
+    challenge_digest,
+    worker,
+    policy_id,
+    key_id,
+    issued_at,
+    expires_at,
+    created_by,
+    skew=0,
 ):
     with write_transaction(conn):
         floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
@@ -4474,18 +4489,29 @@ def gate_issue(
         ).fetchone():
             return False
         conn.execute(
-            "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
-            (nonce, action_class, request_digest, issued_at, expires_at, created_by),
+            "INSERT INTO gate_challenges (nonce, action_class, request_digest, challenge_digest, worker, policy_id, key_id, issued_at, expires_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                nonce,
+                action_class,
+                request_digest,
+                challenge_digest,
+                worker,
+                policy_id,
+                key_id,
+                issued_at,
+                expires_at,
+                created_by,
+            ),
         )
         conn.execute(
             "UPDATE gate_clock SET floor = max(floor, ?) WHERE id = 1", (issued_at,)
         )
-        return True
+        return gate_get(conn, nonce)
 
 
 def gate_get(conn, nonce):
     result = conn.execute(
-        "SELECT nonce, action_class, request_digest, issued_at, expires_at, consumed_at, consumed_key_fingerprint, state, created_by FROM gate_challenges WHERE nonce = ?",
+        "SELECT nonce, action_class, request_digest, challenge_digest, worker, policy_id, key_id, issued_at, expires_at, consumed_at, consumed_key_fingerprint, state, created_by FROM gate_challenges WHERE nonce = ?",
         (nonce,),
     )
     row = result.fetchone()
@@ -4608,7 +4634,7 @@ def gate_mark_executed(conn, nonce, now):
 def gate_reissue(conn, nonce, new_nonce, now, lifetime):
     with write_transaction(conn):
         row = conn.execute(
-            "SELECT state, action_class, request_digest, created_by FROM gate_challenges WHERE nonce = ?",
+            "SELECT state, action_class, request_digest, created_by, worker, policy_id, key_id FROM gate_challenges WHERE nonce = ?",
             (nonce,),
         ).fetchone()
         if row is None or row[0] != "consumed":
@@ -4621,9 +4647,36 @@ def gate_reissue(conn, nonce, new_nonce, now, lifetime):
             return "already-executed"
         if action and action[1] is not None:
             return "already-reissued"
+        import hashlib
+
+        from . import gate_challenge
+
+        data = {
+            "v": 1,
+            "nonce": new_nonce,
+            "action": row[1],
+            "request_sha256": row[2],
+            "issued_at": now,
+            "expires_at": now + lifetime,
+            "worker": row[4],
+            "policy_id": row[5],
+            "key_id": row[6],
+        }
+        blob = gate_challenge._encode(data)
         conn.execute(
-            "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
-            (new_nonce, row[1], row[2], now, now + lifetime, row[3]),
+            "INSERT INTO gate_challenges (nonce, action_class, request_digest, challenge_digest, worker, policy_id, key_id, issued_at, expires_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_nonce,
+                row[1],
+                row[2],
+                hashlib.sha256(blob).hexdigest(),
+                row[4],
+                row[5],
+                row[6],
+                now,
+                now + lifetime,
+                row[3],
+            ),
         )
         conn.execute(
             "INSERT INTO gate_actions (nonce, reissued_as) VALUES (?, ?) ON CONFLICT(nonce) DO UPDATE SET reissued_as = excluded.reissued_as",

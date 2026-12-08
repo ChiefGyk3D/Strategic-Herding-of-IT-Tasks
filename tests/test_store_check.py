@@ -390,7 +390,19 @@ class GateIntegrityTests(StoreCheckCase):
         conn = store.connect(self.proj)
         try:
             nonce = "b" * 32
-            store.gate_issue(conn, nonce, "apply", "d" * 64, 1, 10, "")
+            store.gate_issue(
+                conn,
+                nonce,
+                "apply",
+                "d" * 64,
+                "c" * 64,
+                "worker",
+                "policy",
+                "key",
+                1,
+                10,
+                "",
+            )
             store.gate_consume(conn, nonce, "SHA256:key", 3, 2, 0)
             self.assertEqual(store.verify(conn), [])
             self.assertEqual(
@@ -410,7 +422,7 @@ class GateIntegrityTests(StoreCheckCase):
         try:
             raw.execute("PRAGMA ignore_check_constraints=ON")
             raw.execute(
-                "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at) VALUES (?, 'apply', ?, 1, 2)",
+                "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, challenge_digest, worker, policy_id, key_id) VALUES (?, 'apply', ?, 1, 2, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'worker', 'policy', 'key')",
                 (nonce, "d" * 64),
             )
             self.assertEqual(self.run_checked()[0], 0)

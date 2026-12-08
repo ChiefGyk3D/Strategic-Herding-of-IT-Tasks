@@ -1,25 +1,114 @@
 """Persistent approval challenge tests."""
 
+import hashlib
+
 from test_store_queue import Base
 
-from shit import gate_store
+from shit import gate_challenge, gate_store
 
 
 class IssuePruneTests(Base):
     def issue(self, nonce="a" * 32, **changes):
         fields = {
+            "action": "apply",
+            "request": b"request",
             "nonce": nonce,
-            "action_class": "apply",
-            "request_digest": "d" * 64,
             "issued_at": 100,
             "expires_at": 200,
-            "created_by": "worker",
+            "worker": "worker",
+            "policy_id": "policy",
+            "key_id": "key",
         }
         floor = self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0]
         if floor > 100 and "issued_at" not in changes:
             fields.update(issued_at=floor, expires_at=floor + 100)
+        if "action_class" in changes:
+            changes["action"] = changes.pop("action_class")
+        if "request_digest" in changes:
+            raise gate_store.GateStoreError("invalid challenge")
         fields.update(changes)
-        gate_store.issue_challenge(self.conn, **fields)
+        try:
+            if len(fields["nonce"]) != 32 or fields["nonce"] != fields["nonce"].lower():
+                raise ValueError()
+            fields["nonce"] = bytes.fromhex(fields["nonce"])
+            blob = gate_challenge.canonical_challenge(**fields)
+        except (ValueError, gate_challenge.ChallengeError):
+            raise gate_store.GateStoreError("invalid challenge") from None
+        return gate_store.issue_challenge(
+            self.conn,
+            challenge_bytes=blob,
+            created_by="worker",
+            now=fields["issued_at"],
+        )
+
+    def test_challenge_bytes_are_bound(self):
+        import hashlib
+
+        from shit import gate_challenge
+
+        blob = gate_challenge.canonical_challenge(
+            "apply",
+            b"request",
+            bytes.fromhex("a" * 32),
+            100,
+            200,
+            "worker",
+            "policy",
+            "key",
+        )
+        row = gate_store.issue_challenge(
+            self.conn, challenge_bytes=blob, created_by="actor", now=100
+        )
+        self.assertEqual(row["challenge_digest"], hashlib.sha256(blob).hexdigest())
+        parsed = gate_challenge.parse_challenge(blob)
+        for field in ("worker", "policy_id", "key_id"):
+            self.assertEqual(row[field], parsed[field])
+        for invalid in (blob + b" ", blob.replace(b'"v":1', b'"v":2')):
+            with self.assertRaisesRegex(gate_store.GateStoreError, "^bad-challenge$"):
+                gate_store.issue_challenge(
+                    self.conn, challenge_bytes=invalid, created_by="actor", now=100
+                )
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^invalid challenge$"):
+            gate_store.issue_challenge(
+                self.conn, challenge_bytes=blob, created_by="actor", now=100
+            )
+        future = gate_challenge.canonical_challenge(
+            "apply", b"request", b"b" * 16, 102, 202, "worker", "policy", "key"
+        )
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^not-yet-valid$"):
+            gate_store.issue_challenge(
+                self.conn, challenge_bytes=future, created_by="actor", now=100, skew=1
+            )
+
+    def test_issue_constraints(self):
+        import sqlite3
+
+        for column, value in (
+            ("challenge_digest", "z" * 64),
+            ("worker", ""),
+            ("policy_id", ""),
+            ("key_id", ""),
+        ):
+            with self.subTest(column=column), self.assertRaises(sqlite3.IntegrityError):
+                self.conn.execute(
+                    "INSERT INTO gate_challenges (nonce, action_class, request_digest, challenge_digest, worker, policy_id, key_id, issued_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        "a" * 32,
+                        "apply",
+                        "b" * 64,
+                        *(
+                            value if column == name else default
+                            for name, default in (
+                                ("challenge_digest", "c" * 64),
+                                ("worker", "worker"),
+                                ("policy_id", "policy"),
+                                ("key_id", "key"),
+                            )
+                        ),
+                        1,
+                        100,
+                    ),
+                )
 
     def test_issue_get_duplicate_and_validation(self):
         self.issue()
@@ -140,7 +229,11 @@ class ConsumeTests(IssuePruneTests):
         self.issue()
         self.assertEqual(
             self.consume(),
-            {"ok": True, "action_class": "apply", "request_digest": "d" * 64},
+            {
+                "ok": True,
+                "action_class": "apply",
+                "request_digest": hashlib.sha256(b"request").hexdigest(),
+            },
         )
         self.assertEqual(
             gate_store.get_challenge(self.conn, "a" * 32)["consumed_at"], 200
@@ -279,7 +372,8 @@ class RecoveryTests(ConsumeTests):
         self.consume()
         new = gate_store.reissue_after_crash(self.conn, "a" * 32, 201, 100)
         self.assertEqual(
-            (new["action_class"], new["request_digest"]), ("apply", "d" * 64)
+            (new["action_class"], new["request_digest"]),
+            ("apply", hashlib.sha256(b"request").hexdigest()),
         )
         self.refused("already-consumed", counter=1)
         self.assertTrue(self.consume(nonce=new["nonce"], counter=1, now=202)["ok"])
