@@ -2096,6 +2096,63 @@ class ConfiguredPassTests(AdapterCase):
                     sites.append(path.name)
         self.assertEqual(sites, ["dispatch.py"])
 
+    def test_entry_points_share_configured_pass(self):
+        import io
+
+        from shit import cli_dispatch, cli_tasks
+
+        self.task("a")
+        self.task("b")
+        (self.repo / "config.toml").write_text(
+            GOOD
+            + "\n[dispatch]\non_report = true\nlimit = 1\n[idle]\ndispatch = true\n"
+        )
+        with (
+            mock.patch.object(
+                dispatch, "run_configured_pass", wraps=dispatch.run_configured_pass
+            ) as run,
+            mock.patch.object(
+                dispatch,
+                "exporter_factory_hook",
+                lambda *_: mock.Mock(side_effect=RuntimeError()),
+            ),
+        ):
+            self.assertEqual(
+                cli_dispatch.main(
+                    ["--dry-run"], cwd=str(self.repo), stdout=io.StringIO()
+                ),
+                0,
+            )
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["trigger"], "cli")
+            run.reset_mock()
+            args = [
+                "report",
+                "add",
+                "a",
+                "r1",
+                "--outcome",
+                "success",
+                "--summary",
+                "done",
+                "--actor",
+                "human",
+            ]
+            self.assertEqual(
+                cli_tasks.main(args, cwd=str(self.repo), stdout=io.StringIO()), 0
+            )
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["trigger"], "report")
+            run.reset_mock()
+            self.assertEqual(
+                cli_tasks.main(
+                    ["idle", "check"], cwd=str(self.repo), stdout=io.StringIO()
+                ),
+                0,
+            )
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["trigger"], "idle")
+
     def test_trigger_and_configured_bounds(self):
         with self.assertRaises(ValueError):
             dispatch.run_configured_pass(self.proj, trigger="invalid")
@@ -2154,6 +2211,96 @@ class ConfiguredPassTests(AdapterCase):
 
 
 class ReportDispatchTests(AdapterCase):
+    def test_real_cli_report_fanout_plans(self):
+        import contextlib
+        import io
+        import os
+        import tempfile
+        from pathlib import Path
+
+        from _bootstrap import make_git_dir
+        from _helpers import BRIEF
+
+        from shit import cli
+        from shit.project import Project
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            make_git_dir(root / ".git")
+            old = os.getcwd()
+            os.chdir(root)
+            try:
+
+                def command(*args):
+                    out, err = io.StringIO(), io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(out),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        code = cli.main(list(args))
+                    return code, out.getvalue(), err.getvalue()
+
+                self.assertEqual(command("init")[0], 0)
+                for task in ("a", "b"):
+                    self.assertEqual(
+                        command(
+                            "task",
+                            "create",
+                            task,
+                            "--title",
+                            "Title",
+                            "--summary",
+                            "Summary",
+                            "--owner",
+                            "human",
+                            "--actor",
+                            "human",
+                        )[0],
+                        0,
+                    )
+                project = Project.open(root)
+                try:
+                    store_queue.add_edge(project, "b", "a", "draft", "human")
+                finally:
+                    project.close()
+                for task in ("a", "b"):
+                    self.assertEqual(
+                        command("queue", "enqueue", task, "--actor", "human")[0], 0
+                    )
+                self.assertIn("ready: 1", command("queue", "status")[1])
+                self.assertIn("waiting: 1", command("queue", "status")[1])
+                (root / "config.toml").write_text(
+                    GOOD + '\n[run]\nadapter = "codex"\n[dispatch]\non_report = true\n'
+                )
+                briefs = root / ".shit" / "briefs"
+                briefs.mkdir()
+                for task in ("a", "b"):
+                    (briefs / (task + ".md")).write_text(BRIEF)
+                self.assertEqual(command("dispatch")[0], 0)
+                exports = root / ".shit" / "exports"
+                first = (exports / "a.json").read_bytes()
+                code, out, err = command(
+                    "report",
+                    "add",
+                    "a",
+                    "r1",
+                    "--outcome",
+                    "success",
+                    "--summary",
+                    "done",
+                    "--actor",
+                    "human",
+                )
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("dispatch (report): exported=1", out)
+                self.assertEqual(
+                    sorted(p.name for p in exports.iterdir()), ["a.json", "b.json"]
+                )
+                self.assertEqual((exports / "a.json").read_bytes(), first)
+                self.assertEqual((exports / "b.json").stat().st_mode & 0o777, 0o600)
+            finally:
+                os.chdir(old)
+
     def test_report_fanout_dispatches_waiting_tasks(self):
         import io
 

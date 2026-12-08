@@ -86,3 +86,5 @@ shit idle check --hook --owner-answered
 ```
 
 Only pass `--owner-answered` from a wrapper that has checked that the human's last message was answered; a hook that cannot check it should call `shit idle check --hook` and stay in warn behavior. A tool without hooks can run `shit idle check` by hand, or put it at the end of a routine, and `shit ready` lists the work to dispatch.
+
+The idle, report, and CLI entry points share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for their output and bounds.

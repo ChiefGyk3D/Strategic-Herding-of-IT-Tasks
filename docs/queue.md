@@ -31,13 +31,19 @@ Provider caps coordinate cooperating callers sharing one store and the same poli
 
 ## Entry points
 
-`shit dispatch` calls `run_configured_pass`, which reads configuration once, applies configured ceilings, and exports plans. Its optional exporter argument is an in-process test seam.
+All three entry points call `run_configured_pass`, the sole caller of `dispatch_pass`. It reads configuration, applies the configured ceilings, and exports plans; its exporter argument is an in-process test seam.
+
+- `shit dispatch` runs a pass on demand and prints a summary followed by one line per visited task. `--dry-run` previews without claiming.
+- `shit report add` runs a pass after recording the report when `[dispatch] on_report = true`; `--no-dispatch` skips it. The original report output and exit code remain unchanged; a `dispatch (report):` summary or fixed failure reason follows the report.
+- `shit idle check` runs a pass when `[idle] dispatch = true`, ready work exists, and no workers are live. The idle verdict and exit code remain unchanged; a `dispatch (idle):` summary or fixed failure reason follows the verdict.
+
+Each pass defaults to at most 10 items and 5 seconds, configurable by `[dispatch] limit` and `max_seconds`. The time bound is checked between items and does not interrupt an exporter.
 
 ## Dispatch pass
 
 When no configuration dictionary is supplied, `dispatch_pass` reads the validated project `config.toml`, including `[routing]` and `[dispatch]`. An unconfigured non-security class degrades to any model; security and web-read restrictions still apply.
 
-`dispatch_pass` visits ready tasks in queue order up to its limit. For each item it claims a lease, checks routing with `dispatch.task_class`, records the running intent with `start`, then calls the exporter with the task ID and lease. The provider policy is derived once from the settings snapshot for the entire pass. If no provider table exists, no provider policy is applied. A readable valid brief supplies its role and, when present, its model to routing. An invalid brief fails the lease before start; a missing or unreadable brief is left to the exporter to handle. Task records have no per-task class; that is future work. A refusal ends the lease on owner hold before start or export. Successful exports remain running. The launcher result is intended to return through the report import tracked in issue 234; that import is not implemented by this pass.
+`dispatch_pass` visits ready tasks in queue order up to its limit. For each item it claims a lease, checks routing with `dispatch.task_class`, records the running intent with `start`, then calls the exporter with the task ID and lease. The provider policy is derived once from the settings snapshot for the entire pass. If no provider table exists, no provider policy is applied. A readable valid brief supplies its role and, when present, its model to routing. An invalid brief fails the lease before start; a missing or unreadable brief is left to the exporter to handle. Task records have no per-task class; that is future work. A refusal ends the lease on owner hold before start or export. Successful exports remain running. A report can record the result and release dependent work.
 
 A successful claim is serialized by the store and a competing claim cannot claim the same live lease. Recording `running` before export means an interruption leaves the task running until expiry, which moves it to failed rather than automatically launching it again. An operator must explicitly retry failed work; expiry does not stop an already running launcher, so check it before retrying. This at-most-once protection applies to automatic dispatch, not an operator retry while an earlier launcher is still active.
 
@@ -63,7 +69,7 @@ The dispatcher claims the first `draft` step as the `dispatcher` script; apply a
 
 The summary line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`. Only failed entries cause exit 3; contention does not. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
 
-A `shit dispatch --dry-run` previews routing and export outcomes from the current read-only queue snapshot without claiming or maintaining the store. Its results may change before a real pass. The preview does not yet account for configured provider capacity and cannot predict maintenance or export failures. Plan digest pinning and report import are not yet available.
+A `shit dispatch --dry-run` previews routing and export outcomes from the current read-only queue snapshot without claiming or maintaining the store. Its results may change before a real pass. The preview does not yet account for configured provider capacity and cannot predict maintenance or export failures. Plan digest pinning is not yet available.
 
 
 ### Plan files

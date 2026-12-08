@@ -268,3 +268,5 @@ sensitive as their briefs.
 Dispatch uses one validated configuration snapshot for routing and plan export. Provider instances are tried in their configured order.
 
 Report-triggered passes use `[dispatch] limit` and `max_seconds`, defaulting to 10 items and 5 seconds when unset; an exporter already running may exceed the time bound.
+
+CLI, report, and idle passes share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for their output and bounds.

@@ -64,3 +64,5 @@ For the optional external plan launcher, see [launcher.md](launcher.md). It is n
 Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.
 
 `shit report add` optionally runs a bounded dispatch pass when `[dispatch] on_report` is true. Use `--no-dispatch` to skip it. The report result is unchanged if dispatch fails.
+
+All three entry points share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for bounds and output.

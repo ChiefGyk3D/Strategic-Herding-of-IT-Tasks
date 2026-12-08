@@ -1,5 +1,7 @@
 # Changelog
 
+- Verify all dispatch entry points share one pass and document report-triggered fan-out.
+
 - Optionally run one bounded dispatch pass after an idle verdict with ready work and no live workers.
 
 - Optionally dispatch ready work after adding a report, with bounded execution and an independent summary.
