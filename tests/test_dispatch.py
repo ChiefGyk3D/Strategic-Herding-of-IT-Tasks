@@ -2274,6 +2274,62 @@ class RoundTwoTests(AdapterCase):
             int(results[1]["counts"]["exported"]),
         )
 
+    def test_verification_survives_concurrent_newer_queue_event(self):
+        self.task("a")
+        self.task("b", enqueue=False)
+        original = store_queue.lease
+
+        def competing_write(project, task_id, **options):
+            if not written:
+                written.append(True)
+                store_queue.enqueue(project, "b", "human", now=self.tick(2))
+            return original(project, task_id, **options)
+
+        written = []
+
+        with mock.patch.object(store_queue, "lease", side_effect=competing_write):
+            result = dispatch.dispatch_pass(self.proj, lambda *_: None, now=self.tick)
+        self.assertEqual(result["entries"], (("a", "exported", None),))
+
+    def test_lease_clock_jump_table(self):
+        from test_store_queue_adapter import at
+
+        duration = 120
+        for jump in (1, 2, 5, duration - 1, duration):
+            task = f"jump{jump}"
+            self.task(task)
+            start = self.clock + 10
+            request = {
+                "task_id": task,
+                "step": "draft",
+                "worker": "w1",
+                "worker_kind": "human",
+            }
+            lease = store_queue.claim(
+                self.proj,
+                request,
+                now=at(start),
+                config={"lease_ttl_seconds": duration},
+            )
+            store_queue.start(self.proj, self.present(lease), now=at(start))
+            with self.assertRaises(dispatch.ShitError):
+                store_queue.claim(
+                    self.proj,
+                    request,
+                    now=at(start + jump),
+                    config={"lease_ttl_seconds": duration},
+                )
+            current = store_queue.lease(self.proj, task, now=at(start + jump))
+            self.assertEqual(lease["expires_at"], at(start + duration))
+            self.assertEqual(
+                current["state"], "failed" if jump == duration else "running"
+            )
+            self.assertEqual(current["lease"] is None, jump == duration)
+            self.clock = start + jump + 1
+            print(
+                f"jump={jump} lease_seconds={duration} expiry={lease['expires_at']} state={current['state']}"
+            )
+
     def test_later_claim_uses_fresh_time(self):
         self.task("a")
         self.task("b")

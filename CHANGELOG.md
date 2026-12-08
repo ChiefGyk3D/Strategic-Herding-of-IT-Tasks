@@ -1,5 +1,7 @@
 # Changelog
 
+- Retry export lease verification with fresh timestamps and report unconfirmed reads accurately.
+
 - Classify stale dispatch claims using the recorded queue state.
 
 - Restore the crash harness mutation that detects a claim committed without its lease.

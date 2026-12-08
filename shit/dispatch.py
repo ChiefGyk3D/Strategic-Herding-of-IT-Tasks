@@ -447,15 +447,22 @@ def dispatch_pass(
                 active -= 1
             entries.append((task_id, "failed", outcome_reason))
         else:
-            try:
-                current = store_queue.lease(project, task_id, **options()) or {}
-                current_lease = current.get("lease") or {}
-                valid = current.get("state") == "running" and all(
-                    current_lease.get(key) == presented[key]
-                    for key in ("lease_id", "generation")
-                )
-            except Exception:  # noqa: BLE001 - do not report an unverified export
-                valid = False
+            current = None
+            for attempt in range(3):
+                try:
+                    current = store_queue.lease(project, task_id, **options()) or {}
+                    break
+                except Exception:  # noqa: BLE001 - retry a stale timestamp or busy store
+                    if attempt == 2:
+                        break
+            if current is None:
+                entries.append((task_id, "failed", "queue-unconfirmed"))
+                continue
+            current_lease = current.get("lease") or {}
+            valid = current.get("state") == "running" and all(
+                current_lease.get(key) == presented[key]
+                for key in ("lease_id", "generation")
+            )
             if not valid:
                 entries.append((task_id, "failed", "lease-lost"))
                 continue
