@@ -6,6 +6,7 @@ The checks take their text as arguments so each has a negative case proving it b
 import re
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import _bootstrap  # noqa: F401  (puts the repository root on sys.path)
 
@@ -91,6 +92,37 @@ class Coverage(unittest.TestCase):
             "Provider caps are enforced when a validated provider policy is supplied",
             page,
         )
+        old_claims = (
+            "If a body already exists, byte-for-byte equality permits adoption after a prior interrupted publication; different bytes are refused.",
+            "caps are not yet enforced",
+        )
+        for claim in old_claims:
+            self.assertNotIn(claim, page)
+        for path in DOCS.rglob("*"):
+            if not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8")
+            for claim in old_claims:
+                self.assertNotIn(claim, text, str(path))
+
+    def test_superseded_store_claims_are_rejected(self):
+        original = Path.read_text
+        old_claims = (
+            "If a body already exists, byte-for-byte equality permits adoption after a prior interrupted publication; different bytes are refused.",
+            "caps are not yet enforced",
+        )
+        for claim in old_claims:
+
+            def read_with_old_claim(path, *args, claim=claim, **kwargs):
+                text = original(path, *args, **kwargs)
+                return text + claim if path == DOCS / "store.md" else text
+
+            with (
+                self.subTest(claim=claim),
+                patch.object(Path, "read_text", read_with_old_claim),
+                self.assertRaises(AssertionError),
+            ):
+                self.test_store_docs_distinguish_task_adoption_and_provider_capacity()
 
     def test_dispatch_trigger_defaults_documented(self):
         for name in ("queue.md", "config.md", "commands.md"):

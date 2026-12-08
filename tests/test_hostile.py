@@ -153,6 +153,30 @@ class Hostile(unittest.TestCase):
                 self.assertNotIn(value, str(caught.exception))
         self.assertEqual(bounded_text("\U0001f600", 100), "\U0001f600")
 
+    def test_bounded_text_hostile_string_subclass(self):
+        class Hostile(str):
+            def encode(self, *args, **kwargs):
+                return b"ok"
+
+            def __len__(self):
+                return 0
+
+            def strip(self, *args, **kwargs):
+                return ""
+
+            def __iter__(self):
+                return iter("")
+
+            def __str__(self):
+                return "wrong"
+
+        with self.assertRaises(ModelOutputRejected) as caught:
+            bounded_text(Hostile("bad\ud800"), 100)
+        self.assertEqual(caught.exception.reason, "text_encoding")
+        result = bounded_text(Hostile("clean text"), 100)
+        self.assertIs(type(result), str)
+        self.assertEqual(result, "clean text")
+
     def test_duplicate_keys(self):
         """H-01 a repeated key is rejected in a task history entry and in an event line."""
         self.assertEqual(self.code(records.load_task, fixture("duplicate-key-nested.json")), 3)
