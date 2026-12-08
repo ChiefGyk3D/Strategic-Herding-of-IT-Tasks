@@ -42,7 +42,7 @@ The queue does not automatically retry failed work. A human reopens review, bloc
 
 Verified by `tests.test_store_queue.OperationTests.test_attempt_limit_needs_a_decision_to_reopen`, `tests.test_store_queue_adapter.RecordRulesTests.test_the_attempt_limit_needs_a_decision_after_the_failure`, and `tests.test_store_queue_adapter.RecordRulesTests.test_complete_proves_the_close_rules_inside_its_transaction`.
 
-The schema accepts `dispatch_failed` and `not_before`, but the public queue adapter has no dispatch-failure operation and does not calculate backoff or consecutive-failure holds. Capability tags, resource capacity, apply priority, base digests, and parallelism metrics are not implemented. Verified by inspection of the public functions in `shit/store_queue.py`; not covered by a test that asserts these absences.
+The schema accepts `dispatch_failed` and `not_before`, but the public queue adapter has no dispatch-failure operation and does not calculate backoff or consecutive-failure holds. Capability tags, general resource capacity, apply priority, base digests, and parallelism metrics are not implemented. Provider capacity is supported separately. These absences are not covered by a test.
 
 ## Crash and ambiguous-commit behavior
 

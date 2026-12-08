@@ -54,7 +54,7 @@ The store-specific exit codes are 3 for rejected stored data, 4 for an illegal l
 
 ## Body publication
 
-A new body is serialized first, published at its final stable path with exclusive creation, and then indexed in the transaction. If a body already exists, byte-for-byte equality permits adoption after a prior interrupted publication; different bytes are refused. After commit the adapter reads the body again and compares its digest and size with the index. Body files are never silently overwritten.
+A new body is serialized first, published at its final stable path with exclusive creation, and then indexed in the transaction. An interrupted task body may be adopted with its original timestamp when its identity and initial state match the request; other record bodies must match the requested digest and size. After commit the adapter reads the body again and compares its digest and size with the index. Body files are never silently overwritten.
 
 Verified by `tests.test_store_tasks.OneTransactionTests.test_a_fault_at_any_stage_rolls_everything_back` and `tests.test_store_check.FailureTests.test_an_altered_indexed_body_is_named_and_the_check_is_read_only`. Interrupted publication adoption and the post-commit reread are not covered by a specifically named test.
 
@@ -106,7 +106,7 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 | 8 | `migrate: committed, but the backup could not be verified afterwards; copy the store now` | Migration committed, but the backup failed its final verification. |
 | 8 | `migrate: post-migration verification failed; restore the backup` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
 
-`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Claims may carry a configured provider identity when the caller supplies a validated provider policy; caps are not yet enforced (stage 4).
+`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Provider caps are enforced when a validated provider policy is supplied; claims may carry a configured provider identity.
 
 ## Prune save support
 
