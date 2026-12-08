@@ -166,6 +166,7 @@ SCHEMA = {
     "store": {"backend": "backend", "busy_timeout_ms": "timeout"},
     "run": {"timeout": "run_timeout", "adapter": "run_adapter"},
     "dispatch": {
+        "on_report": "bool",
         "limit": "dispatch_limit",
         "max_seconds": "dispatch_seconds",
         "lease_seconds": "dispatch_lease_seconds",
@@ -173,6 +174,7 @@ SCHEMA = {
         "export_dir": "dispatch_export_dir",
     },
     "idle": {
+        "dispatch": "bool",
         "mode": "idlemode",
         "capacity": "capacity",
         "min_gap_seconds": "gap",
@@ -231,7 +233,12 @@ REQUIRED = {
 DEFAULTS = {
     "approval": {"no_key_ack_days": 90},
     "run": {"timeout": 600},
-    "dispatch": {"limit": 100, "max_seconds": 60, "lease_seconds": 900},
+    "dispatch": {
+        "on_report": False,
+        "limit": 100,
+        "max_seconds": 60,
+        "lease_seconds": 900,
+    },
     "roles": {"names": ["implementer", "reviewer", "researcher", "planner"]},
     "privacy": {"scan": True},
     "limits": {"on_exceed": "warn"},
@@ -242,6 +249,7 @@ DEFAULTS = {
     },  # store.py keeps the timeout default equal
     # Warn is the safe default: the idle check reports and never blocks until the operator sets "block".
     "idle": {
+        "dispatch": False,
         "mode": "warn",
         "capacity": 6,
         "min_gap_seconds": 300,
@@ -806,7 +814,7 @@ def queue_providers(cfg):
     )
 
 
-def parse(text):
+def parse(text, *, dispatch_defaults=True):
     """Validate configuration text and return a dict of tables. Raises ContractError."""
     if not isinstance(text, str):
         raise rejected("input must be text")
@@ -844,7 +852,11 @@ def parse(text):
             if key not in section:
                 if key in REQUIRED.get(table, []):
                     raise rejected(f"{key}: required")
-                if key in DEFAULTS.get(table, {}):
+                if key in DEFAULTS.get(table, {}) and not (
+                    table == "dispatch"
+                    and key in ("limit", "max_seconds")
+                    and not dispatch_defaults
+                ):
                     clean[key] = DEFAULTS[table][key]
                 continue
             clean[key] = _check_value(kind, section[key])
@@ -890,6 +902,8 @@ def parse(text):
             raise rejected("merge_watch: gate must be required")
     if out["idle"]["source"] == "file" and "ready_file" not in out["idle"]:
         raise rejected("idle: ready_file is required when source is file")
+    if out["idle"]["source"] == "file" and out["idle"]["dispatch"]:
+        raise rejected("idle: dispatch requires source queue")
     pace = out["pace_guard"]
     if pace.get("pace_file") and os.path.realpath(
         pace["pace_file"]
@@ -909,12 +923,16 @@ def check_host(value):
     return _check_value("host", value)
 
 
-def read_in(project, name="config.toml"):
+def read_in(project, name="config.toml", *, dispatch_defaults=True):
     """Validated settings from a file below the project's validated root, or None when the file is absent.
 
     The file is read from the root handle (no link followed), never by a path built from the root."""
     data = project.root_read(name, MAX_BYTES)
-    return None if data is None else parse(decode(data))
+    return (
+        None
+        if data is None
+        else parse(decode(data), dispatch_defaults=dispatch_defaults)
+    )
 
 
 def read(path, base=None):

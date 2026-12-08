@@ -9,7 +9,7 @@ from pathlib import Path
 
 import _bootstrap  # noqa: F401  (puts the repository root on sys.path)
 
-from shit import cli, config
+from shit import cli, config, dispatch
 
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ROOT / "docs"
@@ -82,6 +82,15 @@ def broken_links(page_path, text):
 
 
 class Coverage(unittest.TestCase):
+    def test_dispatch_trigger_defaults_documented(self):
+        for name in ("queue.md", "config.md", "commands.md"):
+            page = (DOCS / name).read_text(encoding="utf-8")
+            self.assertIn(
+                f"CLI and idle: {dispatch.DEFAULT_LIMIT} items and {dispatch.DEFAULT_SECONDS} seconds; report: {dispatch.REPORT_LIMIT} items and {dispatch.REPORT_SECONDS} seconds",
+                page,
+                name,
+            )
+
     def setUp(self):
         self.readme = (ROOT / "README.md").read_text(encoding="utf-8")
         self.commands = (DOCS / "commands.md").read_text(encoding="utf-8")

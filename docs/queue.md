@@ -29,11 +29,21 @@ Apply slots are advisory coordination for cooperating callers. Target validation
 
 Provider caps coordinate cooperating callers sharing one store and the same policy; they are not authentication. Claims count live leases inside the write transaction. Expiry is lazy and rolls back when a claim is refused. A backward clock fails closed; a forward-skewed clock can expire work early. Lowering a cap does not revoke or prevent renewal of existing leases.
 
+## Entry points
+
+All three entry points call `run_configured_pass`, the sole caller of `dispatch_pass`. It reads configuration, applies the configured ceilings, and exports plans; its exporter argument is an in-process test seam.
+
+- `shit dispatch` runs a pass on demand and prints a summary followed by one line per visited task. `--dry-run` previews without claiming.
+- `shit report add` runs a pass after recording the report when `[dispatch] on_report = true`; `--no-dispatch` skips it. The original report output and exit code remain unchanged; a `dispatch (report):` summary or fixed failure reason follows the report.
+- `shit idle check` runs a pass when `[idle] dispatch = true`, ready work exists, and no workers are live. The idle verdict and exit code remain unchanged; a `dispatch (idle):` summary or fixed failure reason follows the verdict.
+
+Each pass defaults to at most 10 items and 5 seconds, configurable by `[dispatch] limit` and `max_seconds`. The time bound is checked between items and does not interrupt an exporter.
+
 ## Dispatch pass
 
 When no configuration dictionary is supplied, `dispatch_pass` reads the validated project `config.toml`, including `[routing]` and `[dispatch]`. An unconfigured non-security class degrades to any model; security and web-read restrictions still apply.
 
-`dispatch_pass` visits ready tasks in queue order up to its limit. For each item it claims a lease, checks routing with `dispatch.task_class`, records the running intent with `start`, then calls the exporter with the task ID and lease. The provider policy is derived once from the settings snapshot for the entire pass. If no provider table exists, no provider policy is applied. A readable valid brief supplies its role and, when present, its model to routing. An invalid brief fails the lease before start; a missing or unreadable brief is left to the exporter to handle. Task records have no per-task class; that is future work. A refusal ends the lease on owner hold before start or export. Successful exports remain running. The launcher result is intended to return through the report import tracked in issue 234; that import is not implemented by this pass.
+`dispatch_pass` visits ready tasks in queue order up to its limit. For each item it claims a lease, checks routing with `dispatch.task_class`, records the running intent with `start`, then calls the exporter with the task ID and lease. The provider policy is derived once from the settings snapshot for the entire pass. If no provider table exists, no provider policy is applied. A readable valid brief supplies its role and, when present, its model to routing. An invalid brief fails the lease before start; a missing or unreadable brief is left to the exporter to handle. Task records have no per-task class; that is future work. A refusal ends the lease on owner hold before start or export. Successful exports remain running. A report can record the result and release dependent work.
 
 A successful claim is serialized by the store and a competing claim cannot claim the same live lease. Recording `running` before export means an interruption leaves the task running until expiry, which moves it to failed rather than automatically launching it again. An operator must explicitly retry failed work; expiry does not stop an already running launcher, so check it before retrying. This at-most-once protection applies to automatic dispatch, not an operator retry while an earlier launcher is still active.
 
@@ -59,7 +69,7 @@ The dispatcher claims the first `draft` step as the `dispatcher` script; apply a
 
 The summary line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`. Only failed entries cause exit 3; contention does not. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
 
-A `shit dispatch --dry-run` previews routing and export outcomes from the current read-only queue snapshot without claiming or maintaining the store. Its results may change before a real pass. The preview does not yet account for configured provider capacity and cannot predict maintenance or export failures. Plan digest pinning and report import are not yet available.
+A `shit dispatch --dry-run` previews routing and export outcomes from the current read-only queue snapshot without claiming or maintaining the store. Its results may change before a real pass. The preview does not yet account for configured provider capacity and cannot predict maintenance or export failures. Plan digest pinning is not yet available.
 
 
 ### Plan files
@@ -73,3 +83,11 @@ For live passes, supply `now` as a clock callable; a fixed value is for tests on
 Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.
 
 Dispatch checks export directory capacity before claiming tasks. It refuses read-only filesystems and filesystems with no available blocks. It verifies each exported task’s lease with a single-task read and removes its own temporary plan after an early export failure.
+
+When `[dispatch] on_report = true`, adding a report runs one pass after the report is recorded. The pass is bounded by `[dispatch] limit` and `max_seconds`, defaulting to 10 items and 5 seconds when unset. Its summary does not change the report result; `--no-dispatch` skips it.
+
+Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.
+
+Report and idle dispatch failures use fixed reason classes based on where the failure occurred: exporter-unavailable, queue-error, config-invalid, or internal. Exception details are not printed.
+
+A dispatch failure leaves the report result or idle verdict and its exit code unchanged.

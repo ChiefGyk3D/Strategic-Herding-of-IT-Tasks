@@ -2076,3 +2076,513 @@ class BatchTwoTests(AdapterCase):
             )
         self.assertEqual(result["entries"], (("a", "held", "routing-refused"),))
         start.assert_not_called()
+
+
+class ConfiguredPassTests(AdapterCase):
+    def test_real_config_report_fallback(self):
+        for index in range(15):
+            self.task(f"t{index}")
+        (self.repo / "config.toml").write_text(
+            GOOD + "\n[dispatch]\non_report = true\n"
+        )
+        result = dispatch.run_configured_pass(
+            self.proj, trigger="report", exporter=lambda *_: None, now=self.tick
+        )
+        self.assertEqual(result["counts"]["exported"], 10)
+        self.assertEqual(result["reason"], "item-limit")
+
+    def test_queue_precondition_has_queue_origin(self):
+        from shit.errors import PRECONDITION, ShitError
+
+        with (
+            mock.patch.object(
+                dispatch.store_queue, "status", side_effect=ShitError(PRECONDITION)
+            ),
+            self.assertRaises(ShitError) as error,
+        ):
+            dispatch.run_configured_pass(
+                self.proj, trigger="report", exporter=lambda *_: None, now=self.tick
+            )
+        self.assertEqual(error.exception.cause, "queue")
+
+    def test_real_config_limit_and_ceiling(self):
+        for index in range(15):
+            self.task(f"bound{index}")
+        config_path = self.repo / "config.toml"
+        config_path.write_text(GOOD + "\n[dispatch]\nlimit = 3\n")
+        result = dispatch.run_configured_pass(
+            self.proj, trigger="report", exporter=lambda *_: None, now=self.tick
+        )
+        self.assertEqual(result["counts"]["exported"], 3)
+        self.assertEqual(result["reason"], "item-limit")
+        config_path.write_text(GOOD + "\n[dispatch]\nlimit = 1001\n")
+        with self.assertRaises(dispatch.ContractError):
+            dispatch.run_configured_pass(
+                self.proj, trigger="report", exporter=lambda *_: None, now=self.tick
+            )
+
+    def test_real_config_cli_default(self):
+        for index in range(15):
+            self.task(f"cli{index}")
+        (self.repo / "config.toml").write_text(GOOD + "\n[dispatch]\n")
+        result = dispatch.run_configured_pass(
+            self.proj, trigger="cli", exporter=lambda *_: None, now=self.tick
+        )
+        self.assertEqual(result["counts"]["exported"], 15)
+
+    def test_single_call_site(self):
+        import ast
+        from pathlib import Path
+
+        sites = []
+        for path in Path(dispatch.__file__).parent.glob("*.py"):
+            tree = ast.parse(path.read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id == "dispatch_pass"
+                    or isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "dispatch_pass"
+                ):
+                    sites.append(path.name)
+        self.assertEqual(sites, ["dispatch.py"])
+
+    def test_entry_points_share_configured_pass(self):
+        import io
+
+        from shit import cli_dispatch, cli_tasks
+
+        self.task("a")
+        self.task("b")
+        (self.repo / "config.toml").write_text(
+            GOOD
+            + "\n[dispatch]\non_report = true\nlimit = 1\n[idle]\ndispatch = true\n"
+        )
+        with (
+            mock.patch.object(
+                dispatch, "run_configured_pass", wraps=dispatch.run_configured_pass
+            ) as run,
+            mock.patch.object(
+                dispatch,
+                "exporter_factory_hook",
+                lambda *_: mock.Mock(side_effect=RuntimeError()),
+            ),
+        ):
+            self.assertEqual(
+                cli_dispatch.main(
+                    ["--dry-run"], cwd=str(self.repo), stdout=io.StringIO()
+                ),
+                0,
+            )
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["trigger"], "cli")
+            run.reset_mock()
+            args = [
+                "report",
+                "add",
+                "a",
+                "r1",
+                "--outcome",
+                "success",
+                "--summary",
+                "done",
+                "--actor",
+                "human",
+            ]
+            self.assertEqual(
+                cli_tasks.main(args, cwd=str(self.repo), stdout=io.StringIO()), 0
+            )
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["trigger"], "report")
+            run.reset_mock()
+            self.assertEqual(
+                cli_tasks.main(
+                    ["idle", "check"], cwd=str(self.repo), stdout=io.StringIO()
+                ),
+                0,
+            )
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["trigger"], "idle")
+
+    def test_trigger_and_configured_bounds(self):
+        with self.assertRaises(ValueError):
+            dispatch.run_configured_pass(self.proj, trigger="invalid")
+        settings = {"dispatch": {"limit": 2, "max_seconds": 3}}
+        with (
+            mock.patch.object(
+                dispatch.config_mod, "read_in", return_value=settings
+            ) as read,
+            mock.patch.object(
+                dispatch, "dispatch_pass", return_value="summary"
+            ) as call,
+        ):
+            for trigger in ("cli", "report", "idle"):
+                self.assertEqual(
+                    dispatch.run_configured_pass(
+                        self.proj,
+                        trigger=trigger,
+                        limit=99,
+                        max_seconds=99,
+                        exporter=lambda *_: None,
+                        now=self.tick(),
+                    ),
+                    "summary",
+                )
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(call.call_count, 3)
+            self.assertEqual(call.call_args.kwargs["limit"], 2)
+            self.assertEqual(call.call_args.kwargs["max_seconds"], 3)
+
+    def test_cli_golden_output(self):
+        import io
+
+        from shit import cli_dispatch
+
+        for name in ("a", "b", "c"):
+            self.task(name)
+        header = "exported=3 failed=0 held=0 held-for-capacity=0 contended=0 stopped-early=no reason=none untouched=0\n"
+        for dry in (True, False):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(
+                dispatch, "exporter_factory_hook", lambda *_: lambda *_: None
+            ):
+                code = cli_dispatch.main(
+                    ["--dry-run"] if dry else [],
+                    cwd=str(self.repo),
+                    stdout=out,
+                    stderr=err,
+                )
+            self.assertEqual(code, 0)
+            verb = "would-export" if dry else "exported"
+            self.assertEqual(
+                out.getvalue(),
+                header + "".join(f"{name} {verb} none\n" for name in ("a", "b", "c")),
+            )
+            self.assertEqual(err.getvalue(), "")
+
+
+class ReportDispatchTests(AdapterCase):
+    def _failure_matrix(self, origin):
+        import io
+        import shutil
+        from contextlib import nullcontext
+
+        from shit import cli_tasks
+        from shit.errors import PRECONDITION, ShitError
+
+        self.task("a")
+        clock_patch = mock.patch(
+            "shit.commands._now", return_value="2026-11-27T11:00:00Z"
+        )
+        clock_patch.start()
+        self.addCleanup(clock_patch.stop)
+        cfg = GOOD + '\n[run]\nadapter = "codex"\n[dispatch]\non_report = true\n'
+        (self.repo / "config.toml").write_text(cfg)
+        baseline = self.repo.parent / "baseline"
+        shutil.copytree(self.repo, baseline)
+        args = [
+            "report",
+            "add",
+            "a",
+            "r1",
+            "--outcome",
+            "success",
+            "--summary",
+            "done",
+            "--actor",
+            "human",
+        ]
+        out, err = io.StringIO(), io.StringIO()
+        code = cli_tasks.main(
+            args + ["--no-dispatch"], cwd=str(baseline), stdout=out, stderr=err
+        )
+        expected, expected_err = out.getvalue(), err.getvalue()
+        if origin == "exporter-unavailable":
+            exports = self.repo / ".shit" / "exports"
+            exports.mkdir(mode=0o700)
+            exports.chmod(0o755)
+        original_pass = dispatch.run_configured_pass
+
+        def invalid_config(*args, **kwargs):
+            (self.repo / "config.toml").write_text(cfg + "invalid_key = true\n")
+            return original_pass(*args, **kwargs)
+
+        patches = {
+            "config-invalid": mock.patch.object(
+                dispatch, "run_configured_pass", side_effect=invalid_config
+            ),
+            "queue-error": mock.patch.object(
+                store_queue,
+                "status",
+                side_effect=ShitError(PRECONDITION, "private exception"),
+            ),
+            "internal": mock.patch.object(
+                dispatch, "dispatch_pass", side_effect=RuntimeError("private exception")
+            ),
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with patches.get(origin, nullcontext()):
+            actual_code = cli_tasks.main(
+                args, cwd=str(self.repo), stdout=out, stderr=err
+            )
+        text = out.getvalue()
+        primary, line = text.rsplit("dispatch (report): ", 1)
+        self.assertEqual(
+            (actual_code, primary, err.getvalue()), (code, expected, expected_err)
+        )
+        self.assertEqual(line, f"not run (reason {origin})\n")
+        self.assertNotIn("private exception", text + err.getvalue())
+
+    def test_report_queue_error(self):
+        self._failure_matrix("queue-error")
+
+    def test_report_exporter_unavailable(self):
+        self._failure_matrix("exporter-unavailable")
+
+    def test_report_config_invalid(self):
+        self._failure_matrix("config-invalid")
+
+    def test_report_internal(self):
+        self._failure_matrix("internal")
+
+    def test_real_cli_report_fanout_plans(self):
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        from _bootstrap import make_git_dir
+        from _helpers import BRIEF
+
+        from shit.project import Project
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            make_git_dir(root / ".git")
+            old = os.getcwd()
+            os.chdir(root)
+            try:
+
+                def command(*args):
+                    env = os.environ.copy()
+                    env["PYTHONPATH"] = str(
+                        Path(dispatch.__file__).resolve().parent.parent
+                    )
+                    result = subprocess.run(
+                        [sys.executable, "-m", "shit", *args],
+                        cwd=root,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    return result.returncode, result.stdout, result.stderr
+
+                self.assertEqual(command("init")[0], 0)
+                for task in ("a", "b"):
+                    self.assertEqual(
+                        command(
+                            "task",
+                            "create",
+                            task,
+                            "--title",
+                            "Title",
+                            "--summary",
+                            "Summary",
+                            "--owner",
+                            "human",
+                            "--actor",
+                            "human",
+                        )[0],
+                        0,
+                    )
+                project = Project.open(root)
+                try:
+                    store_queue.add_edge(project, "b", "a", "draft", "human")
+                finally:
+                    project.close()
+                for task in ("a", "b"):
+                    self.assertEqual(
+                        command("queue", "enqueue", task, "--actor", "human")[0], 0
+                    )
+                self.assertIn("ready: 1", command("queue", "status")[1])
+                self.assertIn("waiting: 1", command("queue", "status")[1])
+                (root / "config.toml").write_text(
+                    GOOD + '\n[run]\nadapter = "codex"\n[dispatch]\non_report = true\n'
+                )
+                briefs = root / ".shit" / "briefs"
+                briefs.mkdir()
+                for task in ("a", "b"):
+                    (briefs / (task + ".md")).write_text(BRIEF)
+                self.assertEqual(command("dispatch")[0], 0)
+                exports = root / ".shit" / "exports"
+                first = (exports / "a.json").read_bytes()
+                code, out, err = command(
+                    "report",
+                    "add",
+                    "a",
+                    "r1",
+                    "--outcome",
+                    "success",
+                    "--summary",
+                    "done",
+                    "--actor",
+                    "human",
+                )
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("dispatch (report): exported=1", out)
+                self.assertEqual(
+                    sorted(p.name for p in exports.iterdir()), ["a.json", "b.json"]
+                )
+                self.assertEqual((exports / "a.json").read_bytes(), first)
+                self.assertEqual((exports / "b.json").stat().st_mode & 0o777, 0o600)
+            finally:
+                os.chdir(old)
+
+    def test_report_fanout_dispatches_waiting_tasks(self):
+        import io
+
+        from shit import cli_tasks
+
+        self.task("a", enqueue=False)
+        for name in ("b", "c"):
+            self.task(name, enqueue=False)
+            store_queue.add_edge(
+                self.proj, name, "a", "draft", "human", now=self.tick()
+            )
+            store_queue.enqueue(self.proj, name, "human", now=self.tick())
+        (self.repo / "config.toml").write_text(
+            GOOD + "\n[dispatch]\non_report = true\n"
+        )
+        exported = []
+        out = io.StringIO()
+        with mock.patch.object(
+            dispatch,
+            "exporter_factory_hook",
+            lambda p, d: lambda task, lease: exported.append(task),
+        ):
+            code = cli_tasks.main(
+                [
+                    "report",
+                    "add",
+                    "a",
+                    "r1",
+                    "--outcome",
+                    "success",
+                    "--summary",
+                    "done",
+                    "--actor",
+                    "human",
+                ],
+                cwd=str(self.repo),
+                stdout=out,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(exported, ["b", "c"])
+        self.assertIn("dispatch (report): exported=2", out.getvalue())
+
+    def test_report_opt_in_bounds_and_errors(self):
+        import io
+
+        from shit import cli_tasks, config
+
+        for name in ("a", "b", "c"):
+            self.task(name)
+        args = [
+            "report",
+            "add",
+            "a",
+            "r1",
+            "--outcome",
+            "success",
+            "--summary",
+            "done",
+            "--actor",
+            "human",
+        ]
+        out = io.StringIO()
+        exported = []
+        with mock.patch.object(
+            dispatch,
+            "exporter_factory_hook",
+            lambda p, d: lambda task, lease: exported.append(task),
+        ):
+            self.assertEqual(cli_tasks.main(args, cwd=str(self.repo), stdout=out), 0)
+        self.assertEqual(exported, [])
+        self.assertNotIn("dispatch (report)", out.getvalue())
+        (self.repo / "config.toml").write_text(
+            GOOD + "\n[dispatch]\non_report = true\nlimit = 1\n"
+        )
+        out = io.StringIO()
+        with mock.patch.object(
+            dispatch,
+            "exporter_factory_hook",
+            lambda p, d: lambda task, lease: exported.append(task),
+        ):
+            self.assertEqual(
+                cli_tasks.main(
+                    args[:3] + ["r2"] + args[4:], cwd=str(self.repo), stdout=out
+                ),
+                0,
+            )
+        self.assertEqual(len(exported), 1)
+        self.assertIn("untouched=2", out.getvalue())
+        out = io.StringIO()
+        with mock.patch.object(
+            dispatch, "run_configured_pass", side_effect=RuntimeError("secret")
+        ):
+            self.assertEqual(
+                cli_tasks.main(
+                    args[:3] + ["r3"] + args[4:], cwd=str(self.repo), stdout=out
+                ),
+                0,
+            )
+        self.assertIn("dispatch (report): not run (reason internal)\n", out.getvalue())
+        self.assertNotIn("secret", out.getvalue())
+        with self.assertRaises(config.ContractError):
+            config.parse(GOOD + '\n[dispatch]\non_report = "true"\n')
+
+    def test_report_export_failure_and_skip(self):
+        import io
+
+        from shit import cli_tasks
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(
+            GOOD + "\n[dispatch]\non_report = true\n"
+        )
+        args = [
+            "report",
+            "add",
+            "a",
+            "r1",
+            "--outcome",
+            "success",
+            "--summary",
+            "done",
+            "--actor",
+            "human",
+        ]
+        out = io.StringIO()
+        with mock.patch.object(
+            dispatch,
+            "exporter_factory_hook",
+            lambda p, d: mock.Mock(side_effect=RuntimeError("secret")),
+        ):
+            self.assertEqual(cli_tasks.main(args, cwd=str(self.repo), stdout=out), 0)
+        self.assertIn("failed=1", out.getvalue())
+        self.assertNotIn("secret", out.getvalue())
+        out = io.StringIO()
+        with mock.patch.object(dispatch, "run_configured_pass") as run:
+            self.assertEqual(
+                cli_tasks.main(
+                    args[:3] + ["r2"] + args[4:] + ["--no-dispatch"],
+                    cwd=str(self.repo),
+                    stdout=out,
+                ),
+                0,
+            )
+        run.assert_not_called()
+        self.assertNotIn("dispatch (report)", out.getvalue())

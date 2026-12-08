@@ -19,6 +19,10 @@ from ._text import decode
 from .errors import PRECONDITION, ContractError, ShitError
 
 COUNT_KEYS = ("exported", "failed", "held", "held-for-capacity", "contended")
+DEFAULT_LIMIT = 100
+DEFAULT_SECONDS = 60
+REPORT_LIMIT = 10
+REPORT_SECONDS = 5
 
 
 def format_summary(result):
@@ -85,6 +89,96 @@ def after_initial_status():
     """In-process test hook after the initial queue snapshot."""
 
 
+def _tag(exc, cause):
+    """Mark a failure without changing its type or stable exit code."""
+    exc.cause = cause
+    return exc
+
+
+def failure_reason(exc):
+    return {
+        "exporter": "exporter-unavailable",
+        "queue": "queue-error",
+        "config": "config-invalid",
+        "internal": "internal",
+    }.get(getattr(exc, "cause", "internal"), "internal")
+
+
+def run_configured_pass(
+    project,
+    *,
+    trigger,
+    limit=None,
+    max_seconds=None,
+    dry_run=False,
+    now=None,
+    exporter=None,
+):
+    """Run one configured pass; exporter is an in-process test seam."""
+    if trigger not in ("cli", "report", "idle"):
+        raise _tag(ValueError("invalid dispatch trigger"), "internal")
+    try:
+        settings = (
+            config_mod.read_in(project, dispatch_defaults=False)
+            if trigger == "report"
+            else config_mod.read_in(project)
+        ) or {}
+    except ContractError as exc:
+        raise _tag(exc, "config") from None
+    except Exception as exc:  # noqa: BLE001 - classify unexpected failures
+        raise _tag(exc, "internal") from None
+    bounds = settings.get("dispatch", {})
+    default_limit, default_seconds = (
+        (REPORT_LIMIT, REPORT_SECONDS)
+        if trigger == "report"
+        else (DEFAULT_LIMIT, DEFAULT_SECONDS)
+    )
+    for value, kind in ((limit, "dispatch_limit"), (max_seconds, "dispatch_seconds")):
+        if value is not None:
+            try:
+                config_mod._check_value(kind, value)
+            except ContractError as exc:
+                raise _tag(exc, "config") from None
+    limit = (
+        min(limit, bounds.get("limit", default_limit))
+        if limit is not None
+        else bounds.get("limit", default_limit)
+    )
+    max_seconds = (
+        min(max_seconds, bounds.get("max_seconds", default_seconds))
+        if max_seconds is not None
+        else bounds.get("max_seconds", default_seconds)
+    )
+    if now is None:
+        from .commands import _now
+
+        now = _now
+    if exporter is None and not dry_run:
+        factory = exporter_factory_hook or plan_exporter
+        try:
+            exporter = (
+                factory(project, None)
+                if exporter_factory_hook
+                else factory(project, None, settings)
+            )
+        except Exception as exc:  # noqa: BLE001 - classify factory failure
+            raise _tag(exc, "exporter") from None
+    try:
+        return dispatch_pass(
+            project,
+            exporter,
+            limit=limit,
+            max_seconds=max_seconds,
+            now=now,
+            config=settings,
+            dry_run=dry_run,
+        )
+    except Exception as exc:
+        if not hasattr(exc, "cause"):
+            _tag(exc, "config" if isinstance(exc, ContractError) else "internal")
+        raise
+
+
 def dispatch_pass(
     project,
     exporter,
@@ -107,8 +201,12 @@ def dispatch_pass(
     bounds = settings.pop("dispatch", {})
     if not isinstance(bounds, dict):
         raise config_mod.rejected("dispatch: must be a table")
-    limit = bounds.get("limit", 100) if limit is None else limit
-    max_seconds = bounds.get("max_seconds", 60) if max_seconds is None else max_seconds
+    limit = bounds.get("limit", DEFAULT_LIMIT) if limit is None else limit
+    max_seconds = (
+        bounds.get("max_seconds", DEFAULT_SECONDS)
+        if max_seconds is None
+        else max_seconds
+    )
     config_mod._check_value("dispatch_limit", limit)
     config_mod._check_value("dispatch_seconds", max_seconds)
     task_class = bounds.get("task_class", "implementer-well-specified")
@@ -140,7 +238,10 @@ def dispatch_pass(
 
         snapshot = _read(project, include_seq=True)[0]
     else:
-        snapshot = store_queue.status(project, include_seq=True, **options())
+        try:
+            snapshot = store_queue.status(project, include_seq=True, **options())
+        except Exception as exc:  # noqa: BLE001 - classify queue failure
+            raise _tag(exc, "queue") from None
     after_initial_status()
     entries = []
     ready = sorted(

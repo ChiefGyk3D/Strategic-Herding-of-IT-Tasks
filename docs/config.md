@@ -121,11 +121,12 @@ Used by `shit ready` and `shit idle check`; see [idle-policy.md](idle-policy.md)
 
 | Key | Default | Effect |
 |---|---|---|
+| `dispatch` | `false` | Run one bounded dispatch pass when the idle verdict finds ready work and no live workers. |
 | `mode` | `warn` | `off` does nothing, `warn` prints one line when workers are free and work is ready, `block` also asks the caller to hold the end of a turn (only when the caller passes `--owner-answered`). |
 | `capacity` | `6` | Worker capacity, 1 to 1000. Idle means fewer live workers than this and at least one ready task. |
 | `min_gap_seconds` | `300` | A block is suppressed while the previous block is newer than this, 0 to 86400. |
 | `max_blocks_per_hour` | `3` | At most this many blocks in any hour, 0 to 1000. 0 never blocks. |
-| `source` | `queue` | Where ready work comes from: `queue` (the SQLite queue) or `file`. |
+| `source` | `queue` | Where ready work comes from: `queue` (the SQLite queue) or `file`. Idle dispatch requires `queue`. |
 | `ready_file` | none | Required when `source` is `file`. A path under `.shit/` holding `{"ready": ["task-id"], "workers": 0}`. |
 | `message` | `dispatch ready work before ending the turn` | Wording after the counts, one line, at most 500 characters, no record text. |
 
@@ -254,6 +255,7 @@ The dispatcher reads this table and `[routing]` from the validated project `conf
 | `limit` | `100` | Maximum items per pass, 1 to 1000. |
 | `max_seconds` | `60` | Maximum elapsed seconds before starting another item, 1 to 3600. |
 | `lease_seconds` | `900` | Duration requested for each claim, 60 to 86400 seconds. |
+| `on_report` | `false` | Run a bounded dispatch pass after adding a report. |
 | `task_class` | `implementer-well-specified` | Known routing task class used for each dispatch. |
 
 `[run] adapter` selects the adapter for dispatch: `prompt`, `codex`, `claude`,
@@ -264,3 +266,9 @@ must not be a symlink or writable by group or others. Exported plans are as
 sensitive as their briefs.
 
 Dispatch uses one validated configuration snapshot for routing and plan export. Provider instances are tried in their configured order.
+
+Report-triggered passes use `[dispatch] limit` and `max_seconds`, defaulting to 10 items and 5 seconds when unset; an exporter already running may exceed the time bound.
+
+CLI, report, and idle passes share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for their output and bounds.
+
+Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.

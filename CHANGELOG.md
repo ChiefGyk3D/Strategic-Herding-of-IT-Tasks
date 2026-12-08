@@ -1,5 +1,19 @@
 # Changelog
 
+- Verify report and idle dispatch failure reasons against their real handlers.
+
+- Classify report and idle dispatch failures by their origin.
+
+- Reject idle dispatch with a file source and prevent dispatch if that combination reaches runtime.
+
+- Verify all dispatch entry points share one pass and document report-triggered fan-out.
+
+- Optionally run one bounded dispatch pass after an idle verdict with ready work and no live workers.
+
+- Optionally dispatch ready work after adding a report, with bounded execution and an independent summary.
+
+- Route CLI dispatch through one configured, bounded pass.
+
 - Dispatch uses one provider policy snapshot and routes using valid brief roles and models.
 - Count claimed leases until their release, hold or failure is confirmed.
 

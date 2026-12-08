@@ -28,26 +28,11 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
                 except config.ContractError:
                     raise ShitError(USAGE) from None
         project = cli_tasks._open(argparse.Namespace(cwd=cwd or os.getcwd()))
-        settings = config.read_in(project) or {}
-        now = cli_tasks.commands._now
-        exporter = None
-        if not args.dry_run:
-            factory = dispatch.exporter_factory_hook or dispatch.plan_exporter
-            exporter = (
-                factory(project, None)
-                if dispatch.exporter_factory_hook
-                else factory(project, None, settings)
-            )
-        result = dispatch.dispatch_pass(
+        result = dispatch.run_configured_pass(
             project,
-            exporter,
+            trigger="cli",
             limit=args.limit,
             max_seconds=args.max_seconds,
-            now=now,
-            config=settings,
-            provider_policy=config.queue_providers(settings)
-            if "queue_providers" in settings
-            else None,
             dry_run=args.dry_run,
         )
         counts = result["counts"]
