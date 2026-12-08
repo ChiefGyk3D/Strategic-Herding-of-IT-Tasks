@@ -260,3 +260,5 @@
 - Add a chained library for recording no-key approval acknowledgements.
 
 - Refuse project mutations and store write transactions while a prune marker exists.
+
+- Check package modules can be imported in separate interpreters.

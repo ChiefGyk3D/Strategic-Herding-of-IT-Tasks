@@ -75,3 +75,11 @@ SSHSIG verification with sk keys remains unverified in the design; capability is
 The experimental helper checks the fixture and its one-bit mutation before each verification, using the same resolved executable and temporary handoff directory. It invokes `ssh-keygen -Y check-novalidate -n NAMESPACE -s SIGFILE` with the message on standard input, and matches the signature public-key blob to the enrolled blob. This is not an authorization boundary.
 
 The verifier passes the exact canonical challenge bytes to the signature backend. The backend recomputes the SSHSIG signed input, so a signature over different text fails; the verifier also checks the expected action and request digest before consumption. The package has no default cryptographic backend and fails closed.
+
+The structural checks also import each package module in a fresh interpreter;
+the command entry point is excluded because importing it executes the CLI.
+
+Before acceptance, the owner still needs to perform the physical-key checks
+above. An independent Daybreak review remains outstanding for the verifier,
+trusted boundary, enrollment, replay and recovery behavior; neither the
+review nor the physical-key experiment has been completed by these tests.
