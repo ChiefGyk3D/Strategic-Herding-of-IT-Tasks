@@ -27,6 +27,13 @@ class BackupTests(unittest.TestCase):
         self.addCleanup(self.conn.close)
         self.target = self.root / 'canary-backup'
 
+    def test_backup_accepts_schema_v2(self):
+        store_migrate.migrate_v1_to_v2(self.conn)
+        backup = store_backup.make_backup(self.conn, self.target)
+        store_backup.verify_backup(backup)
+        manifest = json.loads((self.target / 'manifest.json').read_text())
+        self.assertEqual(manifest['schema_version'], 2)
+
     def test_readonly_migration_open_refuses_writes(self):
         with contextlib.closing(store.connect_for_migration(self.db, readonly=True)) as conn:
             self.assertEqual(conn.execute('PRAGMA user_version').fetchone()[0], 1)
