@@ -60,6 +60,33 @@ class IssuePruneTests(Base):
 
 
 class ConsumeTests(IssuePruneTests):
+    def test_clock_floor_and_not_yet_valid(self):
+        self.issue()
+        self.refused("not-yet-valid", now=98, skew=1)
+        self.consume(now=200)
+        self.issue("b" * 32, issued_at=200, expires_at=300)
+        self.refused("clock-rollback", nonce="b" * 32, now=198, skew=1, counter=1)
+        self.assertEqual(
+            self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0], 200
+        )
+
+    def test_gate_state_constraint(self):
+        import sqlite3
+
+        self.issue()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.conn.execute("UPDATE gate_challenges SET state = 'consumed'")
+
+    def test_verify_corrupt_gate_state(self):
+        from shit import store
+
+        self.issue()
+        self.assertEqual(store.verify(self.conn), [])
+        self.conn.execute("PRAGMA ignore_check_constraints = ON")
+        self.conn.execute("UPDATE gate_challenges SET state = 'consumed'")
+        self.conn.execute("PRAGMA ignore_check_constraints = OFF")
+        self.assertIn("gate_challenge_invalid", store.verify(self.conn))
+
     def consume(self, nonce="a" * 32, counter=0, now=200, skew=0):
         return gate_store.consume_challenge(self.conn, nonce, "key", counter, now, skew)
 
