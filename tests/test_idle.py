@@ -11,14 +11,20 @@ import os
 import re
 import stat
 import unittest
+from unittest import mock
 
 from _bootstrap import ROOT
 from test_store_queue_adapter import BASE, AdapterCase
 
-from shit import cli_tasks, config, idle, store_queue
+from shit import cli_tasks, config, dispatch, idle, store_queue
 from shit.errors import ContractError, ShitError
 
-GOOD = (ROOT / "tests" / "test_config.py").read_text().split('GOOD = """\\\n', 1)[1].split('"""', 1)[0]
+GOOD = (
+    (ROOT / "tests" / "test_config.py")
+    .read_text()
+    .split('GOOD = """\\\n', 1)[1]
+    .split('"""', 1)[0]
+)
 CFG = dict(config.DEFAULTS["idle"])
 BIDI = "a" + chr(0x202E) + "b"
 
@@ -38,21 +44,50 @@ def parse(extra):
 
 class ConfigTests(unittest.TestCase):
     def test_defaults_are_warn_six_and_safe_limits(self):
-        self.assertEqual(config.parse(GOOD)["idle"], {
-            "mode": "warn", "capacity": 6, "min_gap_seconds": 300, "max_blocks_per_hour": 3, "source": "queue",
-            "message": "dispatch ready work before ending the turn"})
+        self.assertEqual(
+            config.parse(GOOD)["idle"],
+            {
+                "mode": "warn",
+                "capacity": 6,
+                "min_gap_seconds": 300,
+                "max_blocks_per_hour": 3,
+                "source": "queue",
+                "message": "dispatch ready work before ending the turn",
+                "dispatch": False,
+            },
+        )
 
     def test_each_key_is_accepted(self):
-        out = parse('\n[idle]\nmode = "block"\ncapacity = 2\nmin_gap_seconds = 0\nmax_blocks_per_hour = 0\n'
-                    'source = "file"\nready_file = ".shit/ready.json"\nmessage = "start the next task"\n')["idle"]
-        self.assertEqual((out["mode"], out["capacity"], out["source"], out["message"]),
-                         ("block", 2, "file", "start the next task"))
+        out = parse(
+            '\n[idle]\nmode = "block"\ncapacity = 2\nmin_gap_seconds = 0\nmax_blocks_per_hour = 0\n'
+            'source = "file"\nready_file = ".shit/ready.json"\nmessage = "start the next task"\n'
+        )["idle"]
+        self.assertEqual(
+            (out["mode"], out["capacity"], out["source"], out["message"]),
+            ("block", 2, "file", "start the next task"),
+        )
 
     def test_each_bad_value_is_refused_with_code_3(self):
-        for bad in ('mode = "stop"', "capacity = 0", "capacity = 1001", "capacity = true", "min_gap_seconds = -1",
-                    "min_gap_seconds = 86401", "max_blocks_per_hour = 1001", 'source = "command"', 'message = ""',
-                    'message = "<fill in>"', 'message = "first\\nsecond"', f'message = "{BIDI}"', "message = 5", "extra = 1",
-                    'ready_file = "/tmp/x"', 'ready_file = ".shit/../x"', 'ready_file = "other/x.json"'):
+        for bad in (
+            'dispatch = "true"',
+            'mode = "stop"',
+            "capacity = 0",
+            "capacity = 1001",
+            "capacity = true",
+            "min_gap_seconds = -1",
+            "min_gap_seconds = 86401",
+            "max_blocks_per_hour = 1001",
+            'source = "command"',
+            'message = ""',
+            'message = "<fill in>"',
+            'message = "first\\nsecond"',
+            f'message = "{BIDI}"',
+            "message = 5",
+            "extra = 1",
+            'ready_file = "/tmp/x"',
+            'ready_file = ".shit/../x"',
+            'ready_file = "other/x.json"',
+        ):
             with self.subTest(bad=bad), self.assertRaises(ContractError) as ctx:
                 parse("\n[idle]\n" + bad + "\n")
             self.assertEqual(ctx.exception.code, 3)
@@ -69,7 +104,13 @@ class ConfigTests(unittest.TestCase):
 
 class PolicyTests(unittest.TestCase):
     def test_idle_truth_table(self):
-        for workers, ready, want in ((0, 1, True), (5, 1, True), (6, 1, False), (7, 3, False), (0, 0, False)):
+        for workers, ready, want in (
+            (0, 1, True),
+            (5, 1, True),
+            (6, 1, False),
+            (7, 3, False),
+            (0, 0, False),
+        ):
             with self.subTest(workers=workers, ready=ready):
                 got = policy(ready, workers, mode="block")
                 self.assertEqual(got.decision == "block", want)
@@ -93,9 +134,13 @@ class PolicyTests(unittest.TestCase):
         first = policy(1, 0, now=1000, **c)
         self.assertEqual(first.decision, "block")
         same = policy(1, 0, state=first.state, now=2000, **c)
-        self.assertEqual(same.decision, "warn")  # same state as the preceding idle state
+        self.assertEqual(
+            same.decision, "warn"
+        )  # same state as the preceding idle state
         gap = policy(2, 0, state=first.state, now=1100, **c)
-        self.assertEqual(gap.decision, "warn")  # the previous block is newer than the minimum gap
+        self.assertEqual(
+            gap.decision, "warn"
+        )  # the previous block is newer than the minimum gap
         second = policy(2, 0, state=first.state, now=1400, **c)
         self.assertEqual(second.decision, "block")
         capped = policy(3, 0, state=second.state, now=1800, **c)
@@ -110,7 +155,9 @@ class PolicyTests(unittest.TestCase):
 
     def test_the_text_holds_counts_and_the_operator_wording_only(self):
         got = policy(3, 1, mode="block", message="start the next task")
-        self.assertEqual(got.text, "idle: 3 ready, 1 of 6 workers running; start the next task")
+        self.assertEqual(
+            got.text, "idle: 3 ready, 1 of 6 workers running; start the next task"
+        )
 
     def test_a_hash_covers_ids_and_workers(self):
         self.assertNotEqual(idle.state_hash(["a"], 0), idle.state_hash(["a"], 1))
@@ -131,7 +178,9 @@ class QueueSourceTests(AdapterCase):
     def test_a_waiting_task_is_not_ready(self):
         self.task("first")
         self.task("second")
-        store_queue.add_edge(self.proj, "second", "first", "draft", "human", now=self.tick())
+        store_queue.add_edge(
+            self.proj, "second", "first", "draft", "human", now=self.tick()
+        )
         self.assertEqual(self.read()[0], ["first"])
 
     def test_an_expired_lease_is_not_a_worker(self):
@@ -156,10 +205,21 @@ class FileSourceTests(AdapterCase):
 
     def test_each_bad_shape_is_refused(self):
         too_many = json.dumps({"ready": [f"t{n}" for n in range(1001)], "workers": 0})
-        for bad in ("[]", "not json", '{"ready": [], "workers": 1e309}', '{"ready": "a", "workers": 0}', '{"ready": ["A b"], "workers": 0}',
-                    '{"ready": [], "workers": -1}', '{"ready": [], "workers": true}', '{"ready": [], "workers": 1.5}',
-                    '{"ready": ["a", "a"], "workers": 0}', '{"ready": [], "workers": 0, "x": 1}', too_many,
-                    '{"ready": [], "workers": 1001}', " " * 70000):
+        for bad in (
+            "[]",
+            "not json",
+            '{"ready": [], "workers": 1e309}',
+            '{"ready": "a", "workers": 0}',
+            '{"ready": ["A b"], "workers": 0}',
+            '{"ready": [], "workers": -1}',
+            '{"ready": [], "workers": true}',
+            '{"ready": [], "workers": 1.5}',
+            '{"ready": ["a", "a"], "workers": 0}',
+            '{"ready": [], "workers": 0, "x": 1}',
+            too_many,
+            '{"ready": [], "workers": 1001}',
+            " " * 70000,
+        ):
             with self.subTest(bad=bad[:30]):
                 self.put(bad)
                 with self.assertRaises(ShitError):
@@ -178,13 +238,61 @@ class CliTests(AdapterCase):
     def run_cli(self, *argv, mode=None, now=None):
         out, err = io.StringIO(), io.StringIO()
         if mode:
-            (self.repo / "config.toml").write_text(GOOD + f'\n[idle]\nmode = "{mode}"\n')
+            (self.repo / "config.toml").write_text(
+                GOOD + f'\n[idle]\nmode = "{mode}"\n'
+            )
         now = BASE.timestamp() + self.clock if now is None else now
         original = idle._clock
         idle._clock = lambda: now
         self.addCleanup(setattr, idle, "_clock", original)
         code = cli_tasks.main(list(argv), cwd=str(self.repo), stdout=out, stderr=err)
         return code, out.getvalue(), err.getvalue()
+
+    def test_idle_dispatch_opt_in_bounds_and_inflight(self):
+        for name in ("a", "b", "c"):
+            self.task(name)
+        exported = []
+        factory = lambda p, d: lambda task, lease: exported.append(task)
+        with mock.patch.object(dispatch, "exporter_factory_hook", factory):
+            code, text, _ = self.run_cli("idle", "check")
+            self.assertEqual(
+                (code, text),
+                (
+                    0,
+                    "idle: 3 ready, 0 of 6 workers running; dispatch ready work before ending the turn\n",
+                ),
+            )
+            self.assertEqual(exported, [])
+            (self.repo / "config.toml").write_text(
+                GOOD + "\n[idle]\ndispatch = true\n[dispatch]\nlimit = 1\n"
+            )
+            code, text, _ = self.run_cli("idle", "check")
+            self.assertEqual(code, 0)
+            self.assertEqual(len(exported), 1)
+            self.assertIn("dispatch (idle): exported=1", text)
+            exported.clear()
+            code, text, _ = self.run_cli("idle", "check")
+            self.assertEqual(code, 0)
+            self.assertEqual(exported, [])
+            self.assertNotIn("dispatch (idle):", text)
+
+    def test_idle_dispatch_no_ready_and_error(self):
+        (self.repo / "config.toml").write_text(GOOD + "\n[idle]\ndispatch = true\n")
+        with mock.patch.object(dispatch, "exporter_factory_hook") as factory:
+            self.assertEqual(self.run_cli("idle", "check")[:2], (0, ""))
+            factory.assert_not_called()
+        self.task("a")
+        with mock.patch.object(
+            dispatch, "run_configured_pass", side_effect=RuntimeError("secret")
+        ):
+            code, text, _ = self.run_cli(
+                "idle", "check", "--hook", "--owner-answered", mode=None
+            )
+        self.assertEqual(code, 0)
+        verdict, line = text.splitlines()
+        self.assertIn("systemMessage", json.loads(verdict))
+        self.assertEqual(line, "dispatch (idle): not run (reason internal)")
+        self.assertNotIn("secret", text)
 
     def test_ready_prints_ids_and_json(self):
         self.task("a-task")
@@ -208,15 +316,24 @@ class CliTests(AdapterCase):
     def test_hook_output_is_one_json_object(self):
         self.task("a-task")
         _, text, _ = self.run_cli("idle", "check", "--hook")
-        self.assertEqual(json.loads(text), {"systemMessage": idle.evaluate(CFG, ["a"], 0, {}, 0, True).text})
+        self.assertEqual(
+            json.loads(text),
+            {"systemMessage": idle.evaluate(CFG, ["a"], 0, {}, 0, True).text},
+        )
 
-    def test_block_mode_blocks_once_then_debounces_and_stores_a_private_state_file(self):
+    def test_block_mode_blocks_once_then_debounces_and_stores_a_private_state_file(
+        self,
+    ):
         self.task("a-task")
-        _, text, _ = self.run_cli("idle", "check", "--hook", "--owner-answered", mode="block", now=1000)
+        _, text, _ = self.run_cli(
+            "idle", "check", "--hook", "--owner-answered", mode="block", now=1000
+        )
         self.assertEqual(json.loads(text)["decision"], "block")
         path = self.repo / ".shit" / "idle-state.json"
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        _, text, _ = self.run_cli("idle", "check", "--hook", "--owner-answered", now=2000)
+        _, text, _ = self.run_cli(
+            "idle", "check", "--hook", "--owner-answered", now=2000
+        )
         self.assertEqual(list(json.loads(text)), ["systemMessage"])
         self.assertNotIn("a-task", path.read_text())  # counts and a hash only
 
@@ -227,7 +344,11 @@ class CliTests(AdapterCase):
 
     def test_a_non_finite_number_in_the_state_file_is_refused(self):
         self.assertFalse(idle._number(float("inf")))
-        for text in ('{"last_block": 1e309}', '{"degraded_at": 1e309}', '{"blocks": [1e309]}'):
+        for text in (
+            '{"last_block": 1e309}',
+            '{"degraded_at": 1e309}',
+            '{"blocks": [1e309]}',
+        ):
             with self.subTest(text=text):
                 (self.repo / ".shit" / "idle-state.json").write_text(text)
                 with self.assertRaises(ShitError):
@@ -249,8 +370,12 @@ class CliTests(AdapterCase):
         self.assertEqual(self.run_cli("idle", "check", "--bogus")[0], 2)
 
     def test_a_file_source_feeds_both_commands(self):
-        (self.repo / ".shit" / "ready.json").write_text('{"ready": ["x-1"], "workers": 1}')
-        (self.repo / "config.toml").write_text(GOOD + '\n[idle]\nsource = "file"\nready_file = ".shit/ready.json"\n')
+        (self.repo / ".shit" / "ready.json").write_text(
+            '{"ready": ["x-1"], "workers": 1}'
+        )
+        (self.repo / "config.toml").write_text(
+            GOOD + '\n[idle]\nsource = "file"\nready_file = ".shit/ready.json"\n'
+        )
         self.assertEqual(self.run_cli("ready")[:2], (0, "x-1\n"))
         self.assertIn("1 ready, 1 of 6", self.run_cli("idle", "check")[1])
 
@@ -258,12 +383,26 @@ class CliTests(AdapterCase):
 class EventDrivenGuardTests(unittest.TestCase):
     """The policy never polls: no timer, thread, sleep, subprocess or network import (negative case included)."""
 
-    BANNED = frozenset({"threading", "sched", "subprocess", "socket", "asyncio", "signal", "multiprocessing"})
+    BANNED = frozenset(
+        {
+            "threading",
+            "sched",
+            "subprocess",
+            "socket",
+            "asyncio",
+            "signal",
+            "multiprocessing",
+        }
+    )
 
     def offences(self, source):
         found = []
         for node in ast.walk(ast.parse(source)):
-            names = [a.name.split(".")[0] for a in node.names] if isinstance(node, ast.Import) else []
+            names = (
+                [a.name.split(".")[0] for a in node.names]
+                if isinstance(node, ast.Import)
+                else []
+            )
             if isinstance(node, ast.ImportFrom) and node.module:
                 names.append(node.module.split(".")[0])
             found += [n for n in names if n in self.BANNED]
@@ -277,7 +416,10 @@ class EventDrivenGuardTests(unittest.TestCase):
         self.assertEqual(self.offences(source), [])
 
     def test_the_guard_bites(self):
-        self.assertEqual(self.offences("import threading\nimport time\ntime.sleep(1)\n"), ["threading", "sleep"])
+        self.assertEqual(
+            self.offences("import threading\nimport time\ntime.sleep(1)\n"),
+            ["threading", "sleep"],
+        )
 
     def test_the_output_has_no_record_text_path(self):
         source = (ROOT / "shit" / "idle.py").read_text()

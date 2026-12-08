@@ -121,6 +121,7 @@ Used by `shit ready` and `shit idle check`; see [idle-policy.md](idle-policy.md)
 
 | Key | Default | Effect |
 |---|---|---|
+| `dispatch` | `false` | Run one bounded dispatch pass when the idle verdict finds ready work and no live workers. |
 | `mode` | `warn` | `off` does nothing, `warn` prints one line when workers are free and work is ready, `block` also asks the caller to hold the end of a turn (only when the caller passes `--owner-answered`). |
 | `capacity` | `6` | Worker capacity, 1 to 1000. Idle means fewer live workers than this and at least one ready task. |
 | `min_gap_seconds` | `300` | A block is suppressed while the previous block is newer than this, 0 to 86400. |

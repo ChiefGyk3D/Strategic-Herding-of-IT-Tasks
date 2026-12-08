@@ -1,5 +1,7 @@
 # Changelog
 
+- Optionally run one bounded dispatch pass after an idle verdict with ready work and no live workers.
+
 - Optionally dispatch ready work after adding a report, with bounded execution and an independent summary.
 
 - Route CLI dispatch through one configured, bounded pass.

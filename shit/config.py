@@ -174,6 +174,7 @@ SCHEMA = {
         "export_dir": "dispatch_export_dir",
     },
     "idle": {
+        "dispatch": "bool",
         "mode": "idlemode",
         "capacity": "capacity",
         "min_gap_seconds": "gap",
@@ -248,6 +249,7 @@ DEFAULTS = {
     },  # store.py keeps the timeout default equal
     # Warn is the safe default: the idle check reports and never blocks until the operator sets "block".
     "idle": {
+        "dispatch": False,
         "mode": "warn",
         "capacity": 6,
         "min_gap_seconds": 300,

@@ -17,7 +17,7 @@ shit idle check [--hook] [--owner-answered]
 
 `shit ready` prints the ready task ids, sorted, one per line. With `--json` it prints one object with `ready`, `workers` and `state_hash`. A refusal exits with the stable codes in [exit-codes.md](exit-codes.md) and prints a fixed line.
 
-`shit idle check` applies the idle rule once and prints at most one line. It exits 0 whatever it finds, so a hook cannot be broken by it; a wrong argument is exit code 2. With `--hook` the line is one JSON object, `{"decision":"block","reason":"..."}` for a block and `{"systemMessage":"..."}` otherwise, which is the shape several tools read from a hook. Without it the line is plain text. When nothing is to be said, nothing is printed.
+`shit idle check` applies the idle rule once and prints the verdict and, when enabled, one dispatch line. It exits 0 whatever it finds, so a hook cannot be broken by it; a wrong argument is exit code 2. With `--hook` the line is one JSON object, `{"decision":"block","reason":"..."}` for a block and `{"systemMessage":"..."}` otherwise, which is the shape several tools read from a hook. Without it the line is plain text. When nothing is to be said, nothing is printed. With dispatch enabled, the additional plain-text dispatch line follows even in hook mode.
 
 Verified by `tests.test_idle.CliTests.test_ready_prints_ids_and_json`, `tests.test_idle.CliTests.test_check_in_warn_mode_names_counts_and_exits_zero`, `tests.test_idle.CliTests.test_hook_output_is_one_json_object` and `tests.test_idle.CliTests.test_unknown_argument_is_a_usage_error`.
 
@@ -44,6 +44,8 @@ Idle means fewer workers than `capacity` and at least one ready task. The modes 
 - `warn` prints the line.
 - `block` asks the calling tool to hold the end of a turn, and only when all of these hold: the caller passed `--owner-answered`, the ready state differs from the state at the preceding block, the previous block is older than `min_gap_seconds`, and fewer than `max_blocks_per_hour` blocks happened in the last hour. A block that any of those suppresses is a warning. The state file is changed only by a block.
 
+With `[idle] dispatch = true`, an idle verdict with no live workers runs one configured dispatch pass, bounded by `[dispatch] limit` and `max_seconds`. The verdict and exit code are decided first; dispatch prints a count line or a fixed reason class when it cannot run. No pass runs when no work is ready or a live lease is in flight. The default is false.
+
 `--owner-answered` is the caller's statement that the human's last message has already been answered. Only the calling tool can know that, so this project does not guess it; without the flag a block is never issued.
 
 Verified by `tests.test_idle.PolicyTests.test_idle_truth_table`, `tests.test_idle.PolicyTests.test_off_and_warn_never_block`, `tests.test_idle.PolicyTests.test_a_block_needs_proof_the_owner_message_was_answered`, `tests.test_idle.PolicyTests.test_debounce_same_state_min_gap_and_hourly_cap` and `tests.test_idle.PolicyTests.test_a_suppressed_block_leaves_the_state_alone`.
@@ -52,7 +54,7 @@ Verified by `tests.test_idle.PolicyTests.test_idle_truth_table`, `tests.test_idl
 
 Any failure (a configuration refusal, a source that cannot be read, a damaged state file, a busy lock) allows the stop. The command prints `idle: DEGRADED (the idle rule was not checked)` at most once an hour, remembered in the state file, and exits 0.
 
-The output holds counts and the operator's `message` wording and nothing else: no task id, title or record text, so an untrusted record cannot reach the model that reads the line. The only file the command writes is `.shit/idle-state.json`, mode 0600, through the project's confined writer; it holds a hash, times and counts, and never an id.
+The output holds counts and the operator's `message` wording and nothing else: no task id, title or record text, so an untrusted record cannot reach the model that reads the line. The policy state file is `.shit/idle-state.json`, mode 0600, through the project's confined writer; it holds a hash, times and counts, and never an id.
 
 Verified by `tests.test_idle.PolicyTests.test_the_text_holds_counts_and_the_operator_wording_only`, `tests.test_idle.CliTests.test_a_failure_fails_open_and_the_notice_comes_once_an_hour` and `tests.test_idle.CliTests.test_block_mode_blocks_once_then_debounces_and_stores_a_private_state_file`.
 
@@ -62,6 +64,7 @@ An optional `[idle]` table in `config.toml`. Every key is the operator's choice;
 
 | Key | Meaning | Default |
 |---|---|---|
+| `dispatch` | Run one bounded pass when idle and no workers are live | `false` |
 | `mode` | `off`, `warn` or `block` | `warn` |
 | `capacity` | Idle while fewer workers than this, 1 to 1000 | `6` |
 | `min_gap_seconds` | Minimum time between blocks, 0 to 86400 | `300` |
