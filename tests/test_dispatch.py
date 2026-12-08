@@ -24,6 +24,18 @@ SUMMARY_KEYS = (
 
 
 class DispatchTests(AdapterCase):
+    def test_recorder_captures_status_and_start(self):
+        self.task("recorded")
+        with record_claim_calls() as calls:
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), config={}
+            )
+        self.assertEqual(result["counts"]["failed"], 0, msg=repr(calls))
+        self.assertTrue(
+            {"status", "claim", "start", "lease"} <= {c["call"] for c in calls},
+            msg=repr(calls),
+        )
+
     def test_stale_snapshot_after_completed_pass(self):
         for i in range(4):
             self.task(f"t{i}")
@@ -961,7 +973,10 @@ class DispatchCLITests(AdapterCase):
             )
         self.assertEqual(result["entries"], (("a", "contended", "claimed-elsewhere"),))
         self.assertEqual(sum(c["call"] == "claim" for c in calls), 1)
-        self.assertIn("OperationalError", calls[0]["exception"])
+        self.assertIn(
+            "OperationalError",
+            next(c for c in calls if c["call"] == "claim")["exception"],
+        )
         self.assertIn(self.status()["a"]["state"], ("dispatched", "running"))
 
     def test_simultaneous_cli_passes_exit_zero(self):

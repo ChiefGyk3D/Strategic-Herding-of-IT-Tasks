@@ -2,12 +2,12 @@
 
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from unittest import mock
 
 import _bootstrap  # noqa: F401
 
-from shit import store_queue
+from shit import store, store_queue
 
 
 @contextmanager
@@ -16,7 +16,8 @@ def record_claim_calls():
     lock = threading.Lock()
 
     def wrap(name, original):
-        def recorded(project, task, *args, **kwargs):
+        def recorded(*args, **kwargs):
+            task = args[1] if len(args) > 1 else kwargs.get("task_id")
             task_id = task.get("task_id") if isinstance(task, dict) else task
             entry = {
                 "call": name,
@@ -27,7 +28,7 @@ def record_claim_calls():
                 "exception": None,
             }
             try:
-                result = original(project, task, *args, **kwargs)
+                result = original(*args, **kwargs)
                 if isinstance(result, dict) and result.get("lease_id"):
                     entry["lease_prefix"] = result["lease_id"][:8]
                 return result
@@ -40,12 +41,25 @@ def record_claim_calls():
 
         return recorded
 
-    with (
-        mock.patch.object(store_queue, "claim", wrap("claim", store_queue.claim)),
-        mock.patch.object(
-            store_queue,
-            "current_lease",
-            wrap("current_lease", store_queue.current_lease),
-        ),
-    ):
+    with ExitStack() as stack:
+        for module, names in (
+            (
+                store_queue,
+                (
+                    "status",
+                    "claim",
+                    "current_lease",
+                    "start",
+                    "hold",
+                    "release",
+                    "fail",
+                    "lease",
+                ),
+            ),
+            (store, ("_next_event",)),
+        ):
+            for name in names:
+                stack.enter_context(
+                    mock.patch.object(module, name, wrap(name, getattr(module, name)))
+                )
         yield calls
