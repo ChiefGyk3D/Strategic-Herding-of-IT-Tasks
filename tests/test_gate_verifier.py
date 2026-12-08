@@ -6,6 +6,7 @@ import os
 import pathlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -451,3 +452,74 @@ class IdentityRecordTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(b"usage", result.stderr.lower())
+
+
+class BoundedInputTests(unittest.TestCase):
+    def test_file_types_and_size_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            fifo = root / "fifo"
+            os.mkfifo(fifo)
+            # A subprocess makes a regression that blocks safely terminable.
+            command = [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); import verify_ssh_approval as v; v._read_bounded(sys.argv[2], 4)",
+                str(ROOT / "tools"),
+                str(fifo),
+            ]
+            result = subprocess.run(
+                command, capture_output=True, timeout=10, check=False
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"bad-input-file", result.stderr)
+            link = root / "link"
+            regular = root / "regular"
+            regular.write_bytes(b"1234")
+            link.symlink_to(regular)
+            for path in (root, link):
+                with (
+                    self.subTest(path=path),
+                    self.assertRaisesRegex(
+                        verifier.VerificationError, "bad-input-file"
+                    ),
+                ):
+                    verifier._read_bounded(path, 4)
+            self.assertEqual(verifier._read_bounded(regular, 4), b"1234")
+            regular.write_bytes(b"12345")
+            with self.assertRaisesRegex(verifier.VerificationError, "bad-input-file"):
+                verifier._read_bounded(regular, 4)
+
+    def test_sparse_and_growing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "input"
+            with path.open("wb") as stream:
+                stream.truncate(1024 * 1024 * 1024)
+            with mock.patch.object(verifier.os, "read") as read:
+                with self.assertRaisesRegex(
+                    verifier.VerificationError, "bad-input-file"
+                ):
+                    verifier._read_bounded(path, 4)
+                read.assert_not_called()
+            path.write_bytes(b"1")
+            with (
+                mock.patch.object(verifier.os, "read", return_value=b"12345"),
+                self.assertRaisesRegex(verifier.VerificationError, "bad-input-file"),
+            ):
+                verifier._read_bounded(path, 4)
+
+    def test_no_unbounded_caller_path_reads(self):
+        import ast
+
+        tree = ast.parse((ROOT / "tools/verify_ssh_approval.py").read_text())
+        function = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "inspect_signature"
+        )
+        self.assertFalse(
+            any(
+                isinstance(node, ast.Attribute) and node.attr in ("read_bytes", "read")
+                for node in ast.walk(function)
+            )
+        )

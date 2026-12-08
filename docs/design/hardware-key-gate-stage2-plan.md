@@ -49,7 +49,7 @@ Proposed files and signatures, subject to boundary review:
 - Fixed literal reasons raised by the helper and package verifier, store and signature parser are listed below. Other store results can propagate from the store. Never echo keys, signatures, requests, paths, subprocess output or exception text. Map malformed input to existing exit 3, tool unavailable to 11, and ambiguous verification/store failure to 8; document the final CLI contract.
 
 <!-- gate-reasons -->
-`ssh-keygen-capability`, `no-sealed-input`, `ssh-keygen-timeout`, `ssh-keygen-failed`, `inspection failed`, `user-verification-required`, `invalid challenge`, `worker-mismatch`, `policy-mismatch`, `key-mismatch`, `challenge mismatch`, `namespace mismatch`, `key mismatch`, `no-signature-backend`, `signature invalid`, `bad-challenge`, `not-yet-valid`, `invalid signature`, `unsupported key`, `presence required`.
+`bad-input-file`, `ssh-keygen-capability`, `no-sealed-input`, `ssh-keygen-timeout`, `ssh-keygen-failed`, `inspection failed`, `user-verification-required`, `invalid challenge`, `worker-mismatch`, `policy-mismatch`, `key-mismatch`, `challenge mismatch`, `namespace mismatch`, `key mismatch`, `no-signature-backend`, `signature invalid`, `bad-challenge`, `not-yet-valid`, `invalid signature`, `unsupported key`, `presence required`.
 <!-- /gate-reasons -->
 
 Add `approval_challenges` in the existing SQLite store: unique nonce digest, challenge digest, issued/expiry timestamps, key/policy/worker identities and state; add a trusted clock-floor record. Persist no request, signature or key bytes. Unique constraints and an immediate transaction atomically validate state, expiry and clock floor, then mark consumed before any effect. A crash after consumption requires explicit recovery, never replay; failed or uncertain commits fail closed. The trusted boundary must protect the store and floor from the worker; a local floor cannot detect whole-store rollback. Bound record count, expiry retention and lock waits, and do not delete consumed nonce evidence while replay remains possible.
@@ -127,3 +127,5 @@ Approval verification requires user verification by default. A caller may explic
 The helper requires Linux memfd sealing and `/proc/self/fd`: each signature, including capability probes, is sealed and read back before its descriptor is passed to the verifier. Missing support fails closed with `no-sealed-input`; there is no pathname fallback.
 
 Execution records refuse timestamps before consumption or earlier than the gate clock floor beyond the allowed skew. Store verification reports an execution recorded before its consumption with only a nonce prefix.
+
+The inspection helper reads caller-selected inputs only from regular files without following final symlinks. It checks file size before reading and caps reads, including when a file grows during the read.

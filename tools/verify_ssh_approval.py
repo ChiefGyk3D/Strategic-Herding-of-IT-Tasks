@@ -242,6 +242,28 @@ def verify_signature_detailed(public_key_blob, namespace, message, signature_blo
         os.close(executable)
 
 
+def _read_bounded(path, limit):
+    """Read a bounded regular file without following a final symlink."""
+    fd = None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise VerificationError("bad-input-file")
+        data = bytearray()
+        while len(data) <= limit:
+            chunk = os.read(fd, limit + 1 - len(data))
+            if not chunk:
+                return bytes(data)
+            data.extend(chunk)
+        raise VerificationError("bad-input-file")
+    except OSError:
+        raise VerificationError("bad-input-file") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
 def inspect_signature(public_path, message_path, signature_path):
     """Print limited diagnostic facts; this does not authorize an action."""
     import sys
@@ -250,9 +272,9 @@ def inspect_signature(public_path, message_path, signature_path):
     from shit.gate_signature import SignatureError, _Reader
 
     try:
-        public = pathlib.Path(public_path).read_bytes().split()
-        message = pathlib.Path(message_path).read_bytes()
-        armored = pathlib.Path(signature_path).read_bytes()
+        public = _read_bounded(public_path, 16384).split()
+        message = _read_bounded(message_path, 8192)
+        armored = _read_bounded(signature_path, 16384)
         if len(public) < 2 or len(armored) > 16384 or len(message) > 8192:
             raise ValueError
         key = base64.b64decode(public[1], validate=True)

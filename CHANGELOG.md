@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Bound inspection helper input reads and reject blocking or non-regular files.
 - Verify canonical gate challenge digests and require exactly one action outcome.
 
 - Validate approval inputs and security-key counters before verification or writes; advance the persistent clock floor when execution is recorded.
