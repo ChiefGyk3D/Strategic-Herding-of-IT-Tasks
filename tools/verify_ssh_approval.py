@@ -175,3 +175,73 @@ def verify_signature(
                 raise VerificationError("ssh-keygen-failed") from None
     except OSError:
         raise VerificationError("ssh-keygen-capability") from None
+
+
+def inspect_signature(public_path, message_path, signature_path):
+    """Print limited diagnostic facts; this does not authorize an action."""
+    import sys
+
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+    from shit.gate_signature import SignatureError, _Reader
+
+    try:
+        public = pathlib.Path(public_path).read_bytes().split()
+        message = pathlib.Path(message_path).read_bytes()
+        armored = pathlib.Path(signature_path).read_bytes()
+        if len(public) < 2 or len(armored) > 16384 or len(message) > 8192:
+            raise ValueError
+        key = base64.b64decode(public[1], validate=True)
+        lines = armored.splitlines()
+        if (
+            lines[0] != b"-----BEGIN SSH SIGNATURE-----"
+            or lines[-1] != b"-----END SSH SIGNATURE-----"
+        ):
+            raise ValueError
+        reader = _Reader(base64.b64decode(b"".join(lines[1:-1]), validate=True))
+        if (
+            reader.take(6) != b"SSHSIG"
+            or reader.integer() != 1
+            or reader.string() != key
+        ):
+            raise ValueError
+        if reader.string() != b"shit-approval" or reader.string() != b"":
+            raise ValueError
+        if reader.string() not in (b"sha256", b"sha512"):
+            raise ValueError
+        sig = _Reader(reader.string())
+        reader.end()
+        keyreader = _Reader(key)
+        kind = keyreader.string()
+        if kind != b"sk-ssh-ed25519@openssh.com" or public[0] != kind:
+            raise ValueError
+        if len(keyreader.string()) != 32 or not keyreader.string():
+            raise ValueError
+        keyreader.end()
+        if sig.string() != kind or not sig.string():
+            raise ValueError
+        flags = sig.take(1)[0]
+        sig.integer()
+        sig.end()
+        verified = verify_signature(key, "shit-approval", message, armored)
+        return f"key={kind.decode('ascii')} touch={'yes' if flags & 1 else 'no'} flags=0x{flags:02x} counter=present verified={'yes' if verified else 'no'}"
+    except (
+        OSError,
+        ValueError,
+        IndexError,
+        binascii.Error,
+        SignatureError,
+        VerificationError,
+    ):
+        raise VerificationError("inspection failed") from None
+
+
+if __name__ == "__main__":
+    import sys
+
+    try:
+        if len(sys.argv) != 5 or sys.argv[1] != "inspect":
+            raise VerificationError("inspection failed")
+        print(inspect_signature(*sys.argv[2:]))
+    except VerificationError:
+        print("inspection failed", file=sys.stderr)
+        sys.exit(1)

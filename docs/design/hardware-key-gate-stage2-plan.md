@@ -64,21 +64,7 @@ For each guard, write a failing test first, implement, then temporarily remove t
 
 ## NEEDS THE OWNER'S PHYSICAL KEY
 
-Run only after the helper exists and its independent review approves its `inspect` interface. The following proposed commands create two throwaway keys and sign a fixed non-secret message, one with default touch and one with no-touch-required; they require an attached compatible key and possibly interactive touch or PIN. The helper must print only algorithm name, UP and UV flags, and verification pass/fail, never key, signature, path, counter or tool diagnostics. This sequence is a future interface specification, not a claim that the helper exists:
-
-```sh
-set -e
-umask 077
-mkdir .proof-key-check
-printf 'stage2 test\n' > .proof-key-check/message
-ssh-keygen -q -t ed25519-sk -N '' -f .proof-key-check/touch >/dev/null 2>&1
-ssh-keygen -q -t ed25519-sk -O no-touch-required -N '' -f .proof-key-check/no-touch >/dev/null 2>&1
-ssh-keygen -Y sign -f .proof-key-check/touch -n shit-approval .proof-key-check/message >/dev/null 2>&1
-python3 tools/verify_ssh_approval.py inspect .proof-key-check/touch.pub .proof-key-check/message .proof-key-check/message.sig
-mv .proof-key-check/message.sig .proof-key-check/touch.sig
-ssh-keygen -Y sign -f .proof-key-check/no-touch -n shit-approval .proof-key-check/message >/dev/null 2>&1
-python3 tools/verify_ssh_approval.py inspect .proof-key-check/no-touch.pub .proof-key-check/message .proof-key-check/message.sig
-```
+Run only after independent review approves the diagnostic `inspect` interface. From the repository root, `sh tools/approval-hands-on.sh` creates two throwaway keys, signs a fixed non-secret message with each, inspects both signatures and removes the temporary directory. It requires a compatible physical key and possibly touch or PIN. The final line reports only the key type, whether the signature indicates touch, flags byte, counter presence and verification result. The script refuses root. For automated tests only, setting `SHIT_HANDS_ON_TEST_ROOT=root` simulates that refusal; every other value uses the real UID. Do not paste keys, signatures or paths into an issue. This diagnostic is not an authorization boundary.
 
 Stop on any failure; remove only these throwaway files securely according to the operator's local policy. Confirm whether the device actually produces absent UP with no-touch-required; if it still requires touch, a suitable key or configuration is needed for the acceptance test. Repeat for supported sk ECDSA if the device supports it, check UV when policy requires it, and independently confirm signed layout and flags against OpenSSH source. Test a genuine no-UP signature is rejected by the verifier and no effect occurs, and verify genuine touch, signing and restart/recovery end to end. Hardware-origin attestation, enrollment and the independent administration boundary require review.
 

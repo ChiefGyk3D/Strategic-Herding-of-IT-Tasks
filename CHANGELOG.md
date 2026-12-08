@@ -1,5 +1,7 @@
 # Changelog
 
+- Add a physical security-key diagnostic script and limited signature inspection.
+
 - Exercise both SSH signature capability probes before checking an approval signature.
 
 - Bind approval challenge consumption to a verified security-key signature.
