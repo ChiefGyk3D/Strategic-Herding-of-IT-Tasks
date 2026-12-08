@@ -55,7 +55,17 @@ def prune_expired(conn, now, older_than_seconds):
     return store.gate_prune(conn, now - older_than_seconds)
 
 
-def consume_challenge(conn, nonce, key_fingerprint, counter, now, skew):
+def consume_challenge(
+    conn,
+    nonce,
+    key_fingerprint,
+    counter,
+    now,
+    skew,
+    *,
+    expected_action_class=None,
+    expected_request_digest=None,
+):
     """Atomically consume an issued challenge and advance its key counter."""
     if (
         not isinstance(key_fingerprint, str)
@@ -68,7 +78,16 @@ def consume_challenge(conn, nonce, key_fingerprint, counter, now, skew):
         or not 0 <= skew <= 120
     ):
         raise GateStoreError("invalid challenge")
-    result = store.gate_consume(conn, nonce, key_fingerprint, counter, now, skew)
+    result = store.gate_consume(
+        conn,
+        nonce,
+        key_fingerprint,
+        counter,
+        now,
+        skew,
+        expected_action_class,
+        expected_request_digest,
+    )
     if isinstance(result, str):
         raise GateStoreError(result)
     return result

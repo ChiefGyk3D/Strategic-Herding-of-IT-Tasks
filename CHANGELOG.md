@@ -1,5 +1,7 @@
 # Changelog
 
+- Bind approval challenge consumption to a verified security-key signature.
+
 - Add durable challenge execution and crash-reissue bookkeeping.
 
 - Exercise concurrent challenge consumption and rollback after a counter update failure.

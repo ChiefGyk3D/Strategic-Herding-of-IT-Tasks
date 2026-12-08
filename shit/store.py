@@ -4464,7 +4464,16 @@ def migration_set_v4(conn):
     conn.execute("PRAGMA user_version = 4")
 
 
-def gate_consume(conn, nonce, key_fingerprint, counter, now, skew):
+def gate_consume(
+    conn,
+    nonce,
+    key_fingerprint,
+    counter,
+    now,
+    skew,
+    expected_action_class=None,
+    expected_request_digest=None,
+):
     """Consume a challenge and advance its counter under one write lock."""
     with write_transaction(conn):
         row = conn.execute(
@@ -4474,6 +4483,13 @@ def gate_consume(conn, nonce, key_fingerprint, counter, now, skew):
         if row is None:
             return "unknown-nonce"
         state, expires_at, action_class, request_digest = row
+        if (
+            expected_action_class is not None and action_class != expected_action_class
+        ) or (
+            expected_request_digest is not None
+            and request_digest != expected_request_digest
+        ):
+            return "challenge mismatch"
         if state == "revoked":
             return "revoked"
         if state == "consumed":

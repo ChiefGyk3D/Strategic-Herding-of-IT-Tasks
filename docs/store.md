@@ -128,3 +128,5 @@ Approval challenge bookkeeping can issue, read and revoke challenges, and prune 
 Challenge consumption holds one immediate write transaction while checking state, expiry (including the validated 0–120 second skew), and the per-key counter. It records consumption and the counter together; refusals leave both unchanged. A new key accepts counter zero, and subsequent counters must increase.
 
 Concurrent consumers of one nonce are tested with separate connections; only one can consume it. Concurrent counters for one key are accepted only in increasing order. An error while updating the counter rolls back the challenge update.
+
+Approval verification checks the canonical challenge and its expected action and digest, then calls an injected signature verifier with the exact challenge bytes. Only a successful signature permits atomic nonce consumption and counter advancement; the stored action and digest must also match. Without a signature backend approval fails closed.

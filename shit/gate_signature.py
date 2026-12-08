@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import hashlib
 from dataclasses import dataclass
 
 
@@ -16,6 +17,27 @@ class ParsedSignature:
     signature: bytes
     user_verified: bool
     counter: int
+    namespace: bytes
+    hash_algorithm: bytes
+    flags: int
+    signature_blob: bytes
+
+    @property
+    def public_key_blob(self):
+        return self.public_key
+
+    def signed_message_digest_input(self, message: bytes) -> bytes:
+        def string(value):
+            return len(value).to_bytes(4, "big") + value
+
+        digest = hashlib.new(self.hash_algorithm.decode("ascii"), message).digest()
+        return (
+            b"SSHSIG"
+            + string(self.namespace)
+            + string(b"")
+            + string(self.hash_algorithm)
+            + string(digest)
+        )
 
 
 class _Reader:
@@ -66,9 +88,12 @@ def parse_signature(blob: bytes) -> ParsedSignature:
     if reader.take(6) != b"SSHSIG" or reader.integer() != 1:
         raise SignatureError("invalid signature")
     public_key = reader.string()
-    if reader.string() != b"shit-approval":
+    namespace = reader.string()
+    if namespace != b"shit-approval":
         raise SignatureError("namespace mismatch")
-    if reader.string() != b"" or reader.string() not in (b"sha256", b"sha512"):
+    reserved = reader.string()
+    hash_algorithm = reader.string()
+    if reserved != b"" or hash_algorithm not in (b"sha256", b"sha512"):
         raise SignatureError("invalid signature")
     signature = reader.string()
     reader.end()
@@ -96,4 +121,14 @@ def parse_signature(blob: bytes) -> ParsedSignature:
         raise SignatureError("presence required")
     if flags & ~5:
         raise SignatureError("invalid signature")
-    return ParsedSignature(key_type, public_key, inner, bool(flags & 4), counter)
+    return ParsedSignature(
+        key_type,
+        public_key,
+        inner,
+        bool(flags & 4),
+        counter,
+        namespace,
+        hash_algorithm,
+        flags,
+        signature,
+    )

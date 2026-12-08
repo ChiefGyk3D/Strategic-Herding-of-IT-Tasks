@@ -1,0 +1,90 @@
+"""Bind an approval challenge to a verified security-key signature."""
+
+import base64
+import hashlib
+from dataclasses import dataclass
+
+from . import gate_challenge, gate_signature, gate_store
+
+
+class GateVerifyError(Exception):
+    """A content-free approval refusal."""
+
+
+@dataclass(frozen=True)
+class VerifiedApproval:
+    verified: bool
+    key_fingerprint: str
+    user_present: bool
+    user_verified: bool
+    action_class: str
+    request_digest: str
+
+
+def verify_approval(
+    conn,
+    *,
+    challenge_bytes,
+    signature_bytes,
+    public_key_blob,
+    expected_action_class,
+    expected_request_digest,
+    now,
+    config,
+    verify_signature=None,
+):
+    """Verify the signed challenge before atomically consuming its nonce."""
+    try:
+        signature = gate_signature.parse_signature(signature_bytes)
+    except gate_signature.SignatureError as exc:
+        raise GateVerifyError(str(exc)) from None
+    try:
+        challenge = gate_challenge.parse_challenge(challenge_bytes)
+    except gate_challenge.ChallengeError:
+        raise GateVerifyError("invalid challenge") from None
+    if (
+        challenge["action"] != expected_action_class
+        or challenge["request_sha256"] != expected_request_digest
+    ):
+        raise GateVerifyError("challenge mismatch")
+    if signature.namespace != b"shit-approval":
+        raise GateVerifyError("namespace mismatch")
+    if public_key_blob != signature.public_key_blob:
+        raise GateVerifyError("key mismatch")
+    if verify_signature is None:
+        raise GateVerifyError("no-signature-backend")
+    try:
+        valid = verify_signature(
+            public_key_blob,
+            signature.namespace,
+            challenge_bytes,
+            signature.signature_blob,
+        )
+    except Exception:  # noqa: BLE001 - backend errors must not expose sensitive data
+        raise GateVerifyError("signature invalid") from None
+    if valid is not True:
+        raise GateVerifyError("signature invalid")
+    fingerprint = "SHA256:" + base64.b64encode(
+        hashlib.sha256(public_key_blob).digest()
+    ).rstrip(b"=").decode("ascii")
+    try:
+        result = gate_store.consume_challenge(
+            conn,
+            challenge["nonce"],
+            fingerprint,
+            signature.counter,
+            now,
+            config.get("skew", 0),
+            expected_action_class=expected_action_class,
+            expected_request_digest=expected_request_digest,
+        )
+    except gate_store.GateStoreError as exc:
+        raise GateVerifyError(str(exc)) from None
+    return VerifiedApproval(
+        True,
+        fingerprint,
+        bool(signature.flags & 1),
+        signature.user_verified,
+        result["action_class"],
+        result["request_digest"],
+    )
