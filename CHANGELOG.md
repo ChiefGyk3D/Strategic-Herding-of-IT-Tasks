@@ -1,5 +1,7 @@
 # Changelog
 
+- Restore the crash harness mutation that detects a claim committed without its lease.
+
 - Retry busy or locked dispatch claims up to three attempts within the pass time budget.
 
 - Verify report and idle dispatch failure reasons against their real handlers.
