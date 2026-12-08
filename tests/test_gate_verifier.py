@@ -2,12 +2,12 @@
 
 import base64
 import importlib.util
+import os
 import pathlib
 import shutil
 import subprocess
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -27,17 +27,11 @@ def key_from_signature(signature):
 @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen unavailable")
 class VerifierTests(unittest.TestCase):
     def setUp(self):
-        # The sandbox remaps system ownership; retain the production guard's
-        # mode checks while modeling a trusted system owner in these tests.
-        original_stat = pathlib.Path.stat
-
-        def trusted_stat(path, *args, **kwargs):
-            info = original_stat(path, *args, **kwargs)
-            return SimpleNamespace(
-                st_uid=0, st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino
-            )
-
-        patcher = mock.patch.object(pathlib.Path, "stat", trusted_stat)
+        patcher = mock.patch.object(
+            verifier,
+            "TRUSTED_UIDS",
+            (pathlib.Path("/usr/bin/ssh-keygen").stat().st_uid,),
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -152,7 +146,7 @@ class VerifierTests(unittest.TestCase):
         sig = verifier._FIXTURE.read_bytes()
         args = (key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig)
         with (
-            mock.patch.object(verifier.shutil, "which", return_value=None),
+            mock.patch.object(verifier, "CANDIDATE_PATHS", ()),
             self.assertRaisesRegex(
                 verifier.VerificationError, "^ssh-keygen-capability$"
             ),
@@ -210,19 +204,78 @@ class HandoffTests(unittest.TestCase):
             executable = parent / "ssh-keygen"
             executable.write_bytes(b"fake")
             executable.chmod(0o700)
-            original_stat = pathlib.Path.stat
-
-            def root_owned(path, *args, **kwargs):
-                info = original_stat(path, *args, **kwargs)
-                return SimpleNamespace(
-                    st_uid=0,
-                    st_mode=info.st_mode,
-                    st_dev=info.st_dev,
-                    st_ino=info.st_ino,
-                )
-
             with (
-                mock.patch.object(pathlib.Path, "stat", root_owned),
+                mock.patch.object(verifier, "CANDIDATE_PATHS", (str(executable),)),
+                mock.patch.object(verifier, "_TRUSTED_ROOTS", (directory,)),
+                mock.patch.object(verifier, "TRUSTED_UIDS", (0, os.getuid())),
                 self.assertRaises(verifier.VerificationError),
             ):
-                verifier._identity(str(executable))
+                verifier._identity()
+
+
+class ExecutableTrustTests(unittest.TestCase):
+    def test_library_rejects_executable_argument(self):
+        with self.assertRaises(TypeError):
+            verifier.verify_signature(b"", "test", b"", b"", executable="/bin/false")
+
+    def test_same_user_owner_refused(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = pathlib.Path(directory) / "ssh-keygen"
+            path.write_text("#!/bin/sh\nexit 0\n")
+            path.chmod(0o700)
+            original = os.lstat
+
+            def root_ancestors(item, *args, **kwargs):
+                info = original(item, *args, **kwargs)
+                if str(item) == str(path):
+                    return info
+                values = list(info)
+                values[4] = 0
+                values[0] &= ~0o022
+                return os.stat_result(values)
+
+            with (
+                mock.patch.object(verifier, "CANDIDATE_PATHS", (str(path),)),
+                mock.patch.object(verifier, "_TRUSTED_ROOTS", (directory,)),
+                mock.patch.object(verifier.os, "lstat", side_effect=root_ancestors),
+                self.assertRaises(verifier.VerificationError),
+            ):
+                verifier._identity()
+
+    def test_execution_uses_open_descriptor_after_swap(self):
+        import os
+
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = pathlib.Path(directory) / "ssh-keygen"
+            fixture = verifier._FIXTURE
+            path.write_text('#!/bin/sh\ncmp -s "$6" "' + str(fixture) + '"\n')
+            path.chmod(0o700)
+            replacement = pathlib.Path(directory) / "replacement"
+            replacement.write_text("#!/bin/sh\nexit 1\n")
+            replacement.chmod(0o700)
+            sig = fixture.read_bytes()
+            original_lstat = os.lstat
+
+            def trusted_ancestors(item, *args, **kwargs):
+                info = original_lstat(item, *args, **kwargs)
+                if str(item) in (str(path), directory):
+                    return info
+                values = list(info)
+                values[4] = os.getuid()
+                values[0] &= ~0o022
+                return os.stat_result(values)
+
+            with (
+                mock.patch.object(verifier, "CANDIDATE_PATHS", (str(path),)),
+                mock.patch.object(verifier, "TRUSTED_UIDS", (os.getuid(),)),
+                mock.patch.object(verifier, "_TRUSTED_ROOTS", (directory,)),
+                mock.patch.object(verifier.os, "lstat", side_effect=trusted_ancestors),
+                mock.patch.object(
+                    verifier, "_after_inspect", lambda: os.replace(replacement, path)
+                ),
+            ):
+                self.assertTrue(
+                    verifier.verify_signature(
+                        key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
+                    )
+                )

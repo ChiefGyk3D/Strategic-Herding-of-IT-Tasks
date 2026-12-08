@@ -5,13 +5,16 @@ import binascii
 import hashlib
 import os
 import pathlib
-import shutil
 import stat
 import subprocess
 import tempfile
 
 _NAMESPACE = "shit-approval"
 _MESSAGE = b"SHIT SSHSIG capability test v1\n"
+CANDIDATE_PATHS = ("/usr/bin/ssh-keygen", "/bin/ssh-keygen")
+TRUSTED_UIDS = (0,)
+_TRUSTED_ROOTS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+_after_inspect = None
 _FIXTURE = pathlib.Path(__file__).with_name("approval-capability.sig")
 
 
@@ -31,28 +34,62 @@ def _flip(signature):
     )
 
 
-def _identity(executable):
-    path = shutil.which(executable, path="/usr/bin:/bin")
-    if not path or not os.path.isabs(path):
-        raise VerificationError("ssh-keygen-capability")
-    path = os.path.realpath(path)
-    current = pathlib.Path(path)
+def _identity():
+    """Open and identify a trusted executable; the caller owns the descriptor."""
+    fd = None
     try:
+        candidate = next((p for p in CANDIDATE_PATHS if os.path.exists(p)), None)
+        if candidate is None:
+            raise VerificationError("ssh-keygen-capability")
+        path = os.path.realpath(candidate)
+        if not any(os.path.commonpath((path, root)) == root for root in _TRUSTED_ROOTS):
+            raise VerificationError("ssh-keygen-capability")
+        current = pathlib.Path(path)
         for item in (current, *current.parents):
-            info = item.stat()
-            if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+            info = os.lstat(item)
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or info.st_uid not in TRUSTED_UIDS
+                or info.st_mode & 0o022
+            ):
                 raise VerificationError("ssh-keygen-capability")
-        info = current.stat()
+        info = os.lstat(path)
         if not stat.S_ISREG(info.st_mode):
             raise VerificationError("ssh-keygen-capability")
-        return {
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        opened = os.fstat(fd)
+        if (
+            (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino)
+            or opened.st_uid not in TRUSTED_UIDS
+            or opened.st_mode & 0o022
+            or not stat.S_ISREG(opened.st_mode)
+        ):
+            raise VerificationError("ssh-keygen-capability")
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+        os.lseek(fd, 0, os.SEEK_SET)
+        if not os.path.isdir("/proc/self/fd"):
+            raise VerificationError("no-fd-exec")
+        result = {
             "realpath": path,
-            "st_dev": info.st_dev,
-            "st_ino": info.st_ino,
-            "sha256": hashlib.sha256(current.read_bytes()).hexdigest(),
+            "st_dev": opened.st_dev,
+            "st_ino": opened.st_ino,
+            "sha256": digest.hexdigest(),
+            "uid": opened.st_uid,
         }
-    except OSError:
+        return fd, result
+    except (OSError, ValueError):
+        if fd is not None:
+            os.close(fd)
         raise VerificationError("ssh-keygen-capability") from None
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
 
 
 def _write_entry(fd, name, data):
@@ -82,7 +119,7 @@ def _check(executable, directory, namespace, message, signature):
         created.append(names[2])
         result = subprocess.run(
             [
-                executable,
+                "ssh-keygen",
                 "-Y",
                 "check-novalidate",
                 "-n",
@@ -90,6 +127,8 @@ def _check(executable, directory, namespace, message, signature):
                 "-s",
                 str(pathlib.Path(directory) / names[1]),
             ],
+            executable=f"/proc/self/fd/{executable}",
+            pass_fds=(executable,),
             input=message,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -127,13 +166,12 @@ def _key(signature):
         return None
 
 
-def verify_signature(
-    public_key_blob, namespace, message, signature_blob, executable="ssh-keygen"
-):
+def verify_signature(public_key_blob, namespace, message, signature_blob):
     """Verify an SSHSIG against the exact enrolled public-key blob."""
-    identity = _identity(executable)
-    executable = identity["realpath"]
+    executable, _identity_record = _identity()
     try:
+        if _after_inspect is not None:
+            _after_inspect()
         with tempfile.TemporaryDirectory() as directory:
             try:
                 fixture = _FIXTURE.read_bytes()
@@ -175,6 +213,8 @@ def verify_signature(
                 raise VerificationError("ssh-keygen-failed") from None
     except OSError:
         raise VerificationError("ssh-keygen-capability") from None
+    finally:
+        os.close(executable)
 
 
 def inspect_signature(public_path, message_path, signature_path):

@@ -45,7 +45,7 @@ import os, sys
 if len(sys.argv) == 6 and sys.argv[2] == 'inspect':
     sys.path.insert(0, {str(ROOT)!r})
     from tools import verify_ssh_approval as v
-    v._identity = lambda _: {{'realpath': '/fake'}}
+    v._identity = lambda: (os.open(os.devnull, os.O_RDONLY), {{'realpath': '/fake'}})
     calls = iter((0, 1, 1))
     v._check = lambda *args: next(calls)
     try:

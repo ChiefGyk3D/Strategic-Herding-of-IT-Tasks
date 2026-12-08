@@ -85,3 +85,5 @@ trusted boundary, enrollment, replay and recovery behavior; neither the
 review nor the physical-key experiment has been completed by these tests.
 
 The verification seam is `verify_signature(public_key_blob: bytes, namespace: str, message: bytes, signature_blob: bytes) -> bool`. The namespace is ASCII; the signature blob is the complete armored SSHSIG.
+
+The experimental verifier selects only fixed system candidates and requires root ownership and no group or world write permission on the resolved executable and every ancestor, including sticky directories. It opens and hashes the executable and runs the capability checks and verification through its descriptor. Descriptor execution currently requires Linux `/proc/self/fd`; absence fails with `no-fd-exec`. Executable identity is returned internally by the identity check; no audit record is yet persisted. This does not establish an independent authorization boundary.
