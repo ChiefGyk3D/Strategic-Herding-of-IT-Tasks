@@ -5,6 +5,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
+from claim_recorder import record_claim_calls
 from test_config import GOOD
 from test_store_queue_adapter import AdapterCase
 
@@ -788,6 +789,7 @@ class DispatchTests(AdapterCase):
         with (
             mock.patch.object(dispatch, "after_initial_status", snapshot, create=True),
             mock.patch.object(store_queue, "claim", side_effect=claim),
+            record_claim_calls() as calls,
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             futures = [
@@ -802,13 +804,22 @@ class DispatchTests(AdapterCase):
                 for _ in range(2)
             ]
             results = [future.result(timeout=60) for future in futures]
+        message = f"results={results!r} calls={calls!r}"
         self.assertCountEqual(
-            [item[0] for item in seen], [f"t{i:02}" for i in range(12)]
+            [item[0] for item in seen], [f"t{i:02}" for i in range(12)], msg=message
         )
-        self.assertTrue(all(lease_id == claimed_id for _, lease_id, claimed_id in seen))
-        self.assertEqual(sum(result["counts"]["exported"] for result in results), 12)
-        self.assertTrue(all(result["counts"]["failed"] == 0 for result in results))
-        self.assertEqual(sum(result["counts"]["contended"] for result in results), 12)
+        self.assertTrue(
+            all(lease_id == claimed_id for _, lease_id, claimed_id in seen), msg=message
+        )
+        self.assertEqual(
+            sum(result["counts"]["exported"] for result in results), 12, msg=message
+        )
+        self.assertTrue(
+            all(result["counts"]["failed"] == 0 for result in results), msg=message
+        )
+        self.assertEqual(
+            sum(result["counts"]["contended"] for result in results), 12, msg=message
+        )
         self.consistent()
 
     def test_capacity_leaves_remaining_ready(self):
@@ -896,6 +907,26 @@ class DispatchCLITests(AdapterCase):
         finally:
             conn.close()
 
+    def test_ambiguous_claim_with_readable_lease_is_contended_and_not_replayed(self):
+        self.task("a")
+        real_claim = store_queue.claim
+
+        def ambiguous(*args, **kwargs):
+            real_claim(*args, **kwargs)
+            raise sqlite3.OperationalError("database is locked")
+
+        with (
+            mock.patch.object(store_queue, "claim", side_effect=ambiguous),
+            record_claim_calls() as calls,
+        ):
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), config={}
+            )
+        self.assertEqual(result["entries"], (("a", "contended", "claimed-elsewhere"),))
+        self.assertEqual(sum(c["call"] == "claim" for c in calls), 1)
+        self.assertIn("OperationalError", calls[0]["exception"])
+        self.assertIn(self.status()["a"]["state"], ("dispatched", "running"))
+
     def test_simultaneous_cli_passes_exit_zero(self):
         import io
 
@@ -919,21 +950,31 @@ class DispatchCLITests(AdapterCase):
         with (
             mock.patch.object(dispatch, "after_initial_status", barrier.wait),
             mock.patch.object(dispatch, "exporter_factory_hook", lambda p, d: export),
+            record_claim_calls() as calls,
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             results = [
                 future.result(timeout=60)
                 for future in (pool.submit(invoke), pool.submit(invoke))
             ]
-        self.assertEqual([result[0] for result in results], [0, 0], msg=repr(results))
-        self.assertCountEqual(seen, [f"t{i}" for i in range(4)], msg=repr(results))
+        self.assertEqual(
+            [result[0] for result in results],
+            [0, 0],
+            msg=f"results={results!r} calls={calls!r}",
+        )
+        self.assertCountEqual(
+            seen,
+            [f"t{i}" for i in range(4)],
+            msg=f"results={results!r} calls={calls!r}",
+        )
         self.assertTrue(
-            all("failed=0" in result[1] for result in results), msg=repr(results)
+            all("failed=0" in result[1] for result in results),
+            msg=f"results={results!r} calls={calls!r}",
         )
         self.assertEqual(
             sum(result[1].count("contended claimed-elsewhere") for result in results),
             4,
-            msg=repr(results),
+            msg=f"results={results!r} calls={calls!r}",
         )
 
     def test_restrictive_umask_refuses_before_claim(self):
@@ -2251,6 +2292,7 @@ class RoundTwoTests(AdapterCase):
 
         with (
             mock.patch.object(dispatch, "before_plan_link", hook),
+            record_claim_calls() as calls,
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             first = pool.submit(
@@ -2262,16 +2304,21 @@ class RoundTwoTests(AdapterCase):
                 dispatch.dispatch_pass, self.proj, export, now=self.tick()
             )
             results = [first.result(), second.result()]
+        message = f"results={results!r} calls={calls!r}"
         self.assertEqual(
-            sorted(p.name for p in (self.repo / ".shit/exports").iterdir()), ["a.json"]
+            sorted(p.name for p in (self.repo / ".shit/exports").iterdir()),
+            ["a.json"],
+            msg=message,
         )
         self.assertEqual(
             self.status()["a"]["state"],
             "failed" if results[1]["counts"]["failed"] else "running",
+            msg=message,
         )
         self.assertEqual(
             sum(r["counts"]["exported"] for r in results),
             int(results[1]["counts"]["exported"]),
+            msg=message,
         )
 
     def test_verification_survives_concurrent_newer_queue_event(self):
