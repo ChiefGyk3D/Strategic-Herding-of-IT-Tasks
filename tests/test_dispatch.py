@@ -23,6 +23,44 @@ SUMMARY_KEYS = (
 
 
 class DispatchTests(AdapterCase):
+    def test_stale_snapshot_after_completed_pass(self):
+        for i in range(4):
+            self.task(f"t{i}")
+        old = self.tick()
+        newer = self.tick()
+        snapshot = threading.Event()
+        resume = threading.Event()
+
+        def hook():
+            if threading.current_thread().name == "stale-pass":
+                snapshot.set()
+                self.assertTrue(resume.wait(30))
+
+        result = []
+
+        def stale():
+            result.append(
+                dispatch.dispatch_pass(self.proj, lambda *_: None, now=old, config={})
+            )
+
+        with mock.patch.object(dispatch, "after_initial_status", hook):
+            thread = threading.Thread(target=stale, name="stale-pass")
+            thread.start()
+            self.assertTrue(snapshot.wait(30))
+            try:
+                first = dispatch.dispatch_pass(
+                    self.proj, lambda *_: None, now=newer, config={}
+                )
+            finally:
+                resume.set()
+                thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(first["counts"]["exported"], 4)
+        for i in reversed(range(4)):
+            entry = (f"t{i}", "contended", "claimed-elsewhere")
+            print("stale running:", entry, result[0]["entries"][i])
+            self.assertEqual(result[0]["entries"][i], entry)
+
     def test_real_lock_retry_and_contention(self):
         for contender in (False, True):
             with self.subTest(contender=contender):

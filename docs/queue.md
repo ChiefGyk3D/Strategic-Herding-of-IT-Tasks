@@ -69,7 +69,7 @@ The dispatcher claims the first `draft` step as the `dispatcher` script; apply a
 | `capacity` | Provider capacity prevented the claim. |
 | `claimed-elsewhere` | Another pass changed the task before this pass claimed it. |
 
-The summary line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`. Only failed entries cause exit 3; contention does not. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
+The summary line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`. Only failed entries cause exit 3; contention does not. Claim errors are classified using the recorded task state without running clock-dependent maintenance. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
 
 A `shit dispatch --dry-run` previews routing and export outcomes from the current read-only queue snapshot without claiming or maintaining the store. Its results may change before a real pass. The preview does not yet account for configured provider capacity and cannot predict maintenance or export failures. Plan digest pinning is not yet available.
 

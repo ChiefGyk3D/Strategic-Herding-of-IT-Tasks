@@ -1,5 +1,7 @@
 # Changelog
 
+- Classify stale dispatch claims using the recorded queue state.
+
 - Restore the crash harness mutation that detects a claim committed without its lease.
 
 - Retry mapped and raw busy or locked dispatch claims up to three attempts, capping each claim timeout to the remaining pass budget.

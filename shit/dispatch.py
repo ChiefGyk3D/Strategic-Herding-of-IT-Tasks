@@ -329,10 +329,15 @@ def dispatch_pass(
                 break
             except Exception as exc:  # noqa: BLE001 - isolate tasks without exposing details
                 try:
-                    state = store_queue.lease(project, task_id, **options()) or {}
+                    state = (
+                        store_queue.current_lease(
+                            project, task_id, busy_timeout_ms=busy_timeout_ms
+                        )
+                        or {}
+                    )
                 except Exception:  # noqa: BLE001 - unreadable is not proof of contention
                     state = {}
-                if state.get("state") and state["state"] != "ready":
+                if state.get("state") in set(queue_records.STATES) - {"ready"}:
                     outcome = ("contended", "claimed-elsewhere")
                     break
                 busy = store.is_busy_error(exc)
@@ -346,10 +351,15 @@ def dispatch_pass(
                 sleep(min(0.02 * (attempt + 1), remaining))
                 if clock() - started >= max_seconds:
                     try:
-                        state = store_queue.lease(project, task_id, **options()) or {}
+                        state = (
+                            store_queue.current_lease(
+                                project, task_id, busy_timeout_ms=busy_timeout_ms
+                            )
+                            or {}
+                        )
                     except Exception:  # noqa: BLE001 - unreadable is not proof of contention
                         state = {}
-                    if state.get("state") and state["state"] != "ready":
+                    if state.get("state") in set(queue_records.STATES) - {"ready"}:
                         outcome = ("contended", "claimed-elsewhere")
                     else:
                         stop_reason = "time-limit"
