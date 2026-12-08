@@ -1401,6 +1401,12 @@ def _check_header(conn):
         raise ShitError(FAILED_CLOSED)
     if version == 1 and fingerprint(conn) == PINNED_FINGERPRINT_V1:
         raise SchemaVersionError("schema 1 is older; migration required")
+    if version in (2, 3) and fingerprint(conn) == (
+        PINNED_FINGERPRINT_V2 if version == 2 else PINNED_FINGERPRINT_V3
+    ):
+        raise SchemaVersionError(
+            "older schema; run shit store migrate --backup-dir BACKUPDIR"
+        )
     if version > SCHEMA_VERSION:
         raise SchemaVersionError("schema is newer than supported")
     if version != SCHEMA_VERSION:

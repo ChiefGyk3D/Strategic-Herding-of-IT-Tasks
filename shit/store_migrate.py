@@ -154,7 +154,9 @@ def migrate_v1_to_v2(
                 raise
 
 
-def migrate_v2_to_v3(conn, *, _after_statement=None):
+def migrate_v2_to_v3(
+    conn, *, expect_snapshot_sha256=None, before_commit=None, _after_statement=None
+):
     """Add approval bookkeeping atomically to a verified version 2 store."""
     if conn.in_transaction:
         raise MigrationRefused(MESSAGES["transaction"])
@@ -164,6 +166,8 @@ def migrate_v2_to_v3(conn, *, _after_statement=None):
         store.migration_begin(conn)
         precheck_v2(conn)
         before = _snapshot(conn)
+        if expect_snapshot_sha256 is not None:
+            _require(snapshot_digest(before) == expect_snapshot_sha256, "changed")
         store.migration_add_gate_tables(conn, _after_statement)
         _require(not store.migration_foreign_key_check(conn), "foreign_keys")
         _require(store.migration_integrity_check(conn) == [("ok",)], "integrity")
@@ -177,6 +181,11 @@ def migrate_v2_to_v3(conn, *, _after_statement=None):
             not store.verify(conn) and not store.verify_tasks(conn), "reconciliation"
         )
         store.migration_set_v3(conn)
+        if before_commit is not None:
+            try:
+                before_commit()
+            except BaseException:  # noqa: BLE001
+                raise MigrationRefused(MESSAGES["unexpected"]) from None
         store.migration_commit(conn)
     except BaseException as exc:
         if conn.in_transaction:
@@ -189,7 +198,7 @@ def migrate_v2_to_v3(conn, *, _after_statement=None):
         raise MigrationRefused(MESSAGES["unexpected"]) from None
 
 
-def migrate_v3_to_v4(conn):
+def migrate_v3_to_v4(conn, *, expect_snapshot_sha256=None, before_commit=None):
     """Add recovery bookkeeping to a verified v3 store atomically."""
     if conn.in_transaction:
         raise MigrationRefused(MESSAGES["transaction"])
@@ -201,6 +210,8 @@ def migrate_v3_to_v4(conn):
         _require(store.migration_version(conn) == 3, "version")
         _require(store.fingerprint(conn) == store.PINNED_FINGERPRINT_V3, "schema")
         before = _snapshot(conn)
+        if expect_snapshot_sha256 is not None:
+            _require(snapshot_digest(before) == expect_snapshot_sha256, "changed")
         store.migration_add_gate_actions(conn)
         _require(not store.migration_foreign_key_check(conn), "foreign_keys")
         _require(store.migration_integrity_check(conn) == [("ok",)], "integrity")
@@ -211,6 +222,11 @@ def migrate_v3_to_v4(conn):
             not store.verify(conn) and not store.verify_tasks(conn), "reconciliation"
         )
         store.migration_set_v4(conn)
+        if before_commit is not None:
+            try:
+                before_commit()
+            except BaseException:  # noqa: BLE001
+                raise MigrationRefused(MESSAGES["unexpected"]) from None
         store.migration_commit(conn)
     except BaseException as exc:
         if conn.in_transaction:
