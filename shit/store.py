@@ -47,6 +47,8 @@ from .project import _os_error, refuse_prune_marker
 
 def is_busy_error(exc):
     """Identify transient SQLite lock contention without exposing error text."""
+    if isinstance(exc, ShitError):
+        return exc.code == BUSY
     if not isinstance(exc, sqlite3.OperationalError):
         return False
     code = getattr(exc, "sqlite_errorcode", None)

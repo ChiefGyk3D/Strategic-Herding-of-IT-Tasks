@@ -93,3 +93,5 @@ Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items a
 Report and idle dispatch failures use fixed reason classes based on where the failure occurred: exporter-unavailable, queue-error, config-invalid, or internal. Exception details are not printed.
 
 A dispatch failure leaves the report result or idle verdict and its exit code unchanged.
+
+Dispatch retries a busy or locked claim at most three times. Before each claim it caps the SQLite busy timeout to the remaining pass budget (at least one millisecond); when the budget is exhausted before a claim, the pass stops with `time-limit` and leaves the task ready.

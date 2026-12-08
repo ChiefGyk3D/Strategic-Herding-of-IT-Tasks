@@ -295,18 +295,33 @@ def dispatch_pass(
                 for provider in providers:
                     if provider is not None:
                         request["provider"] = provider
+                    remaining = max_seconds - (clock() - started)
+                    if remaining <= 0:
+                        stop_reason = "time-limit"
+                        break
+                    claim_options = options()
+                    configured = (
+                        store.DEFAULT_BUSY_TIMEOUT_MS
+                        if busy_timeout_ms is None
+                        else busy_timeout_ms
+                    )
+                    claim_options["busy_timeout_ms"] = max(
+                        1, min(configured, int(remaining * 1000))
+                    )
                     try:
                         lease = store_queue.claim(
                             project,
                             request,
                             provider_policy=provider_policy,
-                            **options(),
+                            **claim_options,
                         )
                         break
                     except store.ProviderCapacityError:
                         continue
                 else:
                     raise store.ProviderCapacityError()
+                if stop_reason == "time-limit":
+                    break
                 break
             except store.ProviderCapacityError:
                 outcome = ("held-for-capacity", "capacity")
@@ -322,7 +337,10 @@ def dispatch_pass(
                     break
                 busy = store.is_busy_error(exc)
                 remaining = max_seconds - (clock() - started)
-                if not busy or attempt == 2 or remaining <= 0:
+                if busy and remaining <= 0:
+                    stop_reason = "time-limit"
+                    break
+                if not busy or attempt == 2:
                     outcome = ("failed", "queue")
                     break
                 sleep(min(0.02 * (attempt + 1), remaining))
@@ -331,12 +349,13 @@ def dispatch_pass(
                         state = store_queue.lease(project, task_id, **options()) or {}
                     except Exception:  # noqa: BLE001 - unreadable is not proof of contention
                         state = {}
-                    outcome = (
-                        ("contended", "claimed-elsewhere")
-                        if state.get("state") and state["state"] != "ready"
-                        else ("failed", "queue")
-                    )
+                    if state.get("state") and state["state"] != "ready":
+                        outcome = ("contended", "claimed-elsewhere")
+                    else:
+                        stop_reason = "time-limit"
                     break
+        if stop_reason == "time-limit" and outcome is None:
+            break
         if outcome is not None:
             entries.append((task_id, *outcome))
             if stop_reason:

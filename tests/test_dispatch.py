@@ -23,6 +23,139 @@ SUMMARY_KEYS = (
 
 
 class DispatchTests(AdapterCase):
+    def test_real_lock_retry_and_contention(self):
+        for contender in (False, True):
+            with self.subTest(contender=contender):
+                task = "b" if contender else "a"
+                self.task(task)
+                conn = dispatch.store.connect(self.proj)
+                released = threading.Event()
+                exporter = mock.Mock()
+                at = self.tick()
+
+                def sleep(
+                    _delay,
+                    released=released,
+                    conn=conn,
+                    contender=contender,
+                    task=task,
+                    at=at,
+                ):
+                    released.set()
+                    conn.execute("ROLLBACK")
+                    if contender:
+                        store_queue.claim(
+                            self.proj,
+                            {
+                                "task_id": task,
+                                "step": "draft",
+                                "worker": "other",
+                                "worker_kind": "human",
+                            },
+                            now=at,
+                            config={},
+                        )
+
+                try:
+                    with mock.patch.object(
+                        dispatch,
+                        "after_initial_status",
+                        side_effect=lambda conn=conn: conn.execute("BEGIN IMMEDIATE"),
+                    ):
+                        result = dispatch.dispatch_pass(
+                            self.proj,
+                            exporter,
+                            now=at,
+                            config={},
+                            busy_timeout_ms=50,
+                            sleep=sleep,
+                        )
+                finally:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    conn.close()
+                self.assertTrue(released.is_set())
+                expected = (
+                    (task, "contended", "claimed-elsewhere")
+                    if contender
+                    else (task, "exported", None)
+                )
+                self.assertIn(expected, result["entries"])
+                self.assertEqual(exporter.call_count, 0 if contender else 1)
+
+    def test_real_lock_exhaustion_leaves_ready(self):
+        self.task("a")
+        conn = dispatch.store.connect(self.proj)
+        sleeps = []
+        try:
+            with mock.patch.object(
+                dispatch,
+                "after_initial_status",
+                side_effect=lambda: conn.execute("BEGIN IMMEDIATE"),
+            ):
+                result = dispatch.dispatch_pass(
+                    self.proj,
+                    mock.Mock(),
+                    now=self.tick(),
+                    config={},
+                    busy_timeout_ms=50,
+                    sleep=sleeps.append,
+                )
+        finally:
+            conn.execute("ROLLBACK")
+            conn.close()
+        self.assertEqual(result["entries"], (("a", "failed", "queue"),))
+        self.assertEqual(sleeps, [0.02, 0.04])
+        self.assertEqual(self.status()["a"]["state"], "ready")
+        import io
+
+        from shit import cli_dispatch
+
+        with mock.patch.object(dispatch, "run_configured_pass", return_value=result):
+            code = cli_dispatch.main(
+                [], cwd=str(self.repo), stdout=io.StringIO(), stderr=io.StringIO()
+            )
+        self.assertEqual(code, 3)
+
+    def test_claim_timeout_bounded_by_remaining_budget(self):
+        self.task("a")
+        with mock.patch.object(store_queue, "claim", side_effect=RuntimeError) as claim:
+            dispatch.dispatch_pass(
+                self.proj,
+                mock.Mock(),
+                now=self.tick(),
+                config={},
+                max_seconds=1,
+                clock=lambda: 0.25,
+            )
+        self.assertLessEqual(claim.call_args.kwargs["busy_timeout_ms"], 1000)
+
+    def test_deadline_before_retry_stops_without_claim(self):
+        self.task("a")
+        elapsed = [0.0]
+
+        def sleep(_delay):
+            elapsed[0] = 1.0
+
+        with mock.patch.object(
+            store_queue,
+            "claim",
+            side_effect=sqlite3.OperationalError("database is locked"),
+        ) as claim:
+            result = dispatch.dispatch_pass(
+                self.proj,
+                mock.Mock(),
+                now=self.tick(),
+                config={},
+                max_seconds=1,
+                clock=lambda: elapsed[0],
+                sleep=sleep,
+            )
+        self.assertEqual(claim.call_count, 1)
+        self.assertEqual(result["reason"], "time-limit")
+        self.assertEqual(result["stopped_early"], 1)
+        self.assertEqual(self.status()["a"]["state"], "ready")
+
     def test_busy_claim_retries_and_exports(self):
         self.task("a")
         original = store_queue.claim
@@ -537,7 +670,7 @@ class DispatchTests(AdapterCase):
     def test_time_limit_uses_monotonic_clock(self):
         for name in ("a", "b"):
             self.task(name)
-        times = iter([0, 0, 2])
+        times = iter([0, 0, 0, 2])
         result = dispatch.dispatch_pass(
             self.proj,
             lambda *_: None,
