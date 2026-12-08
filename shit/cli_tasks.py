@@ -29,6 +29,8 @@ from . import (
     backend_name,
     check,
     commands,
+    config,
+    dispatch,
     file_backend_state,
     hooks,
     idle,
@@ -127,6 +129,7 @@ def _evidence_args(a):
 
 
 def _report_args(a):
+    a.add_argument("--no-dispatch", action="store_true")
     a.add_argument("--outcome", required=True, choices=artifacts.OUTCOMES)
     a.add_argument("--summary", required=True)
     a.add_argument("--evidence", action="append", default=[])
@@ -285,9 +288,8 @@ def _evidence_run(ns):
 
 
 def _report_run(ns):
-    return _with_project(
-        ns,
-        lambda p, selected: selected.records.add_report(
+    def record(p, selected):
+        result = selected.records.add_report(
             p,
             task_id=ns.task,
             report_id=ns.id,
@@ -303,8 +305,27 @@ def _report_run(ns):
             gated_findings=ns.gated_findings,
             gated_rework_rounds=ns.gated_rework_rounds,
             **_timeout(selected),
-        ),
-    )
+        )
+        if not ns.no_dispatch:
+            try:
+                settings = config.read_in(p) or {}
+                if settings.get("dispatch", {}).get("on_report", False):
+                    summary = dispatch.run_configured_pass(p, trigger="report")
+                    ns.dispatch_line = dispatch.format_summary(summary)
+            except config.ContractError:
+                ns.dispatch_line = "not run (reason config-invalid)"
+            except ShitError as exc:
+                reason = (
+                    "exporter-unavailable"
+                    if exc.code == PRECONDITION
+                    else "queue-error"
+                )
+                ns.dispatch_line = f"not run (reason {reason})"
+            except Exception:  # noqa: BLE001 - report result must survive dispatch failures
+                ns.dispatch_line = "not run (reason internal)"
+        return result
+
+    return _with_project(ns, record)
 
 
 def _review_run(ns):
@@ -394,6 +415,8 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
         out.write(
             json.dumps(result, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
         )
+        if getattr(ns, "dispatch_line", None):
+            out.write("dispatch (report): " + ns.dispatch_line + "\n")
         return OK
     except SystemExit as exc:  # argparse --help
         return exc.code if isinstance(exc.code, int) else USAGE

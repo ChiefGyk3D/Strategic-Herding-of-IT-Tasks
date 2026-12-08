@@ -98,20 +98,25 @@ def run_configured_pass(
     """Run one configured pass; exporter is an in-process test seam."""
     if trigger not in ("cli", "report", "idle"):
         raise ValueError("invalid dispatch trigger")
-    settings = config_mod.read_in(project) or {}
+    settings = (
+        config_mod.read_in(project, dispatch_defaults=False)
+        if trigger == "report"
+        else config_mod.read_in(project)
+    ) or {}
     bounds = settings.get("dispatch", {})
+    default_limit, default_seconds = (10, 5) if trigger == "report" else (100, 60)
     for value, kind in ((limit, "dispatch_limit"), (max_seconds, "dispatch_seconds")):
         if value is not None:
             config_mod._check_value(kind, value)
     limit = (
-        min(limit, bounds.get("limit", 100))
+        min(limit, bounds.get("limit", default_limit))
         if limit is not None
-        else bounds.get("limit", 100)
+        else bounds.get("limit", default_limit)
     )
     max_seconds = (
-        min(max_seconds, bounds.get("max_seconds", 60))
+        min(max_seconds, bounds.get("max_seconds", default_seconds))
         if max_seconds is not None
-        else bounds.get("max_seconds", 60)
+        else bounds.get("max_seconds", default_seconds)
     )
     if now is None:
         from .commands import _now

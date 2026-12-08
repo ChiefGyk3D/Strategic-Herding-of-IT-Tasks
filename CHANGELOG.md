@@ -1,5 +1,7 @@
 # Changelog
 
+- Optionally dispatch ready work after adding a report, with bounded execution and an independent summary.
+
 - Route CLI dispatch through one configured, bounded pass.
 
 - Dispatch uses one provider policy snapshot and routes using valid brief roles and models.

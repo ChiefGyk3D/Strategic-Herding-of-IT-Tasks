@@ -77,3 +77,5 @@ For live passes, supply `now` as a clock callable; a fixed value is for tests on
 Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.
 
 Dispatch checks export directory capacity before claiming tasks. It refuses read-only filesystems and filesystems with no available blocks. It verifies each exported task’s lease with a single-task read and removes its own temporary plan after an early export failure.
+
+When `[dispatch] on_report = true`, adding a report runs one pass after the report is recorded. The pass is bounded by `[dispatch] limit` and `max_seconds`, defaulting to 10 items and 5 seconds when unset. Its summary does not change the report result; `--no-dispatch` skips it.

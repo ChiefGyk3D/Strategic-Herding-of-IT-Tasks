@@ -254,6 +254,7 @@ The dispatcher reads this table and `[routing]` from the validated project `conf
 | `limit` | `100` | Maximum items per pass, 1 to 1000. |
 | `max_seconds` | `60` | Maximum elapsed seconds before starting another item, 1 to 3600. |
 | `lease_seconds` | `900` | Duration requested for each claim, 60 to 86400 seconds. |
+| `on_report` | `false` | Run a bounded dispatch pass after adding a report. |
 | `task_class` | `implementer-well-specified` | Known routing task class used for each dispatch. |
 
 `[run] adapter` selects the adapter for dispatch: `prompt`, `codex`, `claude`,
@@ -264,3 +265,5 @@ must not be a symlink or writable by group or others. Exported plans are as
 sensitive as their briefs.
 
 Dispatch uses one validated configuration snapshot for routing and plan export. Provider instances are tried in their configured order.
+
+Report-triggered passes use `[dispatch] limit` and `max_seconds`, defaulting to 10 items and 5 seconds when unset; an exporter already running may exceed the time bound.

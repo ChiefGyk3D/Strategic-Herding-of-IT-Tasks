@@ -62,3 +62,5 @@ The first line is `exported=N failed=N held=N held-for-capacity=N contended=N st
 For the optional external plan launcher, see [launcher.md](launcher.md). It is not installed with the package.
 
 Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.
+
+`shit report add` optionally runs a bounded dispatch pass when `[dispatch] on_report` is true. Use `--no-dispatch` to skip it. The report result is unchanged if dispatch fails.
