@@ -1,5 +1,7 @@
 # Changelog
 
+- Retry busy or locked dispatch claims up to three attempts within the pass time budget.
+
 - Verify report and idle dispatch failure reasons against their real handlers.
 
 - Classify report and idle dispatch failures by their origin.

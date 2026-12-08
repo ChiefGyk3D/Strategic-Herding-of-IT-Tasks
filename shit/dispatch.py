@@ -187,6 +187,7 @@ def dispatch_pass(
     now,
     max_seconds=None,
     clock=time.monotonic,
+    sleep=time.sleep,
     capacity=None,
     config=None,
     provider_policy=None,
@@ -283,37 +284,63 @@ def dispatch_pass(
             "worker": "dispatcher",
             "worker_kind": "script",
         }
-        try:
-            providers = (
-                (provider_policy.instances or (None,))
-                if provider_policy is not None
-                else (None,)
-            )
-            for provider in providers:
-                if provider is not None:
-                    request["provider"] = provider
+        providers = (
+            (provider_policy.instances or (None,))
+            if provider_policy is not None
+            else (None,)
+        )
+        outcome = None
+        for attempt in range(3):
+            try:
+                for provider in providers:
+                    if provider is not None:
+                        request["provider"] = provider
+                    try:
+                        lease = store_queue.claim(
+                            project,
+                            request,
+                            provider_policy=provider_policy,
+                            **options(),
+                        )
+                        break
+                    except store.ProviderCapacityError:
+                        continue
+                else:
+                    raise store.ProviderCapacityError()
+                break
+            except store.ProviderCapacityError:
+                outcome = ("held-for-capacity", "capacity")
+                stop_reason = "capacity"
+                break
+            except Exception as exc:  # noqa: BLE001 - isolate tasks without exposing details
                 try:
-                    lease = store_queue.claim(
-                        project, request, provider_policy=provider_policy, **options()
+                    state = store_queue.lease(project, task_id, **options()) or {}
+                except Exception:  # noqa: BLE001 - unreadable is not proof of contention
+                    state = {}
+                if state.get("state") and state["state"] != "ready":
+                    outcome = ("contended", "claimed-elsewhere")
+                    break
+                busy = store.is_busy_error(exc)
+                remaining = max_seconds - (clock() - started)
+                if not busy or attempt == 2 or remaining <= 0:
+                    outcome = ("failed", "queue")
+                    break
+                sleep(min(0.02 * (attempt + 1), remaining))
+                if clock() - started >= max_seconds:
+                    try:
+                        state = store_queue.lease(project, task_id, **options()) or {}
+                    except Exception:  # noqa: BLE001 - unreadable is not proof of contention
+                        state = {}
+                    outcome = (
+                        ("contended", "claimed-elsewhere")
+                        if state.get("state") and state["state"] != "ready"
+                        else ("failed", "queue")
                     )
                     break
-                except store.ProviderCapacityError:
-                    continue
-            else:
-                raise store.ProviderCapacityError()
-        except store.ProviderCapacityError:
-            entries.append((task_id, "held-for-capacity", "capacity"))
-            stop_reason = "capacity"
-            break
-        except Exception:  # noqa: BLE001 - isolate each task without exposing exception text
-            try:
-                state = store_queue.lease(project, task_id, **options()) or {}
-            except Exception:  # noqa: BLE001 - an unreadable status is not proof of contention
-                state = {}
-            if state.get("state") and state["state"] != "ready":
-                entries.append((task_id, "contended", "claimed-elsewhere"))
-            else:
-                entries.append((task_id, "failed", "queue"))
+        if outcome is not None:
+            entries.append((task_id, *outcome))
+            if stop_reason:
+                break
             continue
         active += 1
         presented = {key: lease[key] for key in ("task_id", "lease_id", "generation")}
