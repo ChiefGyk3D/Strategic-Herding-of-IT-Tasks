@@ -1876,3 +1876,37 @@ class RoundTwoTests(AdapterCase):
         self.assertEqual(result["counts"]["exported"], 2)
         self.assertGreater(leases[1]["claimed_at"], leases[0]["claimed_at"])
         self.assertGreater(leases[1]["expires_at"], leases[0]["expires_at"])
+
+
+class BatchTwoTests(AdapterCase):
+    def make_task(self, name, text=None):
+        from _helpers import BRIEF
+
+        self.task(name)
+        (self.repo / '.shit' / 'briefs').mkdir(exist_ok=True)
+        self.proj.create_exclusive(f'briefs/{name}.md', (BRIEF if text is None else text).encode())
+
+    def test_omitted_policy_uses_snapshot(self):
+        for name in ('a', 'b'):
+            self.make_task(name)
+        settings = {'queue_providers': {'instances': ['p'], 'caps': {'p': 1}}}
+        result = dispatch.dispatch_pass(self.proj, lambda *_: None, now=self.tick(), config=settings)
+        self.assertEqual(result['entries'][0][1], 'exported')
+        self.assertEqual(result['entries'][1][1], 'held-for-capacity')
+
+    def test_web_role_and_model_before_start(self):
+        from _helpers import BRIEF
+
+        self.make_task('a', BRIEF.replace('role: implementer', 'role: researcher'))
+        settings = {'dispatch': {'task_class': 'web-read'}, 'routing': {'web_read_roles': ['researcher']}}
+        result = dispatch.dispatch_pass(self.proj, lambda *_: None, now=self.tick(), config=settings)
+        self.assertEqual(result['entries'][0][1], 'exported')
+
+    def test_unconfirmed_hold_counts_capacity(self):
+        for name in ('a', 'b'):
+            self.make_task(name)
+        settings = {'dispatch': {'task_class': 'web-read'}, 'routing': {'web_read_roles': []}}
+        with mock.patch.object(store_queue, 'hold', side_effect=RuntimeError()):
+            result = dispatch.dispatch_pass(self.proj, lambda *_: None, now=self.tick(), config=settings, capacity=1)
+        self.assertEqual(result['entries'], (('a', 'failed', 'queue-unconfirmed'),))
+        self.assertEqual(result['reason'], 'capacity')
