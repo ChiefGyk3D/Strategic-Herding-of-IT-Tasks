@@ -82,6 +82,16 @@ def broken_links(page_path, text):
 
 
 class Coverage(unittest.TestCase):
+    def test_store_docs_distinguish_task_adoption_and_provider_capacity(self):
+        page = (DOCS / "store.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "An interrupted task body may be adopted with its original timestamp", page
+        )
+        self.assertIn(
+            "Provider caps are enforced when a validated provider policy is supplied",
+            page,
+        )
+
     def test_dispatch_trigger_defaults_documented(self):
         for name in ("queue.md", "config.md", "commands.md"):
             page = (DOCS / name).read_text(encoding="utf-8")

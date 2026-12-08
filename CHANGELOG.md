@@ -1,5 +1,7 @@
 # Changelog
 
+- Correct store documentation for interrupted task adoption and provider capacity.
+
 - Make shared test helpers importable from a clean tests directory and check modules independently.
 - Refuse unpaired surrogates in bounded model-output text.
 
