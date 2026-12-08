@@ -1,5 +1,7 @@
 # Changelog
 
+- Require user verification by default for approval signatures, with an explicit opt-out.
+
 - Bind approval verification to the expected worker, policy and presented key fingerprint.
 
 - Bind challenge consumption to the digest of the presented challenge bytes.

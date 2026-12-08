@@ -93,3 +93,5 @@ Reuse candidates include `shit/config.py` for validated configuration, `shit/sto
 ## Portability
 
 This is a feature of the portable edition. Keep policy, key mechanism, thresholds, action resources and integration configurable; no installation-specific details belong in this design or its implementation.
+
+The experimental approval verifier requires user verification by default; callers must explicitly set `require_uv=False` to allow user-present-only signatures. This does not establish an authorization boundary.

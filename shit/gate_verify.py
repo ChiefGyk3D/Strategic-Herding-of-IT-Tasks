@@ -34,12 +34,15 @@ def verify_approval(
     now,
     config,
     verify_signature=None,
+    require_uv: bool = True,
 ):
     """Verify the signed challenge before atomically consuming its nonce."""
     try:
         signature = gate_signature.parse_signature(signature_bytes)
     except gate_signature.SignatureError as exc:
         raise GateVerifyError(str(exc)) from None
+    if require_uv and not signature.user_verified:
+        raise GateVerifyError("user-verification-required")
     try:
         challenge = gate_challenge.parse_challenge(challenge_bytes)
     except gate_challenge.ChallengeError:

@@ -99,3 +99,5 @@ The store's gate integrity reads use literal SQL and remain subject to the
 static read-only guard (`test_gate_verifier_accepts_only_literal_reads`).
 
 Approval verification requires the expected worker and policy and matches the challenge key ID to the presented OpenSSH SHA256 fingerprint before invoking the signature backend or accessing the store.
+
+Approval verification requires user verification by default. A caller may explicitly set `require_uv=False` to accept a user-present signature without user verification; required verification is checked before the backend and store.

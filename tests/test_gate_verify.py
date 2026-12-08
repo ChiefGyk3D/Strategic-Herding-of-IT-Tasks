@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import inspect
 
 from test_gate_signature import fixture
 from test_store_queue import Base
@@ -12,7 +13,7 @@ from shit import gate_challenge, gate_signature, gate_store, gate_verify
 class VerifyTests(Base):
     def setUp(self):
         super().setUp()
-        self.sig = fixture()
+        self.sig = fixture(flags=5)
         self.key = gate_signature.parse_signature(self.sig).public_key
         self.fingerprint = "SHA256:" + base64.b64encode(
             hashlib.sha256(self.key).digest()
@@ -124,6 +125,44 @@ class VerifyTests(Base):
                 gate_verify.verify_approval(Untouchable(), **args)
             self.assertEqual(calls, [])
 
+    def test_required_uv_refuses_before_backend_and_store(self):
+        class Untouchable:
+            def __getattr__(self, name):
+                raise AssertionError("store touched")
+
+        calls = []
+        with self.assertRaisesRegex(
+            gate_verify.GateVerifyError, "^user-verification-required$"
+        ):
+            gate_verify.verify_approval(
+                Untouchable(),
+                challenge_bytes=self.message,
+                signature_bytes=fixture(flags=1),
+                public_key_blob=self.key,
+                expected_worker="worker",
+                expected_policy_id="policy",
+                expected_action_class="apply",
+                expected_request_digest=self.digest,
+                now=150,
+                config={},
+                require_uv=True,
+                verify_signature=lambda *args: calls.append(True),
+            )
+        self.assertEqual(calls, [])
+
+    def test_uv_policy_acceptance_and_default(self):
+        self.assertIs(
+            inspect.signature(gate_verify.verify_approval)
+            .parameters["require_uv"]
+            .default,
+            True,
+        )
+        self.assertTrue(self.verify(require_uv=True).user_verified)
+
+    def test_optional_uv_accepts_up_only(self):
+        self.sig = fixture(flags=1)
+        self.assertFalse(self.verify(require_uv=False).user_verified)
+
     def test_strict_real_helper_contract(self):
         self.assertTrue(self.verify().verified)
 
@@ -204,4 +243,4 @@ class VerifyTests(Base):
             + string(hashlib.sha256(b"x").digest()),
         )
         self.assertEqual(parsed.public_key_blob, self.key)
-        self.assertEqual(parsed.flags, 1)
+        self.assertEqual(parsed.flags, 5)
