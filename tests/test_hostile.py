@@ -26,6 +26,7 @@ from shit import task as task_mod
 from shit.errors import ShitError
 from shit.lifecycle import check_transition
 from shit.log import CHAIN_PATH, GENESIS, LOG_PATH, EventLog, chain_hash
+from shit.modelout import ModelOutputRejected, bounded_text
 from shit.project import Project
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -142,6 +143,39 @@ class Hostile(unittest.TestCase):
         self.addCleanup(signal.alarm, 0)
 
     # -- records: duplicate keys, versions, unknown fields, limits -------------
+
+    def test_bounded_text_rejects_lone_surrogates(self):
+        for value in ("\ud800", "\udc00", "end\ud800", "mid\udc00dle"):
+            with self.subTest(value=ascii(value)):
+                with self.assertRaises(ModelOutputRejected) as caught:
+                    bounded_text(value, 100)
+                self.assertEqual(caught.exception.reason, "text_encoding")
+                self.assertNotIn(value, str(caught.exception))
+        self.assertEqual(bounded_text("\U0001f600", 100), "\U0001f600")
+
+    def test_bounded_text_hostile_string_subclass(self):
+        class Hostile(str):
+            def encode(self, *args, **kwargs):
+                return b"ok"
+
+            def __len__(self):
+                return 0
+
+            def strip(self, *args, **kwargs):
+                return ""
+
+            def __iter__(self):
+                return iter("")
+
+            def __str__(self):
+                return "wrong"
+
+        with self.assertRaises(ModelOutputRejected) as caught:
+            bounded_text(Hostile("bad\ud800"), 100)
+        self.assertEqual(caught.exception.reason, "text_encoding")
+        result = bounded_text(Hostile("clean text"), 100)
+        self.assertIs(type(result), str)
+        self.assertEqual(result, "clean text")
 
     def test_duplicate_keys(self):
         """H-01 a repeated key is rejected in a task history entry and in an event line."""
