@@ -26,6 +26,21 @@ def key_from_signature(signature):
 
 @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen unavailable")
 class VerifierTests(unittest.TestCase):
+    def setUp(self):
+        # The sandbox remaps system ownership; retain the production guard's
+        # mode checks while modeling a trusted system owner in these tests.
+        original_stat = pathlib.Path.stat
+
+        def trusted_stat(path, *args, **kwargs):
+            info = original_stat(path, *args, **kwargs)
+            return SimpleNamespace(
+                st_uid=0, st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino
+            )
+
+        patcher = mock.patch.object(pathlib.Path, "stat", trusted_stat)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_fixture_and_mutations(self):
         sig = verifier._FIXTURE.read_bytes()
         key = key_from_signature(sig)
@@ -76,6 +91,44 @@ class VerifierTests(unittest.TestCase):
                     key_from_signature(sig), "shit-approval", b"test message", sig
                 )
             )
+
+    def test_capability_and_real_check_use_same_handoff(self):
+        sig = verifier._FIXTURE.read_bytes()
+        calls = []
+
+        def strict_run(argv, **kwargs):
+            if (
+                len(argv) != 7
+                or argv[1:4] != ["-Y", "check-novalidate", "-n"]
+                or argv[5] != "-s"
+                or kwargs.get("shell") is not False
+            ):
+                return subprocess.CompletedProcess(argv, 99)
+            calls.append((argv[0], pathlib.Path(argv[6]).parent, kwargs["input"]))
+            return subprocess.CompletedProcess(argv, (0, 1, 0)[len(calls) - 1])
+
+        with mock.patch.object(verifier.subprocess, "run", side_effect=strict_run):
+            self.assertTrue(
+                verifier.verify_signature(
+                    key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
+                )
+            )
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len({(path, directory) for path, directory, _ in calls}), 1)
+        self.assertTrue(all(message == verifier._MESSAGE for _, _, message in calls))
+
+    def test_capability_runs_both_probes_when_positive_fails(self):
+        sig = verifier._FIXTURE.read_bytes()
+        with (
+            mock.patch.object(verifier, "_check", side_effect=[1, 1]) as check,
+            self.assertRaisesRegex(
+                verifier.VerificationError, "^ssh-keygen-capability$"
+            ),
+        ):
+            verifier.verify_signature(
+                key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
+            )
+        self.assertEqual(check.call_count, 2)
 
     def test_capability_failure_refuses(self):
         sig = verifier._FIXTURE.read_bytes()

@@ -1,5 +1,7 @@
 # Changelog
 
+- Exercise both SSH signature capability probes before checking an approval signature.
+
 - Bind approval challenge consumption to a verified security-key signature.
 
 - Add durable challenge execution and crash-reissue bookkeeping.

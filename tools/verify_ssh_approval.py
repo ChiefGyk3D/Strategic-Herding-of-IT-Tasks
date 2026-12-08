@@ -137,13 +137,11 @@ def verify_signature(
         with tempfile.TemporaryDirectory() as directory:
             try:
                 fixture = _FIXTURE.read_bytes()
-                if (
-                    _check(executable, directory, _NAMESPACE, _MESSAGE, fixture) != 0
-                    or _check(
-                        executable, directory, _NAMESPACE, _MESSAGE, _flip(fixture)
-                    )
-                    == 0
-                ):
+                positive = _check(executable, directory, _NAMESPACE, _MESSAGE, fixture)
+                negative = _check(
+                    executable, directory, _NAMESPACE, _MESSAGE, _flip(fixture)
+                )
+                if positive != 0 or negative == 0:
                     raise VerificationError("ssh-keygen-capability")
             except (
                 OSError,
