@@ -203,7 +203,7 @@ def dispatch_pass(
             break
         except Exception:  # noqa: BLE001 - isolate each task without exposing exception text
             try:
-                state = store_queue.status(project, **options()).get(task_id, {})
+                state = store_queue.lease(project, task_id, **options()) or {}
             except Exception:  # noqa: BLE001 - an unreadable status is not proof of contention
                 state = {}
             if state.get("state") and state["state"] != "ready":
@@ -262,9 +262,7 @@ def dispatch_pass(
             entries.append((task_id, "failed", outcome_reason))
         else:
             try:
-                current = store_queue.status(
-                    project, include_lease_id=True, **options()
-                ).get(task_id, {})
+                current = store_queue.lease(project, task_id, **options()) or {}
                 current_lease = current.get("lease") or {}
                 valid = current.get("state") == "running" and all(
                     current_lease.get(key) == presented[key]
@@ -333,6 +331,7 @@ def plan_exporter(project, output_dir, settings=None):
     name = candidate.name
 
     def open_directory(create):
+        fd = None
         try:
             created = False
             if create:
@@ -358,19 +357,26 @@ def plan_exporter(project, output_dir, settings=None):
                 os.fsync(project._fd)
             info = os.fstat(fd)
             if info.st_uid != os.getuid():
-                os.close(fd)
                 raise OSError()
             if info.st_mode & 0o777 != 0o700:
-                os.close(fd)
                 raise ShitError(
                     PRECONDITION,
                     "dispatch: the export directory is not private (chmod 700)",
                 )
-            return fd
+            filesystem = os.statvfs(fd)
+            if filesystem.f_flag & os.ST_RDONLY or filesystem.f_bavail == 0:
+                raise ShitError(
+                    PRECONDITION, "dispatch: the export directory cannot accept files"
+                )
+            result, fd = fd, None
+            return result
         except OSError:
             raise ShitError(
                 PRECONDITION, "dispatch: the export directory is not usable"
             ) from None
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     # Validate before claiming, without creating the directory for absent adapters.
     fd = open_directory(True)
@@ -437,6 +443,8 @@ def plan_exporter(project, output_dir, settings=None):
                             0o600,
                             dir_fd=directory,
                         )
+                        expected = os.fstat(fd)
+                        identity = (expected.st_dev, expected.st_ino)
                     os.fchmod(fd, 0o600)
                     remaining = memoryview(data)
                     while remaining:
@@ -497,6 +505,8 @@ def plan_exporter(project, output_dir, settings=None):
                             0o600,
                             dir_fd=directory,
                         )
+                        expected = os.fstat(fd)
+                        identity = (expected.st_dev, expected.st_ino)
                         os.fchmod(fd, 0o600)
                         remaining = memoryview(data)
                         while remaining:

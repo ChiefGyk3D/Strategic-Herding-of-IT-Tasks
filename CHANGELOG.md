@@ -1,5 +1,7 @@
 # Changelog
 
+- Check export filesystem capacity before claiming, verify leases per task, and clean up temporary plans after early failures.
+
 - Dispatch uses stable exit code 3 for failed tasks, preserves configuration error codes, and processes ready tasks in queue sequence.
 
 - Refuse newly created dispatch export directories when the umask prevents mode 0700.

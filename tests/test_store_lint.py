@@ -846,7 +846,7 @@ class GraphLintTests(unittest.TestCase):
 C4_WRITERS = ("queue_maintain", "queue_enqueue", "queue_claim", "queue_start", "queue_renew", "queue_release",
               "queue_submit", "queue_fail", "queue_hold", "queue_reopen", "queue_complete", "queue_reclaim",
               "queue_apply_start", "queue_apply_finish", "queue_add_edges", "queue_remove_edge")
-C4_READS = ("queue_entries", "queue_state", "queue_snapshot", "queue_entry_for_key", "_task_entries", "_queue_tip",
+C4_READS = ("queue_lease", "queue_entries", "queue_state", "queue_snapshot", "queue_entry_for_key", "_task_entries", "_queue_tip",
             "_latest_queue_state", "_entry_state", "_task_edges", "_keyed", "_check_population", "_due_leases", "_waiting")
 
 

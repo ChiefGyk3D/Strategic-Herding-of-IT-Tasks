@@ -69,3 +69,5 @@ Temporary files do not block publication. The first generation to publish wins a
 For live passes, supply `now` as a clock callable; a fixed value is for tests only. The clock is read before each queue operation.
 
 Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.
+
+Dispatch checks export directory capacity before claiming tasks. It refuses read-only filesystems and filesystems with no available blocks. It verifies each exported task’s lease with a single-task read and removes its own temporary plan after an early export failure.

@@ -1936,6 +1936,17 @@ def queue_state(conn, task_id):
     return _queued(conn, task_id)
 
 
+def queue_lease(conn, task_id):
+    """Read one task's state and lease identity without building a snapshot."""
+    _slug_or_reject(task_id)
+    queued = _queued(conn, task_id)
+    if queued is None:
+        return None
+    lease = queued["lease"]
+    return {"state": queued["state"], "lease": None if lease is None else
+            {key: lease[key] for key in ("lease_id", "generation")}}
+
+
 def _latest_queue_state(conn, task_id):
     row = conn.execute("SELECT state_after FROM queue_entries WHERE task_id = ? AND state_after IS NOT NULL "
                        "ORDER BY seq DESC LIMIT 1", (task_id,)).fetchone()

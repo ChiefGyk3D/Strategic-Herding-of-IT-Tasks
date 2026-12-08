@@ -22,6 +22,48 @@ SUMMARY_KEYS = (
 
 
 class DispatchTests(AdapterCase):
+    def test_only_initial_status_snapshot(self):
+        self.task("a")
+        original = store_queue.status
+        calls = []
+
+        def once(*args, **kwargs):
+            calls.append(1)
+            if len(calls) > 1:
+                raise AssertionError("extra snapshot")
+            return original(*args, **kwargs)
+
+        with mock.patch.object(store_queue, "status", side_effect=once):
+            result = dispatch.dispatch_pass(
+                self.proj, mock.Mock(), now=self.tick(), config={}
+            )
+        self.assertEqual(result["counts"]["exported"], 1)
+        self.assertEqual(len(calls), 1)
+
+    def test_snapshot_replay_count_does_not_scale_with_exports(self):
+        from shit import store
+
+        for index in range(200):
+            self.task("t" + str(index))
+        original = store._queued
+        counts = []
+
+        def counted(conn, task_id, *args):
+            counts.append(task_id)
+            return original(conn, task_id, *args)
+
+        with mock.patch.object(store, "_queued", side_effect=counted):
+            result = dispatch.dispatch_pass(
+                self.proj,
+                mock.Mock(),
+                now=self.tick(),
+                config={},
+                limit=2,
+                max_seconds=300,
+            )
+        self.assertEqual(result["counts"]["exported"], 2)
+        self.assertLess(len(counts), 260)
+
     def test_ready_order_and_retry_order(self):
         for task in ("z", "a", "m"):
             self.task(task)
@@ -1512,6 +1554,83 @@ class RoundTwoTests(AdapterCase):
         self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
         return dispatch.plan_exporter(self.proj, None)
 
+    def test_directory_fstat_failure_closes_descriptor(self):
+        import os
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        original = os.fstat
+        opened = []
+        real_open = os.open
+
+        def record_open(path, *args, **kwargs):
+            fd = real_open(path, *args, **kwargs)
+            if path == "exports":
+                opened.append(fd)
+            return fd
+
+        def fail(fd):
+            if fd in opened:
+                raise OSError()
+            return original(fd)
+
+        with (
+            mock.patch.object(dispatch.os, "open", side_effect=record_open),
+            mock.patch.object(dispatch.os, "fstat", side_effect=fail),
+            self.assertRaises(dispatch.ShitError),
+        ):
+            dispatch.plan_exporter(self.proj, None)
+        self.assertTrue(opened)
+        with self.assertRaises(OSError):
+            original(opened[-1])
+
+    def test_directory_capacity_preflight(self):
+        import os
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        real = os.statvfs
+        for flags, available in ((os.ST_RDONLY, 1), (0, 0)):
+            with self.subTest(flags=flags, available=available):
+                fake = mock.Mock(f_flag=flags, f_bavail=available)
+                with (
+                    mock.patch.object(dispatch.os, "statvfs", return_value=fake),
+                    self.assertRaisesRegex(dispatch.ShitError, "cannot accept files"),
+                ):
+                    dispatch.plan_exporter(self.proj, None)
+                self.assertEqual(self.status()["a"]["state"], "ready")
+        with mock.patch.object(dispatch.os, "statvfs", wraps=real):
+            dispatch.plan_exporter(self.proj, None)
+
+    def test_named_early_failures_remove_temporary(self):
+        import os
+
+        export = self.setup_export()
+        folder = self.repo / ".shit/exports"
+        for name in ("write", "fsync", "fchmod"):
+            with self.subTest(name=name):
+                original = getattr(os, name)
+                failed = [False]
+
+                def fail_once(*args, _failed=failed, _original=original, **kwargs):
+                    if not _failed[0]:
+                        _failed[0] = True
+                        raise OSError()
+                    return _original(*args, **kwargs)
+
+                def guarded_export(*args, _name=name, _fail=fail_once):
+                    with mock.patch.object(dispatch.os, _name, side_effect=_fail):
+                        return export(*args)
+
+                with mock.patch.object(dispatch, "_force_named_plan", True):
+                    result = dispatch.dispatch_pass(
+                        self.proj, guarded_export, now=self.tick()
+                    )
+                self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
+                self.assertEqual(list(folder.iterdir()), [])
+                if name != "fchmod":
+                    store_queue.retry_task(self.proj, "a", now=self.tick())
+
     def test_unnamed_plan_has_no_temporary_name(self):
         import stat
 
@@ -1883,30 +2002,44 @@ class BatchTwoTests(AdapterCase):
         from _helpers import BRIEF
 
         self.task(name)
-        (self.repo / '.shit' / 'briefs').mkdir(exist_ok=True)
-        self.proj.create_exclusive(f'briefs/{name}.md', (BRIEF if text is None else text).encode())
+        (self.repo / ".shit" / "briefs").mkdir(exist_ok=True)
+        self.proj.create_exclusive(
+            f"briefs/{name}.md", (BRIEF if text is None else text).encode()
+        )
 
     def test_omitted_policy_uses_snapshot(self):
-        for name in ('a', 'b'):
+        for name in ("a", "b"):
             self.make_task(name)
-        settings = {'queue_providers': {'instances': ['p'], 'caps': {'p': 1}}}
-        result = dispatch.dispatch_pass(self.proj, lambda *_: None, now=self.tick(), config=settings)
-        self.assertEqual(result['entries'][0][1], 'exported')
-        self.assertEqual(result['entries'][1][1], 'held-for-capacity')
+        settings = {"queue_providers": {"instances": ["p"], "caps": {"p": 1}}}
+        result = dispatch.dispatch_pass(
+            self.proj, lambda *_: None, now=self.tick(), config=settings
+        )
+        self.assertEqual(result["entries"][0][1], "exported")
+        self.assertEqual(result["entries"][1][1], "held-for-capacity")
 
     def test_web_role_and_model_before_start(self):
         from _helpers import BRIEF
 
-        self.make_task('a', BRIEF.replace('role: implementer', 'role: researcher'))
-        settings = {'dispatch': {'task_class': 'web-read'}, 'routing': {'web_read_roles': ['researcher']}}
-        result = dispatch.dispatch_pass(self.proj, lambda *_: None, now=self.tick(), config=settings)
-        self.assertEqual(result['entries'][0][1], 'exported')
+        self.make_task("a", BRIEF.replace("role: implementer", "role: researcher"))
+        settings = {
+            "dispatch": {"task_class": "web-read"},
+            "routing": {"web_read_roles": ["researcher"]},
+        }
+        result = dispatch.dispatch_pass(
+            self.proj, lambda *_: None, now=self.tick(), config=settings
+        )
+        self.assertEqual(result["entries"][0][1], "exported")
 
     def test_unconfirmed_hold_counts_capacity(self):
-        for name in ('a', 'b'):
+        for name in ("a", "b"):
             self.make_task(name)
-        settings = {'dispatch': {'task_class': 'web-read'}, 'routing': {'web_read_roles': []}}
-        with mock.patch.object(store_queue, 'hold', side_effect=RuntimeError()):
-            result = dispatch.dispatch_pass(self.proj, lambda *_: None, now=self.tick(), config=settings, capacity=1)
-        self.assertEqual(result['entries'], (('a', 'failed', 'queue-unconfirmed'),))
-        self.assertEqual(result['reason'], 'capacity')
+        settings = {
+            "dispatch": {"task_class": "web-read"},
+            "routing": {"web_read_roles": []},
+        }
+        with mock.patch.object(store_queue, "hold", side_effect=RuntimeError()):
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), config=settings, capacity=1
+            )
+        self.assertEqual(result["entries"], (("a", "failed", "queue-unconfirmed"),))
+        self.assertEqual(result["reason"], "capacity")

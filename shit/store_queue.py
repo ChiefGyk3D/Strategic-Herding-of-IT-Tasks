@@ -192,6 +192,15 @@ def status(project, *, now=None, config=None, busy_timeout_ms=None, include_leas
     return _run(project, call, now, config, busy_timeout_ms)
 
 
+def lease(project, task_id, *, now=None, config=None, busy_timeout_ms=None):
+    """Read one task after applying queue maintenance."""
+    def call(conn, at, key, met):
+        store.queue_maintain(conn, at, config=config, met=met)
+        return store.queue_lease(conn, task_id)
+
+    return _run(project, call, now, config, busy_timeout_ms)
+
+
 def entry_for_key(project, key, *, busy_timeout_ms=None):
     """The reconciling read after an `AmbiguousCommit` that was raised to the caller: the entry written under `key`."""
     def run():
@@ -215,6 +224,7 @@ __all__ = [
     "entry_for_key",
     "fail",
     "hold",
+    "lease",
     "reclaim",
     "release",
     "remove_edge",
