@@ -1,5 +1,7 @@
 # Changelog
 
+- Make dispatch exports match the JSON plan printed by run.
+
 - Dry runs include the contention count in the dispatch summary.
 
 - Dispatch reports tasks claimed elsewhere as contended without failing the pass.

@@ -1026,8 +1026,8 @@ class PlanExporterTests(AdapterCase):
 
     def test_real_cli_export(self):
         import contextlib
+        import importlib.util
         import io
-        import json
         import os
 
         from _helpers import BRIEF
@@ -1076,22 +1076,59 @@ class PlanExporterTests(AdapterCase):
             self.assertEqual(code, 9)
             self.assertIn("dispatch: no adapter is configured", err)
             self.assertIn("ready: 1", command("queue", "status")[1])
-            (root / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
             (root / ".shit" / "briefs").mkdir()
             (root / ".shit" / "briefs" / "a.md").write_text(BRIEF)
-            code, expected, _ = command("run", "a", "--adapter", "prompt", "--json")
-            self.assertEqual(code, 0)
-            code, out, err = command("dispatch")
-            self.assertEqual(code, 0, (out, err))
-            self.assertIn("exported=1", out)
-            files = list((root / ".shit" / "exports").iterdir())
-            self.assertEqual(len(files), 1)
-            self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
-            before = files[0].read_bytes()
-            self.assertEqual(json.loads(before), json.loads(expected))
-            self.assertIn("running: 1", command("queue", "status")[1])
-            self.assertIn("exported=0", command("dispatch")[1])
-            self.assertEqual(before, files[0].read_bytes())
+            launcher_path = (
+                Path(__file__).resolve().parents[1] / "tools" / "shit-launch.py"
+            )
+            spec = importlib.util.spec_from_file_location(
+                "shit_launcher", launcher_path
+            )
+            launcher = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(launcher)
+            for task, adapter in (("a", "prompt"), ("b", "codex")):
+                if task == "b":
+                    self.assertEqual(
+                        command(
+                            "task",
+                            "create",
+                            task,
+                            "--title",
+                            "Title",
+                            "--summary",
+                            "Summary",
+                            "--owner",
+                            "human",
+                            "--actor",
+                            "human",
+                        )[0],
+                        0,
+                    )
+                    self.assertEqual(
+                        command("queue", "enqueue", task, "--actor", "human")[0], 0
+                    )
+                    (root / ".shit" / "briefs" / "b.md").write_text(BRIEF)
+                (root / "config.toml").write_text(
+                    GOOD + f'\n[run]\nadapter = "{adapter}"\n'
+                )
+                code, expected, _ = command("run", task, "--adapter", adapter, "--json")
+                self.assertEqual(code, 0)
+                code, out, err = command("dispatch")
+                self.assertEqual(code, 0, (out, err))
+                self.assertIn("exported=1", out)
+                exported = root / ".shit" / "exports" / f"{task}.json"
+                self.assertEqual(exported.stat().st_mode & 0o777, 0o600)
+                before = exported.read_bytes()
+                self.assertEqual(before, expected.encode("utf-8"))
+                if adapter == "prompt":
+                    with self.assertRaisesRegex(
+                        launcher.Refusal, "plan-schema|argv-invalid"
+                    ):
+                        launcher.validate(before)
+                else:
+                    self.assertEqual(launcher.validate(before)["adapter"], adapter)
+                self.assertIn("exported=0", command("dispatch")[1])
+                self.assertEqual(before, exported.read_bytes())
             os.chdir(old)
 
     def test_export_directory_refused(self):
