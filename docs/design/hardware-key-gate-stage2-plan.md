@@ -80,9 +80,8 @@ The structural checks also import each package module in a fresh interpreter;
 the command entry point is excluded because importing it executes the CLI.
 
 Before acceptance, the owner still needs to perform the physical-key checks
-above. An independent Daybreak review remains outstanding for the verifier,
-trusted boundary, enrollment, replay and recovery behavior; neither the
-review nor the physical-key experiment has been completed by these tests.
+above. Four independent review rounds have run. The physical-key experiment has not
+been completed by these tests.
 
 The verification seam is `verify_signature(public_key_blob: bytes, namespace: str, message: bytes, signature_blob: bytes) -> bool`. The namespace is ASCII; the signature blob is the complete armored SSHSIG.
 
@@ -90,23 +89,27 @@ The experimental verifier selects only fixed system candidates and requires root
 
 ## Review-fix inventory
 
-Round 1 found four High and five Medium findings; round 2 found one Medium
-(HWG-10), addressed here. Round 3 is pending. The source mapping for HWG-01
-through HWG-09 is unavailable in this checkout, so their fixes and test names
-cannot be assigned reliably.
+Round 1 found four High and five Medium findings; round 2 found one Medium,
+round 3 one High, and round 4 three Low. Four independent review rounds ran.
+The original mapping for HWG-01 through HWG-09 is unavailable in this checkout;
+individual severities, fixes and proving tests cannot be attributed reliably.
 
-| Finding | Fix | Proving test |
-| --- | --- | --- |
-| HWG-01 | Mapping unavailable | Unavailable |
-| HWG-02 | Mapping unavailable | Unavailable |
-| HWG-03 | Mapping unavailable | Unavailable |
-| HWG-04 | Mapping unavailable | Unavailable |
-| HWG-05 | Mapping unavailable | Unavailable |
-| HWG-06 | Mapping unavailable | Unavailable |
-| HWG-07 | Mapping unavailable | Unavailable |
-| HWG-08 | Mapping unavailable | Unavailable |
-| HWG-09 | Mapping unavailable | Unavailable |
-| HWG-10 | Return a boolean at the verification seam | `VerifyTests.test_real_helper_accepts_and_consumes_once` |
+| ID | Severity | Fix | Proving test |
+| --- | --- | --- | --- |
+| HWG-01 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-02 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-03 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-04 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-05 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-06 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-07 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-08 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-09 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-10 | Medium | Return a boolean at the verification seam | `VerifyTests.test_real_helper_accepts_and_consumes_once` |
+| HWG-11 | High | Bind verifier input to sealed descriptors | `HandoffTests.test_real_child_reads_original_after_path_swap` (closest) |
+| HWG-12 | Low | Remove diagnostic tool overrides | `HandsOnTests.test_real_script_ignores_override_environment` |
+| HWG-13 | Low | Reject execution before challenge consumption | `ExecutionChronologyTests.test_execution_chronology_and_clock_floor` (closest) |
+| HWG-14 | Low | Assert explicit parser mutation outcomes | `SignatureTests.test_mutations` |
 
 Owner physical-key work remains: genuine touch and no-UP rejection, UV where
 required, supported key types, signed layout and flags, and end-to-end signing

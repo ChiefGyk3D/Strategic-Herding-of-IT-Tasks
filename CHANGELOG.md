@@ -1,5 +1,7 @@
 # Changelog
 
+- Assert structural signature mutation outcomes and record the review inventory.
+
 - Refuse and detect execution timestamps earlier than challenge consumption.
 
 - Remove environment-controlled tool overrides from the hands-on diagnostic.
