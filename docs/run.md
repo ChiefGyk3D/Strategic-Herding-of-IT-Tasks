@@ -11,6 +11,7 @@ The minimal environment allowlist is exported as data too: it names the variable
 `shit dispatch` uses `[run] adapter` to select the adapter and writes each plan
 under `.shit/exports` by default. `[dispatch] export_dir` can select an absolute
 path to a single directory directly under the project's `.shit` state directory.
+The directory is opened relative to the validated state directory handle.
 The directory must be owned by the caller and not group or world writable, and
 must not be a symlink. Plans are created exclusively with owner-only permissions;
 the filename contains the task ID only (`TASK.json`). Plan files contain the

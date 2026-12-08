@@ -1942,6 +1942,10 @@ def _latest_queue_state(conn, task_id):
     return None if row is None else row[0]
 
 
+def _entry_state(conn, seq):
+    return conn.execute("SELECT state_after FROM queue_entries WHERE seq = ?", (seq,)).fetchone()[0]
+
+
 def _queue_tip(conn):
     row = conn.execute("SELECT seq, hash, timestamp FROM queue_entries ORDER BY seq DESC LIMIT 1").fetchone()
     return (0, GENESIS, "") if row is None else (row[0], row[1], row[2])
@@ -2249,7 +2253,7 @@ def queue_enqueue(conn, task_id, actor, now, *, config=None, met=None, key=None)
     with write_transaction(conn):
         previous = _keyed(conn, key, task_id, ("enqueued",))
         if previous is not None:
-            return conn.execute("SELECT state_after FROM queue_entries WHERE seq = ?", (previous,)).fetchone()[0]
+            return _entry_state(conn, previous)
         _begin(conn, now, met)
         if _queued(conn, task_id) is not None:
             raise ShitError(REJECTED)

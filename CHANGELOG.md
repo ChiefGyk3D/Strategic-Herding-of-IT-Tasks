@@ -1,5 +1,7 @@
 # Changelog
 
+- Keep dispatch export access anchored to the validated state directory and preserve queued replay state.
+
 - Make dispatch exports match the JSON plan printed by run.
 
 - Dry runs include the contention count in the dispatch summary.

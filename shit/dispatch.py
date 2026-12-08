@@ -393,7 +393,8 @@ def plan_exporter(project, output_dir, settings=None):
             )
             data = (
                 json.dumps(
-                    run.plan_data(plan, project.repo), ensure_ascii=False
+                    run.plan_data(plan, os.path.dirname(project._root)),
+                    ensure_ascii=False,
                 ).encode("utf-8")
                 + b"\n"
             )
