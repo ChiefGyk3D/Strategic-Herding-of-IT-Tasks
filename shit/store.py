@@ -3579,14 +3579,19 @@ def queue_hold(
     config=None,
     met=None,
     key=None,
+    clock=None,
 ):
     """The worker identifies a blocker: the lease and any apply slot end and the task waits for a human or a check."""
     if hold_kind not in queue_records.HOLD_KINDS:
         raise ShitError(USAGE)
     _clean(blocked_reason)
     _clean(blocking_item)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _task_of(presented), ("held",)) is not None:
             return
         _begin(conn, now, met)

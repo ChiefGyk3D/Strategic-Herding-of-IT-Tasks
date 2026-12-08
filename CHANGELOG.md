@@ -1,5 +1,7 @@
 # Changelog
 
+- Read the real clock for worker holds after acquiring the write lock.
+
 - Read the real clock for queue claims after acquiring the write lock.
 - Read the real clock for queue starts after acquiring the write lock.
 

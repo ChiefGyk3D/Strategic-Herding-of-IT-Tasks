@@ -486,6 +486,51 @@ class OperationTests(Base):
         self.assertGreaterEqual(entry["timestamp"], at(200))
         self.consistent()
 
+    def test_hold_clock_is_read_under_the_write_lock(self):
+        self.task("a")
+        self.task("b")
+        lease = self.claim("a")
+        audit_export.sync(self.proj, self.conn, accept=True)
+        clock_read = threading.Event()
+        other_finished = threading.Event()
+        results = {}
+
+        def clock():
+            if threading.current_thread().name == "hold-x":
+                clock_read.set()
+                return at(100) if other_finished.wait(1) else at(200)
+            return at(200)
+
+        def hold():
+            try:
+                store_queue.hold(self.proj, self.present(lease), "owner", "Waiting.", "item-1")
+            except Exception as exc:  # noqa: BLE001 - preserve the thread's result
+                results["x"] = exc
+
+        def claim_other():
+            try:
+                request = {"task_id": "b", "step": "draft", "worker": "y", "worker_kind": "ai"}
+                store_queue.claim(self.proj, request)
+            except Exception as exc:  # noqa: BLE001 - preserve the thread's result
+                results["y"] = exc
+            finally:
+                other_finished.set()
+
+        with mock.patch.object(store_queue, "_now", side_effect=clock):
+            x = threading.Thread(target=hold, name="hold-x")
+            y = threading.Thread(target=claim_other, name="claim-y")
+            x.start()
+            self.assertTrue(clock_read.wait(5))
+            y.start()
+            x.join(10)
+            y.join(10)
+        self.assertFalse(x.is_alive())
+        self.assertFalse(y.is_alive())
+        self.assertEqual(results, {})
+        entry = next(e for e in store.queue_entries(self.conn) if e["kind"] == "held" and e["task_id"] == "a")
+        self.assertGreaterEqual(entry["timestamp"], at(200))
+        self.consistent()
+
     def test_promotion_is_part_of_maintenance(self):
         self.task("a", enqueue=False)
         self.task("b", enqueue=False)

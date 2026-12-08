@@ -249,10 +249,12 @@ def hold(
             config=config,
             met=met,
             key=key,
+            clock=_now if at is None else None,
         ),
         now,
         config,
         busy_timeout_ms,
+        locked_clock=True,
     )
 
 
