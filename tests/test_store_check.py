@@ -403,7 +403,9 @@ class GateIntegrityTests(StoreCheckCase):
                 10,
                 "",
             )
-            store.gate_consume(conn, nonce, "SHA256:key", 3, 2, 0)
+            store.gate_consume(
+                conn, nonce, "SHA256:key", 3, 2, 0, challenge_digest="c" * 64
+            )
             self.assertEqual(store.verify(conn), [])
             self.assertEqual(
                 conn.execute("SELECT consumed_counter FROM gate_challenges").fetchone()[

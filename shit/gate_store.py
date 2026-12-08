@@ -76,6 +76,7 @@ def consume_challenge(
     now,
     skew,
     *,
+    challenge_digest,
     expected_action_class=None,
     expected_request_digest=None,
 ):
@@ -100,6 +101,7 @@ def consume_challenge(
         skew,
         expected_action_class,
         expected_request_digest,
+        challenge_digest=challenge_digest,
     )
     if isinstance(result, str):
         raise GateStoreError(result)

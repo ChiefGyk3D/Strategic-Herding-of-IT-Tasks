@@ -76,6 +76,7 @@ def verify_approval(
             signature.counter,
             now,
             config.get("skew", 0),
+            challenge_digest=hashlib.sha256(challenge_bytes).hexdigest(),
             expected_action_class=expected_action_class,
             expected_request_digest=expected_request_digest,
         )

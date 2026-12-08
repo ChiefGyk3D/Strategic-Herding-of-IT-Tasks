@@ -200,7 +200,15 @@ class ConsumeTests(IssuePruneTests):
 
     def consume(self, nonce="a" * 32, counter=0, now=200, skew=0):
         return gate_store.consume_challenge(
-            self.conn, nonce, "SHA256:key", counter, now, skew
+            self.conn,
+            nonce,
+            "SHA256:key",
+            counter,
+            now,
+            skew,
+            challenge_digest=(gate_store.get_challenge(self.conn, nonce) or {}).get(
+                "challenge_digest", "0" * 64
+            ),
         )
 
     def refused(self, reason, **kwargs):
@@ -223,6 +231,59 @@ class ConsumeTests(IssuePruneTests):
                     "SELECT * FROM gate_key_counters ORDER BY key_fingerprint"
                 )
             ),
+        )
+
+    def test_presented_digest_must_match_issued_challenge(self):
+        issued = gate_challenge.canonical_challenge(
+            "apply", b"request", b"a" * 16, 100, 2000, "worker", "policy", "key"
+        )
+        presented = gate_challenge.canonical_challenge(
+            "apply", b"request", b"a" * 16, 100, 200, "worker", "policy", "key"
+        )
+        gate_store.issue_challenge(
+            self.conn, challenge_bytes=issued, created_by="worker", now=100
+        )
+        self.conn.execute("INSERT INTO gate_key_counters VALUES ('SHA256:key', 3, 100)")
+        original = list(self.conn.execute("SELECT * FROM gate_challenges"))
+        counters = list(self.conn.execute("SELECT * FROM gate_key_counters"))
+        floor = self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0]
+        genuine = hashlib.sha256(issued).hexdigest()
+        altered = ("0" if genuine[0] != "0" else "1") + genuine[1:]
+        for digest in (hashlib.sha256(presented).hexdigest(), altered):
+            with (
+                self.subTest(digest=digest),
+                self.assertRaisesRegex(
+                    gate_store.GateStoreError, "^challenge-mismatch$"
+                ),
+            ):
+                gate_store.consume_challenge(
+                    self.conn,
+                    "61" * 16,
+                    "SHA256:key",
+                    4,
+                    500,
+                    0,
+                    challenge_digest=digest,
+                )
+            self.assertEqual(
+                original, list(self.conn.execute("SELECT * FROM gate_challenges"))
+            )
+            self.assertEqual(
+                counters, list(self.conn.execute("SELECT * FROM gate_key_counters"))
+            )
+            self.assertEqual(
+                floor, self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0]
+            )
+        self.assertTrue(
+            gate_store.consume_challenge(
+                self.conn,
+                "61" * 16,
+                "SHA256:key",
+                4,
+                500,
+                0,
+                challenge_digest=genuine,
+            )["ok"]
         )
 
     def test_success_and_replay(self):
@@ -276,7 +337,15 @@ class AtomicConsumeTests(IssuePruneTests):
                 barrier.wait()
                 try:
                     gate_store.consume_challenge(
-                        conn, nonce, "SHA256:key", counter, 200, 0
+                        conn,
+                        nonce,
+                        "SHA256:key",
+                        counter,
+                        200,
+                        0,
+                        challenge_digest=gate_store.get_challenge(conn, nonce)[
+                            "challenge_digest"
+                        ],
                     )
                     results[index] = "accepted"
                 except gate_store.GateStoreError as exc:
@@ -333,7 +402,15 @@ class AtomicConsumeTests(IssuePruneTests):
         self.conn.execute("INSERT INTO gate_key_counters VALUES ('SHA256:key', 0, 100)")
         with self.assertRaises(RuntimeError):
             gate_store.consume_challenge(
-                FailingCounterConnection(self.conn), "a" * 32, "SHA256:key", 1, 200, 0
+                FailingCounterConnection(self.conn),
+                "a" * 32,
+                "SHA256:key",
+                1,
+                200,
+                0,
+                challenge_digest=gate_store.get_challenge(self.conn, "a" * 32)[
+                    "challenge_digest"
+                ],
             )
         self.assertEqual(
             gate_store.get_challenge(self.conn, "a" * 32)["state"], "issued"

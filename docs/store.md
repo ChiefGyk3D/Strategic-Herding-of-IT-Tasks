@@ -138,3 +138,5 @@ Approval challenge issuance and consumption persist a shared clock floor in the 
 Gate integrity checks report fixed invariant names for invalid challenge state or digest, actions without consumed challenges, counter regressions, and a clock floor below a consumption time. Consumption records the counter alongside the challenge.
 
 Issued challenges retain the SHA-256 digest of their canonical bytes and the worker, policy and key identifiers parsed from those bytes. Issuance rejects noncanonical input and timestamps beyond the permitted clock skew.
+
+Challenge consumption compares the digest of the presented canonical bytes with the issued digest inside the consumption transaction before changing state, counters, or the clock. A mismatch is refused.

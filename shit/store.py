@@ -4559,6 +4559,8 @@ def gate_consume(
     skew,
     expected_action_class=None,
     expected_request_digest=None,
+    *,
+    challenge_digest,
 ):
     """Consume a challenge and advance its counter under one write lock."""
     with write_transaction(conn):
@@ -4566,12 +4568,14 @@ def gate_consume(
         if now + skew < floor:
             return "clock-rollback"
         row = conn.execute(
-            "SELECT state, expires_at, action_class, request_digest, issued_at FROM gate_challenges WHERE nonce = ?",
+            "SELECT state, expires_at, action_class, request_digest, issued_at, challenge_digest FROM gate_challenges WHERE nonce = ?",
             (nonce,),
         ).fetchone()
         if row is None:
             return "unknown-nonce"
-        state, expires_at, action_class, request_digest, issued_at = row
+        state, expires_at, action_class, request_digest, issued_at, stored_digest = row
+        if challenge_digest != stored_digest:
+            return "challenge-mismatch"
         if now + skew < issued_at:
             return "not-yet-valid"
         if (
