@@ -2,8 +2,11 @@
 
 import base64
 import binascii
+import hashlib
+import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import tempfile
 
@@ -28,18 +31,81 @@ def _flip(signature):
     )
 
 
+def _identity(executable):
+    path = shutil.which(executable, path="/usr/bin:/bin")
+    if not path or not os.path.isabs(path):
+        raise VerificationError("ssh-keygen-capability")
+    path = os.path.realpath(path)
+    current = pathlib.Path(path)
+    try:
+        for item in (current, *current.parents):
+            info = item.stat()
+            if info.st_uid not in (0, os.getuid()) or info.st_mode & 0o022:
+                raise VerificationError("ssh-keygen-capability")
+        info = current.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise VerificationError("ssh-keygen-capability")
+        return {
+            "realpath": path,
+            "st_dev": info.st_dev,
+            "st_ino": info.st_ino,
+            "sha256": hashlib.sha256(current.read_bytes()).hexdigest(),
+        }
+    except OSError:
+        raise VerificationError("ssh-keygen-capability") from None
+
+
+def _write_entry(fd, name, data):
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+    handle = os.open(name, flags, 0o600, dir_fd=fd)
+    with os.fdopen(handle, "wb") as stream:
+        stream.write(data)
+
+
 def _check(executable, directory, namespace, message, signature):
-    path = pathlib.Path(directory) / "signature"
-    path.write_bytes(signature)
-    result = subprocess.run(
-        [executable, "-Y", "check-novalidate", "-n", namespace, "-s", str(path)],
-        input=message,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        timeout=10,
-        check=False,
-    )
-    return result.returncode
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    names = ("message", "signature", "allowed_signers")
+    created = []
+    try:
+        info = os.fstat(directory_fd)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise VerificationError("ssh-keygen-capability")
+        _write_entry(directory_fd, names[0], message)
+        created.append(names[0])
+        _write_entry(directory_fd, names[1], signature)
+        created.append(names[1])
+        _write_entry(directory_fd, names[2], b"")
+        created.append(names[2])
+        result = subprocess.run(
+            [
+                executable,
+                "-Y",
+                "check-novalidate",
+                "-n",
+                namespace,
+                "-s",
+                str(pathlib.Path(directory) / names[1]),
+            ],
+            input=message,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+            shell=False,
+            env={"LC_ALL": "C"},
+        )
+        return result.returncode
+    finally:
+        for name in created:
+            try:
+                os.unlink(name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        os.close(directory_fd)
 
 
 def _key(signature):
@@ -65,9 +131,8 @@ def verify_signature(
     public_key_blob, namespace, message, signature_blob, executable="ssh-keygen"
 ):
     """Verify an SSHSIG against the exact enrolled public-key blob."""
-    executable = shutil.which(executable)
-    if executable is None:
-        raise VerificationError("ssh-keygen-capability")
+    identity = _identity(executable)
+    executable = identity["realpath"]
     try:
         with tempfile.TemporaryDirectory() as directory:
             try:

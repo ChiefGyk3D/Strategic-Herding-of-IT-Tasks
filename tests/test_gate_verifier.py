@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -124,3 +125,45 @@ class VerifierTests(unittest.TestCase):
                     key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
                 )
             )
+
+
+class HandoffTests(unittest.TestCase):
+    def test_exclusive_entry_refuses_existing_file(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            fd = verifier.os.open(
+                directory, verifier.os.O_RDONLY | verifier.os.O_DIRECTORY
+            )
+            try:
+                (pathlib.Path(directory) / "message").write_bytes(b"original")
+                with self.assertRaises(FileExistsError):
+                    verifier._write_entry(fd, "message", b"replacement")
+                self.assertEqual(
+                    (pathlib.Path(directory) / "message").read_bytes(), b"original"
+                )
+            finally:
+                verifier.os.close(fd)
+
+    def test_writable_parent_is_refused(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            parent = pathlib.Path(directory) / "unsafe"
+            parent.mkdir(mode=0o777)
+            parent.chmod(0o777)
+            executable = parent / "ssh-keygen"
+            executable.write_bytes(b"fake")
+            executable.chmod(0o700)
+            original_stat = pathlib.Path.stat
+
+            def root_owned(path, *args, **kwargs):
+                info = original_stat(path, *args, **kwargs)
+                return SimpleNamespace(
+                    st_uid=0,
+                    st_mode=info.st_mode,
+                    st_dev=info.st_dev,
+                    st_ino=info.st_ino,
+                )
+
+            with (
+                mock.patch.object(pathlib.Path, "stat", root_owned),
+                self.assertRaises(verifier.VerificationError),
+            ):
+                verifier._identity(str(executable))
