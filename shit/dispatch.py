@@ -89,6 +89,21 @@ def after_initial_status():
     """In-process test hook after the initial queue snapshot."""
 
 
+def _tag(exc, cause):
+    """Mark a failure without changing its type or stable exit code."""
+    exc.cause = cause
+    return exc
+
+
+def failure_reason(exc):
+    return {
+        "exporter": "exporter-unavailable",
+        "queue": "queue-error",
+        "config": "config-invalid",
+        "internal": "internal",
+    }.get(getattr(exc, "cause", "internal"), "internal")
+
+
 def run_configured_pass(
     project,
     *,
@@ -101,12 +116,17 @@ def run_configured_pass(
 ):
     """Run one configured pass; exporter is an in-process test seam."""
     if trigger not in ("cli", "report", "idle"):
-        raise ValueError("invalid dispatch trigger")
-    settings = (
-        config_mod.read_in(project, dispatch_defaults=False)
-        if trigger == "report"
-        else config_mod.read_in(project)
-    ) or {}
+        raise _tag(ValueError("invalid dispatch trigger"), "internal")
+    try:
+        settings = (
+            config_mod.read_in(project, dispatch_defaults=False)
+            if trigger == "report"
+            else config_mod.read_in(project)
+        ) or {}
+    except ContractError as exc:
+        raise _tag(exc, "config") from None
+    except Exception as exc:  # noqa: BLE001 - classify unexpected failures
+        raise _tag(exc, "internal") from None
     bounds = settings.get("dispatch", {})
     default_limit, default_seconds = (
         (REPORT_LIMIT, REPORT_SECONDS)
@@ -115,7 +135,10 @@ def run_configured_pass(
     )
     for value, kind in ((limit, "dispatch_limit"), (max_seconds, "dispatch_seconds")):
         if value is not None:
-            config_mod._check_value(kind, value)
+            try:
+                config_mod._check_value(kind, value)
+            except ContractError as exc:
+                raise _tag(exc, "config") from None
     limit = (
         min(limit, bounds.get("limit", default_limit))
         if limit is not None
@@ -132,20 +155,28 @@ def run_configured_pass(
         now = _now
     if exporter is None and not dry_run:
         factory = exporter_factory_hook or plan_exporter
-        exporter = (
-            factory(project, None)
-            if exporter_factory_hook
-            else factory(project, None, settings)
+        try:
+            exporter = (
+                factory(project, None)
+                if exporter_factory_hook
+                else factory(project, None, settings)
+            )
+        except Exception as exc:  # noqa: BLE001 - classify factory failure
+            raise _tag(exc, "exporter") from None
+    try:
+        return dispatch_pass(
+            project,
+            exporter,
+            limit=limit,
+            max_seconds=max_seconds,
+            now=now,
+            config=settings,
+            dry_run=dry_run,
         )
-    return dispatch_pass(
-        project,
-        exporter,
-        limit=limit,
-        max_seconds=max_seconds,
-        now=now,
-        config=settings,
-        dry_run=dry_run,
-    )
+    except Exception as exc:
+        if not hasattr(exc, "cause"):
+            _tag(exc, "config" if isinstance(exc, ContractError) else "internal")
+        raise
 
 
 def dispatch_pass(
@@ -207,7 +238,10 @@ def dispatch_pass(
 
         snapshot = _read(project, include_seq=True)[0]
     else:
-        snapshot = store_queue.status(project, include_seq=True, **options())
+        try:
+            snapshot = store_queue.status(project, include_seq=True, **options())
+        except Exception as exc:  # noqa: BLE001 - classify queue failure
+            raise _tag(exc, "queue") from None
     after_initial_status()
     entries = []
     ready = sorted(

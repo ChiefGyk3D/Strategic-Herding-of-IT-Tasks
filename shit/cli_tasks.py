@@ -312,17 +312,14 @@ def _report_run(ns):
                 if settings.get("dispatch", {}).get("on_report", False):
                     summary = dispatch.run_configured_pass(p, trigger="report")
                     ns.dispatch_line = dispatch.format_summary(summary)
-            except config.ContractError:
-                ns.dispatch_line = "not run (reason config-invalid)"
-            except ShitError as exc:
+            except Exception as exc:  # noqa: BLE001 - preserve the report result
                 reason = (
-                    "exporter-unavailable"
-                    if exc.code == PRECONDITION
-                    else "queue-error"
+                    "config-invalid"
+                    if isinstance(exc, config.ContractError)
+                    and not hasattr(exc, "cause")
+                    else dispatch.failure_reason(exc)
                 )
                 ns.dispatch_line = f"not run (reason {reason})"
-            except Exception:  # noqa: BLE001 - report result must survive dispatch failures
-                ns.dispatch_line = "not run (reason internal)"
         return result
 
     return _with_project(ns, record)

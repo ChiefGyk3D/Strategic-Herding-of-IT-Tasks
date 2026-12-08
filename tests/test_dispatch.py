@@ -2091,6 +2091,45 @@ class ConfiguredPassTests(AdapterCase):
         self.assertEqual(result["counts"]["exported"], 10)
         self.assertEqual(result["reason"], "item-limit")
 
+    def test_queue_precondition_has_queue_origin(self):
+        from shit.errors import PRECONDITION, ShitError
+
+        with (
+            mock.patch.object(
+                dispatch.store_queue, "status", side_effect=ShitError(PRECONDITION)
+            ),
+            self.assertRaises(ShitError) as error,
+        ):
+            dispatch.run_configured_pass(
+                self.proj, trigger="report", exporter=lambda *_: None, now=self.tick
+            )
+        self.assertEqual(error.exception.cause, "queue")
+
+    def test_real_config_limit_and_ceiling(self):
+        for index in range(15):
+            self.task(f"bound{index}")
+        config_path = self.repo / "config.toml"
+        config_path.write_text(GOOD + "\n[dispatch]\nlimit = 3\n")
+        result = dispatch.run_configured_pass(
+            self.proj, trigger="report", exporter=lambda *_: None, now=self.tick
+        )
+        self.assertEqual(result["counts"]["exported"], 3)
+        self.assertEqual(result["reason"], "item-limit")
+        config_path.write_text(GOOD + "\n[dispatch]\nlimit = 1001\n")
+        with self.assertRaises(dispatch.ContractError):
+            dispatch.run_configured_pass(
+                self.proj, trigger="report", exporter=lambda *_: None, now=self.tick
+            )
+
+    def test_real_config_cli_default(self):
+        for index in range(15):
+            self.task(f"cli{index}")
+        (self.repo / "config.toml").write_text(GOOD + "\n[dispatch]\n")
+        result = dispatch.run_configured_pass(
+            self.proj, trigger="cli", exporter=lambda *_: None, now=self.tick
+        )
+        self.assertEqual(result["counts"]["exported"], 15)
+
     def test_single_call_site(self):
         import ast
         from pathlib import Path

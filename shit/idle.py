@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 
 from . import _cli, config, dispatch, records, store, store_queue, store_tasks
 from . import project as project_mod
-from .errors import INPUT_LIMIT, OK, PRECONDITION, REJECTED, ContractError, ShitError
+from .errors import INPUT_LIMIT, OK, REJECTED, ContractError, ShitError
 
 _STATE = "idle-state.json"
 _SHIT = ".shit/"
@@ -267,17 +267,8 @@ def _idle_check(ns):
             try:
                 result = dispatch.run_configured_pass(project, trigger="idle")
                 dispatch_line = dispatch.format_summary(result)
-            except ContractError:
-                dispatch_line = "not run (reason config-invalid)"
-            except ShitError as exc:
-                reason = (
-                    "exporter-unavailable"
-                    if exc.code == PRECONDITION
-                    else "queue-error"
-                )
-                dispatch_line = f"not run (reason {reason})"
-            except Exception:  # noqa: BLE001 - the idle verdict survives dispatch failure
-                dispatch_line = "not run (reason internal)"
+            except Exception as exc:  # noqa: BLE001 - preserve the idle verdict
+                dispatch_line = f"not run (reason {dispatch.failure_reason(exc)})"
     except (
         ShitError,
         ContractError,

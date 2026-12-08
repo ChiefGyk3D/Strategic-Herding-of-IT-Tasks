@@ -1,5 +1,7 @@
 # Changelog
 
+- Classify report and idle dispatch failures by their origin.
+
 - Reject idle dispatch with a file source and prevent dispatch if that combination reaches runtime.
 
 - Verify all dispatch entry points share one pass and document report-triggered fan-out.
