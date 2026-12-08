@@ -52,7 +52,7 @@ Add `approval_challenges` in the existing SQLite store: unique nonce digest, cha
 
 Propose `migrate_v2_to_v3` in `shit/store_migrate.py`, with backup, v2 pinned fingerprint precheck, transactional DDL, integrity, foreign-key, snapshot and chain checks, rollback and post-commit verification matching existing conventions. Preserve v2 fingerprint as `PINNED_FINGERPRINT_V2`, pin the reviewed v3 fingerprint and update `FingerprintTests.test_the_pinned_fingerprint_equals_what_the_ddl_generates`, migration and refusal tests. Review how older versions migrate through v2 and how backups recover interrupted migrations.
 
-Recovery bookkeeping uses schema v4: a consumed challenge may be reissued once only when execution has not been recorded. Reissue and its record commit together; the old challenge remains consumed. An uncertain external effect still requires human assessment before reissue.
+Recovery bookkeeping uses schema v4: a consumed challenge may be reissued once only when execution has not been recorded. Reissue and its record commit together; the old challenge remains consumed. Reissue returns canonical challenge bytes and a new nonce, preserving the original worker, policy, key, action and request digest; the new bytes determine the stored challenge digest. An uncertain external effect still requires human assessment before reissue.
 
 ## Offline tests and revert proofs
 

@@ -444,6 +444,24 @@ class AtomicConsumeTests(IssuePruneTests):
 
 
 class RecoveryTests(ConsumeTests):
+    def test_reissue_preserves_identity_and_digest(self):
+        self.issue(worker="worker2", policy_id="policy2", key_id="key2")
+        self.consume()
+        result = gate_store.reissue_after_crash(self.conn, "a" * 32, 201, 100)
+        blob = result["challenge_bytes"]
+        data = gate_challenge.parse_challenge(blob)
+        self.assertEqual(
+            (data["worker"], data["policy_id"], data["key_id"], data["action"]),
+            ("worker2", "policy2", "key2", "apply"),
+        )
+        self.assertEqual(data["request_sha256"], hashlib.sha256(b"request").hexdigest())
+        self.assertEqual((data["issued_at"], data["expires_at"]), (201, 301))
+        self.assertNotEqual(data["nonce"], "a" * 32)
+        self.assertEqual(result["nonce"], data["nonce"])
+        row = gate_store.get_challenge(self.conn, data["nonce"])
+        self.assertEqual(row["challenge_digest"], hashlib.sha256(blob).hexdigest())
+        self.refused("already-consumed", counter=1, now=202)
+
     def test_crash_reissue_and_execute(self):
         self.issue()
         self.consume()
@@ -452,7 +470,7 @@ class RecoveryTests(ConsumeTests):
             (new["action_class"], new["request_digest"]),
             ("apply", hashlib.sha256(b"request").hexdigest()),
         )
-        self.refused("already-consumed", counter=1)
+        self.refused("already-consumed", counter=1, now=202)
         self.assertTrue(self.consume(nonce=new["nonce"], counter=1, now=202)["ok"])
         gate_store.mark_executed(self.conn, new["nonce"], 203)
         with self.assertRaisesRegex(gate_store.GateStoreError, "^already-executed$"):

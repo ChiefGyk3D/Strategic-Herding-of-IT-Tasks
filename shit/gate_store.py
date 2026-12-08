@@ -10,7 +10,7 @@ class GateStoreError(Exception):
     """A content-free challenge refusal."""
 
 
-def issue_challenge(conn, *, challenge_bytes, created_by, now, skew=0):
+def issue_challenge(conn, *, challenge_bytes, created_by, now, skew=0, _locked=False):
     """Create an issued challenge from its canonical bytes."""
     try:
         data = gate_challenge.parse_challenge(challenge_bytes)
@@ -39,6 +39,7 @@ def issue_challenge(conn, *, challenge_bytes, created_by, now, skew=0):
         data["expires_at"],
         created_by,
         skew,
+        _locked=_locked,
     )
     if isinstance(result, str):
         raise GateStoreError(result)
@@ -122,13 +123,33 @@ def reissue_after_crash(conn, nonce, now, lifetime_seconds):
     if (
         type(now) is not int
         or type(lifetime_seconds) is not int
-        or not 1 <= lifetime_seconds <= 3600
+        or not 30 <= lifetime_seconds <= 3600
         or not 0 <= now <= 9223372036854775807 - lifetime_seconds
     ):
         raise GateStoreError("invalid challenge")
-    result = store.gate_reissue(
-        conn, nonce, secrets.token_hex(16), now, lifetime_seconds
-    )
+
+    def issue(row):
+        new_nonce = secrets.token_hex(16)
+        try:
+            blob = gate_challenge.challenge_from_digest(
+                row[1],
+                row[2],
+                bytes.fromhex(new_nonce),
+                now,
+                now + lifetime_seconds,
+                row[4],
+                row[5],
+                row[6],
+            )
+        except gate_challenge.ChallengeError:
+            raise GateStoreError("invalid challenge") from None
+        result = issue_challenge(
+            conn, challenge_bytes=blob, created_by=row[3], now=now, _locked=True
+        )
+        result["challenge_bytes"] = blob
+        return result
+
+    result = store.gate_reissue(conn, nonce, issue)
     if isinstance(result, str):
         raise GateStoreError(result)
     return result

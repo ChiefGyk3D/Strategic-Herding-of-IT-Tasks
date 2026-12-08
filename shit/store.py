@@ -1633,7 +1633,7 @@ def _end_ambiguous(conn):
 
 
 @contextlib.contextmanager
-def write_transaction(conn):
+def write_transaction(conn, *, joined=False):
     """BEGIN IMMEDIATE, then commit on success or roll back on any exception (including KeyboardInterrupt).
 
     - A failed rollback, or a connection still in a transaction after it, closes the connection and raises exit 8.
@@ -1643,6 +1643,11 @@ def write_transaction(conn):
       write may have landed). The connection is closed and `AmbiguousCommit` (exit 8) is raised.
     """
     _guard_connection(conn)
+    if joined:
+        if not conn.in_transaction:
+            raise RuntimeError("transaction required")
+        yield conn
+        return
     try:
         conn.execute("BEGIN IMMEDIATE")
     except sqlite3.Error as exc:
@@ -4479,8 +4484,10 @@ def gate_issue(
     expires_at,
     created_by,
     skew=0,
+    *,
+    _locked=False,
 ):
-    with write_transaction(conn):
+    with write_transaction(conn, joined=_locked):
         floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
         if issued_at + skew < floor:
             return "clock-rollback"
@@ -4635,7 +4642,7 @@ def gate_mark_executed(conn, nonce, now):
         )
 
 
-def gate_reissue(conn, nonce, new_nonce, now, lifetime):
+def gate_reissue(conn, nonce, issue):
     with write_transaction(conn):
         row = conn.execute(
             "SELECT state, action_class, request_digest, created_by, worker, policy_id, key_id FROM gate_challenges WHERE nonce = ?",
@@ -4651,39 +4658,10 @@ def gate_reissue(conn, nonce, new_nonce, now, lifetime):
             return "already-executed"
         if action and action[1] is not None:
             return "already-reissued"
-        import hashlib
-
-        from . import gate_challenge
-
-        data = {
-            "v": 1,
-            "nonce": new_nonce,
-            "action": row[1],
-            "request_sha256": row[2],
-            "issued_at": now,
-            "expires_at": now + lifetime,
-            "worker": row[4],
-            "policy_id": row[5],
-            "key_id": row[6],
-        }
-        blob = gate_challenge._encode(data)
-        conn.execute(
-            "INSERT INTO gate_challenges (nonce, action_class, request_digest, challenge_digest, worker, policy_id, key_id, issued_at, expires_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                new_nonce,
-                row[1],
-                row[2],
-                hashlib.sha256(blob).hexdigest(),
-                row[4],
-                row[5],
-                row[6],
-                now,
-                now + lifetime,
-                row[3],
-            ),
-        )
+        result = issue(row)
+        new_nonce = result["nonce"]
         conn.execute(
             "INSERT INTO gate_actions (nonce, reissued_as) VALUES (?, ?) ON CONFLICT(nonce) DO UPDATE SET reissued_as = excluded.reissued_as",
             (nonce, new_nonce),
         )
-        return gate_get(conn, new_nonce)
+        return result

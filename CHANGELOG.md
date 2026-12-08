@@ -26,6 +26,7 @@
 - Bind approval challenge consumption to a verified security-key signature.
 
 - Add durable challenge execution and crash-reissue bookkeeping.
+- Preserve challenge identity and request digest when rebuilding a crash reissue, and return its canonical bytes.
 
 - Exercise concurrent challenge consumption and rollback after a counter update failure.
 

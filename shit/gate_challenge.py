@@ -62,9 +62,27 @@ def canonical_challenge(
     """Build exact bytes to be signed; nonce generation belongs to the caller."""
     if type(request) is not bytes or type(nonce) is not bytes or len(nonce) != 16:
         raise ChallengeError("invalid challenge")
+    return challenge_from_digest(
+        action,
+        hashlib.sha256(request).hexdigest(),
+        nonce,
+        issued_at,
+        expires_at,
+        worker,
+        policy_id,
+        key_id,
+    )
+
+
+def challenge_from_digest(
+    action, request_digest, nonce, issued_at, expires_at, worker, policy_id, key_id
+):
+    """Build canonical bytes using an existing request digest."""
+    if type(nonce) is not bytes or len(nonce) != 16:
+        raise ChallengeError("invalid challenge")
     data = {
         "action": action,
-        "request_sha256": hashlib.sha256(request).hexdigest(),
+        "request_sha256": request_digest,
         "nonce": nonce.hex(),
         "issued_at": issued_at,
         "expires_at": expires_at,
