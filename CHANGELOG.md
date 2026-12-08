@@ -171,6 +171,8 @@
 
 ## Unreleased
 
+- Refuse approval challenge clock rollback and persist the accepted clock floor transactionally.
+
 - Save prune manifest paths as filesystem-byte hex with escaped display names; clean up safely after Unicode errors or report the remaining partial save.
 
 - Bound prune inventory and snapshot totals, use iterative traversal, and check state filesystem free space.

@@ -11,7 +11,15 @@ class GateStoreError(Exception):
 
 
 def issue_challenge(
-    conn, *, nonce, action_class, request_digest, issued_at, expires_at, created_by
+    conn,
+    *,
+    nonce,
+    action_class,
+    request_digest,
+    issued_at,
+    expires_at,
+    created_by,
+    skew=0,
 ):
     """Create one issued challenge or refuse invalid and duplicate input."""
     if (
@@ -22,15 +30,27 @@ def issue_challenge(
         or not isinstance(request_digest, str)
         or not request_digest
         or not isinstance(created_by, str)
+        or type(skew) is not int
+        or not 0 <= skew <= 120
         or type(issued_at) is not int
         or type(expires_at) is not int
         or not 0 <= issued_at < expires_at <= 9223372036854775807
         or expires_at - issued_at > 3600
     ):
         raise GateStoreError("invalid challenge")
-    if not store.gate_issue(
-        conn, nonce, action_class, request_digest, issued_at, expires_at, created_by
-    ):
+    result = store.gate_issue(
+        conn,
+        nonce,
+        action_class,
+        request_digest,
+        issued_at,
+        expires_at,
+        created_by,
+        skew,
+    )
+    if isinstance(result, str):
+        raise GateStoreError(result)
+    if not result:
         raise GateStoreError("invalid challenge")
 
 

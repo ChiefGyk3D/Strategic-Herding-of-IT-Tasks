@@ -1034,6 +1034,8 @@ def gate_schema_statements():
             "last_counter INTEGER NOT NULL CHECK (last_counter >= 0), updated_at INTEGER NOT NULL) "
             "STRICT, WITHOUT ROWID"
         ),
+        "CREATE TABLE gate_clock (id INTEGER PRIMARY KEY CHECK (id = 1), floor INTEGER NOT NULL) STRICT",
+        "INSERT INTO gate_clock (id, floor) VALUES (1, 0)",
     ]
 
 
@@ -1085,10 +1087,10 @@ PINNED_FINGERPRINT_V2 = (
     "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
 )
 PINNED_FINGERPRINT_V3 = (
-    "6100541fb818f6a231ccc415d6ce17def473a5dcfcdd37654f554daed108e70e"
+    "46370eb211cb2d6e47e4876ef50fa30ce5ab321a3cbfb35b0e2383d8507cec81"
 )
 
-PINNED_FINGERPRINT = "c66293981b093e5e09d095f6f9260efcdfff78f504bb70577bd64f8c5cb1bed9"
+PINNED_FINGERPRINT = "4df678d8d41fc999435d03f255364ce9025c9d827ea63379560c816f73a5332d"
 
 
 @functools.lru_cache(maxsize=1)
@@ -4377,7 +4379,12 @@ def migration_add_gate_tables(conn, after_statement=None):
     index = 0
     for sql in schema_statements():
         if sql.startswith(
-            ("CREATE TABLE gate_challenges ", "CREATE TABLE gate_key_counters ")
+            (
+                "CREATE TABLE gate_challenges ",
+                "CREATE TABLE gate_key_counters ",
+                "CREATE TABLE gate_clock ",
+                "INSERT INTO gate_clock ",
+            )
         ):
             conn.execute(sql)
             index += 1
@@ -4409,9 +4416,12 @@ def migration_rollback(conn):
 
 
 def gate_issue(
-    conn, nonce, action_class, request_digest, issued_at, expires_at, created_by
+    conn, nonce, action_class, request_digest, issued_at, expires_at, created_by, skew=0
 ):
     with write_transaction(conn):
+        floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
+        if issued_at + skew < floor:
+            return "clock-rollback"
         if conn.execute(
             "SELECT 1 FROM gate_challenges WHERE nonce = ?", (nonce,)
         ).fetchone():
@@ -4419,6 +4429,9 @@ def gate_issue(
         conn.execute(
             "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
             (nonce, action_class, request_digest, issued_at, expires_at, created_by),
+        )
+        conn.execute(
+            "UPDATE gate_clock SET floor = max(floor, ?) WHERE id = 1", (issued_at,)
         )
         return True
 
@@ -4476,13 +4489,18 @@ def gate_consume(
 ):
     """Consume a challenge and advance its counter under one write lock."""
     with write_transaction(conn):
+        floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
+        if now + skew < floor:
+            return "clock-rollback"
         row = conn.execute(
-            "SELECT state, expires_at, action_class, request_digest FROM gate_challenges WHERE nonce = ?",
+            "SELECT state, expires_at, action_class, request_digest, issued_at FROM gate_challenges WHERE nonce = ?",
             (nonce,),
         ).fetchone()
         if row is None:
             return "unknown-nonce"
-        state, expires_at, action_class, request_digest = row
+        state, expires_at, action_class, request_digest, issued_at = row
+        if now + skew < issued_at:
+            return "not-yet-valid"
         if (
             expected_action_class is not None and action_class != expected_action_class
         ) or (
@@ -4511,6 +4529,7 @@ def gate_consume(
             "ON CONFLICT(key_fingerprint) DO UPDATE SET last_counter = excluded.last_counter, updated_at = excluded.updated_at",
             (key_fingerprint, counter, now),
         )
+        conn.execute("UPDATE gate_clock SET floor = max(floor, ?) WHERE id = 1", (now,))
         return {
             "ok": True,
             "action_class": action_class,

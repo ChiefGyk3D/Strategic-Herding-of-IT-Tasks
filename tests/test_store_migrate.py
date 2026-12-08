@@ -29,6 +29,9 @@ class MigrationTests(unittest.TestCase):
         store_migrate.migrate_v2_to_v3(self.conn)
         self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual(store.fingerprint(self.conn), store.PINNED_FINGERPRINT_V3)
+        self.assertEqual(
+            self.conn.execute("SELECT id, floor FROM gate_clock").fetchall(), [(1, 0)]
+        )
         after = store_migrate._snapshot(self.conn)
         self.assertEqual(before, {name: after[name] for name in before})
         sql = (
@@ -176,6 +179,8 @@ class MigrationTests(unittest.TestCase):
                         "CREATE TABLE gate_challenges ",
                         "CREATE TABLE gate_key_counters ",
                         "CREATE TABLE gate_actions ",
+                        "CREATE TABLE gate_clock ",
+                        "INSERT INTO gate_clock ",
                     )
                 ):
                     fresh.execute(statement)
@@ -733,4 +738,7 @@ class GateRecoveryMigrationTests(unittest.TestCase):
         conn.execute("PRAGMA user_version = 3")
         store_migrate.migrate_v3_to_v4(conn)
         self.assertEqual(store.migration_version(conn), 4)
+        self.assertEqual(
+            conn.execute("SELECT id, floor FROM gate_clock").fetchall(), [(1, 0)]
+        )
         self.assertEqual(store.fingerprint(conn), store.PINNED_FINGERPRINT)

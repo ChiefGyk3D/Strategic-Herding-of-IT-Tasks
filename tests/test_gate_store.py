@@ -15,6 +15,9 @@ class IssuePruneTests(Base):
             "expires_at": 200,
             "created_by": "worker",
         }
+        floor = self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0]
+        if floor > 100 and "issued_at" not in changes:
+            fields.update(issued_at=floor, expires_at=floor + 100)
         fields.update(changes)
         gate_store.issue_challenge(self.conn, **fields)
 
@@ -62,13 +65,31 @@ class IssuePruneTests(Base):
 class ConsumeTests(IssuePruneTests):
     def test_clock_floor_and_not_yet_valid(self):
         self.issue()
+        self.conn.execute("UPDATE gate_clock SET floor = 0")
         self.refused("not-yet-valid", now=98, skew=1)
+        self.issue("b" * 32)
         self.consume(now=200)
-        self.issue("b" * 32, issued_at=200, expires_at=300)
         self.refused("clock-rollback", nonce="b" * 32, now=198, skew=1, counter=1)
         self.assertEqual(
             self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0], 200
         )
+
+    def test_floor_persists_and_failed_consume_does_not_advance(self):
+        from shit import store
+
+        self.issue()
+        self.refused("expired", now=300)
+        self.assertEqual(
+            self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0], 100
+        )
+        self.consume(now=200)
+        self.conn.close()
+        self.conn = store.connect(self.proj)
+        self.assertEqual(
+            self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0], 200
+        )
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^clock-rollback$"):
+            self.issue("b" * 32, issued_at=199, expires_at=300)
 
     def test_gate_state_constraint(self):
         import sqlite3

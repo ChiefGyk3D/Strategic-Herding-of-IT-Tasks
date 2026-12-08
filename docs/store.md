@@ -130,3 +130,5 @@ Challenge consumption holds one immediate write transaction while checking state
 Concurrent consumers of one nonce are tested with separate connections; only one can consume it. Concurrent counters for one key are accepted only in increasing order. An error while updating the counter rolls back the challenge update.
 
 Approval verification checks the canonical challenge and its expected action and digest, then calls an injected signature verifier with the exact challenge bytes. Only a successful signature permits atomic nonce consumption and counter advancement; the stored action and digest must also match. Without a signature backend approval fails closed.
+
+Approval challenge issuance and consumption persist a shared clock floor in the same transaction as each successful operation. A time more than the allowed skew below that floor is refused as `clock-rollback`; consumption before issuance beyond the skew is refused as `not-yet-valid`. Failed operations do not advance the floor. The floor survives reopening the store.
