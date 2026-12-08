@@ -3,6 +3,7 @@
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC
 from unittest import mock
 
 from claim_recorder import record_claim_calls
@@ -2747,10 +2748,12 @@ class ConfiguredPassTests(AdapterCase):
 
 
 class ReportDispatchTests(AdapterCase):
-    def _failure_matrix(self, origin):
+    def _failure_matrix(self, origin, bounds=None):
         import io
+        import json
         import shutil
         from contextlib import nullcontext
+        from datetime import datetime
 
         from shit import cli_tasks
         from shit.errors import PRECONDITION, ShitError
@@ -2778,9 +2781,11 @@ class ReportDispatchTests(AdapterCase):
             "human",
         ]
         out, err = io.StringIO(), io.StringIO()
+        before = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         code = cli_tasks.main(
             args + ["--no-dispatch"], cwd=str(baseline), stdout=out, stderr=err
         )
+        baseline_after = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         expected, expected_err = out.getvalue(), err.getvalue()
         if origin == "exporter-unavailable":
             exports = self.repo / ".shit" / "exports"
@@ -2807,13 +2812,27 @@ class ReportDispatchTests(AdapterCase):
         }
         out, err = io.StringIO(), io.StringIO()
         with patches.get(origin, nullcontext()):
+            actual_before = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             actual_code = cli_tasks.main(
                 args, cwd=str(self.repo), stdout=out, stderr=err
             )
+            after = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         text = out.getvalue()
         primary, line = text.rsplit("dispatch (report): ", 1)
+        expected_record, actual_record = json.loads(expected), json.loads(primary)
+        # Each independent write reads the clock under its own lock.
+        for record, lower, upper in (
+            (expected_record, before, baseline_after),
+            (actual_record, actual_before, after),
+        ):
+            if bounds is not None:
+                lower, upper = bounds
+            stamp = record.pop("created_at")
+            self.assertLessEqual(lower, stamp)
+            self.assertLessEqual(stamp, upper)
         self.assertEqual(
-            (actual_code, primary, err.getvalue()), (code, expected, expected_err)
+            (actual_code, actual_record, err.getvalue()),
+            (code, expected_record, expected_err),
         )
         self.assertEqual(line, f"not run (reason {origin})\n")
         self.assertNotIn("private exception", text + err.getvalue())
@@ -2829,6 +2848,15 @@ class ReportDispatchTests(AdapterCase):
 
     def test_report_internal(self):
         self._failure_matrix("internal")
+
+    def test_report_internal_across_second_boundary(self):
+        with mock.patch(
+            "shit.store_tasks._now",
+            side_effect=["2026-11-27T11:00:00Z", "2026-11-27T11:00:01Z"],
+        ):
+            self._failure_matrix(
+                "internal", ("2026-11-27T11:00:00Z", "2026-11-27T11:00:01Z")
+            )
 
     def test_real_cli_report_fanout_plans(self):
         import os
