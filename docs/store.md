@@ -12,7 +12,7 @@ The database is `.shit/store.sqlite3`. Bodies written by the store adapter remai
 
 Verified by `tests.test_store_tasks.AddRecordTests.test_each_kind_writes_the_index_row_and_its_event_together` and `tests.test_store_check.FailureTests.test_an_altered_indexed_body_is_named_and_the_check_is_read_only`.
 
-Schema version 2 has these tables:
+Schema version 3 has these base tables:
 
 | Table | Purpose |
 |---|---|
@@ -26,7 +26,23 @@ Schema version 2 has these tables:
 | `edges` | Typed dependency edges. |
 | `apply_slots` | Current advisory target reservations. |
 
-Foreign keys, checks, triggers, the application id, schema version, and a pinned schema fingerprint guard the shape and internal relationships of the database. `verify(deep=True)` also runs `PRAGMA integrity_check`. These checks detect inconsistency; they do not authenticate a database against a same-user writer.
+The migration from version 2 to version 3 atomically adds these gate tables:
+
+<!-- gate-schema-3 -->
+- `gate_challenges`: approval challenge bookkeeping.
+- `gate_key_counters`: last recorded counter per key fingerprint.
+- `gate_clock`: persisted clock floor, initialized to zero.
+<!-- /gate-schema-3 -->
+
+The migration from version 3 to version 4 atomically adds:
+
+<!-- gate-schema-4 -->
+- `gate_actions`: execution and reissue records for consumed challenges.
+<!-- /gate-schema-4 -->
+
+Each migration checks the existing schema, verifies integrity and retained data, and rolls back on failure.
+
+Foreign keys, checks, triggers, the application id, schema version, and a pinned schema fingerprint guard the shape and internal relationships of the database. Gate checks enforce challenge expiry, digest and nonce formats, consumption state, bounded counters, key fingerprint prefix, and a nonnegative clock floor. The pinned version 3 and 4 fingerprints change with these definitions; databases created with earlier fingerprints require restoration or an appropriate migration before use. `verify(deep=True)` also runs `PRAGMA integrity_check`. These checks detect inconsistency; they do not authenticate a database against a same-user writer.
 
 Verified by `tests.test_store.FingerprintTests.test_untouched_store_verifies_and_fingerprint_is_stable`, `tests.test_store.FingerprintTests.test_altered_table_is_refused`, and `tests.test_store.VerifyTests.test_deep_check_runs_integrity_check`.
 
@@ -76,7 +92,7 @@ The database is authoritative. After adapter writes, `.shit/audit-export.txt` is
 
 Verified by `tests.test_store_check.ReportTests.test_a_consistent_store_reports_its_queue_and_its_export`, `tests.test_store_check.FailureTests.test_a_broken_invariant_is_named`, and `tests.test_store_check.FailureTests.test_an_altered_indexed_body_is_named_and_the_check_is_read_only`.
 
-## Migrating a v1 store
+## Migrating an older store
 
 Run the explicit command from the project, with writers stopped and a new destination under a private, user-owned parent directory:
 
@@ -84,9 +100,11 @@ Run the explicit command from the project, with writers stopped and a new destin
 shit store migrate --backup-dir /path/to/private/backup
 ```
 
-The command requires a verified v1 database, intact chains and reconciled leases. It refuses an existing destination or an unsafe parent. It creates `store-v1.db`, `audit-export-v1`, and `manifest.json`: the manifest contains file sizes and SHA-256 digests and a digest of the row snapshot. The printed manifest SHA-256 lets you independently check the manifest. SQLite's backup API copies a live WAL database consistently. Stop writers to avoid a migration refusal and coordinate backup of the indexed body files separately.
+The command requires a verified schema 1, 2, or 3 database, intact chains and reconciled leases. It refuses an existing destination or an unsafe parent. It creates `store-v1.db`, `audit-export-v1`, and `manifest.json`: the manifest contains file sizes and SHA-256 digests and a digest of the row snapshot. The printed manifest SHA-256 lets you independently check the manifest. SQLite's backup API copies a live WAL database consistently. Stop writers to avoid a migration refusal and coordinate backup of the indexed body files separately.
 
-Migration reserves the writer, checks that the current snapshot matches the backup, and performs the schema changes in one transaction. Database access for the migration and backup is confined to the store module. A changed store is refused with `migration: store changed since backup`; the backup remains available. After commit the command opens the store normally, verifies both chains and lease reconciliation, and compares the exported bytes with the backup. A post-migration failure means the migration has already committed: restore the backup before continuing.
+One verified backup is made before the first migration write. Migration reserves the writer, checks that the current snapshot matches the backup, and applies each schema change in its own transaction, verifying the backup immediately before each commit. The backup snapshot digest applies to the first step; later steps take a fresh transaction snapshot because the schema has changed. A failure after an earlier commit requires restoring the backup before continuing. Database access for the migration and backup is confined to the store module. A changed store is refused with `migration: store changed since backup`; the backup remains available. After commit the command opens the store normally, verifies both chains and lease reconciliation, and compares the exported bytes with the backup. A post-migration failure means the migration has already committed: restore the backup before continuing.
+
+Backup verification accepts schemas 1 through 4 after their pinned schema, chains and reconciliation checks pass. It checks integrity and foreign keys and records per-table row counts and the database schema version in the manifest; verification compares those counts and the version against the copied database.
 
 The success output says the backup was verified after the commit. The backup is not guaranteed to still exist when the line is read: any process running as the same user can remove it at any moment, before or after the command ends. When that matters, keep the backup somewhere that user cannot reach. The manifest digest identifies the verified image.
 
@@ -94,7 +112,7 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 
 | Exit | Fixed message | Meaning |
 |---|---|---|
-| 0 | `store migrated to schema 2` and `backup verified after commit, manifest sha256 <hex>` | Migration and post-check succeeded. |
+| 0 | `store migrated to schema 4` and `backup verified after commit, manifest sha256 <hex>` | Migration and post-check succeeded. |
 | 2 | `shit: usage error` | Invalid command arguments. |
 | 2 | `backup: destination already exists` or `backup: unsafe parent directory` | Choose a new destination under a safe parent. |
 | 8 | `store: schema is already current` | No migration was performed. |
@@ -103,10 +121,10 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 | 8 | `migration: unexpected failure` | An unexpected error caused rollback. |
 | 8 | `migration: connection already in a transaction`, `migration: invalid application`, `migration: unsupported version`, `migration: invalid schema`, `migration: invalid chains`, or `migration: invalid reconciliation` | A migration precondition failed. |
 | 8 | `migration: foreign key check failed`, `migration: integrity check failed`, `migration: schema check failed`, `migration: row count check failed`, `migration: row digest check failed`, or `migration: provider check failed` | An in-transaction check failed and the migration rolled back. |
-| 8 | `migrate: committed, but the backup could not be verified afterwards; copy the store now` | Migration committed, but the backup failed its final verification. |
-| 8 | `migrate: post-migration verification failed; restore the backup` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
+| 8 | `migrate: committed, but the backup could not be verified afterwards; copy the store now; restore the verified backup at BACKUPDIR` | Migration committed, but the backup failed its final verification. |
+| 8 | `migrate: post-migration verification failed; restore the verified backup at BACKUPDIR` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
 
-`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Provider caps are enforced when a validated provider policy is supplied; claims may carry a configured provider identity.
+`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v4. Older schema 2 and 3 stores direct the owner to the migration command. Provider caps are enforced when a validated provider policy is supplied; claims may carry a configured provider identity.
 
 ## Prune save support
 
@@ -120,4 +138,23 @@ A valid stale prune marker can be cleared with `shit prune --clear-marker` under
 
 Write transactions check the pinned store directory for a prune marker before beginning and before committing. Schema initialization and migration also check before committing; a marker refusal rolls back their transaction. Verified by `tests.test_prune_delete.PruneDeletionTests.test_migration_started_before_marker_rolls_back_at_commit`.
 
+Approval challenge bookkeeping can issue, read and revoke challenges, and prune unconsumed rows whose expiry precedes the retention cutoff. Consumed rows are retained. Schema 4 preserves the version 3 tables; recovery can advance a verified version 3 store to version 4.
+
+Challenge consumption holds one immediate write transaction while checking state, expiry (including the validated 0–120 second skew), and the per-key counter. It records consumption and the counter together; refusals leave both unchanged. A new key accepts counter zero, and subsequent counters must increase.
+
+Concurrent consumers of one nonce are tested with separate connections; only one can consume it. Concurrent counters for one key are accepted only in increasing order. An error while updating the counter rolls back the challenge update.
+
+Approval verification checks the canonical challenge and its expected action and digest, then calls an injected signature verifier with the exact challenge bytes. Only a successful signature permits atomic nonce consumption and counter advancement; the stored action and digest must also match. Without a signature backend approval fails closed.
+
+Approval challenge issuance and consumption persist a shared clock floor in the same transaction as each successful operation. A time more than the allowed skew below that floor is refused as `clock-rollback`; consumption before issuance beyond the skew is refused as `not-yet-valid`. Failed operations do not advance the floor. The floor survives reopening the store.
+
+Gate integrity checks report fixed invariant names for invalid challenge state or digest, actions without consumed challenges, counter regressions, and a clock floor below a consumption time. Consumption records the counter alongside the challenge.
+
+Issued challenges retain the SHA-256 digest of their canonical bytes and the worker, policy and key identifiers parsed from those bytes. Issuance rejects noncanonical input and timestamps beyond the permitted clock skew.
+
+Challenge consumption compares the digest of the presented canonical bytes with the issued digest inside the consumption transaction before changing state, counters, or the clock. A mismatch is refused.
 The crash harness tests a deliberately split claim transaction and checks that a worker killed after the lease write leaves a detectable claim without its lease.
+
+Approval challenge counters must be unsigned 32-bit integers; invalid counters are refused as `bad-counter` before a store write. Approval verification rejects invalid input types and empty or oversized byte inputs as `bad-input` before verification or store access. Recording execution advances the persistent clock floor in the same transaction, preventing later issue or consumption at an earlier time.
+
+Gate verification rebuilds each canonical challenge from its stored fields and checks its digest. Each action records exactly one outcome: execution or reissue.

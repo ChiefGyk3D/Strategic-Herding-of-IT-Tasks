@@ -20,10 +20,11 @@ import secrets
 import sqlite3
 import stat
 import sys
+import time
 import unicodedata
 from datetime import UTC, datetime, timedelta
 
-from . import dependencies, lifecycle, queue_records, records
+from . import dependencies, gate_challenge, lifecycle, queue_records, records
 from ._text import check_text
 from .errors import (
     BUSY,
@@ -67,7 +68,7 @@ _PRIVATE_FILE = stat.S_IRUSR | stat.S_IWUSR
 _PRIVATE_DIR = stat.S_IRWXU
 # ASCII "SHIT". A different application id in the header means this is not our database.
 APPLICATION_ID = 0x53484954
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 DEFAULT_BUSY_TIMEOUT_MS = 60000
 MAX_BUSY_TIMEOUT_MS = 600000
 MIN_SQLITE = (3, 37, 0)  # STRICT tables
@@ -1026,10 +1027,52 @@ def schema_statements():
                 _shards_guard(),
                 _queue_guards(),
                 _lease_guards(),
+                *gate_schema_statements(),
+                gate_actions_schema(),
                 "PRAGMA application_id = " + str(int(APPLICATION_ID)),
                 "PRAGMA user_version = " + str(int(SCHEMA_VERSION)),
             ]
         )
+    )
+
+
+def gate_schema_statements():
+    """Version 3 approval bookkeeping tables; no authorization behavior."""
+    return [
+        (
+            "CREATE TABLE gate_challenges (nonce TEXT NOT NULL PRIMARY KEY "
+            "CHECK (length(nonce) = 32 AND length(CAST(nonce AS BLOB)) = 32 AND nonce NOT GLOB '*[^0-9a-f]*'), "
+            "action_class TEXT NOT NULL CHECK (length(action_class) BETWEEN 1 AND 128 AND "
+            "length(CAST(action_class AS BLOB)) = length(action_class) AND instr(action_class, char(0)) = 0), "
+            "request_digest TEXT NOT NULL CHECK (length(request_digest) = 64 AND length(CAST(request_digest AS BLOB)) = 64 AND "
+            "request_digest NOT GLOB '*[^0-9a-f]*'), "
+            "challenge_digest TEXT NOT NULL CHECK (length(challenge_digest) = 64 AND length(CAST(challenge_digest AS BLOB)) = 64 AND challenge_digest NOT GLOB '*[^0-9a-f]*'), "
+            "worker TEXT NOT NULL CHECK (length(worker) BETWEEN 1 AND 128), "
+            "policy_id TEXT NOT NULL CHECK (length(policy_id) BETWEEN 1 AND 128), "
+            "key_id TEXT NOT NULL CHECK (length(key_id) BETWEEN 1 AND 128), issued_at INTEGER NOT NULL, "
+            "expires_at INTEGER NOT NULL, consumed_at INTEGER, consumed_key_fingerprint TEXT, consumed_counter INTEGER, "
+            "state TEXT NOT NULL DEFAULT 'issued' CHECK (state IN ('issued','consumed','revoked')), "
+            "created_by TEXT NOT NULL DEFAULT '', CHECK (expires_at > issued_at), "
+            "CHECK ((state = 'issued' AND consumed_at IS NULL AND consumed_key_fingerprint IS NULL) OR "
+            "(state = 'consumed' AND consumed_at IS NOT NULL AND consumed_key_fingerprint IS NOT NULL) OR "
+            "state = 'revoked')) STRICT, WITHOUT ROWID"
+        ),
+        (
+            "CREATE TABLE gate_key_counters (key_fingerprint TEXT NOT NULL PRIMARY KEY "
+            "CHECK (substr(key_fingerprint, 1, 7) = 'SHA256:'), "
+            "last_counter INTEGER NOT NULL CHECK (last_counter BETWEEN 0 AND 4294967295), updated_at INTEGER NOT NULL) "
+            "STRICT, WITHOUT ROWID"
+        ),
+        "CREATE TABLE gate_clock (id INTEGER PRIMARY KEY CHECK (id = 1), floor INTEGER NOT NULL CHECK (floor >= 0)) STRICT",
+        "INSERT INTO gate_clock (id, floor) VALUES (1, 0)",
+    ]
+
+
+def gate_actions_schema():
+    return (
+        "CREATE TABLE gate_actions (nonce TEXT NOT NULL PRIMARY KEY REFERENCES gate_challenges(nonce), "
+        "executed_at INTEGER, reissued_as TEXT REFERENCES gate_challenges(nonce), "
+        "CHECK ((executed_at IS NULL) != (reissued_as IS NULL))) STRICT, WITHOUT ROWID"
     )
 
 
@@ -1070,7 +1113,14 @@ PINNED_FINGERPRINT_V1 = (
     "63962044ba8ad8c8fa97a8e7119b0382aa1dd11a4572b5c6d81191ee3dbbb7ca"
 )
 # Reviewed schema version 2 fingerprint.
-PINNED_FINGERPRINT = "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
+PINNED_FINGERPRINT_V2 = (
+    "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
+)
+PINNED_FINGERPRINT_V3 = (
+    "ca46e23539fc26fedbae67726c8519be0e3d0f70d1ec4135ef80414d081bc18a"
+)
+
+PINNED_FINGERPRINT = "f0fcd72d5bd518a6adc0f99ae6201a5dacd84d7bf11b9380f791bc0e8691338b"
 
 
 @functools.lru_cache(maxsize=1)
@@ -1370,6 +1420,12 @@ def _check_header(conn):
         raise ShitError(FAILED_CLOSED)
     if version == 1 and fingerprint(conn) == PINNED_FINGERPRINT_V1:
         raise SchemaVersionError("schema 1 is older; migration required")
+    if version in (2, 3) and fingerprint(conn) == (
+        PINNED_FINGERPRINT_V2 if version == 2 else PINNED_FINGERPRINT_V3
+    ):
+        raise SchemaVersionError(
+            "older schema; run shit store migrate --backup-dir BACKUPDIR"
+        )
     if version > SCHEMA_VERSION:
         raise SchemaVersionError("schema is newer than supported")
     if version != SCHEMA_VERSION:
@@ -1602,7 +1658,7 @@ def _end_ambiguous(conn):
 
 
 @contextlib.contextmanager
-def write_transaction(conn):
+def write_transaction(conn, *, joined=False):
     """BEGIN IMMEDIATE, then commit on success or roll back on any exception (including KeyboardInterrupt).
 
     - A failed rollback, or a connection still in a transaction after it, closes the connection and raises exit 8.
@@ -1612,6 +1668,11 @@ def write_transaction(conn):
       write may have landed). The connection is closed and `AmbiguousCommit` (exit 8) is raised.
     """
     _guard_connection(conn)
+    if joined:
+        if not conn.in_transaction:
+            raise RuntimeError("transaction required")
+        yield conn
+        return
     try:
         conn.execute("BEGIN IMMEDIATE")
     except sqlite3.Error as exc:
@@ -1748,11 +1809,99 @@ def _verify_unmapped(conn, deep):
                 found.add(name)
                 break
             previous_hash, previous_stamp, expected = digest, stamp, expected + 1
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 3:
+        _verify_gate(conn, found, conn.execute("PRAGMA user_version").fetchone()[0])
     if conn.execute("PRAGMA foreign_key_check").fetchall():
         found.add("foreign_key_violation")
     if deep and conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         found.add("integrity_check_failed")
     return sorted(found)
+
+
+def _verify_gate(conn, found, version):
+    for (
+        nonce,
+        action,
+        request,
+        digest,
+        worker,
+        policy,
+        key,
+        issued,
+        expires,
+    ) in conn.execute(
+        "SELECT nonce, action_class, request_digest, challenge_digest, worker, policy_id, key_id, issued_at, expires_at FROM gate_challenges"
+    ):
+        try:
+            blob = gate_challenge.challenge_from_digest(
+                action,
+                request,
+                bytes.fromhex(nonce),
+                issued,
+                expires,
+                worker,
+                policy,
+                key,
+            )
+            matches = hashlib.sha256(blob).hexdigest() == digest
+        except (ValueError, TypeError):
+            matches = False
+        if not matches:
+            prefix = (
+                nonce[:8]
+                if isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce)
+                else "invalid"
+            )
+            found.add(f"gate_challenge_digest_mismatch: {prefix}")
+    if (
+        version >= 4
+        and conn.execute(
+            "SELECT 1 FROM gate_actions WHERE (executed_at IS NULL) = (reissued_as IS NULL) LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_action_outcome_invalid")
+    if (
+        conn.execute(
+            "SELECT 1 FROM gate_challenges WHERE state NOT IN ('issued','consumed','revoked') OR expires_at <= issued_at OR (state IN ('issued','revoked') AND (consumed_at IS NOT NULL OR consumed_key_fingerprint IS NOT NULL OR consumed_counter IS NOT NULL)) OR (state = 'consumed' AND (consumed_at IS NULL OR consumed_key_fingerprint IS NULL OR consumed_counter IS NULL OR consumed_counter NOT BETWEEN 0 AND 4294967295)) LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_challenge_invalid")
+    if (
+        conn.execute(
+            "SELECT 1 FROM gate_challenges WHERE length(request_digest) != 64 OR length(CAST(request_digest AS BLOB)) != 64 OR request_digest GLOB '*[^0-9a-f]*' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_challenge_digest")
+    if (
+        conn.execute(
+            "SELECT 1 FROM gate_challenges c LEFT JOIN gate_key_counters k ON k.key_fingerprint = c.consumed_key_fingerprint WHERE c.state = 'consumed' AND (k.last_counter IS NULL OR c.consumed_counter IS NULL OR k.last_counter < c.consumed_counter) LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_counter")
+    if (
+        conn.execute(
+            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM gate_clock WHERE id = 1 AND floor >= COALESCE((SELECT max(consumed_at) FROM gate_challenges WHERE state = 'consumed'), 0))"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_clock")
+    if version >= 4 and (
+        conn.execute(
+            "SELECT 1 FROM gate_actions a LEFT JOIN gate_challenges c ON c.nonce = a.nonce WHERE c.state IS NULL OR c.state != 'consumed' LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_action_state")
+    if version >= 4:
+        for (nonce,) in conn.execute(
+            "SELECT a.nonce FROM gate_actions a JOIN gate_challenges c ON c.nonce = a.nonce WHERE a.executed_at IS NOT NULL AND a.executed_at < c.consumed_at"
+        ).fetchall():
+            prefix = nonce[:8] if re.fullmatch(r"[0-9a-f]{32}", nonce) else "invalid"
+            found.add(f"gate_action_executed_before_consumed: {prefix}")
 
 
 # == C3: tasks, events and the records index (issue 61, epic 57) =========================================
@@ -4355,6 +4504,27 @@ def migration_rebuild(conn, after_statement):
     return index
 
 
+def migration_add_gate_tables(conn, after_statement=None):
+    index = 0
+    for sql in schema_statements():
+        if sql.startswith(
+            (
+                "CREATE TABLE gate_challenges ",
+                "CREATE TABLE gate_key_counters ",
+                "CREATE TABLE gate_clock ",
+                "INSERT INTO gate_clock ",
+            )
+        ):
+            conn.execute(sql)
+            index += 1
+            if after_statement is not None:
+                after_statement(index)
+
+
+def migration_set_v3(conn):
+    conn.execute("PRAGMA user_version = 3")
+
+
 def migration_set_version(conn, after_statement, index):
     conn.execute("PRAGMA user_version = 2")
     if after_statement is not None:
@@ -4372,3 +4542,210 @@ def migration_commit(conn):
 
 def migration_rollback(conn):
     conn.execute("ROLLBACK")
+
+
+def gate_issue(
+    conn,
+    nonce,
+    action_class,
+    request_digest,
+    challenge_digest,
+    worker,
+    policy_id,
+    key_id,
+    issued_at,
+    expires_at,
+    created_by,
+    skew=0,
+    *,
+    _locked=False,
+):
+    with write_transaction(conn, joined=_locked):
+        floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
+        if issued_at + skew < floor:
+            return "clock-rollback"
+        if conn.execute(
+            "SELECT 1 FROM gate_challenges WHERE nonce = ?", (nonce,)
+        ).fetchone():
+            return False
+        conn.execute(
+            "INSERT INTO gate_challenges (nonce, action_class, request_digest, challenge_digest, worker, policy_id, key_id, issued_at, expires_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                nonce,
+                action_class,
+                request_digest,
+                challenge_digest,
+                worker,
+                policy_id,
+                key_id,
+                issued_at,
+                expires_at,
+                created_by,
+            ),
+        )
+        conn.execute(
+            "UPDATE gate_clock SET floor = max(floor, ?) WHERE id = 1", (issued_at,)
+        )
+        return gate_get(conn, nonce)
+
+
+def gate_get(conn, nonce):
+    result = conn.execute(
+        "SELECT nonce, action_class, request_digest, challenge_digest, worker, policy_id, key_id, issued_at, expires_at, consumed_at, consumed_key_fingerprint, state, created_by FROM gate_challenges WHERE nonce = ?",
+        (nonce,),
+    )
+    row = result.fetchone()
+    return (
+        None if row is None else dict(zip((col[0] for col in result.description), row))
+    )
+
+
+def gate_revoke(conn, nonce):
+    with write_transaction(conn):
+        return (
+            conn.execute(
+                "UPDATE gate_challenges SET state = 'revoked' WHERE nonce = ? AND state = 'issued'",
+                (nonce,),
+            ).rowcount
+            == 1
+        )
+
+
+def gate_prune(conn, cutoff):
+    with write_transaction(conn):
+        return conn.execute(
+            "DELETE FROM gate_challenges WHERE expires_at < ? AND state != 'consumed'",
+            (cutoff,),
+        ).rowcount
+
+
+def migration_add_gate_actions(conn):
+    conn.execute(
+        "CREATE TABLE gate_actions (nonce TEXT NOT NULL PRIMARY KEY REFERENCES gate_challenges(nonce), "
+        "executed_at INTEGER, reissued_as TEXT REFERENCES gate_challenges(nonce), "
+        "CHECK ((executed_at IS NULL) != (reissued_as IS NULL))) STRICT, WITHOUT ROWID"
+    )
+
+
+def migration_set_v4(conn):
+    conn.execute("PRAGMA user_version = 4")
+
+
+def gate_consume(
+    conn,
+    nonce,
+    key_fingerprint,
+    counter,
+    now,
+    skew,
+    expected_action_class=None,
+    expected_request_digest=None,
+    *,
+    challenge_digest,
+):
+    """Consume a challenge and advance its counter under one write lock."""
+    if type(counter) is not int or not 0 <= counter <= 4294967295:
+        return "bad-counter"
+    with write_transaction(conn):
+        floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
+        if now + skew < floor:
+            return "clock-rollback"
+        row = conn.execute(
+            "SELECT state, expires_at, action_class, request_digest, issued_at, challenge_digest FROM gate_challenges WHERE nonce = ?",
+            (nonce,),
+        ).fetchone()
+        if row is None:
+            return "unknown-nonce"
+        state, expires_at, action_class, request_digest, issued_at, stored_digest = row
+        if challenge_digest != stored_digest:
+            return "challenge-mismatch"
+        if now + skew < issued_at:
+            return "not-yet-valid"
+        if (
+            expected_action_class is not None and action_class != expected_action_class
+        ) or (
+            expected_request_digest is not None
+            and request_digest != expected_request_digest
+        ):
+            return "challenge mismatch"
+        if state == "revoked":
+            return "revoked"
+        if state == "consumed":
+            return "already-consumed"
+        if now > expires_at + skew:
+            return "expired"
+        previous = conn.execute(
+            "SELECT last_counter FROM gate_key_counters WHERE key_fingerprint = ?",
+            (key_fingerprint,),
+        ).fetchone()
+        if previous is not None and counter <= previous[0]:
+            return "counter-regression"
+        conn.execute(
+            "UPDATE gate_challenges SET state = 'consumed', consumed_at = ?, consumed_key_fingerprint = ?, consumed_counter = ? WHERE nonce = ?",
+            (now, key_fingerprint, counter, nonce),
+        )
+        conn.execute(
+            "INSERT INTO gate_key_counters (key_fingerprint, last_counter, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key_fingerprint) DO UPDATE SET last_counter = excluded.last_counter, updated_at = excluded.updated_at",
+            (key_fingerprint, counter, now),
+        )
+        conn.execute("UPDATE gate_clock SET floor = max(floor, ?) WHERE id = 1", (now,))
+        return {
+            "ok": True,
+            "action_class": action_class,
+            "request_digest": request_digest,
+        }
+
+
+def gate_mark_executed(conn, nonce, now, skew=0):
+    with write_transaction(conn):
+        if now is None:
+            now = int(time.time())
+        floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
+        row = conn.execute(
+            "SELECT state, consumed_at FROM gate_challenges WHERE nonce = ?", (nonce,)
+        ).fetchone()
+        if row is None or row[0] != "consumed":
+            return "not-consumed"
+        action = conn.execute(
+            "SELECT executed_at, reissued_as FROM gate_actions WHERE nonce = ?",
+            (nonce,),
+        ).fetchone()
+        if action and action[0] is not None:
+            return "already-executed"
+        if action and action[1] is not None:
+            return "already-reissued"
+        if now < row[1]:
+            return "executed-before-consumed"
+        if now + skew < floor:
+            return "clock-rollback"
+        conn.execute(
+            "INSERT INTO gate_actions (nonce, executed_at) VALUES (?, ?) ON CONFLICT(nonce) DO UPDATE SET executed_at = excluded.executed_at",
+            (nonce, now),
+        )
+        conn.execute("UPDATE gate_clock SET floor = max(floor, ?) WHERE id = 1", (now,))
+
+
+def gate_reissue(conn, nonce, issue):
+    with write_transaction(conn):
+        row = conn.execute(
+            "SELECT state, action_class, request_digest, created_by, worker, policy_id, key_id FROM gate_challenges WHERE nonce = ?",
+            (nonce,),
+        ).fetchone()
+        if row is None or row[0] != "consumed":
+            return "not-consumed"
+        action = conn.execute(
+            "SELECT executed_at, reissued_as FROM gate_actions WHERE nonce = ?",
+            (nonce,),
+        ).fetchone()
+        if action and action[0] is not None:
+            return "already-executed"
+        if action and action[1] is not None:
+            return "already-reissued"
+        result = issue(row)
+        new_nonce = result["nonce"]
+        conn.execute(
+            "INSERT INTO gate_actions (nonce, reissued_as) VALUES (?, ?) ON CONFLICT(nonce) DO UPDATE SET reissued_as = excluded.reissued_as",
+            (nonce, new_nonce),
+        )
+        return result

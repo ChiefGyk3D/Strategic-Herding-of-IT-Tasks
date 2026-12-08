@@ -4,6 +4,7 @@ Real databases in temporary repositories. Every scenario runs `check.run_check` 
 of every table, the export's bytes and modification time, and the files under `.shit/` are the same afterwards.
 """
 
+import hashlib
 import os
 import sqlite3
 import unittest
@@ -12,7 +13,16 @@ import _bootstrap  # noqa: F401
 from _helpers import BRIEF, CLEANUP, REPORT
 from test_audit_export import Flow, code_of
 
-from shit import audit_export, check, errors, records, store, store_check, store_queue
+from shit import (
+    audit_export,
+    check,
+    errors,
+    gate_challenge,
+    records,
+    store,
+    store_check,
+    store_queue,
+)
 
 
 def lines_with(lines, prefix):
@@ -21,22 +31,33 @@ def lines_with(lines, prefix):
 
 class StoreCheckCase(Flow):
     def rows(self):
-        conn = sqlite3.connect(self.db_path(), isolation_level=None)  # plain: also works on a refused database
+        conn = sqlite3.connect(
+            self.db_path(), isolation_level=None
+        )  # plain: also works on a refused database
         try:
             out = {}
-            for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE "
-                                        "'sqlite_%' ORDER BY name").fetchall():
-                out[name] = conn.execute("SELECT * FROM " + name + " ORDER BY 1, 2").fetchall()
+            for (name,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE "
+                "'sqlite_%' ORDER BY name"
+            ).fetchall():
+                out[name] = conn.execute(
+                    "SELECT * FROM " + name + " ORDER BY 1, 2"
+                ).fetchall()
             return out
         finally:
             conn.close()
 
     def files(self):
         shit = self.repo / ".shit"
-        listing = sorted(p.name for p in shit.iterdir() if not p.name.startswith(store.DB_NAME + "-"))
+        listing = sorted(
+            p.name for p in shit.iterdir() if not p.name.startswith(store.DB_NAME + "-")
+        )
         export = self.export_path
-        return (listing, export.read_bytes() if export.exists() else None,
-                export.stat().st_mtime_ns if export.exists() else None)
+        return (
+            listing,
+            export.read_bytes() if export.exists() else None,
+            export.stat().st_mtime_ns if export.exists() else None,
+        )
 
     def run_checked(self):
         """(code, lines) of the check, with the proof that it changed nothing."""
@@ -63,13 +84,22 @@ class ReportTests(StoreCheckCase):
 
     def test_a_project_without_a_store_has_no_store_section(self):
         code, lines = check.run_check(self.repo)
-        self.assertEqual((code, lines), (0, ["approval-tier: unset", "check: ok (0 tasks)"]))
+        self.assertEqual(
+            (code, lines), (0, ["approval-tier: unset", "check: ok (0 tasks)"])
+        )
 
     def test_an_unindexed_task_body_without_a_database_fails_closed(self):
         body = {
-            "schema": "task", "schema_version": 1, "id": "t1", "title": "T", "summary": "S",
-            "state": "open", "owner": "human", "created_at": "2026-11-28T10:00:00Z",
-            "updated_at": "2026-11-28T10:00:00Z", "history": [],
+            "schema": "task",
+            "schema_version": 1,
+            "id": "t1",
+            "title": "T",
+            "summary": "S",
+            "state": "open",
+            "owner": "human",
+            "created_at": "2026-11-28T10:00:00Z",
+            "updated_at": "2026-11-28T10:00:00Z",
+            "history": [],
         }
         (self.repo / ".shit" / "tasks" / "t1.json").write_bytes(records.dump_task(body))
         code, lines = check.run_check(self.repo)
@@ -105,9 +135,18 @@ class ReportTests(StoreCheckCase):
         self.workflow_files()
         code, lines = self.run_checked()
         self.assertEqual(code, 0, lines)
-        self.assertEqual(lines_with(lines, "store: queue"), ["store: queue 2 tasks (ready 1, review 1)"])
-        self.assertEqual(lines_with(lines, "store: pending"), ["store: pending 1, leases 0 live, 0 past expiry"])
-        self.assertEqual(len(lines_with(lines, "store: audit export verified (events 4, queue 9)")), 1)
+        self.assertEqual(
+            lines_with(lines, "store: queue"),
+            ["store: queue 2 tasks (ready 1, review 1)"],
+        )
+        self.assertEqual(
+            lines_with(lines, "store: pending"),
+            ["store: pending 1, leases 0 live, 0 past expiry"],
+        )
+        self.assertEqual(
+            len(lines_with(lines, "store: audit export verified (events 4, queue 9)")),
+            1,
+        )
         self.assertEqual(lines[-1], "check: ok (2 tasks)")
         self.assertEqual(lines_with(lines, "warning"), [])
 
@@ -119,11 +158,20 @@ class ReportTests(StoreCheckCase):
         store_queue.start(self.proj, self.present(lease), now=self.tick())
         found, lines, warnings = store_check.diagnose(self.proj, now=self.tick())
         self.assertEqual((found, warnings), ([], []))
-        self.assertEqual(lines_with(lines, "store: pending"), ["store: pending 0, leases 2 live, 0 past expiry"])
+        self.assertEqual(
+            lines_with(lines, "store: pending"),
+            ["store: pending 0, leases 2 live, 0 past expiry"],
+        )
         found, lines, _ = store_check.diagnose(self.proj, now="2027-01-01T00:00:00Z")
         self.assertEqual(found, [])
-        self.assertEqual(lines_with(lines, "store: pending"), ["store: pending 0, leases 2 live, 2 past expiry"])
-        self.assertEqual(lines_with(lines, "store: queue"), ["store: queue 2 tasks (dispatched 1, running 1)"])
+        self.assertEqual(
+            lines_with(lines, "store: pending"),
+            ["store: pending 0, leases 2 live, 2 past expiry"],
+        )
+        self.assertEqual(
+            lines_with(lines, "store: queue"),
+            ["store: queue 2 tasks (dispatched 1, running 1)"],
+        )
 
     def test_waiting_and_ready_tasks_are_pending(self):
         self.task("a", enqueue=False)
@@ -131,7 +179,10 @@ class ReportTests(StoreCheckCase):
         store_queue.enqueue(self.proj, "a", "human", now=self.tick())
         store_queue.add_edge(self.proj, "a", "b", "review", "human", now=self.tick())
         _, lines, _ = store_check.diagnose(self.proj, now=self.tick())
-        self.assertEqual(lines_with(lines, "store: pending"), ["store: pending 2, leases 0 live, 0 past expiry"])
+        self.assertEqual(
+            lines_with(lines, "store: pending"),
+            ["store: pending 2, leases 0 live, 0 past expiry"],
+        )
 
     def test_an_empty_store_is_ok_and_says_the_export_is_not_written(self):
         store.init_store(self.proj)
@@ -164,21 +215,28 @@ class FailureTests(StoreCheckCase):
         self.restore_db(self.saved)
         code, lines = self.run_checked()
         self.assertEqual(code, errors.FAILED_CLOSED)
-        self.assertIn("store: database is older than its audit export (restored or truncated)", lines)
+        self.assertIn(
+            "store: database is older than its audit export (restored or truncated)",
+            lines,
+        )
         self.assertEqual(lines[-1], "check: failed (1 task)")
 
     def test_a_lost_export_fails_the_check(self):
         self.export_path.unlink()
         code, lines = self.run_checked()
         self.assertEqual(code, errors.FAILED_CLOSED)
-        self.assertIn("store: audit export is missing but the database has entries", lines)
+        self.assertIn(
+            "store: audit export is missing but the database has entries", lines
+        )
 
     def test_a_damaged_export_fails_the_check_even_when_its_footer_matches(self):
         data = bytearray(self.export_bytes())
         data[60] ^= 1  # inside the first record; the footer is untouched
         self.export_path.write_bytes(bytes(data))
         os.chmod(self.export_path, 0o600)
-        self.assertEqual(self.status().state, audit_export.CURRENT)  # the open-time comparison reads only the footer
+        self.assertEqual(
+            self.status().state, audit_export.CURRENT
+        )  # the open-time comparison reads only the footer
         code, lines = self.run_checked()
         self.assertEqual(code, errors.FAILED_CLOSED)
         self.assertIn("store: audit export does not verify", lines)
@@ -187,7 +245,9 @@ class FailureTests(StoreCheckCase):
         os.chmod(self.export_path, 0o644)
         code, lines = self.run_checked()
         self.assertEqual(code, errors.CONFINEMENT)
-        self.assertIn("store: cannot be opened or its audit export cannot be read", lines)
+        self.assertIn(
+            "store: cannot be opened or its audit export cannot be read", lines
+        )
 
     def test_a_broken_invariant_is_named(self):
         self.raw_write("DELETE FROM leases WHERE task_id = ?", "b")
@@ -232,13 +292,18 @@ class FailureTests(StoreCheckCase):
         self.raw_write("DROP TRIGGER tasks_no_delete")
         code, lines = self.run_checked()
         self.assertEqual(code, errors.FAILED_CLOSED)
-        self.assertIn("store: cannot be opened or its audit export cannot be read", lines)
+        self.assertIn(
+            "store: cannot be opened or its audit export cannot be read", lines
+        )
 
     def test_a_loose_database_mode_is_confinement(self):
         os.chmod(self.db_path(), 0o644)
         code, lines = self.run_checked()
         self.assertEqual(code, errors.CONFINEMENT)
-        self.assertEqual(lines_with(lines, "store:")[0], "store: cannot be opened or its audit export cannot be read")
+        self.assertEqual(
+            lines_with(lines, "store:")[0],
+            "store: cannot be opened or its audit export cannot be read",
+        )
 
     def test_no_failure_text_carries_a_path_or_a_record(self):
         self.restore_db(self.saved)
@@ -263,9 +328,11 @@ class PriorityTests(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
 class VersionDiagnosticTests(StoreCheckCase):
     def make_v1(self):
         from v1_schema import V1_DDL
+
         conn = sqlite3.connect(self.db_path(), isolation_level=None)
         try:
             for sql in V1_DDL:
@@ -279,41 +346,41 @@ class VersionDiagnosticTests(StoreCheckCase):
         self.make_v1()
         code, lines = check.run_check(self.repo)
         self.assertEqual(code, 8)
-        self.assertIn('store: schema 1 is older; migration required', lines)
+        self.assertIn("store: schema 1 is older; migration required", lines)
 
     def test_check_reports_newer(self):
         self.make_v1()
-        self.raw_write('PRAGMA user_version = 3')
+        self.raw_write("PRAGMA user_version = 5")
         code, lines = check.run_check(self.repo)
         self.assertEqual(code, 8)
-        self.assertIn('store: schema is newer than supported', lines)
+        self.assertIn("store: schema is newer than supported", lines)
 
     def test_diagnose_reports_older_directly(self):
         self.make_v1()
         findings, lines, warnings = store_check.diagnose(self.proj)
-        self.assertEqual(findings, [(8, 'schema 1 is older; migration required')])
+        self.assertEqual(findings, [(8, "schema 1 is older; migration required")])
         self.assertEqual((lines, warnings), ([], []))
 
     def test_diagnose_reports_newer_directly(self):
         self.make_v1()
-        self.raw_write('PRAGMA user_version = 123456789')
+        self.raw_write("PRAGMA user_version = 123456789")
         findings, lines, warnings = store_check.diagnose(self.proj)
-        self.assertEqual(findings, [(8, 'schema is newer than supported')])
+        self.assertEqual(findings, [(8, "schema is newer than supported")])
         self.assertEqual((lines, warnings), ([], []))
 
     def test_newer_diagnostic_does_not_echo_version_or_path(self):
         self.make_v1()
-        self.raw_write('PRAGMA user_version = 123456789')
+        self.raw_write("PRAGMA user_version = 123456789")
         with self.assertRaises(store.SchemaVersionError) as caught:
             store.connect(self.proj)
         code, lines = check.run_check(self.repo)
         self.assertEqual(code, 8)
-        diagnostic = next(line for line in lines if line.startswith('store: schema'))
-        self.assertEqual(diagnostic, 'store: schema is newer than supported')
+        diagnostic = next(line for line in lines if line.startswith("store: schema"))
+        self.assertEqual(diagnostic, "store: schema is newer than supported")
         self.assertEqual(str(caught.exception), diagnostic)
         for text in (str(caught.exception), diagnostic):
             self.assertNotIn(str(self.repo), text)
-            self.assertNotIn('123456789', text)
+            self.assertNotIn("123456789", text)
 
     def test_older_diagnostic_does_not_echo_path(self):
         self.make_v1()
@@ -321,7 +388,107 @@ class VersionDiagnosticTests(StoreCheckCase):
             store.connect(self.proj)
         code, lines = check.run_check(self.repo)
         self.assertEqual(code, 8)
-        diagnostic = next(line for line in lines if line.startswith('store: schema'))
-        self.assertEqual(diagnostic, 'store: schema 1 is older; migration required')
+        diagnostic = next(line for line in lines if line.startswith("store: schema"))
+        self.assertEqual(diagnostic, "store: schema 1 is older; migration required")
         self.assertEqual(str(caught.exception), diagnostic)
         self.assertNotIn(str(self.repo), diagnostic)
+
+
+class GateIntegrityTests(StoreCheckCase):
+    def test_consumed_gate_is_consistent(self):
+        store.init_store(self.proj)
+        conn = store.connect(self.proj)
+        try:
+            nonce = "b" * 32
+            digest = hashlib.sha256(
+                gate_challenge.challenge_from_digest(
+                    "apply",
+                    "d" * 64,
+                    bytes.fromhex(nonce),
+                    1,
+                    31,
+                    "worker",
+                    "policy",
+                    "key",
+                )
+            ).hexdigest()
+            store.gate_issue(
+                conn,
+                nonce,
+                "apply",
+                "d" * 64,
+                digest,
+                "worker",
+                "policy",
+                "key",
+                1,
+                31,
+                "",
+            )
+            store.gate_consume(
+                conn, nonce, "SHA256:key", 3, 2, 0, challenge_digest=digest
+            )
+            self.assertEqual(store.verify(conn), [])
+            self.assertEqual(
+                conn.execute("SELECT consumed_counter FROM gate_challenges").fetchone()[
+                    0
+                ],
+                3,
+            )
+        finally:
+            conn.close()
+        self.assertEqual(self.run_checked()[0], 0)
+
+    def test_gate_corruption_is_reported(self):
+        store.init_store(self.proj)
+        nonce = "a" * 32
+        raw = sqlite3.connect(self.db_path(), isolation_level=None)
+        try:
+            raw.execute("PRAGMA ignore_check_constraints=ON")
+            digest = hashlib.sha256(
+                gate_challenge.challenge_from_digest(
+                    "apply",
+                    "d" * 64,
+                    bytes.fromhex(nonce),
+                    1,
+                    31,
+                    "worker",
+                    "policy",
+                    "key",
+                )
+            ).hexdigest()
+            raw.execute(
+                "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, challenge_digest, worker, policy_id, key_id) VALUES (?, 'apply', ?, 1, 31, ?, 'worker', 'policy', 'key')",
+                (nonce, "d" * 64, digest),
+            )
+            self.assertEqual(self.run_checked()[0], 0)
+            cases = (
+                ("UPDATE gate_challenges SET state='bad'", "gate_challenge_invalid"),
+                (
+                    "UPDATE gate_challenges SET state='issued', request_digest='BAD'",
+                    "gate_challenge_digest",
+                ),
+                (
+                    "UPDATE gate_challenges SET request_digest='"
+                    + "d" * 64
+                    + "', state='consumed', consumed_at=2, consumed_key_fingerprint='SHA256:key', consumed_counter=3",
+                    "gate_counter",
+                ),
+                (
+                    "INSERT INTO gate_key_counters VALUES ('SHA256:key', 3, 2)",
+                    "gate_clock",
+                ),
+                (
+                    "UPDATE gate_challenges SET state='issued', consumed_at=NULL, consumed_key_fingerprint=NULL, consumed_counter=NULL",
+                    "gate_action_state",
+                ),
+            )
+            for sql, reason in cases:
+                if reason == "gate_action_state":
+                    raw.execute("INSERT INTO gate_actions (nonce) VALUES (?)", (nonce,))
+                raw.execute(sql)
+                code, lines = self.run_checked()
+                self.assertNotEqual(code, 0)
+                self.assertIn(f"store: invariant {reason} does not hold", lines)
+        finally:
+            raw.close()
