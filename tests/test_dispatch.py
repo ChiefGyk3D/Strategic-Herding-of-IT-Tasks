@@ -539,6 +539,37 @@ class DispatchCLITests(AdapterCase):
             sum(result[1].count("contended claimed-elsewhere") for result in results), 4
         )
 
+    def test_restrictive_umask_refuses_before_claim(self):
+        import io
+        import os
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        folder = self.repo / ".shit/exports"
+        out, err = io.StringIO(), io.StringIO()
+        old = os.umask(0o277)
+        try:
+            code = cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
+        finally:
+            os.umask(old)
+        self.assertEqual(code, 9)
+        self.assertIn(
+            "dispatch: the export directory is not private (chmod 700)", err.getvalue()
+        )
+        self.assertEqual(self.status()["a"]["state"], "ready")
+        self.assertEqual(len(self.status()), 1)
+        self.assertEqual(list(folder.iterdir()), [])
+
+    def test_new_export_directory_does_not_change_mode_after_creation(self):
+        import os
+
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        with mock.patch.object(dispatch.os, "fchmod", wraps=os.fchmod) as chmod:
+            dispatch.plan_exporter(self.proj, None)
+        chmod.assert_not_called()
+
     def test_unwritable_export_directory_refused_before_claim(self):
         import io
 

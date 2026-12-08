@@ -352,7 +352,6 @@ def plan_exporter(project, output_dir, settings=None):
                 name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=project._fd
             )
             if created:
-                os.fchmod(fd, 0o700)
                 os.fsync(project._fd)
             info = os.fstat(fd)
             if info.st_uid != os.getuid():

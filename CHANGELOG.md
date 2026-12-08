@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse newly created dispatch export directories when the umask prevents mode 0700.
+
 - Keep dispatch export access anchored to the validated state directory and preserve queued replay state.
 
 - Make dispatch exports match the JSON plan printed by run.
