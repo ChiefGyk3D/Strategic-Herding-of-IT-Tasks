@@ -7,8 +7,12 @@ import os
 import pathlib
 import stat
 import subprocess
-import tempfile
 from dataclasses import dataclass
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 _NAMESPACE = "shit-approval"
 _MESSAGE = b"SHIT SSHSIG capability test v1\n"
@@ -16,6 +20,7 @@ CANDIDATE_PATHS = ("/usr/bin/ssh-keygen", "/bin/ssh-keygen")
 TRUSTED_UIDS = (0,)
 _TRUSTED_ROOTS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 _after_inspect = None
+_after_signature_handoff = None
 _FIXTURE = pathlib.Path(__file__).with_name("approval-capability.sig")
 
 
@@ -89,7 +94,7 @@ def _identity():
             digest.update(chunk)
         os.lseek(fd, 0, os.SEEK_SET)
         if not os.path.isdir("/proc/self/fd"):
-            raise VerificationError("no-fd-exec")
+            raise VerificationError("no-sealed-input")
         result = {
             "realpath": path,
             "st_dev": opened.st_dev,
@@ -109,31 +114,31 @@ def _identity():
         raise
 
 
-def _write_entry(fd, name, data):
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
-    handle = os.open(name, flags, 0o600, dir_fd=fd)
-    with os.fdopen(handle, "wb") as stream:
-        stream.write(data)
-
-
 def _check(executable, directory, namespace, message, signature):
-    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    names = ("message", "signature", "allowed_signers")
-    created = []
+    del directory
+    fd = None
+    seals = 0x0008 | 0x0002 | 0x0004 | 0x0001
     try:
-        info = os.fstat(directory_fd)
-        if (
-            not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o700
-        ):
-            raise VerificationError("ssh-keygen-capability")
-        _write_entry(directory_fd, names[0], message)
-        created.append(names[0])
-        _write_entry(directory_fd, names[1], signature)
-        created.append(names[1])
-        _write_entry(directory_fd, names[2], b"")
-        created.append(names[2])
+        try:
+            if not os.path.isdir("/proc/self/fd"):
+                raise OSError
+            fd = os.memfd_create("sig", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            view = memoryview(signature)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError
+                view = view[written:]
+            fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+            if fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals != seals:
+                raise OSError
+            content = os.pread(fd, len(signature) + 1, 0)
+            if hashlib.sha256(content).digest() != hashlib.sha256(signature).digest():
+                raise OSError
+        except (AttributeError, OSError, ValueError):
+            raise VerificationError("no-sealed-input") from None
+        if _after_signature_handoff is not None:
+            _after_signature_handoff(fd)
         result = subprocess.run(
             [
                 "ssh-keygen",
@@ -142,10 +147,10 @@ def _check(executable, directory, namespace, message, signature):
                 "-n",
                 namespace,
                 "-s",
-                str(pathlib.Path(directory) / names[1]),
+                f"/proc/self/fd/{fd}",
             ],
             executable=f"/proc/self/fd/{executable}",
-            pass_fds=(executable,),
+            pass_fds=(executable, fd),
             input=message,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -156,12 +161,8 @@ def _check(executable, directory, namespace, message, signature):
         )
         return result.returncode
     finally:
-        for name in created:
-            try:
-                os.unlink(name, dir_fd=directory_fd)
-            except FileNotFoundError:
-                pass
-        os.close(directory_fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _key(signature):
@@ -196,46 +197,45 @@ def verify_signature_detailed(public_key_blob, namespace, message, signature_blo
     try:
         if _after_inspect is not None:
             _after_inspect()
-        with tempfile.TemporaryDirectory() as directory:
-            try:
-                fixture = _FIXTURE.read_bytes()
-                positive = _check(executable, directory, _NAMESPACE, _MESSAGE, fixture)
-                negative = _check(
-                    executable, directory, _NAMESPACE, _MESSAGE, _flip(fixture)
-                )
-                if positive != 0 or negative == 0:
-                    raise VerificationError("ssh-keygen-capability")
-            except (
-                OSError,
-                subprocess.SubprocessError,
-                ValueError,
-                IndexError,
-                binascii.Error,
-            ):
-                raise VerificationError("ssh-keygen-capability") from None
-            if (
-                not isinstance(message, bytes)
-                or not isinstance(signature_blob, bytes)
-                or not isinstance(public_key_blob, bytes)
-                or not isinstance(namespace, str)
-                or not namespace
-                or namespace.startswith("-")
-                or len(message) > 8192
-                or len(signature_blob) > 16384
-            ):
-                return VerificationResult(False, identity)
-            if _key(signature_blob) != public_key_blob:
-                return VerificationResult(False, identity)
-            try:
-                return VerificationResult(
-                    _check(executable, directory, namespace, message, signature_blob)
-                    == 0,
-                    identity,
-                )
-            except subprocess.TimeoutExpired:
-                raise VerificationError("ssh-keygen-timeout") from None
-            except (OSError, subprocess.SubprocessError, ValueError):
-                raise VerificationError("ssh-keygen-failed") from None
+        directory = None
+        try:
+            fixture = _FIXTURE.read_bytes()
+            positive = _check(executable, directory, _NAMESPACE, _MESSAGE, fixture)
+            negative = _check(
+                executable, directory, _NAMESPACE, _MESSAGE, _flip(fixture)
+            )
+            if positive != 0 or negative == 0:
+                raise VerificationError("ssh-keygen-capability")
+        except (
+            OSError,
+            subprocess.SubprocessError,
+            ValueError,
+            IndexError,
+            binascii.Error,
+        ):
+            raise VerificationError("ssh-keygen-capability") from None
+        if (
+            not isinstance(message, bytes)
+            or not isinstance(signature_blob, bytes)
+            or not isinstance(public_key_blob, bytes)
+            or not isinstance(namespace, str)
+            or not namespace
+            or namespace.startswith("-")
+            or len(message) > 8192
+            or len(signature_blob) > 16384
+        ):
+            return VerificationResult(False, identity)
+        if _key(signature_blob) != public_key_blob:
+            return VerificationResult(False, identity)
+        try:
+            return VerificationResult(
+                _check(executable, directory, namespace, message, signature_blob) == 0,
+                identity,
+            )
+        except subprocess.TimeoutExpired:
+            raise VerificationError("ssh-keygen-timeout") from None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            raise VerificationError("ssh-keygen-failed") from None
     except OSError:
         raise VerificationError("ssh-keygen-capability") from None
     finally:

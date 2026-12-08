@@ -230,6 +230,30 @@ class VerifyTests(Base):
         with self.assertRaisesRegex(gate_verify.GateVerifyError, "already-consumed"):
             self.verify(verify_signature=backend)
 
+    def test_missing_sealed_input_leaves_nonce_issued(self):
+        backend = self.real_helper()
+        for failure in (AttributeError(), OSError()):
+            with (
+                self.subTest(failure=type(failure)),
+                mock.patch.object(verifier.os, "memfd_create", side_effect=failure),
+                self.assertRaisesRegex(
+                    gate_verify.GateVerifyError, "^signature invalid$"
+                ),
+            ):
+                self.verify(verify_signature=backend)
+            self.assertEqual(
+                gate_store.get_challenge(self.conn, (b"a" * 16).hex())["state"],
+                "issued",
+            )
+        with (
+            mock.patch.object(verifier.fcntl, "fcntl", side_effect=OSError),
+            self.assertRaisesRegex(gate_verify.GateVerifyError, "^signature invalid$"),
+        ):
+            self.verify(verify_signature=backend)
+        self.assertEqual(
+            gate_store.get_challenge(self.conn, (b"a" * 16).hex())["state"], "issued"
+        )
+
     def test_real_helper_failure_does_not_consume(self):
         with self.assertRaisesRegex(gate_verify.GateVerifyError, "signature invalid"):
             self.verify(verify_signature=self.real_helper(real_status=1))

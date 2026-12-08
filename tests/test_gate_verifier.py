@@ -114,7 +114,9 @@ class VerifierTests(unittest.TestCase):
                 )
             )
         self.assertEqual(len(calls), 3)
-        self.assertEqual(len({(path, directory) for path, directory, _ in calls}), 1)
+        self.assertTrue(
+            all(str(directory) == "/proc/self/fd" for _, directory, _ in calls)
+        )
         self.assertTrue(all(message == verifier._MESSAGE for _, _, message in calls))
 
     def test_capability_runs_both_probes_when_positive_fails(self):
@@ -181,20 +183,124 @@ class VerifierTests(unittest.TestCase):
 
 
 class HandoffTests(unittest.TestCase):
-    def test_exclusive_entry_refuses_existing_file(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
-            fd = verifier.os.open(
-                directory, verifier.os.O_RDONLY | verifier.os.O_DIRECTORY
-            )
+    def test_sealed_signature_resists_swap(self):
+        import errno
+        import fcntl
+        import hashlib
+
+        signature = verifier._FIXTURE.read_bytes()
+        seen = []
+
+        def attack(fd):
+            seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+            self.assertEqual(seals & 15, 15)
+            duplicate = os.dup(fd)
             try:
-                (pathlib.Path(directory) / "message").write_bytes(b"original")
-                with self.assertRaises(FileExistsError):
-                    verifier._write_entry(fd, "message", b"replacement")
-                self.assertEqual(
-                    (pathlib.Path(directory) / "message").read_bytes(), b"original"
-                )
+                with self.assertRaises(OSError) as failure:
+                    os.pwrite(duplicate, b"replacement", 0)
+                self.assertEqual(failure.exception.errno, errno.EPERM)
+                with self.assertRaises(OSError):
+                    pathlib.Path(f"/proc/self/fd/{fd}").write_bytes(b"replacement")
             finally:
-                verifier.os.close(fd)
+                os.close(duplicate)
+
+        def fake_run(argv, **kwargs):
+            self.assertTrue(argv[6].startswith("/proc/self/fd/"))
+            fd = int(argv[6].rsplit("/", 1)[1])
+            self.assertIn(fd, kwargs["pass_fds"])
+            seen.append(hashlib.sha256(os.pread(fd, 16384, 0)).digest())
+            return subprocess.CompletedProcess(argv, 0)
+
+        with (
+            mock.patch.object(verifier, "_after_signature_handoff", attack),
+            mock.patch.object(verifier.subprocess, "run", side_effect=fake_run),
+        ):
+            verifier._check(0, None, "test", b"message", signature)
+        self.assertEqual(seen, [hashlib.sha256(signature).digest()])
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen unavailable")
+    def test_real_child_reads_original_after_path_swap(self):
+        import hashlib
+        import shlex
+
+        signature = verifier._FIXTURE.read_bytes()
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            root = pathlib.Path(directory)
+            path = root / "signature"
+            path.write_bytes(signature)
+            key = root / "key"
+            message = root / "message"
+            message.write_bytes(verifier._MESSAGE)
+            subprocess.run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            subprocess.run(
+                [
+                    "ssh-keygen",
+                    "-Y",
+                    "sign",
+                    "-n",
+                    "shit-approval",
+                    "-f",
+                    str(key),
+                    str(message),
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            replacement = message.with_suffix(".sig").read_bytes()
+            self.assertNotEqual(signature, replacement)
+            log = root / "log"
+            executable = root / "ssh-keygen"
+            executable.write_text(
+                "#!/bin/sh\n"
+                '[ "$#" -eq 6 ] && [ "$1" = -Y ] && '
+                '[ "$2" = check-novalidate ] && [ "$3" = -n ] && '
+                '[ "$4" = test ] && [ "$5" = -s ] || exit 99\n'
+                f'printf "%s " "$6" >> {shlex.quote(str(log))}\n'
+                f'sha256sum "$6" >> {shlex.quote(str(log))}\n'
+            )
+            executable.chmod(0o700)
+            fd = os.open(executable, os.O_RDONLY)
+            try:
+
+                def attack(_fd):
+                    path.unlink()
+                    path.write_bytes(replacement)
+
+                with mock.patch.object(verifier, "_after_signature_handoff", attack):
+                    self.assertEqual(
+                        verifier._check(fd, None, "test", b"x", signature), 0
+                    )
+            finally:
+                os.close(fd)
+            logged = log.read_text().split()
+            self.assertEqual(logged[1], hashlib.sha256(signature).hexdigest())
+            self.assertTrue(logged[0].startswith("/proc/self/fd/"))
+            source = (ROOT / "tools/verify_ssh_approval.py").read_text()
+            self.assertEqual(source.count("_after_signature_handoff"), 3)
+
+    def test_missing_sealed_input_refuses(self):
+        for failure in (AttributeError(), OSError()):
+            with (
+                self.subTest(failure=type(failure)),
+                mock.patch.object(verifier.os, "memfd_create", side_effect=failure),
+                mock.patch.object(verifier.subprocess, "run") as run,
+                self.assertRaisesRegex(verifier.VerificationError, "^no-sealed-input$"),
+            ):
+                verifier._check(0, None, "test", b"message", b"signature")
+            run.assert_not_called()
+        with (
+            mock.patch.object(verifier.fcntl, "fcntl", side_effect=OSError),
+            mock.patch.object(verifier.subprocess, "run") as run,
+            self.assertRaisesRegex(verifier.VerificationError, "^no-sealed-input$"),
+        ):
+            verifier._check(0, None, "test", b"message", b"signature")
+        run.assert_not_called()
 
     def test_writable_parent_is_refused(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
@@ -248,7 +354,17 @@ class ExecutableTrustTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             path = pathlib.Path(directory) / "ssh-keygen"
             fixture = verifier._FIXTURE
-            path.write_text('#!/bin/sh\ncmp -s "$6" "' + str(fixture) + '"\n')
+            log = pathlib.Path(directory) / "log"
+            import shlex
+
+            path.write_text(
+                "#!/bin/sh\n"
+                '[ "$#" -eq 6 ] && [ "$1" = -Y ] && '
+                '[ "$2" = check-novalidate ] && [ "$3" = -n ] && '
+                '[ "$4" = shit-approval ] && [ "$5" = -s ] || exit 99\n'
+                f'printf "%s\\n" "$6" >> {shlex.quote(str(log))}\n'
+                f'cmp -s "$6" {shlex.quote(str(fixture))}\n'
+            )
             path.chmod(0o700)
             replacement = pathlib.Path(directory) / "replacement"
             replacement.write_text("#!/bin/sh\nexit 1\n")
@@ -279,6 +395,9 @@ class ExecutableTrustTests(unittest.TestCase):
                         key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
                     )
                 )
+            paths = log.read_text().splitlines()
+            self.assertEqual(len(paths), 3)
+            self.assertTrue(all(item.startswith("/proc/self/fd/") for item in paths))
 
 
 class IdentityRecordTests(unittest.TestCase):
