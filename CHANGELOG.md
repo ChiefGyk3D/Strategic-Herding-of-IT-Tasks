@@ -42,6 +42,9 @@
 
 - End failed exporter leases with fixed, content-free reason classes; retry remains an explicit operator action.
 - Export queued tasks after recording running intent, leaving successful leases for later reporting.
+- Add an optional external launcher (tools/shit-launch.py) that runs an exported plan with bounded output and process cleanup.
+- Add --expect-digest to bind a launcher plan to its SHA-256 digest.
+- Include adapter and text input details in versioned JSON plan exports.
 
 - Refuse overlapping prune state paths before creating directories in the project.
 

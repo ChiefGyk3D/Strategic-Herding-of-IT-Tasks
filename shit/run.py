@@ -59,6 +59,9 @@ def plan_data(plan, root):
 def show_plan(plan, root, as_json, show_brief=False):
     data = plan_data(plan, root)
     if as_json:
+        data.update(format=1, adapter=plan.adapter, stdin_text=plan.stdin or None)
+        if plan.argv is None:
+            data["prompt"] = plan.prompt
         print(json.dumps(data, ensure_ascii=False))
     else:
         print("argv:")
