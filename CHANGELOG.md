@@ -1,5 +1,7 @@
 # Changelog
 
+- Read the real clock for queue claims after acquiring the write lock.
+
 
 - Retry unreadable queue state briefly after a dispatch claim error.
 - Check dispatch and queue test modules independently and bootstrap the claim recorder.

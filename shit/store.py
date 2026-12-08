@@ -1602,7 +1602,7 @@ def _end_ambiguous(conn):
 
 
 @contextlib.contextmanager
-def write_transaction(conn):
+def write_transaction(conn, *, clock=None):
     """BEGIN IMMEDIATE, then commit on success or roll back on any exception (including KeyboardInterrupt).
 
     - A failed rollback, or a connection still in a transaction after it, closes the connection and raises exit 8.
@@ -1617,6 +1617,8 @@ def write_transaction(conn):
     except sqlite3.Error as exc:
         raise map_error(exc) from None
     try:
+        if clock is not None:
+            conn.locked_now = clock()
         yield conn
     except BaseException as exc:
         _fail_transaction(conn, exc)  # always raises
@@ -3316,7 +3318,15 @@ class ProviderCapacityError(ShitError):
 
 
 def queue_claim(
-    conn, request, now, *, config=None, met=None, key=None, provider_policy=None
+    conn,
+    request,
+    now,
+    *,
+    config=None,
+    met=None,
+    key=None,
+    provider_policy=None,
+    clock=None,
 ):
     """Claim one step of a ready task under a new lease; returns the lease record.
 
@@ -3349,8 +3359,12 @@ def queue_claim(
             or provider not in provider_policy.instances
         ):
             raise ShitError(USAGE)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         seen = _keyed(conn, key, task_id, ("claimed",))
         if seen is not None:
             prior = _lease_at(conn, task_id, seen)

@@ -89,9 +89,10 @@ def _decided_after(project, conn, task_id):
     return decided
 
 
-def _run(project, call, now, config, busy_timeout_ms):
+def _run(project, call, now, config, busy_timeout_ms, *, locked_clock=False):
     """Run `call(conn, now, key, met)` on a fresh connection; repeat it with the same key after an ambiguous commit."""
-    now = now or _now()
+    if now is None and not locked_clock:
+        now = _now()
     key = secrets.token_hex(16)
 
     def run():
@@ -149,10 +150,12 @@ def claim(
             met=met,
             key=key,
             provider_policy=provider_policy,
+            clock=_now if at is None else None,
         ),
         now,
         config,
         busy_timeout_ms,
+        locked_clock=True,
     )
 
 

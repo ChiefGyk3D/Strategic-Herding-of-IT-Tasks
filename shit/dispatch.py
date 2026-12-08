@@ -149,10 +149,6 @@ def run_configured_pass(
         if max_seconds is not None
         else bounds.get("max_seconds", default_seconds)
     )
-    if now is None:
-        from .commands import _now
-
-        now = _now
     if exporter is None and not dry_run:
         factory = exporter_factory_hook or plan_exporter
         try:
