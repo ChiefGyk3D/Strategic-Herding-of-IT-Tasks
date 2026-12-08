@@ -225,11 +225,18 @@ def fail(project, presented, *, now=None, config=None, busy_timeout_ms=None):
     return _run(
         project,
         lambda conn, at, key, met: store.queue_fail(
-            conn, presented, at, config=config, met=met, key=key
+            conn,
+            presented,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
         ),
         now,
         config,
         busy_timeout_ms,
+        locked_clock=True,
     )
 
 
