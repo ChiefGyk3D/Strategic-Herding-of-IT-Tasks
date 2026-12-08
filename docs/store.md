@@ -125,3 +125,5 @@ Write transactions check the pinned store directory for a prune marker before be
 Approval challenge bookkeeping can issue, read and revoke challenges, and prune unconsumed rows whose expiry precedes the retention cutoff. Consumed rows are retained. Schema 4 preserves the version 3 tables; recovery can advance a verified version 3 store to version 4.
 
 Challenge consumption holds one immediate write transaction while checking state, expiry (including the validated 0–120 second skew), and the per-key counter. It records consumption and the counter together; refusals leave both unchanged. A new key accepts counter zero, and subsequent counters must increase.
+
+Concurrent consumers of one nonce are tested with separate connections; only one can consume it. Concurrent counters for one key are accepted only in increasing order. An error while updating the counter rolls back the challenge update.

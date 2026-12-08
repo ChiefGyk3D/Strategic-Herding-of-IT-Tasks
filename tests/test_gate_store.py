@@ -114,3 +114,107 @@ class ConsumeTests(IssuePruneTests):
         self.refused("counter-regression", nonce="b" * 32, counter=5)
         self.refused("counter-regression", nonce="b" * 32, counter=4)
         self.assertTrue(self.consume(nonce="b" * 32, counter=6)["ok"])
+
+
+class AtomicConsumeTests(IssuePruneTests):
+    def race(self, attempts):
+        import threading
+
+        from shit import store
+
+        barrier = threading.Barrier(2, timeout=30)
+        results = [None, None]
+
+        def worker(index, nonce, counter):
+            conn = None
+            try:
+                conn = store.connect(self.proj, busy_timeout_ms=30000)
+                barrier.wait()
+                try:
+                    gate_store.consume_challenge(conn, nonce, "key", counter, 200, 0)
+                    results[index] = "accepted"
+                except gate_store.GateStoreError as exc:
+                    results[index] = str(exc)
+            except Exception as exc:  # noqa: BLE001 - surface unexpected worker errors in the test
+                results[index] = exc
+            finally:
+                if conn is not None:
+                    conn.close()
+
+        threads = [
+            threading.Thread(target=worker, args=(i, *attempt))
+            for i, attempt in enumerate(attempts)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(35)
+            self.assertFalse(thread.is_alive())
+        return results
+
+    def test_same_nonce_two_threads_one_winner(self):
+        for iteration in range(30):
+            nonce = f"{iteration:032x}"
+            self.issue(nonce)
+            counters = (iteration * 2 + 1, iteration * 2 + 2)
+            results = self.race([(nonce, counters[0]), (nonce, counters[1])])
+            self.assertEqual(sorted(results), ["accepted", "already-consumed"])
+            winner = counters[results.index("accepted")]
+            self.assertEqual(
+                gate_store.get_challenge(self.conn, nonce)["state"], "consumed"
+            )
+            self.assertEqual(
+                self.conn.execute(
+                    "SELECT last_counter FROM gate_key_counters WHERE key_fingerprint = 'key'"
+                ).fetchone()[0],
+                winner,
+            )
+
+    def test_counter_update_failure_rolls_back_challenge(self):
+        class FailingCounterConnection:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+            def execute(self, sql, *args):
+                if sql.startswith("INSERT INTO gate_key_counters"):
+                    raise RuntimeError("injected")
+                return self.conn.execute(sql, *args)
+
+        self.issue()
+        self.conn.execute("INSERT INTO gate_key_counters VALUES ('key', 0, 100)")
+        with self.assertRaises(RuntimeError):
+            gate_store.consume_challenge(
+                FailingCounterConnection(self.conn), "a" * 32, "key", 1, 200, 0
+            )
+        self.assertEqual(
+            gate_store.get_challenge(self.conn, "a" * 32)["state"], "issued"
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT last_counter FROM gate_key_counters").fetchone()[
+                0
+            ],
+            0,
+        )
+
+    def test_different_nonces_concurrent_counters(self):
+        self.issue("a" * 32)
+        self.issue("b" * 32)
+        results = self.race([("a" * 32, 1), ("b" * 32, 2)])
+        self.assertEqual(results[1], "accepted")
+        self.assertIn(results[0], ("accepted", "counter-regression"))
+        self.assertEqual(
+            self.conn.execute(
+                "SELECT last_counter FROM gate_key_counters WHERE key_fingerprint = 'key'"
+            ).fetchone()[0],
+            2,
+        )
+        self.assertEqual(
+            gate_store.get_challenge(self.conn, "a" * 32)["state"],
+            "consumed" if results[0] == "accepted" else "issued",
+        )
+        self.assertEqual(
+            gate_store.get_challenge(self.conn, "b" * 32)["state"], "consumed"
+        )
