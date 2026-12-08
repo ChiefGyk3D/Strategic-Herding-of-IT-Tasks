@@ -1,5 +1,7 @@
 # Changelog
 
+- Add preliminary canonical challenge encoding; it does not authorize actions.
+
 - Parse bounded security-key SSH signatures and refuse missing user presence; this does not verify signatures.
 
 - Plan the independent hardware-key verifier and challenge flow.
