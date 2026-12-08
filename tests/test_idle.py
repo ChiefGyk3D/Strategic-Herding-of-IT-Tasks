@@ -96,6 +96,13 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(ContractError):
             parse('\n[idle]\nsource = "file"\n')
 
+    def test_file_source_rejects_dispatch(self):
+        with self.assertRaises(ContractError) as error:
+            parse(
+                '\n[idle]\nsource = "file"\nready_file = ".shit/ready.json"\ndispatch = true\n'
+            )
+        self.assertEqual(error.exception.code, 3)
+
     def test_the_template_documents_the_table(self):
         text = (ROOT / "templates" / "config.toml").read_text()
         for key in config.SCHEMA["idle"]:
@@ -275,6 +282,23 @@ class CliTests(AdapterCase):
             self.assertEqual(code, 0)
             self.assertEqual(exported, [])
             self.assertNotIn("dispatch (idle):", text)
+
+    def test_file_source_never_dispatches_even_if_forced(self):
+        settings = config.parse(GOOD)
+        settings["idle"].update(
+            source="file", dispatch=True, ready_file=".shit/ready.json"
+        )
+        (self.repo / ".shit" / "ready.json").write_text(
+            '{"ready": ["a"], "workers": 0}'
+        )
+        with (
+            mock.patch.object(idle, "load_settings", return_value=settings),
+            mock.patch.object(dispatch, "run_configured_pass") as run,
+        ):
+            code, text, _ = self.run_cli("idle", "check")
+        self.assertEqual(code, 0)
+        self.assertIn("dispatch (idle): not run (reason source-file)\n", text)
+        run.assert_not_called()
 
     def test_idle_dispatch_no_ready_and_error(self):
         (self.repo / "config.toml").write_text(GOOD + "\n[idle]\ndispatch = true\n")

@@ -2079,6 +2079,18 @@ class BatchTwoTests(AdapterCase):
 
 
 class ConfiguredPassTests(AdapterCase):
+    def test_real_config_report_fallback(self):
+        for index in range(15):
+            self.task(f"t{index}")
+        (self.repo / "config.toml").write_text(
+            GOOD + "\n[dispatch]\non_report = true\n"
+        )
+        result = dispatch.run_configured_pass(
+            self.proj, trigger="report", exporter=lambda *_: None, now=self.tick
+        )
+        self.assertEqual(result["counts"]["exported"], 10)
+        self.assertEqual(result["reason"], "item-limit")
+
     def test_single_call_site(self):
         import ast
         from pathlib import Path

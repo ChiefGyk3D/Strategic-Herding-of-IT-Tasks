@@ -126,7 +126,7 @@ Used by `shit ready` and `shit idle check`; see [idle-policy.md](idle-policy.md)
 | `capacity` | `6` | Worker capacity, 1 to 1000. Idle means fewer live workers than this and at least one ready task. |
 | `min_gap_seconds` | `300` | A block is suppressed while the previous block is newer than this, 0 to 86400. |
 | `max_blocks_per_hour` | `3` | At most this many blocks in any hour, 0 to 1000. 0 never blocks. |
-| `source` | `queue` | Where ready work comes from: `queue` (the SQLite queue) or `file`. |
+| `source` | `queue` | Where ready work comes from: `queue` (the SQLite queue) or `file`. Idle dispatch requires `queue`. |
 | `ready_file` | none | Required when `source` is `file`. A path under `.shit/` holding `{"ready": ["task-id"], "workers": 0}`. |
 | `message` | `dispatch ready work before ending the turn` | Wording after the counts, one line, at most 500 characters, no record text. |
 
@@ -270,3 +270,5 @@ Dispatch uses one validated configuration snapshot for routing and plan export. 
 Report-triggered passes use `[dispatch] limit` and `max_seconds`, defaulting to 10 items and 5 seconds when unset; an exporter already running may exceed the time bound.
 
 CLI, report, and idle passes share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for their output and bounds.
+
+Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.

@@ -66,3 +66,5 @@ Ready tasks are processed by the sequence of their latest ready-making entry, as
 `shit report add` optionally runs a bounded dispatch pass when `[dispatch] on_report` is true. Use `--no-dispatch` to skip it. The report result is unchanged if dispatch fails.
 
 All three entry points share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for bounds and output.
+
+Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.

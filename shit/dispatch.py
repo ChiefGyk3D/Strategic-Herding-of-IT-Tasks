@@ -19,6 +19,10 @@ from ._text import decode
 from .errors import PRECONDITION, ContractError, ShitError
 
 COUNT_KEYS = ("exported", "failed", "held", "held-for-capacity", "contended")
+DEFAULT_LIMIT = 100
+DEFAULT_SECONDS = 60
+REPORT_LIMIT = 10
+REPORT_SECONDS = 5
 
 
 def format_summary(result):
@@ -104,7 +108,11 @@ def run_configured_pass(
         else config_mod.read_in(project)
     ) or {}
     bounds = settings.get("dispatch", {})
-    default_limit, default_seconds = (10, 5) if trigger == "report" else (100, 60)
+    default_limit, default_seconds = (
+        (REPORT_LIMIT, REPORT_SECONDS)
+        if trigger == "report"
+        else (DEFAULT_LIMIT, DEFAULT_SECONDS)
+    )
     for value, kind in ((limit, "dispatch_limit"), (max_seconds, "dispatch_seconds")):
         if value is not None:
             config_mod._check_value(kind, value)
@@ -162,8 +170,12 @@ def dispatch_pass(
     bounds = settings.pop("dispatch", {})
     if not isinstance(bounds, dict):
         raise config_mod.rejected("dispatch: must be a table")
-    limit = bounds.get("limit", 100) if limit is None else limit
-    max_seconds = bounds.get("max_seconds", 60) if max_seconds is None else max_seconds
+    limit = bounds.get("limit", DEFAULT_LIMIT) if limit is None else limit
+    max_seconds = (
+        bounds.get("max_seconds", DEFAULT_SECONDS)
+        if max_seconds is None
+        else max_seconds
+    )
     config_mod._check_value("dispatch_limit", limit)
     config_mod._check_value("dispatch_seconds", max_seconds)
     task_class = bounds.get("task_class", "implementer-well-specified")

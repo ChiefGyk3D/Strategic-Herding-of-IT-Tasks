@@ -261,7 +261,9 @@ def _idle_check(ns):
         settings = load_settings(project)
         outcome = check(project, settings, ns.owner_answered, now)
         decision, text = outcome.decision, outcome.text
-        if settings["idle"]["dispatch"] and outcome.idle and outcome.workers == 0:
+        if settings["idle"]["dispatch"] and settings["idle"]["source"] == "file":
+            dispatch_line = "not run (reason source-file)"
+        elif settings["idle"]["dispatch"] and outcome.idle and outcome.workers == 0:
             try:
                 result = dispatch.run_configured_pass(project, trigger="idle")
                 dispatch_line = dispatch.format_summary(result)

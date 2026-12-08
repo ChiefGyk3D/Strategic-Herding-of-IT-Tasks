@@ -85,3 +85,5 @@ Ready tasks are processed by the sequence of their latest ready-making entry, as
 Dispatch checks export directory capacity before claiming tasks. It refuses read-only filesystems and filesystems with no available blocks. It verifies each exported task’s lease with a single-task read and removes its own temporary plan after an early export failure.
 
 When `[dispatch] on_report = true`, adding a report runs one pass after the report is recorded. The pass is bounded by `[dispatch] limit` and `max_seconds`, defaulting to 10 items and 5 seconds when unset. Its summary does not change the report result; `--no-dispatch` skips it.
+
+Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.

@@ -902,6 +902,8 @@ def parse(text, *, dispatch_defaults=True):
             raise rejected("merge_watch: gate must be required")
     if out["idle"]["source"] == "file" and "ready_file" not in out["idle"]:
         raise rejected("idle: ready_file is required when source is file")
+    if out["idle"]["source"] == "file" and out["idle"]["dispatch"]:
+        raise rejected("idle: dispatch requires source queue")
     pace = out["pace_guard"]
     if pace.get("pace_file") and os.path.realpath(
         pace["pace_file"]

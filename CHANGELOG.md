@@ -1,5 +1,7 @@
 # Changelog
 
+- Reject idle dispatch with a file source and prevent dispatch if that combination reaches runtime.
+
 - Verify all dispatch entry points share one pass and document report-triggered fan-out.
 
 - Optionally run one bounded dispatch pass after an idle verdict with ready work and no live workers.

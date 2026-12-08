@@ -46,6 +46,8 @@ Idle means fewer workers than `capacity` and at least one ready task. The modes 
 
 With `[idle] dispatch = true`, an idle verdict with no live workers runs one configured dispatch pass, bounded by `[dispatch] limit` and `max_seconds`. The verdict and exit code are decided first; dispatch prints a count line or a fixed reason class when it cannot run. No pass runs when no work is ready or a live lease is in flight. The default is false.
 
+Idle dispatch requires `[idle] source = "queue"`; configuration validation rejects `dispatch = true` with `source = "file"`. If that combination reaches the runtime, no pass runs and it prints `dispatch (idle): not run (reason source-file)`.
+
 `--owner-answered` is the caller's statement that the human's last message has already been answered. Only the calling tool can know that, so this project does not guess it; without the flag a block is never issued.
 
 Verified by `tests.test_idle.PolicyTests.test_idle_truth_table`, `tests.test_idle.PolicyTests.test_off_and_warn_never_block`, `tests.test_idle.PolicyTests.test_a_block_needs_proof_the_owner_message_was_answered`, `tests.test_idle.PolicyTests.test_debounce_same_state_min_gap_and_hourly_cap` and `tests.test_idle.PolicyTests.test_a_suppressed_block_leaves_the_state_alone`.
