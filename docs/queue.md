@@ -1,5 +1,7 @@
 # Queue implementation
 
+
+After a claim error, dispatch briefly re-reads an unreadable queue entry before reporting a queue failure.
 [queue-spec.md](queue-spec.md) defines queue behavior. This file names the shipped modules and persistence mapping without repeating that specification.
 
 | Module | Responsibility |

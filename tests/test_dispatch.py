@@ -195,6 +195,43 @@ class DispatchTests(AdapterCase):
         self.assertEqual(result["stopped_early"], 1)
         self.assertEqual(self.status()["a"]["state"], "ready")
 
+    def test_claim_error_unreadable_then_owned(self):
+        # Recorded calls: code 8 / claimed; lifecycle refusal / claimed. The old
+        # recorder logged only top-level lease IDs, not nested read results.
+        from shit.errors import FAILED_CLOSED, ILLEGAL_TRANSITION, ShitError
+
+        self.task("a")
+        for error in (
+            ShitError(ILLEGAL_TRANSITION),
+            ShitError(FAILED_CLOSED),
+            sqlite3.OperationalError("database is locked"),
+        ):
+            for reads, expected in (
+                ([{"state": "dispatched"}], "contended"),
+                ([None, {"state": "dispatched"}], "contended"),
+                ([None] * 10, "failed"),
+            ):
+                with self.subTest(error=type(error).__name__, reads=reads):
+                    values = iter(reads)
+                    with (
+                        mock.patch.object(store_queue, "claim", side_effect=error),
+                        mock.patch.object(
+                            store_queue,
+                            "current_lease",
+                            side_effect=lambda *a, values=values, **k: next(
+                                values, None
+                            ),
+                        ),
+                    ):
+                        result = dispatch.dispatch_pass(
+                            self.proj,
+                            mock.Mock(),
+                            now=self.tick(),
+                            config={},
+                            sleep=lambda _: None,
+                        )
+                    self.assertEqual(result["entries"][0][1], expected)
+
     def test_busy_claim_retries_and_exports(self):
         self.task("a")
         original = store_queue.claim
