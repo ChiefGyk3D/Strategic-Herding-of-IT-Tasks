@@ -42,7 +42,7 @@ def _validate(data):
     for field in ("issued_at", "expires_at"):
         if type(data[field]) is not int or not 0 <= data[field] <= 253402300799:
             raise ChallengeError("invalid challenge")
-    if data["expires_at"] <= data["issued_at"]:
+    if not 30 <= data["expires_at"] - data["issued_at"] <= 3600:
         raise ChallengeError("invalid challenge")
 
 
