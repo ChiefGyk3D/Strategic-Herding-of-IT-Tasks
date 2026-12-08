@@ -1,5 +1,7 @@
 # Changelog
 
+- Remove environment-controlled tool overrides from the hands-on diagnostic.
+
 - Bind approval signature verification to sealed Linux descriptors, including capability probes.
 
 - Fix the approval verifier seam to return a boolean while retaining detailed executable identity separately.

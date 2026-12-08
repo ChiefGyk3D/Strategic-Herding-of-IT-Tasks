@@ -1,6 +1,7 @@
 """Hands-on script exercises only modeled security-key operations."""
 
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,7 @@ else: sys.exit(99)
 
 
 class HandsOnTests(unittest.TestCase):
-    def run_script(self, *, fail=False, root=False, test_mode=True, poison=False):
+    def run_script(self, *, fail=False, root=False, poison=False):
         with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             base = Path(directory)
             fake = base / "ssh-keygen"
@@ -70,6 +71,20 @@ else:
                     '#!/bin/sh\n[ -z "${LD_PRELOAD:-}" ] || exit 99\n' + check
                 )
                 tool.chmod(0o700)
+            if root:
+                (base / "id").write_text('#!/bin/sh\nprintf "0\\n"\n')
+            script_text = SCRIPT.read_text()
+            for name in ("id", "mktemp", "rm", "mv", "python3", "ssh-keygen"):
+                script_text = script_text.replace(
+                    f"/usr/bin/{name}", shlex.quote(str(base / name))
+                )
+            script_text = script_text.replace(
+                '"$SCRIPT_DIR/verify_ssh_approval.py"',
+                shlex.quote(str(ROOT / "tools/verify_ssh_approval.py")),
+            )
+            copy = base / "hands-on-copy.sh"
+            copy.write_text(script_text)
+            copy.chmod(0o700)
             poison_dir = base / "poison"
             poison_dir.mkdir()
             for name in ("id", "dirname"):
@@ -81,17 +96,12 @@ else:
                 PATH=str(poison_dir) + os.pathsep + os.environ["PATH"],
                 TMPDIR=directory,
             )
-            if test_mode:
-                env["SHIT_HANDS_ON_TEST"] = "1"
-                env["SHIT_HANDS_ON_TOOLDIR"] = str(base)
             if poison:
                 env["LD_PRELOAD"] = "/nonexistent-test-library.so"
             if fail:
                 env["FAIL_FAKE"] = "yes"
-            if root:
-                env["SHIT_HANDS_ON_TEST_ROOT"] = "root"
             result = subprocess.run(
-                ["sh", str(SCRIPT)],
+                ["sh", str(copy)],
                 cwd=ROOT,
                 env=env,
                 capture_output=True,
@@ -102,9 +112,63 @@ else:
                 p.name
                 for p in base.iterdir()
                 if p.name
-                not in ("ssh-keygen", "python3", "id", "mktemp", "rm", "mv", "poison")
+                not in (
+                    "ssh-keygen",
+                    "python3",
+                    "id",
+                    "mktemp",
+                    "rm",
+                    "mv",
+                    "poison",
+                    "hands-on-copy.sh",
+                )
             ]
             return result, leftovers
+
+    def test_real_script_has_no_tool_overrides(self):
+        text = SCRIPT.read_text()
+        self.assertNotIn("SHIT_HANDS_ON", text)
+        self.assertNotIn("TOOLDIR", text)
+
+    def test_real_script_ignores_override_environment(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            base = Path(directory)
+            for name in ("id", "mktemp", "rm", "mv", "python3", "ssh-keygen"):
+                fake = base / name
+                fake.write_text("#!/bin/sh\nprintf fake-used\nexit 99\n")
+                fake.chmod(0o700)
+            env = dict(os.environ, HOME=directory, PATH=directory)
+            for name in (
+                "SHIT_HANDS_ON_TEST",
+                "SHIT_HANDS_ON_TOOLDIR",
+                "SHIT_HANDS_ON_TEST_ROOT",
+            ):
+                env.pop(name, None)
+
+            def run(environment):
+                return subprocess.run(
+                    ["/bin/sh", str(SCRIPT)],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+
+            baseline = run(env)
+            overridden = run(
+                dict(
+                    env,
+                    SHIT_HANDS_ON_TEST="1",
+                    SHIT_HANDS_ON_TOOLDIR=directory,
+                    SHIT_HANDS_ON_TEST_ROOT="root",
+                )
+            )
+            self.assertEqual(
+                (baseline.returncode, baseline.stdout, baseline.stderr),
+                (overridden.returncode, overridden.stdout, overridden.stderr),
+            )
+            self.assertNotIn("fake-used", overridden.stdout + overridden.stderr)
 
     def test_output_and_cleanup(self):
         result, leftovers = self.run_script()
@@ -132,7 +196,3 @@ else:
         result, leftovers = self.run_script(poison=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(leftovers, [])
-
-    def test_fake_path_id_is_ignored(self):
-        result, _ = self.run_script(root=True, test_mode=False)
-        self.assertIn("Refusing to run as root", result.stderr)

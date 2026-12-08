@@ -15,16 +15,12 @@ for target in "$SCRIPT_DIR" "$SCRIPT_DIR/$(basename "$0")"; do
     fi
 done
 
-tooldir=/usr/bin
-if [ "${SHIT_HANDS_ON_TEST:-}" = 1 ]; then
-    tooldir=${SHIT_HANDS_ON_TOOLDIR:-/usr/bin}
-fi
-ID=$tooldir/id
-MKTEMP=$tooldir/mktemp
-RM=$tooldir/rm
-MV=$tooldir/mv
-PY=$tooldir/python3
-SSH_KEYGEN=$tooldir/ssh-keygen
+ID=/usr/bin/id
+MKTEMP=/usr/bin/mktemp
+RM=/usr/bin/rm
+MV=/usr/bin/mv
+PY=/usr/bin/python3
+SSH_KEYGEN=/usr/bin/ssh-keygen
 for tool in "$ID" "$MKTEMP" "$RM" "$MV" "$PY" "$SSH_KEYGEN"; do
     case $tool in /*) ;; *) printf '%s\n' 'Tool path must be absolute.' >&2; exit 1;; esac
     if [ ! -f "$tool" ] || [ ! -x "$tool" ]; then
@@ -33,7 +29,7 @@ for tool in "$ID" "$MKTEMP" "$RM" "$MV" "$PY" "$SSH_KEYGEN"; do
     fi
 done
 
-if [ "${SHIT_HANDS_ON_TEST_ROOT:-}" = root ] || [ "$("$ID" -u)" = 0 ]; then
+if [ "$("$ID" -u)" = 0 ]; then
     printf '%s\n' 'Refusing to run as root.' >&2
     exit 1
 fi
