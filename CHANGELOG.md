@@ -1,5 +1,6 @@
 # Changelog
 
+- Fix the approval verifier seam to return a boolean while retaining detailed executable identity separately.
 - Clarify recovery after migration failures and report ambiguous commits.
 
 

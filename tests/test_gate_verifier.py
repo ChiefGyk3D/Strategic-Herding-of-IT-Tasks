@@ -285,7 +285,7 @@ class IdentityRecordTests(unittest.TestCase):
     def test_verification_records_executable_identity(self):
         sig = verifier._FIXTURE.read_bytes()
         with mock.patch.object(verifier, "TRUSTED_UIDS", (os.stat("/").st_uid,)):
-            result = verifier.verify_signature(
+            result = verifier.verify_signature_detailed(
                 key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
             )
         self.assertTrue(result)

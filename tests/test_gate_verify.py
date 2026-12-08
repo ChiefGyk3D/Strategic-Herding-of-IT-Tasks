@@ -3,8 +3,14 @@
 import base64
 import hashlib
 import inspect
+import os
+import pathlib
+import shlex
+import tempfile
+from unittest import mock
 
 from test_gate_signature import fixture
+from test_gate_verifier import verifier
 from test_store_queue import Base
 
 from shit import gate_challenge, gate_signature, gate_store, gate_verify
@@ -163,8 +169,87 @@ class VerifyTests(Base):
         self.sig = fixture(flags=1)
         self.assertFalse(self.verify(require_uv=False).user_verified)
 
-    def test_strict_real_helper_contract(self):
-        self.assertTrue(self.verify().verified)
+    def real_helper(self, real_status=0):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = pathlib.Path(directory.name)
+        executable = root / "ssh-keygen"
+        good = root / "good"
+        flipped = root / "flipped"
+        actual = root / "actual"
+        message = root / "message"
+        capability_message = root / "capability-message"
+        good.write_bytes(verifier._FIXTURE.read_bytes())
+        flipped.write_bytes(verifier._flip(good.read_bytes()))
+        actual.write_bytes(self.sig)
+        message.write_bytes(self.message)
+        capability_message.write_bytes(verifier._MESSAGE)
+        q = lambda path: shlex.quote(str(path))
+        executable.write_text(
+            "#!/bin/sh\n"
+            '[ "$#" -eq 6 ] && [ "$1" = -Y ] && '
+            '[ "$2" = check-novalidate ] && [ "$3" = -n ] && '
+            '[ "$4" = shit-approval ] && [ "$5" = -s ] || exit 99\n'
+            f'if cmp -s "$6" {q(good)}; then '
+            f"cmp -s - {q(capability_message)} && exit 0; exit 99; fi\n"
+            f'if cmp -s "$6" {q(flipped)}; then cmp -s - {q(capability_message)} && exit 1; exit 99; fi\n'
+            f'if cmp -s "$6" {q(actual)} && cmp -s - {q(message)}; then exit {real_status}; fi\n'
+            "exit 99\n"
+        )
+        executable.chmod(0o700)
+        original = os.lstat
+
+        def trusted_ancestors(item, *args, **kwargs):
+            info = original(item, *args, **kwargs)
+            if str(item) in (str(executable), str(root)):
+                return info
+            values = list(info)
+            values[4] = os.getuid()
+            values[0] &= ~0o022
+            return os.stat_result(values)
+
+        stack = mock.patch.multiple(
+            verifier,
+            CANDIDATE_PATHS=(str(executable),),
+            TRUSTED_UIDS=(os.getuid(),),
+            _TRUSTED_ROOTS=(str(root),),
+        )
+        stack.start()
+        self.addCleanup(stack.stop)
+        patcher = mock.patch.object(verifier.os, "lstat", side_effect=trusted_ancestors)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return verifier.verify_signature
+
+    def test_real_helper_accepts_and_consumes_once(self):
+        backend = self.real_helper()
+        self.assertTrue(self.verify(verify_signature=backend).verified)
+        self.assertEqual(
+            gate_store.get_challenge(self.conn, (b"a" * 16).hex())["state"], "consumed"
+        )
+        with self.assertRaisesRegex(gate_verify.GateVerifyError, "already-consumed"):
+            self.verify(verify_signature=backend)
+
+    def test_real_helper_failure_does_not_consume(self):
+        with self.assertRaisesRegex(gate_verify.GateVerifyError, "signature invalid"):
+            self.verify(verify_signature=self.real_helper(real_status=1))
+        self.assertEqual(
+            gate_store.get_challenge(self.conn, (b"a" * 16).hex())["state"], "issued"
+        )
+
+    def test_truthy_non_bool_backends_refused(self):
+        for value in (1, "yes", verifier.VerificationResult(True, {})):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(
+                    gate_verify.GateVerifyError, "signature invalid"
+                ),
+            ):
+                self.verify(verify_signature=lambda *args, value=value: value)
+            self.assertEqual(
+                gate_store.get_challenge(self.conn, (b"a" * 16).hex())["state"],
+                "issued",
+            )
 
     def test_success_replay(self):
         result = self.verify()

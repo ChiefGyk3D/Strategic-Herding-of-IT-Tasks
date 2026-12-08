@@ -86,14 +86,32 @@ review nor the physical-key experiment has been completed by these tests.
 
 The verification seam is `verify_signature(public_key_blob: bytes, namespace: str, message: bytes, signature_blob: bytes) -> bool`. The namespace is ASCII; the signature blob is the complete armored SSHSIG.
 
-The experimental verifier selects only fixed system candidates and requires root ownership and no group or world write permission on the resolved executable and every ancestor, including sticky directories. It opens and hashes the executable and runs the capability checks and verification through its descriptor. Descriptor execution currently requires Linux `/proc/self/fd`; absence fails with `no-fd-exec`. Each verification result carries the executed descriptor’s real path, device, inode, owner, mode, and SHA-256 digest. Inspection prints the digest and inode. Callers must retain the result if an audit record is required; the verifier does not persist it. This does not establish an independent authorization boundary.
+The experimental verifier selects only fixed system candidates and requires root ownership and no group or world write permission on the resolved executable and every ancestor, including sticky directories. It opens and hashes the executable and runs the capability checks and verification through its descriptor. Descriptor execution currently requires Linux `/proc/self/fd`; absence fails with `no-fd-exec`. The seam returns exactly `True` or `False`; operational failures raise a fixed-reason error. The separate `verify_signature_detailed` function returns the outcome and the executed descriptor’s real path, device, inode, owner, mode, and SHA-256 digest. Inspection uses the detailed function and prints the digest and inode. Audit callers must retain the detailed result; the verifier does not persist it. This does not establish an independent authorization boundary.
 
 ## Review-fix inventory
 
-The source mapping for HWG-01 through HWG-09 is unavailable in this checkout;
-the identifiers cannot be assigned to tests without that mapping. Independent
-review remains outstanding. The physical-key experiment above remains required,
-including genuine touch, no-UP, UV and supported key-type checks.
+Round 1 found four High and five Medium findings; round 2 found one Medium
+(HWG-10), addressed here. Round 3 is pending. The source mapping for HWG-01
+through HWG-09 is unavailable in this checkout, so their fixes and test names
+cannot be assigned reliably.
+
+| Finding | Fix | Proving test |
+| --- | --- | --- |
+| HWG-01 | Mapping unavailable | Unavailable |
+| HWG-02 | Mapping unavailable | Unavailable |
+| HWG-03 | Mapping unavailable | Unavailable |
+| HWG-04 | Mapping unavailable | Unavailable |
+| HWG-05 | Mapping unavailable | Unavailable |
+| HWG-06 | Mapping unavailable | Unavailable |
+| HWG-07 | Mapping unavailable | Unavailable |
+| HWG-08 | Mapping unavailable | Unavailable |
+| HWG-09 | Mapping unavailable | Unavailable |
+| HWG-10 | Return a boolean at the verification seam | `VerifyTests.test_real_helper_accepts_and_consumes_once` |
+
+Owner physical-key work remains: genuine touch and no-UP rejection, UV where
+required, supported key types, signed layout and flags, and end-to-end signing
+and recovery. Enrollment, attestation and the independent boundary also need
+review.
 
 The store's gate integrity reads use literal SQL and remain subject to the
 static read-only guard (`test_gate_verifier_accepts_only_literal_reads`).

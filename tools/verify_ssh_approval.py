@@ -183,8 +183,15 @@ def _key(signature):
         return None
 
 
-def verify_signature(public_key_blob, namespace, message, signature_blob):
-    """Verify an SSHSIG against the exact enrolled public-key blob."""
+def verify_signature(public_key_blob, namespace, message, signature_blob) -> bool:
+    """Return a plain boolean for the approval verification seam."""
+    return verify_signature_detailed(
+        public_key_blob, namespace, message, signature_blob
+    ).verified
+
+
+def verify_signature_detailed(public_key_blob, namespace, message, signature_blob):
+    """Verify an SSHSIG and return its executable identity and outcome."""
     executable, identity = _identity()
     try:
         if _after_inspect is not None:
@@ -280,7 +287,7 @@ def inspect_signature(public_path, message_path, signature_path):
         flags = sig.take(1)[0]
         sig.integer()
         sig.end()
-        verified = verify_signature(key, "shit-approval", message, armored)
+        verified = verify_signature_detailed(key, "shit-approval", message, armored)
         return f"key={kind.decode('ascii')} touch={'yes' if flags & 1 else 'no'} flags=0x{flags:02x} counter=present verified={'yes' if verified else 'no'} sha256={verified.identity['sha256']} inode={verified.identity['st_ino']}"
     except (
         OSError,
