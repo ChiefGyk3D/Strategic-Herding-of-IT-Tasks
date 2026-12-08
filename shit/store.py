@@ -20,6 +20,7 @@ import secrets
 import sqlite3
 import stat
 import sys
+import time
 import unicodedata
 from datetime import UTC, datetime, timedelta
 
@@ -1835,6 +1836,12 @@ def _verify_gate(conn, found, version):
         is not None
     ):
         found.add("gate_action_state")
+    if version >= 4:
+        for (nonce,) in conn.execute(
+            "SELECT a.nonce FROM gate_actions a JOIN gate_challenges c ON c.nonce = a.nonce WHERE a.executed_at IS NOT NULL AND a.executed_at < c.consumed_at"
+        ).fetchall():
+            prefix = nonce[:8] if re.fullmatch(r"[0-9a-f]{32}", nonce) else "invalid"
+            found.add(f"gate_action_executed_before_consumed: {prefix}")
 
 
 # == C3: tasks, events and the records index (issue 61, epic 57) =========================================
@@ -4627,10 +4634,13 @@ def gate_consume(
         }
 
 
-def gate_mark_executed(conn, nonce, now):
+def gate_mark_executed(conn, nonce, now, skew=0):
     with write_transaction(conn):
+        if now is None:
+            now = int(time.time())
+        floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
         row = conn.execute(
-            "SELECT state FROM gate_challenges WHERE nonce = ?", (nonce,)
+            "SELECT state, consumed_at FROM gate_challenges WHERE nonce = ?", (nonce,)
         ).fetchone()
         if row is None or row[0] != "consumed":
             return "not-consumed"
@@ -4642,6 +4652,10 @@ def gate_mark_executed(conn, nonce, now):
             return "already-executed"
         if action and action[1] is not None:
             return "already-reissued"
+        if now < row[1]:
+            return "executed-before-consumed"
+        if now + skew < floor:
+            return "clock-rollback"
         conn.execute(
             "INSERT INTO gate_actions (nonce, executed_at) VALUES (?, ?) ON CONFLICT(nonce) DO UPDATE SET executed_at = excluded.executed_at",
             (nonce, now),

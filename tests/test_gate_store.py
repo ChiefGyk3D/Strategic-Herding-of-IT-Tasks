@@ -443,6 +443,50 @@ class AtomicConsumeTests(IssuePruneTests):
         )
 
 
+class ExecutionChronologyTests(ConsumeTests):
+    def test_execution_chronology_and_clock_floor(self):
+        self.issue()
+        self.consume()
+        with self.assertRaisesRegex(
+            gate_store.GateStoreError, "^executed-before-consumed$"
+        ):
+            gate_store.mark_executed(self.conn, "a" * 32, 199)
+        self.assertEqual(
+            self.conn.execute("SELECT count(*) FROM gate_actions").fetchone()[0], 0
+        )
+        self.conn.execute("UPDATE gate_clock SET floor = 220")
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^clock-rollback$"):
+            gate_store.mark_executed(self.conn, "a" * 32, 201, skew=18)
+        gate_store.mark_executed(self.conn, "a" * 32, 201, skew=19)
+        self.issue("b" * 32)
+        self.consume(nonce="b" * 32, counter=1, now=220)
+        gate_store.mark_executed(self.conn, "b" * 32, 220)
+
+    def test_verify_execution_before_consumption(self):
+        from shit import store
+
+        self.issue()
+        self.consume()
+        self.conn.execute(
+            "INSERT INTO gate_actions (nonce, executed_at) VALUES (?, ?)",
+            ("a" * 32, 199),
+        )
+        self.assertIn(
+            "gate_action_executed_before_consumed: aaaaaaaa", store.verify(self.conn)
+        )
+
+    def test_execution_clock_read_under_lock(self):
+        from unittest.mock import patch
+
+        self.issue()
+        self.consume()
+        with patch("shit.store.time.time", return_value=200):
+            gate_store.mark_executed(self.conn, "a" * 32, None)
+        self.assertEqual(
+            self.conn.execute("SELECT executed_at FROM gate_actions").fetchone()[0], 200
+        )
+
+
 class RecoveryTests(ConsumeTests):
     def test_reissue_preserves_identity_and_digest(self):
         self.issue(worker="worker2", policy_id="policy2", key_id="key2")

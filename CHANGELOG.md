@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse and detect execution timestamps earlier than challenge consumption.
+
 - Remove environment-controlled tool overrides from the hands-on diagnostic.
 
 - Bind approval signature verification to sealed Linux descriptors, including capability probes.

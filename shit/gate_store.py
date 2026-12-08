@@ -109,11 +109,18 @@ def consume_challenge(
     return result
 
 
-def mark_executed(conn, nonce, now):
+def mark_executed(conn, nonce, now=None, skew=0):
     """Record execution of a consumed challenge once."""
-    if type(now) is not int or not 0 <= now <= 9223372036854775807:
+    if (
+        (
+            now is not None
+            and (type(now) is not int or not 0 <= now <= 9223372036854775807)
+        )
+        or type(skew) is not int
+        or not 0 <= skew <= 120
+    ):
         raise GateStoreError("invalid challenge")
-    result = store.gate_mark_executed(conn, nonce, now)
+    result = store.gate_mark_executed(conn, nonce, now, skew)
     if result:
         raise GateStoreError(result)
 

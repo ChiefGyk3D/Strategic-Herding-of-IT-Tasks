@@ -121,3 +121,5 @@ Approval verification requires the expected worker and policy and matches the ch
 Approval verification requires user verification by default. A caller may explicitly set `require_uv=False` to accept a user-present signature without user verification; required verification is checked before the backend and store.
 
 The helper requires Linux memfd sealing and `/proc/self/fd`: each signature, including capability probes, is sealed and read back before its descriptor is passed to the verifier. Missing support fails closed with `no-sealed-input`; there is no pathname fallback.
+
+Execution records refuse timestamps before consumption or earlier than the gate clock floor beyond the allowed skew. Store verification reports an execution recorded before its consumption with only a nonce prefix.
