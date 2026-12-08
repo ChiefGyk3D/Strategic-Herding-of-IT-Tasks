@@ -1,5 +1,6 @@
 # Changelog
 
+<<<<<<< HEAD
 - Complete the hardware-key review inventory with verified test references.
 
 - Assert structural signature mutation outcomes and record the review inventory.
@@ -62,6 +63,21 @@
 - Parse bounded security-key SSH signatures and refuse missing user presence; this does not verify signatures.
 
 - Plan the independent hardware-key verifier and challenge flow.
+=======
+- Retry export lease verification with fresh timestamps and report unconfirmed reads accurately.
+
+- Classify stale dispatch claims using the recorded queue state.
+
+- Restore the crash harness mutation that detects a claim committed without its lease.
+
+- Retry mapped and raw busy or locked dispatch claims up to three attempts, capping each claim timeout to the remaining pass budget.
+- Reject invalid text hidden by string subclass overrides.
+
+- Correct store documentation for interrupted task adoption and provider capacity.
+
+- Make shared test helpers importable from a clean tests directory and check modules independently.
+- Refuse unpaired surrogates in bounded model-output text.
+>>>>>>> origin/main
 
 - Verify report and idle dispatch failure reasons against their real handlers.
 

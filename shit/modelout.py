@@ -298,7 +298,7 @@ def _scan_depth(text, limit):
 
 def _encodable(text):
     try:
-        text.encode("utf-8")
+        str.encode(text, "utf-8", "strict")
     except UnicodeEncodeError:
         raise ModelOutputRejected("text_encoding") from None
 
@@ -384,6 +384,7 @@ def bounded_text(value, max_chars, allow_links=False, allow_markup=False):
     """Accept bounded plain text; reject dangerous constructs without cleaning."""
     if not isinstance(value, str):
         raise ModelOutputRejected("text_type")
+    value = str.__str__(value)
     if type(allow_links) is not bool or type(allow_markup) is not bool:
         raise ModelOutputRejected("policy_type")
     if type(max_chars) is not int or max_chars < 0:
@@ -392,6 +393,7 @@ def bounded_text(value, max_chars, allow_links=False, allow_markup=False):
         raise ModelOutputRejected(
             "text_too_long", counts={"chars": len(value), "limit": max_chars}
         )
+    _encodable(value)
     for character in value:
         point = ord(character)
         if point in _BIDI:

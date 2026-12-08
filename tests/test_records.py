@@ -4,6 +4,8 @@ import json
 import unittest
 from pathlib import Path
 
+import _bootstrap  # noqa: F401
+
 from shit import records
 from shit.errors import ShitError
 

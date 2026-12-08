@@ -57,7 +57,7 @@ The store-specific exit codes are 3 for rejected stored data, 4 for an illegal l
 
 ## Body publication
 
-A new body is serialized first, published at its final stable path with exclusive creation, and then indexed in the transaction. If a body already exists, byte-for-byte equality permits adoption after a prior interrupted publication; different bytes are refused. After commit the adapter reads the body again and compares its digest and size with the index. Body files are never silently overwritten.
+A new body is serialized first, published at its final stable path with exclusive creation, and then indexed in the transaction. An interrupted task body may be adopted with its original timestamp when its identity and initial state match the request; other record bodies must match the requested digest and size. After commit the adapter reads the body again and compares its digest and size with the index. Body files are never silently overwritten.
 
 Verified by `tests.test_store_tasks.OneTransactionTests.test_a_fault_at_any_stage_rolls_everything_back` and `tests.test_store_check.FailureTests.test_an_altered_indexed_body_is_named_and_the_check_is_read_only`. Interrupted publication adoption and the post-commit reread are not covered by a specifically named test.
 
@@ -111,7 +111,11 @@ To roll back, restore **both** the pre-migration database copy and its matching 
 | 8 | `migrate: committed, but the backup could not be verified afterwards; copy the store now; restore the verified backup at BACKUPDIR` | Migration committed, but the backup failed its final verification. |
 | 8 | `migrate: post-migration verification failed; restore the verified backup at BACKUPDIR` | Migration committed, but cleanup or verification failed, or the command detected a committed schema after an ambiguous failure. |
 
+<<<<<<< HEAD
 `shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v4. Older schema 2 and 3 stores direct the owner to the migration command. Claims may carry a configured provider identity when the caller supplies a validated provider policy; caps are not yet enforced (stage 4).
+=======
+`shit check` reports `store: schema 1 is older; migration required` for a verified v1 store and `store: schema is newer than supported` for a newer schema; both exit 8. New stores use schema v2. Provider caps are enforced when a validated provider policy is supplied; claims may carry a configured provider identity.
+>>>>>>> origin/main
 
 ## Prune save support
 
@@ -125,6 +129,7 @@ A valid stale prune marker can be cleared with `shit prune --clear-marker` under
 
 Write transactions check the pinned store directory for a prune marker before beginning and before committing. Schema initialization and migration also check before committing; a marker refusal rolls back their transaction. Verified by `tests.test_prune_delete.PruneDeletionTests.test_migration_started_before_marker_rolls_back_at_commit`.
 
+<<<<<<< HEAD
 Approval challenge bookkeeping can issue, read and revoke challenges, and prune unconsumed rows whose expiry precedes the retention cutoff. Consumed rows are retained. Schema 4 preserves the version 3 tables; recovery can advance a verified version 3 store to version 4.
 
 Challenge consumption holds one immediate write transaction while checking state, expiry (including the validated 0–120 second skew), and the per-key counter. It records consumption and the counter together; refusals leave both unchanged. A new key accepts counter zero, and subsequent counters must increase.
@@ -140,3 +145,6 @@ Gate integrity checks report fixed invariant names for invalid challenge state o
 Issued challenges retain the SHA-256 digest of their canonical bytes and the worker, policy and key identifiers parsed from those bytes. Issuance rejects noncanonical input and timestamps beyond the permitted clock skew.
 
 Challenge consumption compares the digest of the presented canonical bytes with the issued digest inside the consumption transaction before changing state, counters, or the clock. A mismatch is refused.
+=======
+The crash harness tests a deliberately split claim transaction and checks that a worker killed after the lease write leaves a detectable claim without its lease.
+>>>>>>> origin/main

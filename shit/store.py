@@ -45,6 +45,23 @@ from .errors import (
 from .log import GENESIS, chain_hash
 from .project import _os_error, refuse_prune_marker
 
+
+def is_busy_error(exc):
+    """Identify transient SQLite lock contention without exposing error text."""
+    if isinstance(exc, ShitError):
+        return exc.code == BUSY
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int):
+        return code & 255 in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    return str(exc).lower() in (
+        "database is locked",
+        "database table is locked",
+        "database is busy",
+    )
+
+
 DB_NAME = "store.sqlite3"
 DB_MODE = stat.S_IRUSR | stat.S_IWUSR  # 0600
 _PRIVATE_FILE = stat.S_IRUSR | stat.S_IWUSR
@@ -1010,13 +1027,17 @@ def schema_statements():
                 _shards_guard(),
                 _queue_guards(),
                 _lease_guards(),
+<<<<<<< HEAD
                 *gate_schema_statements(),
                 gate_actions_schema(),
+=======
+>>>>>>> origin/main
                 "PRAGMA application_id = " + str(int(APPLICATION_ID)),
                 "PRAGMA user_version = " + str(int(SCHEMA_VERSION)),
             ]
         )
     )
+<<<<<<< HEAD
 
 
 def gate_schema_statements():
@@ -1056,6 +1077,8 @@ def gate_actions_schema():
         "CREATE TABLE gate_actions (nonce TEXT NOT NULL PRIMARY KEY REFERENCES gate_challenges(nonce), "
         "executed_at INTEGER, reissued_as TEXT REFERENCES gate_challenges(nonce)) STRICT, WITHOUT ROWID"
     )
+=======
+>>>>>>> origin/main
 
 
 def _flatten(statements):
@@ -4482,6 +4505,7 @@ def migration_commit(conn):
 
 def migration_rollback(conn):
     conn.execute("ROLLBACK")
+<<<<<<< HEAD
 
 
 def gate_issue(
@@ -4685,3 +4709,5 @@ def gate_reissue(conn, nonce, issue):
             (nonce, new_nonce),
         )
         return result
+=======
+>>>>>>> origin/main

@@ -423,6 +423,19 @@ def lease(project, task_id, *, now=None, config=None, busy_timeout_ms=None):
     return _run(project, call, now, config, busy_timeout_ms)
 
 
+def current_lease(project, task_id, *, busy_timeout_ms=None):
+    """Read the recorded state without clock-dependent maintenance."""
+
+    def read():
+        conn = store_tasks._connect(project, False, busy_timeout_ms)
+        try:
+            return store.queue_lease(conn, task_id)
+        finally:
+            conn.close()
+
+    return task_mod._guarded(read)
+
+
 def entry_for_key(project, key, *, busy_timeout_ms=None):
     """The reconciling read after an `AmbiguousCommit` that was raised to the caller: the entry written under `key`."""
 

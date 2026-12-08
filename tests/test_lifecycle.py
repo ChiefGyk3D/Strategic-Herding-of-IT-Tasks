@@ -4,6 +4,8 @@ import re
 import unittest
 from pathlib import Path
 
+import _bootstrap  # noqa: F401
+
 from shit import lifecycle
 from shit.errors import ShitError
 
