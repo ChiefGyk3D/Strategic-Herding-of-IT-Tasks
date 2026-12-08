@@ -22,6 +22,23 @@ class MigrationTests(unittest.TestCase):
         self.conn = sqlite3.connect(self.path, isolation_level=None)
         self.addCleanup(self.conn.close)
 
+    def test_v2_to_v3_preserves_rows_and_checks_gate_constraints(self):
+        store_migrate.migrate_v1_to_v2(self.conn)
+        before = store_migrate._snapshot(self.conn)
+        store_migrate.migrate_v2_to_v3(self.conn)
+        self.assertEqual(self.conn.execute('PRAGMA user_version').fetchone()[0], 3)
+        self.assertEqual(store.fingerprint(self.conn), store.PINNED_FINGERPRINT)
+        self.assertEqual(before, store_migrate._snapshot(self.conn))
+        sql = ('INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, state) '
+               'VALUES (?, ?, ?, ?, ?, ?)')
+        for nonce, state in (('z' * 32, 'issued'), ('a' * 32, 'invalid')):
+            with self.subTest(nonce=nonce, state=state), self.assertRaises(sqlite3.IntegrityError):
+                self.conn.execute(sql, (nonce, 'apply', 'digest', 1, 2, state))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.conn.execute('INSERT INTO gate_key_counters VALUES (?, ?, ?)', ('key', -1, 1))
+        self.conn.execute(sql, ('a' * 32, 'apply', 'digest', 1, 2, 'issued'))
+        self.conn.execute('INSERT INTO gate_key_counters VALUES (?, ?, ?)', ('key', 0, 1))
+
     def test_happy(self):
         before = store_migrate._snapshot(self.conn)
         indices = []
