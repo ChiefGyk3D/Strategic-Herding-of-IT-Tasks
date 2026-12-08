@@ -135,12 +135,15 @@ def dispatch_pass(
     if dry_run:
         from .cli_queue import _read
 
-        snapshot = _read(project)[0]
+        snapshot = _read(project, include_seq=True)[0]
     else:
-        snapshot = store_queue.status(project, **options())
+        snapshot = store_queue.status(project, include_seq=True, **options())
     after_initial_status()
     entries = []
-    ready = [task for task, state in snapshot.items() if state["state"] == "ready"]
+    ready = sorted(
+        (task for task, state in snapshot.items() if state["state"] == "ready"),
+        key=lambda task: (snapshot[task]["seq"], task),
+    )
     active = sum(
         state["state"] in ("dispatched", "running") for state in snapshot.values()
     )

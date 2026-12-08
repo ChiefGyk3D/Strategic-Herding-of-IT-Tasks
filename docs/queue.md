@@ -55,7 +55,7 @@ The dispatcher claims the first `draft` step as the `dispatcher` script; apply a
 | `capacity` | Provider capacity prevented the claim. |
 | `claimed-elsewhere` | Another pass changed the task before this pass claimed it. |
 
-The summary line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`. Only failed entries cause exit 14; contention does not. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
+The summary line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`. Only failed entries cause exit 3; contention does not. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
 
 A `shit dispatch --dry-run` previews routing and export outcomes from the current read-only queue snapshot without claiming or maintaining the store. Its results may change before a real pass. The preview does not yet account for configured provider capacity and cannot predict maintenance or export failures. Plan digest pinning and report import are not yet available.
 
@@ -67,3 +67,5 @@ Dispatch writes plans under `.shit/exports` by default, or an explicitly configu
 Temporary files do not block publication. The first generation to publish wins atomically.
 
 For live passes, supply `now` as a clock callable; a fixed value is for tests only. The clock is read before each queue operation.
+
+Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.

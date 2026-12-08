@@ -5,8 +5,8 @@ import json
 import os
 import sys
 
-from . import cli_tasks, config, dispatch
-from .errors import DISPATCH_FAILED, MESSAGES, OK, PRECONDITION, USAGE, ShitError
+from . import _cli, cli_tasks, config, dispatch
+from .errors import MESSAGES, OK, PRECONDITION, REJECTED, USAGE, ShitError
 
 
 def main(argv=None, *, cwd=None, stdout=None, stderr=None):
@@ -70,26 +70,28 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
                 "dispatch: a plan for this task already exists in the export directory",
                 file=err,
             )
-        return DISPATCH_FAILED if counts["failed"] else OK
+        return REJECTED if counts["failed"] else OK
     except SystemExit as exc:
         return exc.code
-    except (
-        ShitError,
-        OSError,
-        ValueError,
-        TypeError,
-        KeyError,
-        NotImplementedError,
-    ) as exc:
-        code = exc.code if isinstance(exc, ShitError) else PRECONDITION
+    except (config.ContractError, ShitError) as exc:
+        code = _cli.error_code(exc)
         if isinstance(exc, ShitError) and exc.message in (
             "dispatch: no adapter is configured",
             "dispatch: the export directory is not usable",
             "dispatch: the export directory is not private (chmod 700)",
         ):
             print(exc.message, file=err)
-        print(f"shit: {MESSAGES[code]}", file=err)
+        print(f"shit: {_cli.ALL_MESSAGES[code]} (exit {code})", file=err)
         return code
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        NotImplementedError,
+    ):
+        print(f"shit: {MESSAGES[PRECONDITION]}", file=err)
+        return PRECONDITION
     finally:
         if project is not None:
             project.close()

@@ -12,7 +12,7 @@ from .errors import MESSAGES, OK, PRECONDITION, USAGE, ShitError
 MAX_LIMIT = 1000
 
 
-def _read(project):
+def _read(project, *, include_seq=False):
     if not project.exists(store.DB_NAME):
         raise ShitError(PRECONDITION)
     store._refuse_file_protocol_state(project)
@@ -20,7 +20,9 @@ def _read(project):
     try:
         audit_export.guard(project, conn)
         with store.read_snapshot(conn):
-            snapshot = store.queue_snapshot(conn, store_queue._meter(project, conn))
+            snapshot = store.queue_snapshot(
+                conn, store_queue._meter(project, conn), include_seq=include_seq
+            )
             edges = store.list_edges(conn)
             failures = Counter(
                 e["task_id"]

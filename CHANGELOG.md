@@ -1,5 +1,7 @@
 # Changelog
 
+- Dispatch uses stable exit code 3 for failed tasks, preserves configuration error codes, and processes ready tasks in queue sequence.
+
 - Refuse newly created dispatch export directories when the umask prevents mode 0700.
 
 - Keep dispatch export access anchored to the validated state directory and preserve queued replay state.

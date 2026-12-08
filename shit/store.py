@@ -2085,7 +2085,7 @@ def _waiting(conn):
         "q.task_id AND m.state_after IS NOT NULL) AND q.state_after = 'waiting' ORDER BY q.task_id").fetchall()]
 
 
-def queue_snapshot(conn, met=None, *, include_lease_id=False):
+def queue_snapshot(conn, met=None, *, include_lease_id=False, include_seq=False):
     """Per queued task: the effective state, the stored state, attempts, generation, what it waits on, the lease.
 
     Read only (no expiry, no promotion): `queue_maintain` is the operation that applies them."""
@@ -2101,6 +2101,11 @@ def queue_snapshot(conn, met=None, *, include_lease_id=False):
             "not_before": queued["not_before"],
             "lease": None if lease is None else {k: lease[k] for k in ("worker", "step", "generation", "expires_at", "provider") if k in lease},
         }
+    if include_seq:
+        for entry in queue_entries(conn):
+            state = out[entry["task_id"]]
+            if entry.get("state_after") == "ready" and entry["kind"] != "orphan_removed" or "seq" not in state and entry.get("state_after") is not None:
+                state["seq"] = int(entry["id"].removeprefix("queue-"))
     if include_lease_id:
         for task_id, state in out.items():
             if state["lease"] is not None:

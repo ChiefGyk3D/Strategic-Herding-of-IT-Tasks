@@ -22,6 +22,26 @@ SUMMARY_KEYS = (
 
 
 class DispatchTests(AdapterCase):
+    def test_ready_order_and_retry_order(self):
+        for task in ("z", "a", "m"):
+            self.task(task)
+        result = dispatch.dispatch_pass(
+            self.proj, mock.Mock(), now=self.tick(), config={}
+        )
+        self.assertEqual([entry[0] for entry in result["entries"]], ["z", "a", "m"])
+
+    def test_retry_returns_to_back_of_ready_queue(self):
+        self.task("a")
+        dispatch.dispatch_pass(
+            self.proj, mock.Mock(side_effect=RuntimeError()), now=self.tick(), config={}
+        )
+        self.task("z")
+        store_queue.retry_task(self.proj, "a", now=self.tick())
+        result = dispatch.dispatch_pass(
+            self.proj, mock.Mock(), now=self.tick(), config={}
+        )
+        self.assertEqual([entry[0] for entry in result["entries"]], ["z", "a"])
+
     def test_file_routing_security_route_is_used(self):
         self.task("a")
         (self.repo / "config.toml").write_text(
@@ -503,6 +523,80 @@ class DispatchTests(AdapterCase):
 
 
 class DispatchCLITests(AdapterCase):
+    def test_invalid_config_uses_contract_code(self):
+        import io
+
+        from shit import _cli, cli_dispatch, config
+
+        for text in (
+            "[",
+            GOOD + "\nunknown_key = 1\n",
+            GOOD + "\n[dispatch]\nlimit = 0\n",
+        ):
+            with self.subTest(text=text):
+                (self.repo / "config.toml").write_text(text, encoding="utf-8")
+                with self.assertRaises(config.ContractError) as caught:
+                    config.read_in(self.proj)
+                out, err = io.StringIO(), io.StringIO()
+                code = cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
+                self.assertEqual(code, _cli.error_code(caught.exception))
+                self.assertEqual(
+                    err.getvalue(), f"shit: {_cli.ALL_MESSAGES[code]} (exit {code})\n"
+                )
+
+    def test_failed_dispatch_exit_is_valid_event(self):
+        import io
+
+        from shit import cli_dispatch, records
+
+        self.task("a")
+        with mock.patch.object(
+            dispatch,
+            "exporter_factory_hook",
+            lambda p, d: mock.Mock(side_effect=RuntimeError()),
+        ):
+            code = cli_dispatch.main(
+                [], cwd=str(self.repo), stdout=io.StringIO(), stderr=io.StringIO()
+            )
+        conn = dispatch.store.connect(self.proj)
+        try:
+            seq, previous, digest, event = dispatch.store._next_event(
+                conn,
+                "a",
+                "wrapper",
+                "command_failed",
+                "failed",
+                "9998-01-01T00:00:00Z",
+                exit_code=code,
+            )
+            records.validate_event(event)
+            self.assertEqual(event["exit_code"], code)
+            with dispatch.store.write_transaction(conn):
+                conn.execute(
+                    "INSERT INTO events (seq, id, task_id, timestamp, actor, event, message, record_id, exit_code, prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        seq,
+                        event["id"],
+                        event["task_id"],
+                        event["timestamp"],
+                        event["actor"],
+                        event["event"],
+                        event["message"],
+                        event["record_id"],
+                        code,
+                        previous,
+                        digest,
+                    ),
+                )
+            self.assertEqual(dispatch.store.list_events(conn)[-1]["exit_code"], code)
+            from shit import audit_export
+
+            audit_export.verify_bytes(
+                audit_export.render(dispatch.store.audit_chains(conn))
+            )
+        finally:
+            conn.close()
+
     def test_simultaneous_cli_passes_exit_zero(self):
         import io
 
@@ -608,7 +702,7 @@ class DispatchCLITests(AdapterCase):
             mock.patch.object(store_queue, "claim", side_effect=RuntimeError()),
         ):
             code = cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
-        self.assertEqual(code, 14)
+        self.assertEqual(code, 3)
         self.assertIn("a failed queue", out.getvalue())
         self.assertEqual(self.status()["a"]["state"], "ready")
 
@@ -753,7 +847,7 @@ class DispatchCLITests(AdapterCase):
                     stdout=out,
                     stderr=err,
                 ),
-                14,
+                3,
             )
             self.assertIn("a failed plan-refused", out.getvalue())
             self.assertIn("reason=item-limit untouched=1", out.getvalue())

@@ -16,7 +16,6 @@ MESSAGES = {
     10: "human approval required",
     12: "lease refused",
     13: "store busy",
-    14: "dispatch completed with failed tasks",
 }
 
 OK = 0
@@ -33,7 +32,6 @@ HUMAN_APPROVAL = 10
 LEASE_REFUSED = 12
 # The SQLite store could not take its write lock within the configured wait (docs/store.md). Retryable.
 BUSY = 13
-DISPATCH_FAILED = 14
 
 
 # Every stable exit code of docs/exit-codes.md except 0 (ok). The event log, the store and the tests read this one set.
@@ -47,6 +45,7 @@ class ShitError(Exception):
         super().__init__(message or MESSAGES[code])
         self.code = code
         self.message = message or MESSAGES[code]
+
 
 RECORD_REJECTED = 3
 CONFINEMENT_VIOLATION = 5

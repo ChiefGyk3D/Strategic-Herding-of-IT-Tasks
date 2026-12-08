@@ -183,11 +183,11 @@ def remove_edge(project, task_id, needs_id, kind, actor, *, now=None, config=Non
                 now, config, busy_timeout_ms)
 
 
-def status(project, *, now=None, config=None, busy_timeout_ms=None, include_lease_id=False):
+def status(project, *, now=None, config=None, busy_timeout_ms=None, include_lease_id=False, include_seq=False):
     """Per-task queue state after maintenance (expiry and promotion are written first, in one transaction)."""
     def call(conn, at, key, met):
         store.queue_maintain(conn, at, config=config, met=met)
-        return store.queue_snapshot(conn, met, include_lease_id=include_lease_id)
+        return store.queue_snapshot(conn, met, include_lease_id=include_lease_id, include_seq=include_seq)
 
     return _run(project, call, now, config, busy_timeout_ms)
 
