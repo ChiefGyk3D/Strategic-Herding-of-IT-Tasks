@@ -187,6 +187,7 @@ def dispatch_pass(
     now,
     max_seconds=None,
     clock=time.monotonic,
+    sleep=time.sleep,
     capacity=None,
     config=None,
     provider_policy=None,
@@ -283,37 +284,92 @@ def dispatch_pass(
             "worker": "dispatcher",
             "worker_kind": "script",
         }
-        try:
-            providers = (
-                (provider_policy.instances or (None,))
-                if provider_policy is not None
-                else (None,)
-            )
-            for provider in providers:
-                if provider is not None:
-                    request["provider"] = provider
-                try:
-                    lease = store_queue.claim(
-                        project, request, provider_policy=provider_policy, **options()
-                    )
-                    break
-                except store.ProviderCapacityError:
-                    continue
-            else:
-                raise store.ProviderCapacityError()
-        except store.ProviderCapacityError:
-            entries.append((task_id, "held-for-capacity", "capacity"))
-            stop_reason = "capacity"
-            break
-        except Exception:  # noqa: BLE001 - isolate each task without exposing exception text
+        providers = (
+            (provider_policy.instances or (None,))
+            if provider_policy is not None
+            else (None,)
+        )
+        outcome = None
+        for attempt in range(3):
             try:
-                state = store_queue.lease(project, task_id, **options()) or {}
-            except Exception:  # noqa: BLE001 - an unreadable status is not proof of contention
-                state = {}
-            if state.get("state") and state["state"] != "ready":
-                entries.append((task_id, "contended", "claimed-elsewhere"))
-            else:
-                entries.append((task_id, "failed", "queue"))
+                for provider in providers:
+                    if provider is not None:
+                        request["provider"] = provider
+                    remaining = max_seconds - (clock() - started)
+                    if remaining <= 0:
+                        stop_reason = "time-limit"
+                        break
+                    claim_options = options()
+                    configured = (
+                        store.DEFAULT_BUSY_TIMEOUT_MS
+                        if busy_timeout_ms is None
+                        else busy_timeout_ms
+                    )
+                    claim_options["busy_timeout_ms"] = max(
+                        1, min(configured, int(remaining * 1000))
+                    )
+                    try:
+                        lease = store_queue.claim(
+                            project,
+                            request,
+                            provider_policy=provider_policy,
+                            **claim_options,
+                        )
+                        break
+                    except store.ProviderCapacityError:
+                        continue
+                else:
+                    raise store.ProviderCapacityError()
+                if stop_reason == "time-limit":
+                    break
+                break
+            except store.ProviderCapacityError:
+                outcome = ("held-for-capacity", "capacity")
+                stop_reason = "capacity"
+                break
+            except Exception as exc:  # noqa: BLE001 - isolate tasks without exposing details
+                try:
+                    state = (
+                        store_queue.current_lease(
+                            project, task_id, busy_timeout_ms=busy_timeout_ms
+                        )
+                        or {}
+                    )
+                except Exception:  # noqa: BLE001 - unreadable is not proof of contention
+                    state = {}
+                if state.get("state") in set(queue_records.STATES) - {"ready"}:
+                    outcome = ("contended", "claimed-elsewhere")
+                    break
+                busy = store.is_busy_error(exc)
+                remaining = max_seconds - (clock() - started)
+                if busy and remaining <= 0:
+                    stop_reason = "time-limit"
+                    break
+                if not busy or attempt == 2:
+                    outcome = ("failed", "queue")
+                    break
+                sleep(min(0.02 * (attempt + 1), remaining))
+                if clock() - started >= max_seconds:
+                    try:
+                        state = (
+                            store_queue.current_lease(
+                                project, task_id, busy_timeout_ms=busy_timeout_ms
+                            )
+                            or {}
+                        )
+                    except Exception:  # noqa: BLE001 - unreadable is not proof of contention
+                        state = {}
+                    if state.get("state") in set(queue_records.STATES) - {"ready"}:
+                        outcome = ("contended", "claimed-elsewhere")
+                    else:
+                        stop_reason = "time-limit"
+                    break
+        if stop_reason == "time-limit" and outcome is None:
+            break
+        if outcome is not None:
+            entries.append((task_id, *outcome))
+            if stop_reason:
+                break
             continue
         active += 1
         presented = {key: lease[key] for key in ("task_id", "lease_id", "generation")}
@@ -391,15 +447,22 @@ def dispatch_pass(
                 active -= 1
             entries.append((task_id, "failed", outcome_reason))
         else:
-            try:
-                current = store_queue.lease(project, task_id, **options()) or {}
-                current_lease = current.get("lease") or {}
-                valid = current.get("state") == "running" and all(
-                    current_lease.get(key) == presented[key]
-                    for key in ("lease_id", "generation")
-                )
-            except Exception:  # noqa: BLE001 - do not report an unverified export
-                valid = False
+            current = None
+            for attempt in range(3):
+                try:
+                    current = store_queue.lease(project, task_id, **options()) or {}
+                    break
+                except Exception:  # noqa: BLE001 - retry a stale timestamp or busy store
+                    if attempt == 2:
+                        break
+            if current is None:
+                entries.append((task_id, "failed", "queue-unconfirmed"))
+                continue
+            current_lease = current.get("lease") or {}
+            valid = current.get("state") == "running" and all(
+                current_lease.get(key) == presented[key]
+                for key in ("lease_id", "generation")
+            )
             if not valid:
                 entries.append((task_id, "failed", "lease-lost"))
                 continue

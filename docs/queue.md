@@ -45,6 +45,8 @@ When no configuration dictionary is supplied, `dispatch_pass` reads the validate
 
 `dispatch_pass` visits ready tasks in queue order up to its limit. For each item it claims a lease, checks routing with `dispatch.task_class`, records the running intent with `start`, then calls the exporter with the task ID and lease. The provider policy is derived once from the settings snapshot for the entire pass. If no provider table exists, no provider policy is applied. A readable valid brief supplies its role and, when present, its model to routing. An invalid brief fails the lease before start; a missing or unreadable brief is left to the exporter to handle. Task records have no per-task class; that is future work. A refusal ends the lease on owner hold before start or export. Successful exports remain running. A report can record the result and release dependent work.
 
+A busy or locked claim is retried up to three total attempts, with 20 ms and 40 ms backoffs capped by the remaining pass time. A lease claimed elsewhere is reported as contention; exhausted retries leave a ready task with a queue failure.
+
 A successful claim is serialized by the store and a competing claim cannot claim the same live lease. Recording `running` before export means an interruption leaves the task running until expiry, which moves it to failed rather than automatically launching it again. An operator must explicitly retry failed work; expiry does not stop an already running launcher, so check it before retrying. This at-most-once protection applies to automatic dispatch, not an operator retry while an earlier launcher is still active.
 
  Its immutable summary contains outcome counts and task ID, outcome, and reason-class entries. An exporter exception ends the lease as failed and records a fixed summary reason: `exporter-error`, `plan-refused` for `PlanRefused`, or `adapter-missing` for `AdapterMissing`. Use `shit queue retry TASK` to make it ready again. If recording failure itself fails, the summary reason is `queue-unconfirmed` and lease expiry provides recovery. An interruption such as `SystemExit` leaves the running lease to expire as failed; it is never automatically retried.
@@ -60,14 +62,14 @@ The dispatcher claims the first `draft` step as the `dispatcher` script; apply a
 | `routing-refused` | Routing rejected the configured task class. |
 | `routing-error` | Routing failed unexpectedly; details are not recorded. |
 | `queue` | A queue operation failed before a lease was claimed, or a failed start was released. |
-| `queue-unconfirmed` | Ending a claimed lease could not be confirmed; lease expiry is the recovery path. |
+| `queue-unconfirmed` | Ending or verifying a claimed lease could not be confirmed; lease expiry is the recovery path. |
 | `brief-invalid` | A readable brief failed validation before start. |
 | `plan-refused`, `plan-exists`, `adapter-missing`, `exporter-error` | Exporter failure categories. |
 | `lease-lost` | The running lease expired or changed during export; the published plan remains for operator review. |
 | `capacity` | Provider capacity prevented the claim. |
 | `claimed-elsewhere` | Another pass changed the task before this pass claimed it. |
 
-The summary line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`. Only failed entries cause exit 3; contention does not. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
+The summary line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`. Only failed entries cause exit 3; contention does not. Claim errors are classified using the recorded task state without running clock-dependent maintenance. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
 
 A `shit dispatch --dry-run` previews routing and export outcomes from the current read-only queue snapshot without claiming or maintaining the store. Its results may change before a real pass. The preview does not yet account for configured provider capacity and cannot predict maintenance or export failures. Plan digest pinning is not yet available.
 
@@ -82,7 +84,7 @@ For live passes, supply `now` as a clock callable; a fixed value is for tests on
 
 Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.
 
-Dispatch checks export directory capacity before claiming tasks. It refuses read-only filesystems and filesystems with no available blocks. It verifies each exported task’s lease with a single-task read and removes its own temporary plan after an early export failure.
+Dispatch checks export directory capacity before claiming tasks. It refuses read-only filesystems and filesystems with no available blocks. It verifies each exported task’s lease with a single-task read, retrying a failed verification up to three times with fresh timestamps, and removes its own temporary plan after an early export failure.
 
 When `[dispatch] on_report = true`, adding a report runs one pass after the report is recorded. The pass is bounded by `[dispatch] limit` and `max_seconds`, defaulting to 10 items and 5 seconds when unset. Its summary does not change the report result; `--no-dispatch` skips it.
 
@@ -91,3 +93,5 @@ Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items a
 Report and idle dispatch failures use fixed reason classes based on where the failure occurred: exporter-unavailable, queue-error, config-invalid, or internal. Exception details are not printed.
 
 A dispatch failure leaves the report result or idle verdict and its exit code unchanged.
+
+Dispatch retries a busy or locked claim at most three times. Before each claim it caps the SQLite busy timeout to the remaining pass budget (at least one millisecond); when the budget is exhausted before a claim, the pass stops with `time-limit` and leaves the task ready.
