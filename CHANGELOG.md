@@ -1,6 +1,7 @@
 # Changelog
 
 - Read the real clock for queue claims after acquiring the write lock.
+- Read the real clock for queue starts after acquiring the write lock.
 
 
 - Retry unreadable queue state briefly after a dispatch claim error.
