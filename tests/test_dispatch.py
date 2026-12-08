@@ -2212,16 +2212,15 @@ class ConfiguredPassTests(AdapterCase):
 
 class ReportDispatchTests(AdapterCase):
     def test_real_cli_report_fanout_plans(self):
-        import contextlib
-        import io
         import os
+        import subprocess
+        import sys
         import tempfile
         from pathlib import Path
 
         from _bootstrap import make_git_dir
         from _helpers import BRIEF
 
-        from shit import cli
         from shit.project import Project
 
         with tempfile.TemporaryDirectory() as temp:
@@ -2232,13 +2231,20 @@ class ReportDispatchTests(AdapterCase):
             try:
 
                 def command(*args):
-                    out, err = io.StringIO(), io.StringIO()
-                    with (
-                        contextlib.redirect_stdout(out),
-                        contextlib.redirect_stderr(err),
-                    ):
-                        code = cli.main(list(args))
-                    return code, out.getvalue(), err.getvalue()
+                    env = os.environ.copy()
+                    env["PYTHONPATH"] = str(
+                        Path(dispatch.__file__).resolve().parent.parent
+                    )
+                    result = subprocess.run(
+                        [sys.executable, "-m", "shit", *args],
+                        cwd=root,
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        check=False,
+                    )
+                    return result.returncode, result.stdout, result.stderr
 
                 self.assertEqual(command("init")[0], 0)
                 for task in ("a", "b"):
