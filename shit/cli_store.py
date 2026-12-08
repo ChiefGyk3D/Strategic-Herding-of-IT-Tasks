@@ -9,8 +9,8 @@ from .privacy import repo_root_identity
 from .project import Project
 
 TIMEOUT = 5.0
-POST_FAILURE = "migrate: post-migration verification failed; restore the backup"
-BACKUP_POST_FAILURE = "migrate: committed, but the backup could not be verified afterwards; copy the store now"
+POST_FAILURE = "migrate: post-migration verification failed; restore the verified backup at BACKUPDIR"
+BACKUP_POST_FAILURE = "migrate: committed, but the backup could not be verified afterwards; copy the store now; restore the verified backup at BACKUPDIR"
 
 
 def _export_matches(path, exported):
@@ -112,7 +112,9 @@ def main(argv=None):
                     store.close_database(fresh)
             except BaseException:  # noqa: BLE001, S110
                 pass
-        if committed or isinstance(exc, store_migrate.MigrationCommitted):
+        if committed or isinstance(
+            exc, (store_migrate.MigrationCommitted, store.AmbiguousCommit)
+        ):
             message, code = (
                 (BACKUP_POST_FAILURE if backup_check_failed else POST_FAILURE),
                 FAILED_CLOSED,

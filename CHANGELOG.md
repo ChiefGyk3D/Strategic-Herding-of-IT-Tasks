@@ -1,5 +1,7 @@
 # Changelog
 
+- Clarify recovery after migration failures and report ambiguous commits.
+
 
 - Migrate older stores through the current schema with one verified backup and a pre-commit backup check at each step.
 - Verify backups for schemas 1 through 4 and record per-table row counts.

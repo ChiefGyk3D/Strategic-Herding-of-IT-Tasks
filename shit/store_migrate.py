@@ -141,7 +141,7 @@ def migrate_v1_to_v2(
                 store.migration_rollback(conn)
             except BaseException:  # noqa: BLE001, S110
                 pass
-        if isinstance(exc, MigrationRefused):
+        if isinstance(exc, (MigrationRefused, store.AmbiguousCommit)):
             raise
         raise MigrationRefused(MESSAGES["unexpected"]) from None
     finally:
@@ -193,7 +193,7 @@ def migrate_v2_to_v3(
                 store.migration_rollback(conn)
             except BaseException:  # noqa: BLE001, S110
                 pass
-        if isinstance(exc, MigrationRefused):
+        if isinstance(exc, (MigrationRefused, store.AmbiguousCommit)):
             raise
         raise MigrationRefused(MESSAGES["unexpected"]) from None
 
@@ -234,6 +234,6 @@ def migrate_v3_to_v4(conn, *, expect_snapshot_sha256=None, before_commit=None):
                 store.migration_rollback(conn)
             except BaseException:  # noqa: BLE001, S110
                 pass
-        if isinstance(exc, MigrationRefused):
+        if isinstance(exc, (MigrationRefused, store.AmbiguousCommit)):
             raise
         raise MigrationRefused(MESSAGES["unexpected"]) from None

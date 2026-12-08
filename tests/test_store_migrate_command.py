@@ -74,6 +74,77 @@ class CommandTests(unittest.TestCase):
             self.assertEqual(store.fingerprint(conn), store.PINNED_FINGERPRINT)
             self.assertFalse(store.verify(conn, deep=True) or store.verify_tasks(conn))
 
+    def test_v2_chain_crash_before_first_commit_preserves_database(self):
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            store_migrate.migrate_v1_to_v2(conn)
+        before = hashlib.sha256(self.db.read_bytes()).digest()
+        backup_result = []
+        make_backup = store_backup.make_backup
+
+        def capture_backup(*args):
+            result = make_backup(*args)
+            backup_result.append(result)
+            return result
+
+        with (
+            mock.patch.object(store_backup, "make_backup", side_effect=capture_backup),
+            mock.patch.object(store_backup, "verify_backup", side_effect=RuntimeError),
+        ):
+            self.assertEqual(
+                self.run_command("migrate", "--backup-dir", str(self.backup))[0], 8
+            )
+        self.assertEqual(hashlib.sha256(self.db.read_bytes()).digest(), before)
+        self.assertEqual(len(backup_result), 1)
+        store_backup.verify_backup(backup_result[0])
+
+    def test_v2_chain_crash_between_steps_keeps_verified_v3(self):
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            store_migrate.migrate_v1_to_v2(conn)
+        with mock.patch.object(
+            store_migrate, "migrate_v3_to_v4", side_effect=RuntimeError
+        ):
+            self.assertEqual(
+                self.run_command("migrate", "--backup-dir", str(self.backup)),
+                (8, "", cli_store.POST_FAILURE + "\n"),
+            )
+        with contextlib.closing(store.connect_for_migration(self.db)) as conn:
+            self.assertEqual(store_migrate.schema_version(conn), 3)
+            self.assertEqual(store.fingerprint(conn), store.PINNED_FINGERPRINT_V3)
+            self.assertFalse(store.verify(conn, deep=True) or store.verify_tasks(conn))
+        self.assertTrue((self.backup / "manifest.json").is_file())
+
+    def test_post_failure_includes_recovery_instruction(self):
+        self.assertIn(
+            "restore the verified backup at BACKUPDIR", cli_store.POST_FAILURE
+        )
+        self.assertIn(
+            "restore the verified backup at BACKUPDIR", cli_store.BACKUP_POST_FAILURE
+        )
+
+    def test_post_commit_store_verification_failure(self):
+        real_verify = store.verify
+
+        def verify(conn, *args, **kwargs):
+            if store_migrate.schema_version(conn) == 4:
+                return ["problem"]
+            return real_verify(conn, *args, **kwargs)
+
+        with mock.patch.object(store, "verify", side_effect=verify):
+            self.assertEqual(
+                self.run_command("migrate", "--backup-dir", str(self.backup)),
+                (8, "", cli_store.POST_FAILURE + "\n"),
+            )
+
+    def test_ambiguous_commit_is_not_retried(self):
+        with mock.patch.object(
+            store, "migration_commit", side_effect=store.AmbiguousCommit
+        ) as migrate:
+            self.assertEqual(
+                self.run_command("migrate", "--backup-dir", str(self.backup)),
+                (8, "", cli_store.POST_FAILURE + "\n"),
+            )
+            migrate.assert_called_once()
+
     def test_v2_ordinary_open_explains_migration(self):
         with contextlib.closing(store.connect_for_migration(self.db)) as conn:
             store_migrate.migrate_v1_to_v2(conn)
@@ -470,7 +541,7 @@ class CommandTests(unittest.TestCase):
                 (
                     8,
                     "",
-                    "migrate: post-migration verification failed; restore the backup\n",
+                    cli_store.POST_FAILURE + "\n",
                 ),
             )
 
@@ -520,7 +591,7 @@ class CommandTests(unittest.TestCase):
             (
                 8,
                 "",
-                "migrate: post-migration verification failed; restore the backup\n",
+                cli_store.POST_FAILURE + "\n",
             ),
         )
 
