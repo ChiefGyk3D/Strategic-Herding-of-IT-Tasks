@@ -1,5 +1,7 @@
 # Changelog
 
+- Verify successive dispatch passes read the queue clock under the write lock.
+
 - Read record creation timestamps under the store write lock.
 
 

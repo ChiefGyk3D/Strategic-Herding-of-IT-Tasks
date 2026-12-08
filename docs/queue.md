@@ -82,7 +82,7 @@ Dispatch writes plans under `.shit/exports` by default, or an explicitly configu
 
 Temporary files do not block publication. The first generation to publish wins atomically.
 
-For live passes, supply `now` as a clock callable; a fixed value is for tests only. The clock is read before each queue operation.
+For live passes, leave `now` unset so each queue operation reads the real clock under the store write lock. An explicit clock callable is read before each queue operation; a fixed value is for tests only.
 
 Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.
 

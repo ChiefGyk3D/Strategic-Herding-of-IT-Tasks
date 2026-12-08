@@ -24,6 +24,44 @@ SUMMARY_KEYS = (
 
 
 class DispatchTests(AdapterCase):
+    def test_two_passes_read_queue_clock_under_lock(self):
+        import contextlib
+
+        from test_store_queue_adapter import at
+
+        for i in range(4):
+            self.task(f"clock-{i}")
+        original = dispatch.store.write_transaction
+        active = []
+        ticks = [200]
+
+        @contextlib.contextmanager
+        def transaction(conn, **kwargs):
+            active.append(conn)
+            try:
+                with original(conn, **kwargs):
+                    yield conn
+            finally:
+                active.pop()
+
+        def queue_clock():
+            if active and active[-1].in_transaction:
+                ticks[0] += 1
+                return at(ticks[0])
+            ticks[0] -= 1
+            return at(ticks[0])
+
+        with (
+            mock.patch.object(dispatch.store, "write_transaction", transaction),
+            mock.patch.object(store_queue, "_now", side_effect=queue_clock),
+        ):
+            for _ in range(2):
+                result = dispatch.dispatch_pass(
+                    self.proj, lambda *_: None, now=None, config={}, limit=2
+                )
+                self.assertEqual(result["counts"]["failed"], 0)
+                self.assertEqual(result["counts"]["exported"], 2)
+
     def test_recorder_captures_status_and_start(self):
         self.task("recorded")
         with record_claim_calls() as calls:
