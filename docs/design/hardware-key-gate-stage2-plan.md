@@ -1,0 +1,75 @@
+# Hardware-key gate: stage 2 build plan
+
+This is a proposed build, not an implemented gate. Stage 2 cannot be accepted until the physical-key experiment, enrollment and independent verifier are reviewed. Refuse protected actions until the independent administration and execution boundaries exist; a same-user store or helper is not that boundary.
+
+## Acceptance tests
+
+The design names these tests; stage 2 needs the applicable ones and the side-effect assertions:
+
+- `test_planted_approval_text_is_not_authority`: task instructions or approval text cannot approve or select a tier.
+- `test_forged_acknowledgement_file_refused`: a standalone forgery or chain mismatch cannot enable no-key mode.
+- `test_signature_without_user_presence_refused`: a no-touch-required key's signature lacking presence is refused, with a real device for acceptance.
+- `test_replayed_signature_refused`: a consumed nonce and signature cannot authorize again, even after restart.
+- `test_swapped_request_digest_refused`: changing request bytes after approval prevents execution.
+- `test_expired_challenge_refused`: expiry prevents execution.
+- `test_tier_downgrade_requires_authorized_acknowledgement`: failure or worker configuration cannot silently downgrade A to B.
+- `test_clock_rollback_refused`: a clock earlier than the trusted recorded floor refuses approval.
+
+Also exercise touch, exact request and worker binding, concurrent nonce consumption, missing key, unavailable verifier, timeout, failed writes, acknowledgement expiry and revocation, and recovery. Every refusal must prevent the protected side effect. Show separately that a same-user writer can rewrite the entire local chain.
+
+## Formats and unresolved specification
+
+The design says: “SSHSIG requires a non-empty namespace to prevent cross-protocol reuse.” Its example uses `shit-approval`; the exact mandated namespace is **design silent**. The design says: “the signed blob carries a flags byte including user presence and a counter; the page does not state the bit position.” It also says: “Verify the flags bit positions and exact signed-blob layout against the OpenSSH source and a hands-on test”. The proposed UP `0x01` and UV `0x04` bit positions are **design silent** and must be checked against the protocol and device before acceptance. The counter's encoding and policy are **design silent**.
+
+For key types, the design says: “only security-key (`-sk`) key types are eligible”; exact wire names `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com` are **design silent**, requiring protocol verification. The SSHSIG envelope's exact field ordering and lengths are **design silent**; verify against the protocol before implementing bounded, exact-consumption parsing. Reject unsupported key and signature algorithms, malformed lengths, trailing data, mismatched embedded and enrolled keys, and wrong namespace.
+
+The design requires “a canonical, versioned challenge containing the action class, digest of the exact request bytes, cryptographically random nonce, issuance and expiry times, requesting worker identity and policy/key identity” and says “Define canonical encoding and digest algorithm in the implementation issue.” Exact canonical challenge text is **design silent**. Proposed v1: UTF-8 ASCII JSON, sorted keys, no whitespace, no duplicate or extra fields, with `version`, `action`, `request_sha256`, `nonce`, `issued_at`, `expires_at`, `worker`, `policy_id`, and `key_id`; timestamps are UTC integer seconds, digest and 32-byte nonce lowercase hex. Restrict identifiers to a bounded safe alphabet. Sign those exact bytes; reject alternate encodings. Review this proposal and set bounded lifetime and clock skew before use.
+
+## Boundary and proposed interfaces
+
+The design requires an external `ssh-keygen` and an independent verifier that checks flags itself. H-29d and H-29f forbid process launching anywhere under `shit/`; put the verifier in `tools/`, invoked by a trusted operator-controlled executor, not by the package. Use an argv array, no shell, bounded inputs, deadline and output, discard tool output, and fail closed on missing, unsupported, timed-out or nonzero verification. `ssh-keygen -Y verify` with a trusted enrolled allowed-signers file and fixed namespace is preferred; `check-novalidate` does not establish enrollment, so requires a separate exact key match. Independently parse the same immutable envelope and require UP and policy-required UV; verification exit status alone is insufficient. Ensure the bytes checked by both paths are identical, with protected file descriptors or private immutable copies; no race or worker-controlled success response may grant authority. Review deployment and ownership before wiring any execution.
+
+Pure Python Ed25519 and P-256 verification would require hundreds to thousands of lines including strict point, scalar and encoding validation, substantial cryptographic review and maintenance; this rough estimate is unmeasured. It contradicts the design's chosen external OpenSSH route and is not recommended.
+
+Proposed files and signatures, subject to boundary review:
+
+- `shit/gate_challenge.py`: `canonical_challenge(action: str, request: bytes, nonce: bytes, issued_at: int, expires_at: int, worker: str, policy_id: str, key_id: str) -> bytes`.
+- `shit/gate_store.py`: `issue(conn, challenge: bytes, now: int) -> None`, `consume(conn, challenge: bytes, now: int) -> None`, and `recover(conn, now: int) -> None`; caller must operate inside the trusted boundary. Recompute request digest immediately before execution; consumption commits before effect, and uncertain execution is never automatically repeated.
+- `tools/verify_ssh_approval.py`: `parse_signature(blob: bytes) -> ParsedSignature` and `verify_approval(challenge: bytes, signature: bytes, enrolled_key: bytes, namespace: str, require_uv: bool) -> VerificationResult`. The tool owns both verification and the atomic consume/execution boundary; an untrusted caller cannot forge its result.
+- `GateError`, `ChallengeError`, `SignatureError`, and `GateStoreError` use fixed reasons only: `invalid challenge`, `invalid signature`, `unsupported key`, `presence required`, `verification required`, `namespace mismatch`, `signature verification failed`, `verifier unavailable`, `expired challenge`, `clock rollback`, `nonce already consumed`, `store unavailable`, `recovery required`. Never echo keys, signatures, requests, paths, subprocess output or exception text. Map malformed input to existing exit 3, tool unavailable to 11, and ambiguous verification/store failure to 8; document the final CLI contract.
+
+Add `approval_challenges` in the existing SQLite store: unique nonce digest, challenge digest, issued/expiry timestamps, key/policy/worker identities and state; add a trusted clock-floor record. Persist no request, signature or key bytes. Unique constraints and an immediate transaction atomically validate state, expiry and clock floor, then mark consumed before any effect. A crash after consumption requires explicit recovery, never replay; failed or uncertain commits fail closed. The trusted boundary must protect the store and floor from the worker; a local floor cannot detect whole-store rollback. Bound record count, expiry retention and lock waits, and do not delete consumed nonce evidence while replay remains possible.
+
+Propose `migrate_v2_to_v3` in `shit/store_migrate.py`, with backup, v2 pinned fingerprint precheck, transactional DDL, integrity, foreign-key, snapshot and chain checks, rollback and post-commit verification matching existing conventions. Preserve v2 fingerprint as `PINNED_FINGERPRINT_V2`, pin the reviewed v3 fingerprint and update `FingerprintTests.test_the_pinned_fingerprint_equals_what_the_ddl_generates`, migration and refusal tests. Review how older versions migrate through v2 and how backups recover interrupted migrations.
+
+## Offline tests and revert proofs
+
+Build parser fixtures offline with `struct`: lengths, envelope, key and signature fields, flags and counter. These synthetic blobs prove bounded parsing and flag policy only, never cryptographic validity or authentic hardware. An ordinary throwaway software Ed25519 key can produce a real SSHSIG with `ssh-keygen -Y sign`; combining its bytes with a hand-built sk envelope exercises parsing and rejection, not a valid sk signature or touch. A software-key SSHSIG also tests cryptographic verification and rejection of non-sk enrollment separately. `ssh-keygen -t ed25519-sk` cannot make a real sk signature without a device.
+
+Test truncation at each field, oversized lengths, trailing bytes, flags 0, UP, UV only, UP+UV and unknown bits, wrong namespace and key type, tampered challenge, swapped request, replay across restart and concurrent consumers, expiry boundaries, future issuance, skew and clock rollback, unavailable verifier, timeout, bad signature, failed or ambiguous commit and crash recovery. Assert no effect after any refusal. Verify exact signature binding and independent boundary with integration tests; fixtures alone cannot establish either device behavior or the trust boundary.
+
+For each guard, write a failing test first, implement, then temporarily remove that guard and demonstrate its test fails before restoring it: at least presence, required UV, namespace, enrolled key, request and worker binding, nonce uniqueness, expiry, clock floor, durable consumption and failure-before-effect. Record commands and outcomes; do not weaken existing tests.
+
+## NEEDS THE OWNER'S PHYSICAL KEY
+
+Run only after the helper exists and its independent review approves its `inspect` interface. The following proposed commands create two throwaway keys and sign a fixed non-secret message, one with default touch and one with no-touch-required; they require an attached compatible key and possibly interactive touch or PIN. The helper must print only algorithm name, UP and UV flags, and verification pass/fail, never key, signature, path, counter or tool diagnostics. This sequence is a future interface specification, not a claim that the helper exists:
+
+```sh
+set -e
+umask 077
+mkdir .proof-key-check
+printf 'stage2 test\n' > .proof-key-check/message
+ssh-keygen -q -t ed25519-sk -N '' -f .proof-key-check/touch >/dev/null 2>&1
+ssh-keygen -q -t ed25519-sk -O no-touch-required -N '' -f .proof-key-check/no-touch >/dev/null 2>&1
+ssh-keygen -Y sign -f .proof-key-check/touch -n shit-approval .proof-key-check/message >/dev/null 2>&1
+python3 tools/verify_ssh_approval.py inspect .proof-key-check/touch.pub .proof-key-check/message .proof-key-check/message.sig
+mv .proof-key-check/message.sig .proof-key-check/touch.sig
+ssh-keygen -Y sign -f .proof-key-check/no-touch -n shit-approval .proof-key-check/message >/dev/null 2>&1
+python3 tools/verify_ssh_approval.py inspect .proof-key-check/no-touch.pub .proof-key-check/message .proof-key-check/message.sig
+```
+
+Stop on any failure; remove only these throwaway files securely according to the operator's local policy. Confirm whether the device actually produces absent UP with no-touch-required; if it still requires touch, a suitable key or configuration is needed for the acceptance test. Repeat for supported sk ECDSA if the device supports it, check UV when policy requires it, and independently confirm signed layout and flags against OpenSSH source. Test a genuine no-UP signature is rejected by the verifier and no effect occurs, and verify genuine touch, signing and restart/recovery end to end. Hardware-origin attestation, enrollment and the independent administration boundary require review.
+
+## Risks and open questions
+
+SSHSIG with sk keys and minimum OpenSSH version remain unverified in the design. Resolve exact protocol layout, namespace, canonical encoding, clock source/skew and counter policy before implementation. Device support for no-touch-required and UV varies. A malicious OS, worker-controlled verifier or mutable trust store can defeat the boundary; neither a touch nor a local hash chain proves informed consent. Establish trusted display, enrollment, immutable input handling, revocation, limits, cleanup and recovery before claiming enforcement. Failure of any prerequisite leaves Tier A unavailable; never silently downgrade.

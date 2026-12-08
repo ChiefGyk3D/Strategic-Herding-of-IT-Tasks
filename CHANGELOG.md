@@ -1,5 +1,7 @@
 # Changelog
 
+- Plan the independent hardware-key verifier and challenge flow.
+
 - Verify report and idle dispatch failure reasons against their real handlers.
 
 - Classify report and idle dispatch failures by their origin.
