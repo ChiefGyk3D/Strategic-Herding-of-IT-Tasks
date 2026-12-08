@@ -62,9 +62,48 @@ Python's SQLite API cannot supply `O_NOFOLLOW` for the database open. A same-use
 
 ## Transactions and errors
 
-All store writes use `write_transaction`, which starts with `BEGIN IMMEDIATE`, commits on success, and rolls back on every exception, including `KeyboardInterrupt`. This takes the writer reservation before reads used to decide a mutation. Task creation, record creation, transitions, closing, claims, starts, releases, failures, worker holds, enqueue, and queue maintenance using the real clock read it after acquiring that reservation; explicitly supplied timestamps are unchanged. A joined operation uses the existing transaction, preserving its lock and clock. Queue operations keep their entry, lifecycle event, lease, edge, and slot changes in one such transaction. If a competing writer holds the reservation longer than `busy_timeout_ms`, the operation returns exit code 13. A commit error with an unknowable outcome closes the connection and returns exit code 8; the queue adapter retries up to three times with the same idempotency key and can reconcile by that key.
+All store writes use `write_transaction`, which starts with `BEGIN IMMEDIATE`, commits on success, and rolls back on every exception, including `KeyboardInterrupt`. This takes the writer reservation before reads used to decide a mutation. Task creation, record creation, transitions, closing, enqueue, claim, start, renew, release, submit, fail, hold, hold-task, reopen, retry-task, complete, reclaim, apply start and finish, edge additions and removal, and status and lease maintenance using the real clock read it after acquiring that reservation; explicitly supplied timestamps are unchanged. A joined operation uses the existing transaction, preserving its lock and clock. Queue operations keep their entry, lifecycle event, lease, edge, and slot changes in one such transaction. If a competing writer holds the reservation longer than `busy_timeout_ms`, the operation returns exit code 13. A commit error with an unknowable outcome closes the connection and returns exit code 8; the queue adapter retries up to three times with the same idempotency key and can reconcile by that key.
 
 Independent record writes can have different creation timestamps, even when their other fields match.
+
+
+Queue adapter clock audit (line numbers refer to `shit/store_queue.py`):
+
+| Function | Line | Previously read before lock | Converted in this change |
+| --- | ---: | --- | --- |
+| `enqueue` | 114 | No | Already locked |
+| `claim` | 137 | No | Already locked |
+| `start` | 170 | No | Already locked |
+| `renew` | 189 | Yes | Yes |
+| `release` | 208 | No | Already locked |
+| `submit` | 227 | Yes | Yes |
+| `fail` | 246 | No | Already locked |
+| `hold` | 265 | No | Already locked |
+| `reopen` | 297 | Yes | Yes |
+| `complete` | 321 | Yes | Yes |
+| `reclaim` | 346 | Yes | Yes |
+| `apply_start` | 366 | Yes | Yes |
+| `apply_finish` | 389 | Yes | Yes |
+| `add_edges` | 408 | Yes | Yes |
+| `add_edge` | 430 | Yes | Yes |
+| `remove_edge` | 451 | Yes | Yes |
+| `status` | 483 | No | Already locked |
+| `lease` | 505 | No | Already locked |
+| `hold_task` | 566 | Yes | Yes |
+| `retry_task` | 585 | Yes | Yes |
+
+| `store_tasks` function | Line | Reads before lock | Status |
+| --- | ---: | --- | --- |
+| `create_task` | 210 | No | Already locked |
+| `new_task` | 258 | No | Already locked |
+| `transition` | 288 | No | Already locked |
+| `add_evidence` | 443 | No | Already locked |
+| `add_report` | 473 | No | Already locked |
+| `add_review` | 521 | No | Already locked |
+| `add_decision` | 555 | No | Already locked |
+| `close_task` | 709 | No | Already locked |
+
+`commands` delegates these writes; `queue_records` and `cli_queue` do not obtain a clock and then write.
 
 Verified by `tests.test_store.TransactionTests.test_begin_immediate_is_used`, `tests.test_store.TransactionTests.test_rollback_on_any_exception`, `tests.test_store.TransactionTests.test_second_writer_blocks_then_gets_the_busy_code`, `tests.test_store_queue_safety.OneTransactionTests.test_every_operation_is_exactly_one_write_transaction`, and `tests.test_store_queue_safety.AmbiguousCommitTests.test_a_commit_that_landed_is_found_by_its_key_and_not_repeated`.
 

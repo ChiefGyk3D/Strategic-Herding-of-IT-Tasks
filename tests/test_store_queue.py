@@ -4,6 +4,7 @@ Real database files in a temporary directory; nothing about sqlite is mocked. Ev
 `store.verify`, `store.verify_tasks` and a replay of the whole log by `queue_records.replay`.
 """
 
+import ast
 import hashlib
 import sqlite3
 import tempfile
@@ -1568,3 +1569,159 @@ class QueueLiveStateTests(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LockedClockStructure(unittest.TestCase):
+    def test_public_run_calls_use_locked_clock(self):
+        tree = ast.parse(Path(store_queue.__file__).read_text())
+        missing = []
+        for function in tree.body:
+            if not isinstance(
+                function, (ast.FunctionDef, ast.AsyncFunctionDef)
+            ) or function.name.startswith("_"):
+                continue
+            for call in ast.walk(function):
+                if (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name)
+                    and call.func.id == "_run"
+                    and not any(
+                        k.arg == "locked_clock"
+                        and isinstance(k.value, ast.Constant)
+                        and k.value.value is True
+                        for k in call.keywords
+                    )
+                ):
+                    missing.append(function.name)
+        self.assertEqual(missing, [])
+
+
+class ConvertedClockInterleaving(Base):
+    def test_converted_writes_read_clock_under_lock(self):
+        names = (
+            "renew",
+            "submit",
+            "reopen",
+            "complete",
+            "reclaim",
+            "apply_start",
+            "apply_finish",
+            "add_edges",
+            "add_edge",
+            "remove_edge",
+            "hold_task",
+            "retry_task",
+        )
+        for index, name in enumerate(names):
+            with self.subTest(name=name):
+                self.clock = index * 300
+                task_id, other, later = f"a{index}", f"b{index}", f"c{index}"
+                self.task(task_id)
+                self.task(other, enqueue=False)
+                self.task(later, enqueue=False)
+                present = None
+                if name in (
+                    "renew",
+                    "submit",
+                    "reopen",
+                    "complete",
+                    "reclaim",
+                    "apply_start",
+                    "apply_finish",
+                    "hold_task",
+                    "retry_task",
+                ):
+                    lease = self.running(
+                        task_id, step="apply" if name.startswith("apply_") else "draft"
+                    )
+                    present = self.present(lease)
+                if name in ("reopen", "retry_task"):
+                    store.queue_hold_task(self.conn, task_id, "waiting", self.tick())
+                if name == "complete":
+                    store.queue_submit(self.conn, present, self.tick())
+                    store.transition_task(
+                        self.conn, task_id, "approved", "human", "ok", self.tick()
+                    )
+                if name == "apply_finish":
+                    store.queue_apply_start(
+                        self.conn, present, [f"file{index}"], self.tick()
+                    )
+                if name == "remove_edge":
+                    store.queue_add_edges(
+                        self.conn, [(task_id, other, "draft")], "human", self.tick()
+                    )
+                audit_export.sync(self.proj, self.conn, accept=True)
+                started, finished = threading.Event(), threading.Event()
+                results = {}
+
+                def clock(started=started, finished=finished, index=index):
+                    if threading.current_thread().name == "first":
+                        started.set()
+                        return (
+                            at(index * 300 + 100)
+                            if finished.wait(1)
+                            else at(index * 300 + 200)
+                        )
+                    return at(index * 300 + 200)
+
+                args = {
+                    "renew": (present,),
+                    "submit": (present,),
+                    "reopen": (task_id, "human", "go"),
+                    "complete": (task_id, "human", "done"),
+                    "reclaim": (task_id, "human"),
+                    "apply_start": (present, [f"file{index}"]),
+                    "apply_finish": (present,),
+                    "add_edges": ([(task_id, other, "draft")], "human"),
+                    "add_edge": (task_id, other, "draft", "human"),
+                    "remove_edge": (task_id, other, "draft", "human"),
+                    "hold_task": (task_id, "waiting"),
+                    "retry_task": (task_id,),
+                }
+
+                def run(
+                    label,
+                    name=name,
+                    args=args,
+                    later=later,
+                    results=results,
+                    finished=finished,
+                ):
+                    try:
+                        if label == "first":
+                            getattr(store_queue, name)(self.proj, *args[name])
+                        else:
+                            store_queue.enqueue(self.proj, later, "human")
+                    except Exception as exc:  # noqa: BLE001
+                        results[label] = exc
+                    else:
+                        results[label] = None
+                    finally:
+                        if label == "second":
+                            finished.set()
+
+                with (
+                    mock.patch.object(store_queue, "_now", side_effect=clock),
+                    mock.patch.object(store_queue.store_tasks, "_check_closable"),
+                ):
+                    first = threading.Thread(target=run, args=("first",), name="first")
+                    second = threading.Thread(
+                        target=run, args=("second",), name="second"
+                    )
+                    first.start()
+                    self.assertTrue(started.wait(5))
+                    second.start()
+                    first.join(10)
+                    second.join(10)
+                self.assertFalse(first.is_alive())
+                self.assertFalse(second.is_alive())
+                self.assertEqual(results, {"first": None, "second": None})
+                entries = store.queue_entries(self.conn)
+                self.assertGreaterEqual(
+                    next(
+                        e["timestamp"]
+                        for e in reversed(entries)
+                        if e["task_id"] == task_id
+                    ),
+                    at(index * 300 + 200),
+                )
