@@ -2043,3 +2043,36 @@ class BatchTwoTests(AdapterCase):
             )
         self.assertEqual(result["entries"], (("a", "failed", "queue-unconfirmed"),))
         self.assertEqual(result["reason"], "capacity")
+
+    def test_invalid_brief_fails_before_start(self):
+        self.make_task("a", "role: invalid\n")
+        with mock.patch.object(store_queue, "start") as start:
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), config={}
+            )
+        self.assertEqual(result["entries"], (("a", "failed", "brief-invalid"),))
+        start.assert_not_called()
+
+    def test_unreadable_brief_defers_to_exporter(self):
+        self.task("a")
+        with mock.patch.object(self.proj, "read", side_effect=OSError()):
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), config={}
+            )
+        self.assertEqual(result["counts"]["exported"], 1)
+
+    def test_named_model_mismatch_refused_before_start(self):
+        from _helpers import BRIEF
+
+        self.make_task("a", BRIEF + "model: model-b\n")
+        settings = {
+            "routing": {
+                "tasks": {"implementer-well-specified": {"models": ["model-a"]}}
+            }
+        }
+        with mock.patch.object(store_queue, "start") as start:
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), config=settings
+            )
+        self.assertEqual(result["entries"], (("a", "held", "routing-refused"),))
+        start.assert_not_called()

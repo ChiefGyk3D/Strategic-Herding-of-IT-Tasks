@@ -13,8 +13,9 @@ import stat
 import time
 from pathlib import Path
 
-from . import adapters, queue_records, routing, run, store, store_queue
+from . import adapters, brief, queue_records, routing, run, store, store_queue
 from . import config as config_mod
+from ._text import decode
 from .errors import PRECONDITION, ContractError, ShitError
 
 COUNT_KEYS = ("exported", "failed", "held", "held-for-capacity", "contended")
@@ -101,6 +102,8 @@ def dispatch_pass(
     """Claim and export up to limit ready tasks in queue order."""
     project_config = config_mod.read_in(project) if config is None else config
     settings = dict(project_config or {})
+    if provider_policy is None and "queue_providers" in settings:
+        provider_policy = config_mod.queue_providers(settings)
     bounds = settings.pop("dispatch", {})
     if not isinstance(bounds, dict):
         raise config_mod.rejected("dispatch: must be a table")
@@ -211,9 +214,30 @@ def dispatch_pass(
             else:
                 entries.append((task_id, "failed", "queue"))
             continue
+        active += 1
         presented = {key: lease[key] for key in ("task_id", "lease_id", "generation")}
         try:
-            routing.resolve(settings, task_class)
+            data = project.read(f"briefs/{task_id}.md", limit=brief.MAX_BYTES)
+        except Exception:  # noqa: BLE001 - exporter handles unavailable briefs
+            fields = {}
+        else:
+            try:
+                fields = brief.parse(decode(data))
+            except ContractError:
+                try:
+                    store_queue.fail(project, presented, **options())
+                except Exception:  # noqa: BLE001 - expiry recovers the lease
+                    entries.append((task_id, "failed", "queue-unconfirmed"))
+                else:
+                    active -= 1
+                    entries.append((task_id, "failed", "brief-invalid"))
+                continue
+        try:
+            role = fields.get("role")
+            if fields.get("model"):
+                routing.select_model(settings, task_class, fields["model"], role=role)
+            else:
+                routing.resolve(settings, task_class, role=role)
         except Exception as exc:  # noqa: BLE001 - fail closed without exposing details
             reason = (
                 "routing-refused" if isinstance(exc, ContractError) else "routing-error"
@@ -223,8 +247,9 @@ def dispatch_pass(
                     project, presented, "owner", reason, "routing", **options()
                 )
             except Exception:  # noqa: BLE001 - expiry recovers the dispatched lease
-                entries.append((task_id, "failed", "queue"))
+                entries.append((task_id, "failed", "queue-unconfirmed"))
             else:
+                active -= 1
                 entries.append((task_id, "held", reason))
             continue
         try:
@@ -232,9 +257,11 @@ def dispatch_pass(
         except Exception:  # noqa: BLE001 - release a claimed lease on start failure
             try:
                 store_queue.release(project, presented, **options())
-            except Exception:  # noqa: BLE001, S110 - expiry remains the recovery path
-                pass
-            entries.append((task_id, "failed", "queue"))
+            except Exception:  # noqa: BLE001 - expiry remains the recovery path
+                entries.append((task_id, "failed", "queue-unconfirmed"))
+            else:
+                active -= 1
+                entries.append((task_id, "failed", "queue"))
             continue
         try:
             if getattr(exporter, "_dispatch_exporter", False) is True:
@@ -258,7 +285,9 @@ def dispatch_pass(
             try:
                 store_queue.fail(project, presented, **options())
             except Exception:  # noqa: BLE001 - preserve isolation if queue failure cannot be recorded
-                outcome_reason = "queue"
+                outcome_reason = "queue-unconfirmed"
+            else:
+                active -= 1
             entries.append((task_id, "failed", outcome_reason))
         else:
             try:
@@ -276,7 +305,6 @@ def dispatch_pass(
             entries.append(
                 (task_id, "exported", filename if isinstance(filename, str) else None)
             )
-            active += 1
     counts = {
         outcome: sum(entry[1] == outcome for entry in entries) for outcome in COUNT_KEYS
     }

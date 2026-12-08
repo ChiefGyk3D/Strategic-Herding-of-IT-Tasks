@@ -1,5 +1,8 @@
 # Changelog
 
+- Dispatch uses one provider policy snapshot and routes using valid brief roles and models.
+- Count claimed leases until their release, hold or failure is confirmed.
+
 - Check export filesystem capacity before claiming, verify leases per task, and clean up temporary plans after early failures.
 
 - Dispatch uses stable exit code 3 for failed tasks, preserves configuration error codes, and processes ready tasks in queue sequence.
