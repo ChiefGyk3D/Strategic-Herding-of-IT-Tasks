@@ -1,5 +1,7 @@
 # Changelog
 
+- Atomically consume approval challenges and enforce increasing key counters.
+
 
 - Add persistent challenge issue, revocation and expiry pruning.
 - Add schema v3 approval challenge and key counter tables.

@@ -123,3 +123,5 @@ A valid stale prune marker can be cleared with `shit prune --clear-marker` under
 Write transactions check the pinned store directory for a prune marker before beginning and before committing. Schema initialization and migration also check before committing; a marker refusal rolls back their transaction. Verified by `tests.test_prune_delete.PruneDeletionTests.test_migration_started_before_marker_rolls_back_at_commit`.
 
 Approval challenge bookkeeping can issue, read and revoke challenges, and prune unconsumed rows whose expiry precedes the retention cutoff. Consumed rows are retained. Schema 4 preserves the version 3 tables; recovery can advance a verified version 3 store to version 4.
+
+Challenge consumption holds one immediate write transaction while checking state, expiry (including the validated 0–120 second skew), and the per-key counter. It records consumption and the counter together; refusals leave both unchanged. A new key accepts counter zero, and subsequent counters must increase.

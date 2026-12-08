@@ -48,7 +48,7 @@ REFLECTORS = {"getattr", "hasattr", "setattr", "delattr", "attrgetter", "methodc
 STORE = "shit/store.py"
 # The exact functions of the store that may call each database method. C3 and later add to this list on purpose.
 ALLOWED_METHODS = {
-    "gate_issue": {"execute"}, "gate_get": {"execute"}, "gate_revoke": {"execute"}, "gate_prune": {"execute"},
+    "gate_consume": {"execute"}, "gate_issue": {"execute"}, "gate_get": {"execute"}, "gate_revoke": {"execute"}, "gate_prune": {"execute"},
     "_open_once": {"execute", "setconfig"}, "_install_schema": {"execute"}, "_check_header": {"execute"},
     "_check_settings": {"execute"}, "fingerprint": {"execute"}, "expected_fingerprint": {"execute"},
     "write_transaction": {"execute"}, "_fail_transaction": {"execute"}, "_verify_unmapped": {"execute"},

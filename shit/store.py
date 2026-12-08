@@ -3098,3 +3098,37 @@ def gate_prune(conn, cutoff):
 
 def migration_set_v4(conn):
     conn.execute('PRAGMA user_version = 4')
+
+
+def gate_consume(conn, nonce, key_fingerprint, counter, now, skew):
+    """Consume a challenge and advance its counter under one write lock."""
+    with write_transaction(conn):
+        row = conn.execute(
+            "SELECT state, expires_at, action_class, request_digest FROM gate_challenges WHERE nonce = ?",
+            (nonce,),
+        ).fetchone()
+        if row is None:
+            return "unknown-nonce"
+        state, expires_at, action_class, request_digest = row
+        if state == "revoked":
+            return "revoked"
+        if state == "consumed":
+            return "already-consumed"
+        if now > expires_at + skew:
+            return "expired"
+        previous = conn.execute(
+            "SELECT last_counter FROM gate_key_counters WHERE key_fingerprint = ?",
+            (key_fingerprint,),
+        ).fetchone()
+        if previous is not None and counter <= previous[0]:
+            return "counter-regression"
+        conn.execute(
+            "UPDATE gate_challenges SET state = 'consumed', consumed_at = ?, consumed_key_fingerprint = ? WHERE nonce = ?",
+            (now, key_fingerprint, nonce),
+        )
+        conn.execute(
+            "INSERT INTO gate_key_counters (key_fingerprint, last_counter, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key_fingerprint) DO UPDATE SET last_counter = excluded.last_counter, updated_at = excluded.updated_at",
+            (key_fingerprint, counter, now),
+        )
+        return {"ok": True, "action_class": action_class, "request_digest": request_digest}
