@@ -263,6 +263,7 @@ def before_plan_link():
     """In-process test seam immediately before publication."""
 
 
+# Test-only in-process switch; never configured externally.
 _force_named_plan = False
 
 

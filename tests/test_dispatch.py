@@ -1251,6 +1251,8 @@ class RoundTwoTests(AdapterCase):
         target = self.repo / "target"
         target.write_bytes(b"substitute")
 
+        real_link = os.link
+
         def replace():
             temporary = next(folder.glob(".plan-*"))
             temporary.unlink()
@@ -1258,17 +1260,22 @@ class RoundTwoTests(AdapterCase):
                 temporary.write_bytes(b"substitute")
             elif kind == "symlink":
                 temporary.symlink_to(target)
+            elif kind == "hardlink":
+                real_link(target, temporary)
             else:
-                os.link(target, temporary)
+                temporary.mkdir()
 
         with (
             mock.patch.object(dispatch, "_force_named_plan", True, create=True),
             mock.patch.object(dispatch, "before_plan_link", replace),
+            mock.patch.object(dispatch.os, "link", wraps=os.link) as link,
         ):
             result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        link.assert_not_called()
         self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
         self.assertFalse(os.path.lexists(folder / "a.json"))
         self.assertEqual(target.read_bytes(), b"substitute")
+        self.assertEqual(self.status()["a"]["state"], "failed")
 
     def test_named_regular_substitution_refused(self):
         self.check_named_substitution("regular")
@@ -1278,6 +1285,26 @@ class RoundTwoTests(AdapterCase):
 
     def test_named_hardlink_substitution_refused(self):
         self.check_named_substitution("hardlink")
+
+    def test_named_directory_substitution_refused(self):
+        self.check_named_substitution("directory")
+
+    def test_named_corruption_refused(self):
+        export = self.setup_export()
+        folder = self.repo / ".shit/exports"
+
+        def corrupt():
+            with (folder / "a.json").open("ab") as stream:
+                stream.write(b"corrupt")
+
+        with (
+            mock.patch.object(dispatch, "_force_named_plan", True),
+            mock.patch.object(dispatch, "after_plan_link", corrupt),
+        ):
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
+        self.assertFalse((folder / "a.json").exists())
+        self.assertEqual(self.status()["a"]["state"], "failed")
 
     def test_named_final_symlink_substitution_refused(self):
         import os
@@ -1290,15 +1317,86 @@ class RoundTwoTests(AdapterCase):
         def replace():
             (folder / "a.json").unlink()
             (folder / "a.json").symlink_to(target)
+            opened.reset_mock()
 
         with (
             mock.patch.object(dispatch, "_force_named_plan", True),
             mock.patch.object(dispatch, "after_plan_link", replace),
+            mock.patch.object(dispatch.os, "open", wraps=os.open) as opened,
         ):
             result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertFalse(
+            any(call.args[0] == "a.json" for call in opened.call_args_list)
+        )
         self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
         self.assertFalse(os.path.lexists(folder / "a.json"))
         self.assertEqual(target.read_bytes(), b"substitute")
+        self.assertEqual(self.status()["a"]["state"], "failed")
+
+    def test_tmpfile_errors_choose_fallback_only_when_unsupported(self):
+        import errno
+        import os
+
+        for error in (errno.EOPNOTSUPP, errno.EINVAL, errno.EISDIR, errno.EACCES):
+            with self.subTest(error=error):
+                # Each pass needs an independent task and exporter.
+                task_id = "t" + str(error)
+                self.task(task_id)
+
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        (self.repo / ".shit/briefs").mkdir()
+        from _helpers import BRIEF
+
+        for error in (errno.EOPNOTSUPP, errno.EINVAL, errno.EISDIR, errno.EACCES):
+            task_id = "t" + str(error)
+            self.proj.create_exclusive("briefs/" + task_id + ".md", BRIEF.encode())
+        export = dispatch.plan_exporter(self.proj, None)
+        real_open = os.open
+        current = [None]
+
+        def fake_open(path, flags, *args, **kwargs):
+            if flags & os.O_TMPFILE == os.O_TMPFILE:
+                raise OSError(current[0], "test")
+            return real_open(path, flags, *args, **kwargs)
+
+        for error in (errno.EOPNOTSUPP, errno.EINVAL, errno.EISDIR, errno.EACCES):
+            current[0] = error
+            with mock.patch.object(dispatch.os, "open", side_effect=fake_open):
+                task_id = "t" + str(error)
+                if error == errno.EACCES:
+                    with self.assertRaises(dispatch.PlanRefused):
+                        export(task_id, {"generation": 1})
+                else:
+                    self.assertEqual(
+                        export(task_id, {"generation": 1}), task_id + ".json"
+                    )
+
+    def test_named_modes_and_bytes(self):
+        import json
+        import os
+        import stat
+
+        export = self.setup_export()
+        expected = (
+            json.dumps(
+                dispatch.run.plan_data(
+                    dispatch.run.resolve_plan(self.proj, "a", "prompt", []), self.repo
+                ),
+                ensure_ascii=False,
+            ).encode()
+            + b"\n"
+        )
+        path = self.repo / ".shit/exports/a.json"
+        for mask in (0o000, 0o002, 0o022, 0o077):
+            old = os.umask(mask)
+            try:
+                with mock.patch.object(dispatch, "_force_named_plan", True):
+                    self.assertEqual(export("a", {"generation": 1}), "a.json")
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(path.read_bytes(), expected)
+                path.unlink()
+            finally:
+                os.umask(old)
 
     def test_concurrent_generations_publish_one_plan(self):
         export = self.setup_export()

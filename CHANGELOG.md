@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse substituted or corrupted dispatch plans on the portable publication path.
+
 
 - Verify the published plan inode and bytes before reporting an export.
 - Publish one dispatch plan per task using an atomic task-named file.
