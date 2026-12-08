@@ -2531,6 +2531,22 @@ class TransactionTests(Base):
         self.conn = store.connect(self.proj, busy_timeout_ms=200)
         self.addCleanup(self.conn.close)
 
+    def test_clock_and_joined_transaction_coexist(self):
+        calls = []
+
+        def clock():
+            calls.append(self.conn.in_transaction)
+            return "2026-01-01T00:00:00Z"
+
+        with store.write_transaction(self.conn, clock=clock):
+            self.assertEqual(self.conn.locked_now, "2026-01-01T00:00:00Z")
+            with store.write_transaction(self.conn, joined=True):
+                self.add_task(self.conn)
+        self.assertEqual(calls, [True])
+        self.assertEqual(
+            self.raw().execute("SELECT count(*) FROM tasks").fetchone()[0], 1
+        )
+
     def test_commit_on_success(self):
         with store.write_transaction(self.conn):
             self.add_task(self.conn)

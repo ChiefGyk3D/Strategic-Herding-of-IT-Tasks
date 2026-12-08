@@ -1658,11 +1658,7 @@ def _end_ambiguous(conn):
 
 
 @contextlib.contextmanager
-<<<<<<< HEAD
-def write_transaction(conn, *, clock=None):
-=======
-def write_transaction(conn, *, joined=False):
->>>>>>> origin/main
+def write_transaction(conn, *, clock=None, joined=False):
     """BEGIN IMMEDIATE, then commit on success or roll back on any exception (including KeyboardInterrupt).
 
     - A failed rollback, or a connection still in a transaction after it, closes the connection and raises exit 8.

@@ -1,6 +1,7 @@
 # Changelog
 
-<<<<<<< HEAD
+- Preserve locked timestamps and joined approval transactions together.
+
 - Make report dispatch comparisons robust across a clock second boundary.
 
 - Verify successive dispatch passes read the queue clock under the write lock.
@@ -21,13 +22,11 @@
 
 - Retry unreadable queue state briefly after a dispatch claim error.
 - Check dispatch and queue test modules independently and bootstrap the claim recorder.
-=======
 
 - Bound inspection helper input reads and reject blocking or non-regular files.
 - Verify canonical gate challenge digests and require exactly one action outcome.
 
 - Validate approval inputs and security-key counters before verification or writes; advance the persistent clock floor when execution is recorded.
->>>>>>> origin/main
 
 - Retry export lease verification with fresh timestamps and report unconfirmed reads accurately.
 
