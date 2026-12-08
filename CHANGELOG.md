@@ -1,5 +1,7 @@
 # Changelog
 
+- Verify backups for schemas 1 through 4 and record per-table row counts.
+
 - Require user verification by default for approval signatures, with an explicit opt-out.
 
 - Bind approval verification to the expected worker, policy and presented key fingerprint.

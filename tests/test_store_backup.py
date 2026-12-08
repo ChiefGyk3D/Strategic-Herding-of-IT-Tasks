@@ -35,6 +35,26 @@ class BackupTests(unittest.TestCase):
         manifest = json.loads((self.target / "manifest.json").read_text())
         self.assertEqual(manifest["schema_version"], 2)
 
+    def test_backup_accepts_schema_v3_and_v4(self):
+        store_migrate.migrate_v1_to_v2(self.conn)
+        for version, migrate in (
+            (3, store_migrate.migrate_v2_to_v3),
+            (4, store_migrate.migrate_v3_to_v4),
+        ):
+            migrate(self.conn)
+            target = self.root / f"backup-{version}"
+            backup = store_backup.make_backup(self.conn, target)
+            store_backup.verify_backup(backup)
+            manifest = json.loads((target / "manifest.json").read_text())
+            self.assertEqual(manifest["schema_version"], version)
+            self.assertEqual(
+                manifest["row_counts"],
+                {
+                    name: value[0]
+                    for name, value in store_migrate._snapshot(self.conn).items()
+                },
+            )
+
     def test_backup_v2_rejects_schema_tampering(self):
         store_migrate.migrate_v1_to_v2(self.conn)
         self.conn.execute("CREATE TABLE unexpected (value INTEGER)")

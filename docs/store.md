@@ -91,7 +91,7 @@ The command requires a verified v1 database, intact chains and reconciled leases
 
 Migration reserves the writer, checks that the current snapshot matches the backup, and performs the schema changes in one transaction. Database access for the migration and backup is confined to the store module. A changed store is refused with `migration: store changed since backup`; the backup remains available. After commit the command opens the store normally, verifies both chains and lease reconciliation, and compares the exported bytes with the backup. A post-migration failure means the migration has already committed: restore the backup before continuing.
 
-Backup verification also accepts a version 2 store only after its pinned schema, chains and reconciliation checks pass. The manifest records the database schema version, and verification checks that it matches the copied database.
+Backup verification accepts schemas 1 through 4 after their pinned schema, chains and reconciliation checks pass. It checks integrity and foreign keys and records per-table row counts and the database schema version in the manifest; verification compares those counts and the version against the copied database.
 
 The success output says the backup was verified after the commit. The backup is not guaranteed to still exist when the line is read: any process running as the same user can remove it at any moment, before or after the command ends. When that matters, keep the backup somewhere that user cannot reach. The manifest digest identifies the verified image.
 

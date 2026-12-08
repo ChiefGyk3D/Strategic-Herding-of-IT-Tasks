@@ -63,8 +63,24 @@ def _precheck(conn, expected_version=None):
         store_migrate.precheck_v1(conn)
     elif version == 2:
         store_migrate.precheck_v2(conn)
+    elif version in (3, 4):
+        expected = (
+            store.PINNED_FINGERPRINT_V3 if version == 3 else store.PINNED_FINGERPRINT
+        )
+        if (
+            store.migration_application(conn) != store.APPLICATION_ID
+            or store.fingerprint(conn) != expected
+            or store.verify(conn)
+            or store.verify_tasks(conn)
+        ):
+            raise ValueError("schema")
+        store_migrate._chains(conn)
     else:
         raise ValueError("version")
+    if store.migration_integrity_check(conn) != [
+        ("ok",)
+    ] or store.migration_foreign_key_check(conn):
+        raise ValueError("integrity")
     return version
 
 
@@ -90,10 +106,12 @@ def verify_backup(result):
         copy = _open_verified(result["database"], info)
         try:
             _precheck(copy, manifest["schema_version"])
-            if (
-                store_migrate.snapshot_digest(store_migrate._snapshot(copy))
-                != result["row_digests_sha256"]
-            ):
+            snapshot = store_migrate._snapshot(copy)
+            if {name: value[0] for name, value in snapshot.items()} != manifest[
+                "row_counts"
+            ]:
+                raise ValueError("counts")
+            if store_migrate.snapshot_digest(snapshot) != result["row_digests_sha256"]:
                 raise ValueError("snapshot")
         finally:
             store.close_database(copy)
@@ -175,6 +193,7 @@ def make_backup(conn, backup_dir):
                     "schema_version": version,
                     "files": files,
                     "row_digests_sha256": row_digest,
+                    "row_counts": {name: value[0] for name, value in snapshot.items()},
                 },
                 sort_keys=True,
                 separators=(",", ":"),
