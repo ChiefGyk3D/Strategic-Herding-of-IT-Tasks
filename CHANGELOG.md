@@ -1,5 +1,7 @@
 # Changelog
 
+
+- Verify the published plan inode and bytes before reporting an export.
 - Publish one dispatch plan per task using an atomic task-named file.
 - Refresh queue operation timestamps and report leases lost during export.
 - Publish dispatch plans atomically and refuse unsafe task IDs.

@@ -3,10 +3,13 @@
 Apply and review steps are claimed by their own commands.
 """
 
+import errno
+import hashlib
 import json
 import os
 import re
 import secrets
+import stat
 import time
 from pathlib import Path
 
@@ -260,6 +263,13 @@ def before_plan_link():
     """In-process test seam immediately before publication."""
 
 
+_force_named_plan = False
+
+
+def after_plan_link():
+    """In-process test seam immediately after publication."""
+
+
 def plan_exporter(project, output_dir, settings=None):
     """Build an exporter confined to a private directory beneath project state."""
     settings = (config_mod.read_in(project) or {}) if settings is None else settings
@@ -349,14 +359,35 @@ def plan_exporter(project, output_dir, settings=None):
         try:
             directory = open_directory(False)
             try:
-                temporary = ".plan-" + task_id + "-" + secrets.token_hex(16)
-                fd = os.open(
-                    temporary,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o600,
-                    dir_fd=directory,
-                )
+                temporary = None
+                fd = None
+                linked = False
+                verified = False
+                observed = None
                 try:
+                    if not _force_named_plan and getattr(os, "O_TMPFILE", 0):
+                        try:
+                            fd = os.open(
+                                f"/proc/self/fd/{directory}",
+                                os.O_TMPFILE | os.O_WRONLY | os.O_CLOEXEC,
+                                0o600,
+                            )
+                        except OSError as exc:
+                            if exc.errno not in (
+                                errno.EOPNOTSUPP,
+                                errno.EISDIR,
+                                errno.EINVAL,
+                                errno.ENOENT,
+                            ):
+                                raise
+                    if fd is None:
+                        temporary = ".plan-" + task_id + "-" + secrets.token_hex(16)
+                        fd = os.open(
+                            temporary,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600,
+                            dir_fd=directory,
+                        )
                     os.fchmod(fd, 0o600)
                     remaining = memoryview(data)
                     while remaining:
@@ -365,35 +396,91 @@ def plan_exporter(project, output_dir, settings=None):
                             raise OSError()
                         remaining = remaining[written:]
                     os.fsync(fd)
-                except BaseException:
-                    os.unlink(temporary, dir_fd=directory)
-                    os.fsync(directory)
-                    raise
-                finally:
-                    os.close(fd)
-                try:
+                    expected = os.fstat(fd)
+                    identity = (expected.st_dev, expected.st_ino)
                     before_plan_link()
-                    os.link(
-                        temporary,
-                        filename,
-                        src_dir_fd=directory,
-                        dst_dir_fd=directory,
-                        follow_symlinks=False,
-                    )
-                except BaseException as exc:
+                    if temporary is not None:
+                        info = os.stat(
+                            temporary, dir_fd=directory, follow_symlinks=False
+                        )
+                        if (
+                            (info.st_dev, info.st_ino) != identity
+                            or not stat.S_ISREG(info.st_mode)
+                            or info.st_nlink != 1
+                            or stat.S_IMODE(info.st_mode) != 0o600
+                            or info.st_uid != os.getuid()
+                        ):
+                            raise PlanRefused()
                     try:
-                        os.unlink(temporary, dir_fd=directory)
-                    except OSError:
-                        pass
-                    if isinstance(exc, FileExistsError):
+                        if temporary is None:
+                            os.link(
+                                f"/proc/self/fd/{fd}",
+                                filename,
+                                dst_dir_fd=directory,
+                                follow_symlinks=True,
+                            )
+                        else:
+                            os.link(
+                                temporary,
+                                filename,
+                                src_dir_fd=directory,
+                                dst_dir_fd=directory,
+                                follow_symlinks=False,
+                            )
+                    except FileExistsError:
                         raise PlanRefused("plan-exists") from None
-                    raise
-                try:
-                    os.fsync(directory)
-                    os.unlink(temporary, dir_fd=directory)
-                    os.fsync(directory)
-                except BaseException:  # noqa: BLE001, S110 - publication already succeeded
-                    pass
+                    linked = True
+                    after_plan_link()
+                    observed = os.stat(
+                        filename, dir_fd=directory, follow_symlinks=False
+                    )
+                    if (
+                        observed.st_dev,
+                        observed.st_ino,
+                    ) != identity or not stat.S_ISREG(observed.st_mode):
+                        raise PlanRefused()
+                    read_fd = os.open(
+                        filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory
+                    )
+                    try:
+                        opened = os.fstat(read_fd)
+                        if (
+                            opened.st_dev,
+                            opened.st_ino,
+                        ) != identity or not stat.S_ISREG(opened.st_mode):
+                            raise PlanRefused()
+                        digest = hashlib.sha256()
+                        while chunk := os.read(read_fd, 65536):
+                            digest.update(chunk)
+                        if digest.digest() != hashlib.sha256(data).digest():
+                            raise PlanRefused()
+                    finally:
+                        os.close(read_fd)
+                    verified = True
+                    try:
+                        os.fsync(directory)
+                    except BaseException:  # noqa: BLE001, S110 - verified publication is final
+                        pass
+                finally:
+                    if linked and not verified:
+                        try:
+                            current = os.stat(
+                                filename, dir_fd=directory, follow_symlinks=False
+                            )
+                            if observed is None or (current.st_dev, current.st_ino) == (
+                                observed.st_dev,
+                                observed.st_ino,
+                            ):
+                                os.unlink(filename, dir_fd=directory)
+                        except OSError:
+                            pass
+                    if temporary is not None:
+                        try:
+                            os.unlink(temporary, dir_fd=directory)
+                        except OSError:
+                            pass
+                    if fd is not None:
+                        os.close(fd)
             finally:
                 try:
                     os.close(directory)

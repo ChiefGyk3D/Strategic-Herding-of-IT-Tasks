@@ -1226,6 +1226,80 @@ class RoundTwoTests(AdapterCase):
         self.proj.create_exclusive("briefs/a.md", BRIEF.encode())
         return dispatch.plan_exporter(self.proj, None)
 
+    def test_unnamed_plan_has_no_temporary_name(self):
+        import stat
+
+        export = self.setup_export()
+        folder = self.repo / ".shit/exports"
+        seen = []
+        with mock.patch.object(
+            dispatch, "before_plan_link", lambda: seen.extend(folder.iterdir())
+        ):
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(seen, [])
+        self.assertEqual(result["counts"]["exported"], 1)
+        path = folder / "a.json"
+        self.assertTrue(stat.S_ISREG(path.stat().st_mode))
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertTrue(path.read_bytes().endswith(b"\n"))
+
+    def check_named_substitution(self, kind):
+        import os
+
+        export = self.setup_export()
+        folder = self.repo / ".shit/exports"
+        target = self.repo / "target"
+        target.write_bytes(b"substitute")
+
+        def replace():
+            temporary = next(folder.glob(".plan-*"))
+            temporary.unlink()
+            if kind == "regular":
+                temporary.write_bytes(b"substitute")
+            elif kind == "symlink":
+                temporary.symlink_to(target)
+            else:
+                os.link(target, temporary)
+
+        with (
+            mock.patch.object(dispatch, "_force_named_plan", True, create=True),
+            mock.patch.object(dispatch, "before_plan_link", replace),
+        ):
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
+        self.assertFalse(os.path.lexists(folder / "a.json"))
+        self.assertEqual(target.read_bytes(), b"substitute")
+
+    def test_named_regular_substitution_refused(self):
+        self.check_named_substitution("regular")
+
+    def test_named_symlink_substitution_refused(self):
+        self.check_named_substitution("symlink")
+
+    def test_named_hardlink_substitution_refused(self):
+        self.check_named_substitution("hardlink")
+
+    def test_named_final_symlink_substitution_refused(self):
+        import os
+
+        export = self.setup_export()
+        folder = self.repo / ".shit/exports"
+        target = self.repo / "target"
+        target.write_bytes(b"substitute")
+
+        def replace():
+            (folder / "a.json").unlink()
+            (folder / "a.json").symlink_to(target)
+
+        with (
+            mock.patch.object(dispatch, "_force_named_plan", True),
+            mock.patch.object(dispatch, "after_plan_link", replace),
+        ):
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
+        self.assertFalse(os.path.lexists(folder / "a.json"))
+        self.assertEqual(target.read_bytes(), b"substitute")
+
     def test_concurrent_generations_publish_one_plan(self):
         export = self.setup_export()
         barrier = threading.Barrier(2, timeout=10)
