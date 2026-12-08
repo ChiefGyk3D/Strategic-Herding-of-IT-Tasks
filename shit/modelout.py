@@ -388,6 +388,7 @@ def bounded_text(value, max_chars, allow_links=False, allow_markup=False):
         raise ModelOutputRejected(
             "text_too_long", counts={"chars": len(value), "limit": max_chars}
         )
+    _encodable(value)
     for character in value:
         point = ord(character)
         if point in _BIDI:

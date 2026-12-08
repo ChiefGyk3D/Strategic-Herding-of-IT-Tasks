@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import _bootstrap  # noqa: F401
+
 from shit import commands
 from shit import task as task_mod
 from shit.project import Project
