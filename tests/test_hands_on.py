@@ -47,7 +47,7 @@ if os.environ.get("LD_PRELOAD") or os.environ.get("PYTHONPATH"): sys.exit(99)
 if len(sys.argv) == 6 and sys.argv[2] == 'inspect':
     sys.path.insert(0, {str(ROOT)!r})
     from tools import verify_ssh_approval as v
-    v._identity = lambda: (os.open(os.devnull, os.O_RDONLY), {{'realpath': '/fake'}})
+    v._identity = lambda: (os.open(os.devnull, os.O_RDONLY), {{'realpath': '/fake', 'st_dev': 1, 'st_ino': 2, 'uid': 0, 'mode': 0o755, 'sha256': '0' * 64}})
     calls = iter((0, 1, 1))
     v._check = lambda *args: next(calls)
     try:
@@ -114,7 +114,7 @@ else:
         self.assertEqual(len(result.stdout.splitlines()), 2)
         self.assertRegex(
             result.stdout.splitlines()[-1] + "\n",
-            r"^touch: key=sk-ssh-ed25519@openssh.com touch=yes flags=0x01 counter=present verified=no; no-touch: key=sk-ssh-ed25519@openssh.com touch=no flags=0x00 counter=present verified=no\n$",
+            r"^touch: key=sk-ssh-ed25519@openssh.com touch=yes flags=0x01 counter=present verified=no sha256=0{64} inode=2; no-touch: key=sk-ssh-ed25519@openssh.com touch=no flags=0x00 counter=present verified=no sha256=0{64} inode=2\n$",
         )
 
     def test_failure_cleans_up(self):

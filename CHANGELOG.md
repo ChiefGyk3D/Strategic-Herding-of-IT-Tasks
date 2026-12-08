@@ -1,5 +1,6 @@
 # Changelog
 
+- Record verifier executable identity with each verification result.
 - Harden the hands-on diagnostic against poisoned paths and environment variables.
 
 - Harden the experimental SSH signature verifier with trusted ownership checks and descriptor execution.

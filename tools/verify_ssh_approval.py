@@ -8,6 +8,7 @@ import pathlib
 import stat
 import subprocess
 import tempfile
+from dataclasses import dataclass
 
 _NAMESPACE = "shit-approval"
 _MESSAGE = b"SHIT SSHSIG capability test v1\n"
@@ -20,6 +21,15 @@ _FIXTURE = pathlib.Path(__file__).with_name("approval-capability.sig")
 
 class VerificationError(RuntimeError):
     """Fixed, non-sensitive verifier failure."""
+
+
+@dataclass(frozen=True)
+class VerificationResult:
+    verified: bool
+    identity: dict
+
+    def __bool__(self):
+        return self.verified
 
 
 def _flip(signature):
@@ -40,6 +50,12 @@ def _identity():
     try:
         candidate = next((p for p in CANDIDATE_PATHS if os.path.exists(p)), None)
         if candidate is None:
+            raise VerificationError("ssh-keygen-capability")
+        candidate_path = pathlib.Path(os.path.abspath(candidate))
+        if any(
+            stat.S_ISLNK(os.lstat(item).st_mode)
+            for item in (candidate_path, *candidate_path.parents)
+        ):
             raise VerificationError("ssh-keygen-capability")
         path = os.path.realpath(candidate)
         if not any(os.path.commonpath((path, root)) == root for root in _TRUSTED_ROOTS):
@@ -80,6 +96,7 @@ def _identity():
             "st_ino": opened.st_ino,
             "sha256": digest.hexdigest(),
             "uid": opened.st_uid,
+            "mode": stat.S_IMODE(opened.st_mode),
         }
         return fd, result
     except (OSError, ValueError):
@@ -168,7 +185,7 @@ def _key(signature):
 
 def verify_signature(public_key_blob, namespace, message, signature_blob):
     """Verify an SSHSIG against the exact enrolled public-key blob."""
-    executable, _identity_record = _identity()
+    executable, identity = _identity()
     try:
         if _after_inspect is not None:
             _after_inspect()
@@ -199,13 +216,14 @@ def verify_signature(public_key_blob, namespace, message, signature_blob):
                 or len(message) > 8192
                 or len(signature_blob) > 16384
             ):
-                return False
+                return VerificationResult(False, identity)
             if _key(signature_blob) != public_key_blob:
-                return False
+                return VerificationResult(False, identity)
             try:
-                return (
+                return VerificationResult(
                     _check(executable, directory, namespace, message, signature_blob)
-                    == 0
+                    == 0,
+                    identity,
                 )
             except subprocess.TimeoutExpired:
                 raise VerificationError("ssh-keygen-timeout") from None
@@ -263,7 +281,7 @@ def inspect_signature(public_path, message_path, signature_path):
         sig.integer()
         sig.end()
         verified = verify_signature(key, "shit-approval", message, armored)
-        return f"key={kind.decode('ascii')} touch={'yes' if flags & 1 else 'no'} flags=0x{flags:02x} counter=present verified={'yes' if verified else 'no'}"
+        return f"key={kind.decode('ascii')} touch={'yes' if flags & 1 else 'no'} flags=0x{flags:02x} counter=present verified={'yes' if verified else 'no'} sha256={verified.identity['sha256']} inode={verified.identity['st_ino']}"
     except (
         OSError,
         ValueError,
@@ -279,8 +297,16 @@ if __name__ == "__main__":
     import sys
 
     try:
-        if len(sys.argv) != 5 or sys.argv[1] != "inspect":
-            raise VerificationError("inspection failed")
+        if (
+            len(sys.argv) != 5
+            or sys.argv[1] != "inspect"
+            or any(arg.startswith("--") for arg in sys.argv[2:])
+        ):
+            print(
+                "usage: verify_ssh_approval.py inspect PUBLIC MESSAGE SIGNATURE",
+                file=sys.stderr,
+            )
+            sys.exit(2)
         print(inspect_signature(*sys.argv[2:]))
     except VerificationError:
         print("inspection failed", file=sys.stderr)

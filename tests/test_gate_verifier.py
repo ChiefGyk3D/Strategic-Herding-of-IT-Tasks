@@ -279,3 +279,56 @@ class ExecutableTrustTests(unittest.TestCase):
                         key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
                     )
                 )
+
+
+class IdentityRecordTests(unittest.TestCase):
+    def test_verification_records_executable_identity(self):
+        sig = verifier._FIXTURE.read_bytes()
+        with mock.patch.object(verifier, "TRUSTED_UIDS", (os.stat("/").st_uid,)):
+            result = verifier.verify_signature(
+                key_from_signature(sig), "shit-approval", verifier._MESSAGE, sig
+            )
+        self.assertTrue(result)
+        identity = result.identity
+        self.assertEqual(
+            set(identity), {"realpath", "st_dev", "st_ino", "uid", "mode", "sha256"}
+        )
+        import hashlib
+
+        self.assertEqual(
+            identity["sha256"],
+            hashlib.sha256(pathlib.Path(identity["realpath"]).read_bytes()).hexdigest(),
+        )
+
+    def test_candidate_symlink_is_refused(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            parent = pathlib.Path(directory)
+            target = parent / "target"
+            target.write_text("#!/bin/sh\nexit 0\n")
+            target.chmod(0o700)
+            link = parent / "link"
+            link.symlink_to(target)
+            with (
+                mock.patch.object(verifier, "CANDIDATE_PATHS", (str(link),)),
+                mock.patch.object(verifier, "_TRUSTED_ROOTS", (directory,)),
+                mock.patch.object(
+                    verifier, "TRUSTED_UIDS", (os.getuid(), os.stat("/").st_uid)
+                ),
+                self.assertRaises(verifier.VerificationError),
+            ):
+                verifier._identity()
+
+    def test_cli_rejects_executable_argument(self):
+        result = subprocess.run(
+            [
+                os.sys.executable,
+                str(ROOT / "tools/verify_ssh_approval.py"),
+                "inspect",
+                "--executable",
+                "x",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"usage", result.stderr.lower())
