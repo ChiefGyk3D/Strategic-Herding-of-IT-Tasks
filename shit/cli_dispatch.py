@@ -54,7 +54,17 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
         print(
             " ".join(
                 f"{key}={counts[key]}"
-                for key in ("exported", "failed", "held", "held-for-capacity")
+                for key in (
+                    ("exported", "failed", "held", "held-for-capacity")
+                    if args.dry_run
+                    else (
+                        "exported",
+                        "failed",
+                        "held",
+                        "held-for-capacity",
+                        "contended",
+                    )
+                )
             )
             + f" stopped-early={'yes' if result['stopped_early'] else 'no'}"
             + f" reason={result['reason'] or 'none'} untouched={result['untouched']}",

@@ -434,13 +434,10 @@ class DispatchTests(AdapterCase):
         lock = threading.Lock()
         seen = []
         claimed = {}
-        original_status = store_queue.status
         original_claim = store_queue.claim
 
-        def snapshot(*args, **kwargs):
-            result = original_status(*args, **kwargs)
+        def snapshot():
             barrier.wait()
-            return result
 
         def claim(*args, **kwargs):
             lease = original_claim(*args, **kwargs)
@@ -459,7 +456,7 @@ class DispatchTests(AdapterCase):
                 )
 
         with (
-            mock.patch.object(store_queue, "status", side_effect=snapshot),
+            mock.patch.object(dispatch, "after_initial_status", snapshot, create=True),
             mock.patch.object(store_queue, "claim", side_effect=claim),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
@@ -480,6 +477,8 @@ class DispatchTests(AdapterCase):
         )
         self.assertTrue(all(lease_id == claimed_id for _, lease_id, claimed_id in seen))
         self.assertEqual(sum(result["counts"]["exported"] for result in results), 12)
+        self.assertTrue(all(result["counts"]["failed"] == 0 for result in results))
+        self.assertEqual(sum(result["counts"]["contended"] for result in results), 12)
         self.consistent()
 
     def test_capacity_leaves_remaining_ready(self):
@@ -493,6 +492,84 @@ class DispatchTests(AdapterCase):
 
 
 class DispatchCLITests(AdapterCase):
+    def test_simultaneous_cli_passes_exit_zero(self):
+        import io
+
+        from shit import cli_dispatch
+
+        for i in range(4):
+            self.task(f"t{i}")
+        barrier = threading.Barrier(2, timeout=30)
+        seen = []
+        lock = threading.Lock()
+
+        def export(task, lease):
+            with lock:
+                seen.append(task)
+
+        def invoke():
+            out, err = io.StringIO(), io.StringIO()
+            code = cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
+            return code, out.getvalue()
+
+        with (
+            mock.patch.object(dispatch, "after_initial_status", barrier.wait),
+            mock.patch.object(dispatch, "exporter_factory_hook", lambda p, d: export),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = [
+                future.result(timeout=60)
+                for future in (pool.submit(invoke), pool.submit(invoke))
+            ]
+        self.assertEqual([result[0] for result in results], [0, 0])
+        self.assertCountEqual(seen, [f"t{i}" for i in range(4)])
+        self.assertTrue(all("failed=0" in result[1] for result in results))
+        self.assertEqual(
+            sum(result[1].count("contended claimed-elsewhere") for result in results), 4
+        )
+
+    def test_unwritable_export_directory_refused_before_claim(self):
+        import io
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        folder = self.repo / ".shit/exports"
+        folder.mkdir(mode=0o700)
+        for mode in (0o500, 0o400, 0o300, 0o100):
+            with self.subTest(mode=mode):
+                folder.chmod(mode)
+                out, err = io.StringIO(), io.StringIO()
+                self.assertEqual(
+                    cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err), 9
+                )
+                self.assertIn(
+                    "dispatch: the export directory is not private (chmod 700)",
+                    err.getvalue(),
+                )
+                self.assertEqual(self.status()["a"]["state"], "ready")
+                folder.chmod(0o700)
+                self.assertEqual(list(folder.iterdir()), [])
+
+    def test_claim_error_keeps_ready_and_exits_failed(self):
+        import io
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(
+                dispatch, "exporter_factory_hook", lambda p, d: lambda t, lease: None
+            ),
+            mock.patch.object(store_queue, "claim", side_effect=RuntimeError()),
+        ):
+            code = cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
+        self.assertEqual(code, 14)
+        self.assertIn("a failed queue", out.getvalue())
+        self.assertEqual(self.status()["a"]["state"], "ready")
+
     def test_cli_exports_and_hides_title(self):
         import io
 
@@ -520,7 +597,7 @@ class DispatchCLITests(AdapterCase):
             code2 = cli_dispatch.main([], cwd=str(self.repo), stdout=out, stderr=err)
         self.assertEqual((code, code2, seen), (0, 0, ["a", "b"]))
         self.assertIn(
-            "exported=2 failed=0 held=0 held-for-capacity=0 stopped-early=no reason=none untouched=0",
+            "exported=2 failed=0 held=0 held-for-capacity=0 contended=0 stopped-early=no reason=none untouched=0",
             out.getvalue(),
         )
         self.assertIn("a exported none", out.getvalue())
@@ -1164,9 +1241,10 @@ class RoundOneTests(AdapterCase):
         from shit.errors import ShitError
 
         (self.repo / "config.toml").write_text(GOOD + '\n[run]\nadapter = "prompt"\n')
+        self.task("a")
         folder = self.repo / ".shit/exports"
         folder.mkdir()
-        for mode in (0o755, 0o744, 0o711, 0o710, 0o701):
+        for mode in (0o755, 0o744, 0o711, 0o710, 0o701, 0o500, 0o400, 0o300, 0o100):
             folder.chmod(mode)
             with self.subTest(mode=mode), self.assertRaises(ShitError) as caught:
                 dispatch.plan_exporter(self.proj, None)
@@ -1174,7 +1252,10 @@ class RoundOneTests(AdapterCase):
                 caught.exception.message,
                 "dispatch: the export directory is not private (chmod 700)",
             )
-        for mode in (0o700, 0o500):
+            self.assertEqual(self.status()["a"]["state"], "ready")
+            folder.chmod(0o700)
+            self.assertEqual(list(folder.iterdir()), [])
+        for mode in (0o700,):
             folder.chmod(mode)
             dispatch.plan_exporter(self.proj, None)
         folder.chmod(0o700)

@@ -1,5 +1,9 @@
 # Changelog
 
+
+- Dispatch reports tasks claimed elsewhere as contended without failing the pass.
+- Dispatch requires owner read, write and search access to the export directory before claiming tasks.
+
 - Preserve substituted objects during plan cleanup.
 - Keep verified plan exports successful when closing the written descriptor fails.
 - Fall back to named plan files when unnamed opens or links are unavailable.

@@ -58,8 +58,18 @@ class _Summary(tuple):
 class _Counts(tuple):
     def __getitem__(self, key):
         return super().__getitem__(
-            {"exported": 0, "failed": 1, "held": 2, "held-for-capacity": 3}[key]
+            {
+                "exported": 0,
+                "failed": 1,
+                "held": 2,
+                "held-for-capacity": 3,
+                "contended": 4,
+            }[key]
         )
+
+
+def after_initial_status():
+    """In-process test hook after the initial queue snapshot."""
 
 
 def dispatch_pass(
@@ -116,6 +126,7 @@ def dispatch_pass(
         snapshot = _read(project)[0]
     else:
         snapshot = store_queue.status(project, **options())
+    after_initial_status()
     entries = []
     ready = [task for task, state in snapshot.items() if state["state"] == "ready"]
     active = sum(
@@ -176,7 +187,14 @@ def dispatch_pass(
             stop_reason = "capacity"
             break
         except Exception:  # noqa: BLE001 - isolate each task without exposing exception text
-            entries.append((task_id, "failed", "queue"))
+            try:
+                state = store_queue.status(project, **options()).get(task_id, {})
+            except Exception:  # noqa: BLE001 - an unreadable status is not proof of contention
+                state = {}
+            if state.get("state") and state["state"] != "ready":
+                entries.append((task_id, "contended", "claimed-elsewhere"))
+            else:
+                entries.append((task_id, "failed", "queue"))
             continue
         presented = {key: lease[key] for key in ("task_id", "lease_id", "generation")}
         try:
@@ -248,13 +266,19 @@ def dispatch_pass(
             active += 1
     counts = {
         outcome: sum(entry[1] == outcome for entry in entries)
-        for outcome in ("exported", "failed", "held", "held-for-capacity")
+        for outcome in ("exported", "failed", "held", "held-for-capacity", "contended")
     }
     return _Summary(
         _Counts(
             tuple(
                 counts[name]
-                for name in ("exported", "failed", "held", "held-for-capacity")
+                for name in (
+                    "exported",
+                    "failed",
+                    "held",
+                    "held-for-capacity",
+                    "contended",
+                )
             )
         ),
         tuple(entries),
@@ -314,6 +338,16 @@ def plan_exporter(project, output_dir, settings=None):
                     created = True
                 except FileExistsError:
                     pass
+            preliminary = os.stat(name, dir_fd=project._fd, follow_symlinks=False)
+            if (
+                stat.S_ISDIR(preliminary.st_mode)
+                and preliminary.st_uid == os.getuid()
+                and preliminary.st_mode & 0o777 != 0o700
+            ):
+                raise ShitError(
+                    PRECONDITION,
+                    "dispatch: the export directory is not private (chmod 700)",
+                )
             fd = os.open(
                 name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=project._fd
             )
@@ -324,7 +358,7 @@ def plan_exporter(project, output_dir, settings=None):
             if info.st_uid != os.getuid():
                 os.close(fd)
                 raise OSError()
-            if info.st_mode & 0o077:
+            if info.st_mode & 0o777 != 0o700:
                 os.close(fd)
                 raise ShitError(
                     PRECONDITION,
