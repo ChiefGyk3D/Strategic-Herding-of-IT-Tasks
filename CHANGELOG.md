@@ -1,5 +1,7 @@
 # Changelog
 
+- Check dispatch and queue test modules independently and bootstrap the claim recorder.
+
 - Retry export lease verification with fresh timestamps and report unconfirmed reads accurately.
 
 - Classify stale dispatch claims using the recorded queue state.

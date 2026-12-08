@@ -5,6 +5,8 @@ import time
 from contextlib import contextmanager
 from unittest import mock
 
+import _bootstrap  # noqa: F401
+
 from shit import store_queue
 
 

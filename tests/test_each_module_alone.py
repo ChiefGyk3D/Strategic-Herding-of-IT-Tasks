@@ -21,7 +21,10 @@ DEFAULT = (
     "test_close_cleanup",
     "test_config",
     "test_contracts",
+    "test_dispatch",
     "test_store_check",
+    "test_store_harness",
+    "test_store_queue",
 )
 
 
