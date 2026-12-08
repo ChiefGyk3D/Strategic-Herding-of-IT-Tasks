@@ -17,6 +17,18 @@ from . import adapters, queue_records, routing, run, store, store_queue
 from . import config as config_mod
 from .errors import PRECONDITION, ContractError, ShitError
 
+COUNT_KEYS = ("exported", "failed", "held", "held-for-capacity", "contended")
+
+
+def format_summary(result):
+    """Format the common summary for real and preview passes."""
+    counts = result["counts"]
+    return (
+        " ".join(f"{key}={counts[key]}" for key in COUNT_KEYS)
+        + f" stopped-early={'yes' if result['stopped_early'] else 'no'}"
+        + f" reason={result['reason'] or 'none'} untouched={result['untouched']}"
+    )
+
 
 class PlanRefused(Exception):
     """The exporter refused the plan."""
@@ -265,22 +277,10 @@ def dispatch_pass(
             )
             active += 1
     counts = {
-        outcome: sum(entry[1] == outcome for entry in entries)
-        for outcome in ("exported", "failed", "held", "held-for-capacity", "contended")
+        outcome: sum(entry[1] == outcome for entry in entries) for outcome in COUNT_KEYS
     }
     return _Summary(
-        _Counts(
-            tuple(
-                counts[name]
-                for name in (
-                    "exported",
-                    "failed",
-                    "held",
-                    "held-for-capacity",
-                    "contended",
-                )
-            )
-        ),
+        _Counts(tuple(counts[name] for name in COUNT_KEYS)),
         tuple(entries),
         stop_reason,
         len(ready) - len(entries),

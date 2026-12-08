@@ -9,6 +9,17 @@ from test_store_queue_adapter import AdapterCase
 
 from shit import dispatch, store_queue, store_tasks
 
+SUMMARY_KEYS = (
+    "exported",
+    "failed",
+    "held",
+    "held-for-capacity",
+    "contended",
+    "stopped-early",
+    "reason",
+    "untouched",
+)
+
 
 class DispatchTests(AdapterCase):
     def test_file_routing_security_route_is_used(self):
@@ -602,6 +613,38 @@ class DispatchCLITests(AdapterCase):
         )
         self.assertIn("a exported none", out.getvalue())
         self.assertNotIn("SECRET", out.getvalue() + err.getvalue())
+
+    def test_dry_run_summary_matches_real_and_never_claims(self):
+        import io
+
+        from shit import cli_dispatch
+
+        self.task("a")
+        dry, real = io.StringIO(), io.StringIO()
+        with mock.patch.object(
+            store_queue, "claim", side_effect=AssertionError("contended")
+        ) as claim:
+            self.assertEqual(
+                cli_dispatch.main(["--dry-run"], cwd=str(self.repo), stdout=dry), 0
+            )
+            claim.assert_not_called()
+        with mock.patch.object(
+            dispatch, "exporter_factory_hook", lambda p, d: lambda t, lease: None
+        ):
+            self.assertEqual(cli_dispatch.main([], cwd=str(self.repo), stdout=real), 0)
+        dry_line, real_line = (
+            dry.getvalue().splitlines()[0],
+            real.getvalue().splitlines()[0],
+        )
+        for line in (dry_line, real_line):
+            self.assertEqual(
+                tuple(part.split("=", 1)[0] for part in line.split()), SUMMARY_KEYS
+            )
+            self.assertEqual(
+                line,
+                "exported=1 failed=0 held=0 held-for-capacity=0 contended=0 stopped-early=no reason=none untouched=0",
+            )
+        self.assertIn("a would-export none", dry.getvalue())
 
     def test_dry_run_read_only_and_reports_routing(self):
         import io

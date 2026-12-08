@@ -51,25 +51,7 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
             dry_run=args.dry_run,
         )
         counts = result["counts"]
-        print(
-            " ".join(
-                f"{key}={counts[key]}"
-                for key in (
-                    ("exported", "failed", "held", "held-for-capacity")
-                    if args.dry_run
-                    else (
-                        "exported",
-                        "failed",
-                        "held",
-                        "held-for-capacity",
-                        "contended",
-                    )
-                )
-            )
-            + f" stopped-early={'yes' if result['stopped_early'] else 'no'}"
-            + f" reason={result['reason'] or 'none'} untouched={result['untouched']}",
-            file=out,
-        )
+        print(dispatch.format_summary(result), file=out)
         for task, outcome, reason in result["entries"]:
             if args.dry_run:
                 outcome = {

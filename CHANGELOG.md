@@ -1,5 +1,6 @@
 # Changelog
 
+- Dry runs include the contention count in the dispatch summary.
 
 - Dispatch reports tasks claimed elsewhere as contended without failing the pass.
 - Dispatch requires owner read, write and search access to the export directory before claiming tasks.
