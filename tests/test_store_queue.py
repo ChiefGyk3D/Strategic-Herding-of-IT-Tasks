@@ -7,6 +7,7 @@ Real database files in a temporary directory; nothing about sqlite is mocked. Ev
 import hashlib
 import sqlite3
 import tempfile
+import threading
 import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -14,7 +15,15 @@ from unittest import mock
 
 from _bootstrap import make_git_dir
 
-from shit import dependencies, errors, queue_records, records, store
+from shit import (
+    audit_export,
+    dependencies,
+    errors,
+    queue_records,
+    records,
+    store,
+    store_queue,
+)
 from shit.errors import ShitError
 from shit.project import Project
 
@@ -390,6 +399,46 @@ class OperationTests(Base):
         request = {"task_id": "a", "step": "draft", "worker": "w", "worker_kind": "ai"}
         self.assertEqual(code_of(store.queue_claim, self.conn, request, at(1)), errors.FAILED_CLOSED)
         self.assertEqual(self.count("queue_entries"), before)
+        self.consistent()
+
+    def test_clock_is_read_under_the_write_lock(self):
+        self.task("a")
+        self.task("b")
+        audit_export.sync(self.proj, self.conn, accept=True)
+        x_read_clock = threading.Event()
+        y_finished = threading.Event()
+        results = {}
+
+        def clock():
+            if threading.current_thread().name == "claim-x":
+                x_read_clock.set()
+                return at(100) if y_finished.wait(1) else at(200)
+            return at(200)
+
+        def claim(name, task_id):
+            try:
+                request = {"task_id": task_id, "step": "draft", "worker": name, "worker_kind": "ai"}
+                results[name] = store_queue.claim(self.proj, request, now=None)
+            except Exception as exc:  # noqa: BLE001 - report errors from either thread
+                results[name] = exc
+            finally:
+                if name == "y":
+                    y_finished.set()
+
+        with mock.patch.object(store_queue, "_now", side_effect=clock):
+            x = threading.Thread(target=claim, args=("x", "a"), name="claim-x")
+            y = threading.Thread(target=claim, args=("y", "b"), name="claim-y")
+            x.start()
+            self.assertTrue(x_read_clock.wait(5))
+            y.start()
+            x.join(10)
+            y.join(10)
+        self.assertFalse(x.is_alive())
+        self.assertFalse(y.is_alive())
+        self.assertNotIsInstance(results["y"], Exception)
+        self.assertNotIsInstance(results["x"], Exception)
+        entry = next(e for e in store.queue_entries(self.conn) if e["kind"] == "claimed" and e["task_id"] == "a")
+        self.assertGreaterEqual(entry["timestamp"], at(200))
         self.consistent()
 
     def test_promotion_is_part_of_maintenance(self):
