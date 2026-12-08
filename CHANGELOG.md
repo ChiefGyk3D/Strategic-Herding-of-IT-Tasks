@@ -1,4 +1,5 @@
 # Changelog
+- Reconcile gate challenge state, digest, action, counter and clock integrity during store checks.
 
 - Enforce gate bookkeeping constraints for challenge state, identifiers, counters and clock floor.
 

@@ -17,7 +17,7 @@ class GateConstraintTests(unittest.TestCase):
                 if version == 4:
                     conn.execute(store.gate_actions_schema())
                 base = ["a" * 32, "apply", "b" * 64, 1, 2, None, None, "issued", ""]
-                sql = "INSERT INTO gate_challenges VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                sql = "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, consumed_at, consumed_key_fingerprint, state, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 for index, value in (
                     (0, "A" * 32),
                     (0, "a" * 31),

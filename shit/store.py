@@ -1028,7 +1028,7 @@ def gate_schema_statements():
             "length(CAST(action_class AS BLOB)) = length(action_class) AND instr(action_class, char(0)) = 0), "
             "request_digest TEXT NOT NULL CHECK (length(request_digest) = 64 AND length(CAST(request_digest AS BLOB)) = 64 AND "
             "request_digest NOT GLOB '*[^0-9a-f]*'), issued_at INTEGER NOT NULL, "
-            "expires_at INTEGER NOT NULL, consumed_at INTEGER, consumed_key_fingerprint TEXT, "
+            "expires_at INTEGER NOT NULL, consumed_at INTEGER, consumed_key_fingerprint TEXT, consumed_counter INTEGER, "
             "state TEXT NOT NULL DEFAULT 'issued' CHECK (state IN ('issued','consumed','revoked')), "
             "created_by TEXT NOT NULL DEFAULT '', CHECK (expires_at > issued_at), "
             "CHECK ((state = 'issued' AND consumed_at IS NULL AND consumed_key_fingerprint IS NULL) OR "
@@ -1094,10 +1094,10 @@ PINNED_FINGERPRINT_V2 = (
     "8672d4a2ae3cfec7e5dc557c20ff04420d8944fa2491ac9d6f060b732ebb0d78"
 )
 PINNED_FINGERPRINT_V3 = (
-    "695f2aede917b6b7623a1a91d17f45924682e834639d6906fc9e6b4c10aab2a3"
+    "05beea11231a01edbc16c29a26fd12a38b7e854c7e10dc07ece023edf7561479"
 )
 
-PINNED_FINGERPRINT = "aaafcc04a543fab1f1b1c2d4de17d59fa9c7b3d2aefaced0e90f9d976d33eeab"
+PINNED_FINGERPRINT = "801f660235261aaac6547aaa3352f6ac5dd13f8fad2dca228bce738651b63545"
 
 
 @functools.lru_cache(maxsize=1)
@@ -1775,11 +1775,44 @@ def _verify_unmapped(conn, deep):
                 found.add(name)
                 break
             previous_hash, previous_stamp, expected = digest, stamp, expected + 1
+    if conn.execute("PRAGMA user_version").fetchone()[0] >= 3:
+        _verify_gate(conn, found, conn.execute("PRAGMA user_version").fetchone()[0])
     if conn.execute("PRAGMA foreign_key_check").fetchall():
         found.add("foreign_key_violation")
     if deep and conn.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
         found.add("integrity_check_failed")
     return sorted(found)
+
+
+def _verify_gate(conn, found, version):
+    checks = (
+        (
+            "gate_challenge_invalid",
+            "SELECT 1 FROM gate_challenges WHERE state NOT IN ('issued','consumed','revoked') OR expires_at <= issued_at OR (state IN ('issued','revoked') AND (consumed_at IS NOT NULL OR consumed_key_fingerprint IS NOT NULL OR consumed_counter IS NOT NULL)) OR (state = 'consumed' AND (consumed_at IS NULL OR consumed_key_fingerprint IS NULL OR consumed_counter IS NULL OR consumed_counter NOT BETWEEN 0 AND 4294967295)) LIMIT 1",
+        ),
+        (
+            "gate_challenge_digest",
+            "SELECT 1 FROM gate_challenges WHERE length(request_digest) != 64 OR length(CAST(request_digest AS BLOB)) != 64 OR request_digest GLOB '*[^0-9a-f]*' LIMIT 1",
+        ),
+        (
+            "gate_counter",
+            "SELECT 1 FROM gate_challenges c LEFT JOIN gate_key_counters k ON k.key_fingerprint = c.consumed_key_fingerprint WHERE c.state = 'consumed' AND (k.last_counter IS NULL OR c.consumed_counter IS NULL OR k.last_counter < c.consumed_counter) LIMIT 1",
+        ),
+        (
+            "gate_clock",
+            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM gate_clock WHERE id = 1 AND floor >= COALESCE((SELECT max(consumed_at) FROM gate_challenges WHERE state = 'consumed'), 0))",
+        ),
+    )
+    if version >= 4:
+        checks += (
+            (
+                "gate_action_state",
+                "SELECT 1 FROM gate_actions a LEFT JOIN gate_challenges c ON c.nonce = a.nonce WHERE c.state IS NULL OR c.state != 'consumed' LIMIT 1",
+            ),
+        )
+    for reason, sql in checks:
+        if conn.execute(sql).fetchone() is not None:
+            found.add(reason)
 
 
 # == C3: tasks, events and the records index (issue 61, epic 57) =========================================
@@ -4528,8 +4561,8 @@ def gate_consume(
         if previous is not None and counter <= previous[0]:
             return "counter-regression"
         conn.execute(
-            "UPDATE gate_challenges SET state = 'consumed', consumed_at = ?, consumed_key_fingerprint = ? WHERE nonce = ?",
-            (now, key_fingerprint, nonce),
+            "UPDATE gate_challenges SET state = 'consumed', consumed_at = ?, consumed_key_fingerprint = ?, consumed_counter = ? WHERE nonce = ?",
+            (now, key_fingerprint, counter, nonce),
         )
         conn.execute(
             "INSERT INTO gate_key_counters (key_fingerprint, last_counter, updated_at) VALUES (?, ?, ?) "
