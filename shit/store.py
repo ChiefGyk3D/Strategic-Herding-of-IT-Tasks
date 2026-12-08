@@ -2194,7 +2194,7 @@ def transition_task(
     return after
 
 
-def add_record(conn, kind, record, body_sha256, body_size, check=None):
+def add_record(conn, kind, record, body_sha256, body_size, check=None, *, clock=None):
     """Index a record body and write its event, in one transaction (a `handoff` has no event, only the row).
 
     `record` holds the id, task id, actor and creation time of the body. `check(task)` runs inside the
@@ -2202,13 +2202,15 @@ def add_record(conn, kind, record, body_sha256, body_size, check=None):
     _kind_or_reject(kind, RECORD_KINDS)
     if kind == "task":
         raise ShitError(REJECTED)  # a task's index row is written by create_task
-    record_id, task_id = (
-        _slug_or_reject(record.get("id")),
-        _slug_or_reject(record.get("task_id")),
-    )
-    actor, stamp = record.get("actor"), record.get("created_at")
-    _digest_or_reject(body_sha256, body_size)
-    with write_transaction(conn):
+    with write_transaction(conn, clock=clock):
+        if callable(record):
+            record, body_sha256, body_size = record(conn.locked_now)
+        record_id, task_id = (
+            _slug_or_reject(record.get("id")),
+            _slug_or_reject(record.get("task_id")),
+        )
+        actor, stamp = record.get("actor"), record.get("created_at")
+        _digest_or_reject(body_sha256, body_size)
         current = _task_row(conn, task_id)
         if current is None:
             raise ShitError(PRECONDITION)

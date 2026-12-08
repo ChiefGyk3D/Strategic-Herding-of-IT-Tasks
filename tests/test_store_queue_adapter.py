@@ -314,6 +314,77 @@ class FlowTests(AdapterCase):
 
 
 class RecordRulesTests(AdapterCase):
+    def test_record_clocks_follow_interleaved_writer(self):
+        from shit import commands
+
+        self.task("a", enqueue=False)
+        (self.repo / "proof.txt").write_text("proof")
+        self.record("a", "report", "prior")
+        store_tasks.transition(
+            self.proj, "a", "running", "wrapper", "start", now=self.tick()
+        )
+        store_tasks.transition(
+            self.proj, "a", "review", "wrapper", "submit", now=self.tick()
+        )
+        calls = (
+            (
+                "evidence",
+                lambda: store_tasks.add_evidence(
+                    self.proj,
+                    task_id="a",
+                    evidence_id="e1",
+                    path="proof.txt",
+                    description="proof",
+                    actor="human",
+                ),
+            ),
+            (
+                "report",
+                lambda: store_tasks.add_report(
+                    self.proj,
+                    task_id="a",
+                    report_id="r1",
+                    outcome="success",
+                    summary="ok",
+                    evidence_ids=[],
+                    actor="human",
+                ),
+            ),
+            (
+                "review",
+                lambda: store_tasks.add_review(
+                    self.proj,
+                    task_id="a",
+                    review_id="v1",
+                    report_id="prior",
+                    verdict="pass",
+                    summary="ok",
+                    actor="human",
+                ),
+            ),
+            (
+                "decision",
+                lambda: store_tasks.add_decision(
+                    self.proj,
+                    task_id="a",
+                    decision_id="d1",
+                    status="accepted",
+                    question="Q?",
+                    choice="Yes",
+                    rationale="Reason",
+                    actor="human",
+                ),
+            ),
+        )
+        for kind, call in calls:
+            with (
+                self.subTest(kind=kind),
+                mock.patch.object(commands, "_now", return_value=at(0)),
+                mock.patch.object(store_tasks, "_now", return_value=at(200)),
+            ):
+                self.assertEqual(call()["created_at"], at(200))
+        self.consistent()
+
     def record(self, task_id, kind, rid, **kwargs):
         stamp = self.tick()
         if kind == "report":

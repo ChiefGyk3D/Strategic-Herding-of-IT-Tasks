@@ -9,9 +9,18 @@ from ._text import check_text
 from .errors import CONFINEMENT, INPUT_LIMIT, REJECTED, ContractError, ShitError
 
 MAX_EVIDENCE_BYTES = 16 * 1024 * 1024
-DIRS = {"evidence": "evidence", "report": "reports", "review": "reviews", "decision": "decisions"}
-EVENT = {"evidence": "evidence_recorded", "report": "report_recorded", "review": "review_recorded",
-         "decision": "decision_recorded"}
+DIRS = {
+    "evidence": "evidence",
+    "report": "reports",
+    "review": "reviews",
+    "decision": "decisions",
+}
+EVENT = {
+    "evidence": "evidence_recorded",
+    "report": "report_recorded",
+    "review": "review_recorded",
+    "decision": "decision_recorded",
+}
 KINDS_ORDER = ("evidence", "report", "review", "decision")
 
 
@@ -30,7 +39,13 @@ def _text(value):
 
 
 def _rel_parts(rel):
-    if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel:
+    if (
+        not isinstance(rel, str)
+        or not rel
+        or rel.startswith("/")
+        or "\\" in rel
+        or "\x00" in rel
+    ):
         raise ShitError(CONFINEMENT)
     if len(rel) > 500:
         raise ShitError(INPUT_LIMIT)
@@ -76,40 +91,54 @@ def hash_file(repo_fd, rel):
 
 
 def _base(kind, rid, task_id, actor, now, **fields):
-    return {"schema": kind, "schema_version": 1, "id": rid, "task_id": task_id,
-            "created_at": now or _now(), "actor": actor, **fields}
+    return {
+        "schema": kind,
+        "schema_version": 1,
+        "id": rid,
+        "task_id": task_id,
+        "created_at": now,
+        "actor": actor,
+        **fields,
+    }
 
 
 def new_task(*args, **kwargs):
     from .store_tasks import new_task as operation
+
     return operation(*args, **kwargs)
 
 
 def show(*args, **kwargs):
     from .store_tasks import show as operation
+
     return operation(*args, **kwargs)
 
 
 def add_evidence(*args, **kwargs):
     from .store_tasks import add_evidence as operation
+
     return operation(*args, **kwargs)
 
 
 def add_report(*args, **kwargs):
     from .store_tasks import add_report as operation
+
     return operation(*args, **kwargs)
 
 
 def add_review(*args, **kwargs):
     from .store_tasks import add_review as operation
+
     return operation(*args, **kwargs)
 
 
 def add_decision(*args, **kwargs):
     from .store_tasks import add_decision as operation
+
     return operation(*args, **kwargs)
 
 
 def close_task(*args, **kwargs):
     from .store_tasks import close_task as operation
+
     return operation(*args, **kwargs)

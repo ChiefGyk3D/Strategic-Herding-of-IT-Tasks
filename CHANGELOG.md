@@ -1,5 +1,7 @@
 # Changelog
 
+- Read record creation timestamps under the store write lock.
+
 
 - Read task lifecycle timestamps under the store write lock.
 - Read the real clock for enqueue and queue maintenance after acquiring the write lock.

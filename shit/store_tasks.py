@@ -3,8 +3,8 @@
 This is the store adapter layer: a caller that used `task.create_task`, `task.transition` or one of the `commands`
 functions finds the same name and arguments here and gets the same result and the same exit codes.
 
-A record BODY is still a file under `.shit/`, written to its final name before the database transaction and compared
-with its digest in the records index after it. The index row, the event and (for a task) the state change are one
+A record BODY is still a file under `.shit/`, written to its final name inside the database transaction before indexing and compared
+with its digest in the records index after commit. The index row, the event and (for a task) the state change are one
 `store` write transaction, so a crash leaves either all of them or only a body file with no index row. A repeated
 call adopts such a body: the bytes on disk win, as in the file protocol. A task body holds the task as created; its
 state, owner, history and times come from the database, and `get_task` joins the two.
@@ -382,33 +382,43 @@ def show(project, kind, record_id, *, busy_timeout_ms=None):
 
 
 def _add(project, kind, record, check, busy_timeout_ms):
-    data = artifacts.dump(kind, record)
-    task_id, record_id = record["task_id"], record["id"]
+    record_id = record["id"]
     _body_path(kind, record_id)
 
     def run():
         conn = _connect(project, False, busy_timeout_ms, write=True)
         try:
-            task = store.get_task(conn, task_id)
-            if task is None:
-                raise ShitError(PRECONDITION)
-            if task["state"] == "closed":
-                raise ShitError(ILLEGAL_TRANSITION)
-            if store.get_record(conn, kind, record_id) is not None:
-                raise ShitError(USAGE)
-            existing = _publish(project, kind, record_id, data)
-            if _digest(existing) != _digest(data):
-                raise ShitError(REJECTED)
-            current = artifacts.load(kind, existing)
-            sha256, size = _digest(existing)
-            _fault("body-published")
+            current = None
+
+            def prepare(stamp):
+                nonlocal current
+                task = store.get_task(conn, record["task_id"])
+                if task is None:
+                    raise ShitError(PRECONDITION)
+                if task["state"] == "closed":
+                    raise ShitError(ILLEGAL_TRANSITION)
+                if store.get_record(conn, kind, record_id) is not None:
+                    raise ShitError(USAGE)
+                image = {**record, "created_at": stamp}
+                data = artifacts.dump(kind, image)
+                existing = _publish(project, kind, record_id, data)
+                if _digest(existing) != _digest(data):
+                    raise ShitError(REJECTED)
+                current = artifacts.load(kind, existing)
+                sha256, size = _digest(existing)
+                _fault("body-published")
+                return current, sha256, size
+
             store.add_record(
                 conn,
                 kind,
-                current,
-                sha256,
-                size,
+                prepare,
+                None,
+                None,
                 check=lambda row: check(conn, row, current),
+                clock=_now
+                if record["created_at"] is None
+                else lambda: record["created_at"],
             )
             audit_export.after_commit(project, conn)
             _fault("committed")
@@ -569,7 +579,6 @@ def add_decision(
         rationale=rationale,
         **extra,
     )
-    artifacts.validate("decision", record)
     if status == "accepted" and actor != "human":
         raise ShitError(HUMAN_APPROVAL)
 
