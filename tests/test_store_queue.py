@@ -678,6 +678,45 @@ class OperationTests(Base):
         self.assertEqual(self.count("queue_entries"), before)
         self.consistent()
 
+    def test_enqueue_and_maintenance_read_clock_in_write_transaction(self):
+        self.task("a", enqueue=False)
+        audit_export.sync(self.proj, self.conn, accept=True)
+        for name, operation in (
+            ("enqueue", lambda: store_queue.enqueue(self.proj, "a", "human")),
+            ("status", lambda: store_queue.status(self.proj)),
+            ("lease", lambda: store_queue.lease(self.proj, "a")),
+        ):
+            with self.subTest(operation=name):
+                observed = []
+                original = store.write_transaction
+
+                active = []
+
+                def clock(observed=observed, active=active):
+                    observed.append(active[0].in_transaction if active else False)
+                    return at(200)
+
+                import contextlib
+
+                @contextlib.contextmanager
+                def transaction(conn, active=active, original=original, **kwargs):
+                    active.append(conn)
+                    try:
+                        with original(conn, **kwargs):
+                            yield conn
+                    finally:
+                        active.pop()
+
+                with (
+                    mock.patch.object(store_queue, "_now", side_effect=clock),
+                    mock.patch.object(
+                        store, "write_transaction", side_effect=transaction
+                    ),
+                ):
+                    operation()
+                self.assertEqual(observed, [True])
+        self.consistent()
+
     def test_clock_is_read_under_the_write_lock(self):
         self.task("a")
         self.task("b")

@@ -3267,20 +3267,30 @@ def _begin(conn, now, met):
 # -- the operations -------------------------------------------------------------------------------------------
 
 
-def queue_maintain(conn, now, *, config=None, met=None):
+def queue_maintain(conn, now, *, config=None, met=None, clock=None):
     """Apply expiry and promotion now, in one transaction (`queue_*` operations do the same before their own step)."""
-    _options(now, config, None)
-    with write_transaction(conn):
+    if clock is None:
+        _options(now, config, None)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            _options(now, config, None)
         _begin(conn, now, met)
 
 
-def queue_enqueue(conn, task_id, actor, now, *, config=None, met=None, key=None):
+def queue_enqueue(
+    conn, task_id, actor, now, *, config=None, met=None, key=None, clock=None
+):
     """Put an open task into the queue as `waiting` or `ready`. A task id is enqueued once, ever (Q-RES-01)."""
     if actor not in ("human", "wrapper"):
         raise ShitError(HUMAN_APPROVAL)
     _slug_or_reject(task_id)
-    _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            _options(now, config, key)
         previous = _keyed(conn, key, task_id, ("enqueued",))
         if previous is not None:
             return _entry_state(conn, previous)

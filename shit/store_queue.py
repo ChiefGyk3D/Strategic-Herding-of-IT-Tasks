@@ -115,11 +115,19 @@ def enqueue(project, task_id, actor, *, now=None, config=None, busy_timeout_ms=N
     return _run(
         project,
         lambda conn, at, key, met: store.queue_enqueue(
-            conn, task_id, actor, at, config=config, met=met, key=key
+            conn,
+            task_id,
+            actor,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
         ),
         now,
         config,
         busy_timeout_ms,
+        locked_clock=True,
     )
 
 
@@ -431,22 +439,26 @@ def status(
     """Per-task queue state after maintenance (expiry and promotion are written first, in one transaction)."""
 
     def call(conn, at, key, met):
-        store.queue_maintain(conn, at, config=config, met=met)
+        store.queue_maintain(
+            conn, at, config=config, met=met, clock=_now if at is None else None
+        )
         return store.queue_snapshot(
             conn, met, include_lease_id=include_lease_id, include_seq=include_seq
         )
 
-    return _run(project, call, now, config, busy_timeout_ms)
+    return _run(project, call, now, config, busy_timeout_ms, locked_clock=True)
 
 
 def lease(project, task_id, *, now=None, config=None, busy_timeout_ms=None):
     """Read one task after applying queue maintenance."""
 
     def call(conn, at, key, met):
-        store.queue_maintain(conn, at, config=config, met=met)
+        store.queue_maintain(
+            conn, at, config=config, met=met, clock=_now if at is None else None
+        )
         return store.queue_lease(conn, task_id)
 
-    return _run(project, call, now, config, busy_timeout_ms)
+    return _run(project, call, now, config, busy_timeout_ms, locked_clock=True)
 
 
 def current_lease(project, task_id, *, busy_timeout_ms=None):
