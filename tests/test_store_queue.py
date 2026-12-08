@@ -43,8 +43,18 @@ def code_of(func, *args, **kwargs):
 
 
 def task_dict(task_id, now):
-    return {"schema": "task", "schema_version": 1, "id": task_id, "title": "Title", "summary": "Summary",
-            "state": "open", "owner": "human", "created_at": now, "updated_at": now, "history": []}
+    return {
+        "schema": "task",
+        "schema_version": 1,
+        "id": task_id,
+        "title": "Title",
+        "summary": "Summary",
+        "state": "open",
+        "owner": "human",
+        "created_at": now,
+        "updated_at": now,
+        "history": [],
+    }
 
 
 def reached_all(edge):
@@ -105,12 +115,19 @@ class Base(unittest.TestCase):
         stamp = self.tick()
         task = task_dict(task_id, stamp)
         data = records.dump_task(task)
-        store.create_task(self.conn, task, "human", hashlib.sha256(data).hexdigest(), len(data))
+        store.create_task(
+            self.conn, task, "human", hashlib.sha256(data).hexdigest(), len(data)
+        )
         if enqueue:
             store.queue_enqueue(self.conn, task_id, actor, self.tick())
 
     def claim(self, task_id, step="draft", worker="w1", kind="ai", **kwargs):
-        request = {"task_id": task_id, "step": step, "worker": worker, "worker_kind": kind}
+        request = {
+            "task_id": task_id,
+            "step": step,
+            "worker": worker,
+            "worker_kind": kind,
+        }
         return store.queue_claim(self.conn, request, self.tick(), **kwargs)
 
     def running(self, task_id, step="draft", **kwargs):
@@ -120,13 +137,19 @@ class Base(unittest.TestCase):
 
     @staticmethod
     def present(lease):
-        return {"task_id": lease["task_id"], "lease_id": lease["lease_id"], "generation": lease["generation"]}
+        return {
+            "task_id": lease["task_id"],
+            "lease_id": lease["lease_id"],
+            "generation": lease["generation"],
+        }
 
     def state(self, task_id):
         return store.queue_state(self.conn, task_id)
 
     def lifecycle(self, task_id):
-        return self.conn.execute("SELECT state FROM tasks WHERE id = ?", (task_id,)).fetchone()[0]
+        return self.conn.execute(
+            "SELECT state FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()[0]
 
     def count(self, table):
         return self.conn.execute("SELECT count(*) FROM " + table).fetchone()[0]
@@ -138,18 +161,24 @@ class FlowTests(Base):
         self.assertEqual(self.state("t1")["state"], "ready")
         self.consistent()
         lease = self.claim("t1", worker="alice", kind="human")
-        self.assertEqual((lease["generation"], lease["renewals"], lease["step"]), (1, 0, "draft"))
+        self.assertEqual(
+            (lease["generation"], lease["renewals"], lease["step"]), (1, 0, "draft")
+        )
         self.assertEqual(self.state("t1")["state"], "dispatched")
         self.assertEqual(self.lifecycle("t1"), "open")
         self.consistent()
         store.queue_start(self.conn, self.present(lease), self.tick())
-        self.assertEqual((self.state("t1")["state"], self.lifecycle("t1")), ("running", "running"))
+        self.assertEqual(
+            (self.state("t1")["state"], self.lifecycle("t1")), ("running", "running")
+        )
         self.consistent()
         renewed = store.queue_renew(self.conn, self.present(lease), self.tick())
         self.assertEqual(renewed["renewals"], 1)
         self.consistent()
         store.queue_submit(self.conn, self.present(lease), self.tick())
-        self.assertEqual((self.state("t1")["state"], self.lifecycle("t1")), ("review", "review"))
+        self.assertEqual(
+            (self.state("t1")["state"], self.lifecycle("t1")), ("review", "review")
+        )
         self.assertEqual(self.count("leases"), 0)
         self.consistent()
 
@@ -177,28 +206,68 @@ class OperationTests(Base):
 
     def test_enqueue_refusals(self):
         self.task("a", enqueue=False)
-        self.assertEqual(code_of(store.queue_enqueue, self.conn, "a", "model", self.tick()), errors.HUMAN_APPROVAL)
-        self.assertEqual(code_of(store.queue_enqueue, self.conn, "Bad Id", "human", self.tick()), errors.REJECTED)
-        self.assertEqual(code_of(store.queue_enqueue, self.conn, "ghost", "human", self.tick()), errors.PRECONDITION)
+        self.assertEqual(
+            code_of(store.queue_enqueue, self.conn, "a", "model", self.tick()),
+            errors.HUMAN_APPROVAL,
+        )
+        self.assertEqual(
+            code_of(store.queue_enqueue, self.conn, "Bad Id", "human", self.tick()),
+            errors.REJECTED,
+        )
+        self.assertEqual(
+            code_of(store.queue_enqueue, self.conn, "ghost", "human", self.tick()),
+            errors.PRECONDITION,
+        )
         store.queue_enqueue(self.conn, "a", "human", self.tick())
-        self.assertEqual(code_of(store.queue_enqueue, self.conn, "a", "human", self.tick()), errors.REJECTED)
+        self.assertEqual(
+            code_of(store.queue_enqueue, self.conn, "a", "human", self.tick()),
+            errors.REJECTED,
+        )
         self.task("b", enqueue=False)
         store.transition_task(self.conn, "b", "failed", "human", "no", self.tick())
-        self.assertEqual(code_of(store.queue_enqueue, self.conn, "b", "human", self.tick()), errors.ILLEGAL_TRANSITION)
-        self.assertEqual(code_of(store.queue_enqueue, self.conn, "a", "human", "not a stamp"), errors.REJECTED)
+        self.assertEqual(
+            code_of(store.queue_enqueue, self.conn, "b", "human", self.tick()),
+            errors.ILLEGAL_TRANSITION,
+        )
+        self.assertEqual(
+            code_of(store.queue_enqueue, self.conn, "a", "human", "not a stamp"),
+            errors.REJECTED,
+        )
         self.consistent()
 
     def test_claim_needs_a_ready_task_and_exact_fields(self):
         self.task("a")
         request = {"task_id": "a", "step": "draft", "worker": "w1", "worker_kind": "ai"}
-        for bad in ({**request, "lease_id": "x" * 32}, {**request, "timestamp": at(1)}, {"task_id": "a"}, None):
-            self.assertEqual(code_of(store.queue_claim, self.conn, bad, self.tick()), errors.USAGE)
-        for bad in ({**request, "step": "nope"}, {**request, "worker": "Bad Worker"}, {**request, "worker_kind": "bot"}):
-            self.assertEqual(code_of(store.queue_claim, self.conn, bad, self.tick()), errors.USAGE)
-        self.assertEqual(code_of(store.queue_claim, self.conn, {**request, "task_id": "ghost"}, self.tick()),
-                         errors.PRECONDITION)
+        for bad in (
+            {**request, "lease_id": "x" * 32},
+            {**request, "timestamp": at(1)},
+            {"task_id": "a"},
+            None,
+        ):
+            self.assertEqual(
+                code_of(store.queue_claim, self.conn, bad, self.tick()), errors.USAGE
+            )
+        for bad in (
+            {**request, "step": "nope"},
+            {**request, "worker": "Bad Worker"},
+            {**request, "worker_kind": "bot"},
+        ):
+            self.assertEqual(
+                code_of(store.queue_claim, self.conn, bad, self.tick()), errors.USAGE
+            )
+        self.assertEqual(
+            code_of(
+                store.queue_claim,
+                self.conn,
+                {**request, "task_id": "ghost"},
+                self.tick(),
+            ),
+            errors.PRECONDITION,
+        )
         self.claim("a")
-        self.assertEqual(code_of(self.claim, "a"), errors.ILLEGAL_TRANSITION)  # one live lease per task
+        self.assertEqual(
+            code_of(self.claim, "a"), errors.ILLEGAL_TRANSITION
+        )  # one live lease per task
         self.assertEqual(self.count("leases"), 1)
         self.consistent()
 
@@ -209,9 +278,13 @@ class OperationTests(Base):
         store.queue_enqueue(self.conn, "b", "human", self.tick())
         self.assertEqual(code_of(self.claim, "b"), errors.ILLEGAL_TRANSITION)
         entries = self.count("queue_entries")
-        lease = self.claim("b", met=reached_all)  # promotion and the claim in one transaction
+        lease = self.claim(
+            "b", met=reached_all
+        )  # promotion and the claim in one transaction
         self.assertEqual(lease["generation"], 1)
-        self.assertEqual(self.count("queue_entries"), entries + 2)  # the `ready` entry and the claim
+        self.assertEqual(
+            self.count("queue_entries"), entries + 2
+        )  # the `ready` entry and the claim
         self.consistent()
 
     def test_presented_lease_must_match(self):
@@ -220,15 +293,46 @@ class OperationTests(Base):
         wrong_id = {**self.present(lease), "lease_id": "0" * 32}
         wrong_gen = {**self.present(lease), "generation": 2}
         for bad in (wrong_id, wrong_gen):
-            for op in (store.queue_start, store.queue_renew, store.queue_release, store.queue_submit, store.queue_fail):
-                self.assertEqual(code_of(op, self.conn, bad, self.tick()), errors.LEASE_REFUSED, op.__name__)
-        self.assertEqual(code_of(store.queue_hold, self.conn, wrong_id, "owner", "r", "i", self.tick()),
-                         errors.LEASE_REFUSED)
-        self.assertEqual(code_of(store.queue_start, self.conn, {"task_id": "a"}, self.tick()), errors.USAGE)
-        self.assertEqual(code_of(store.queue_start, self.conn, {**self.present(lease), "generation": "1"}, self.tick()),
-                         errors.USAGE)
-        self.assertEqual(code_of(store.queue_start, self.conn, {**self.present(lease), "task_id": "ghost"}, self.tick()),
-                         errors.PRECONDITION)
+            for op in (
+                store.queue_start,
+                store.queue_renew,
+                store.queue_release,
+                store.queue_submit,
+                store.queue_fail,
+            ):
+                self.assertEqual(
+                    code_of(op, self.conn, bad, self.tick()),
+                    errors.LEASE_REFUSED,
+                    op.__name__,
+                )
+        self.assertEqual(
+            code_of(
+                store.queue_hold, self.conn, wrong_id, "owner", "r", "i", self.tick()
+            ),
+            errors.LEASE_REFUSED,
+        )
+        self.assertEqual(
+            code_of(store.queue_start, self.conn, {"task_id": "a"}, self.tick()),
+            errors.USAGE,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_start,
+                self.conn,
+                {**self.present(lease), "generation": "1"},
+                self.tick(),
+            ),
+            errors.USAGE,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_start,
+                self.conn,
+                {**self.present(lease), "task_id": "ghost"},
+                self.tick(),
+            ),
+            errors.PRECONDITION,
+        )
         self.assertEqual(self.state("a")["state"], "dispatched")
         self.consistent()
 
@@ -237,57 +341,121 @@ class OperationTests(Base):
         first = self.claim("a")
         store.queue_release(self.conn, self.present(first), self.tick())
         second = self.claim("a")
-        self.assertEqual(code_of(store.queue_release, self.conn, self.present(first), self.tick()), errors.LEASE_REFUSED)
+        self.assertEqual(
+            code_of(store.queue_release, self.conn, self.present(first), self.tick()),
+            errors.LEASE_REFUSED,
+        )
         self.assertEqual(self.state("a")["lease"]["lease_id"], second["lease_id"])
         self.consistent()
 
     def test_release_of_a_running_task_and_submit_of_a_dispatched_one_are_refused(self):
         self.task("a")
         lease = self.claim("a")
-        self.assertEqual(code_of(store.queue_submit, self.conn, self.present(lease), self.tick()), errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(store.queue_submit, self.conn, self.present(lease), self.tick()),
+            errors.ILLEGAL_TRANSITION,
+        )
         store.queue_start(self.conn, self.present(lease), self.tick())
-        self.assertEqual(code_of(store.queue_release, self.conn, self.present(lease), self.tick()), errors.ILLEGAL_TRANSITION)
-        self.assertEqual(code_of(store.queue_start, self.conn, self.present(lease), self.tick()), errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(store.queue_release, self.conn, self.present(lease), self.tick()),
+            errors.ILLEGAL_TRANSITION,
+        )
+        self.assertEqual(
+            code_of(store.queue_start, self.conn, self.present(lease), self.tick()),
+            errors.ILLEGAL_TRANSITION,
+        )
         self.consistent()
 
     def test_renewal_bounds(self):
         self.task("a")
-        config = {"lease_ttl_seconds": 60, "lease_max_seconds": 150, "lease_max_renewals": 5}
+        config = {
+            "lease_ttl_seconds": 60,
+            "lease_max_seconds": 150,
+            "lease_max_renewals": 5,
+        }
         lease = self.claim("a", config=config)
-        renewed = store.queue_renew(self.conn, self.present(lease), self.tick(), config=config)
-        self.assertEqual((renewed["renewals"], renewed["expires_at"]), (1, store._plus(lease["expires_at"], 60)))
+        renewed = store.queue_renew(
+            self.conn, self.present(lease), self.tick(), config=config
+        )
+        self.assertEqual(
+            (renewed["renewals"], renewed["expires_at"]),
+            (1, store._plus(lease["expires_at"], 60)),
+        )
         # The total length is capped at 150 seconds from the claim: the next renewal is clipped, the one after refused.
-        third = store.queue_renew(self.conn, self.present(lease), self.tick(), config=config)
+        third = store.queue_renew(
+            self.conn, self.present(lease), self.tick(), config=config
+        )
         self.assertEqual(third["expires_at"], store._plus(lease["claimed_at"], 150))
-        self.assertEqual(code_of(store.queue_renew, self.conn, self.present(lease), self.tick(), config=config),
-                         errors.LEASE_REFUSED)
+        self.assertEqual(
+            code_of(
+                store.queue_renew,
+                self.conn,
+                self.present(lease),
+                self.tick(),
+                config=config,
+            ),
+            errors.LEASE_REFUSED,
+        )
         self.consistent()
         self.task("b")
-        capped = {"lease_ttl_seconds": 600, "lease_max_seconds": 6000, "lease_max_renewals": 1}
+        capped = {
+            "lease_ttl_seconds": 600,
+            "lease_max_seconds": 6000,
+            "lease_max_renewals": 1,
+        }
         other = self.claim("b", config=capped)
         store.queue_renew(self.conn, self.present(other), self.tick(), config=capped)
-        self.assertEqual(code_of(store.queue_renew, self.conn, self.present(other), self.tick(), config=capped),
-                         errors.LEASE_REFUSED)
+        self.assertEqual(
+            code_of(
+                store.queue_renew,
+                self.conn,
+                self.present(other),
+                self.tick(),
+                config=capped,
+            ),
+            errors.LEASE_REFUSED,
+        )
         self.consistent()
 
     def test_hold_and_fail_end_the_lease_and_a_human_reopens(self):
         self.task("a")
         lease = self.running("a")
-        store.queue_hold(self.conn, self.present(lease), "owner", "Waiting for an answer.", "issue-1", self.tick())
-        self.assertEqual((self.state("a")["state"], self.lifecycle("a")), ("hold-owner", "blocked"))
-        row = self.conn.execute("SELECT blocked_reason, blocking_item FROM tasks WHERE id = 'a'").fetchone()
+        store.queue_hold(
+            self.conn,
+            self.present(lease),
+            "owner",
+            "Waiting for an answer.",
+            "issue-1",
+            self.tick(),
+        )
+        self.assertEqual(
+            (self.state("a")["state"], self.lifecycle("a")), ("hold-owner", "blocked")
+        )
+        row = self.conn.execute(
+            "SELECT blocked_reason, blocking_item FROM tasks WHERE id = 'a'"
+        ).fetchone()
         self.assertEqual(tuple(row), ("Waiting for an answer.", "issue-1"))
         self.assertEqual(self.count("leases"), 0)
         self.consistent()
-        self.assertEqual(code_of(store.queue_reopen, self.conn, "a", "wrapper", "go", self.tick()),
-                         errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(store.queue_reopen, self.conn, "a", "wrapper", "go", self.tick()),
+            errors.ILLEGAL_TRANSITION,
+        )
         store.queue_reopen(self.conn, "a", "human", "Answered.", self.tick())
-        self.assertEqual((self.state("a")["state"], self.lifecycle("a")), ("ready", "open"))
-        self.assertIsNone(self.conn.execute("SELECT blocked_reason FROM tasks WHERE id = 'a'").fetchone()[0])
+        self.assertEqual(
+            (self.state("a")["state"], self.lifecycle("a")), ("ready", "open")
+        )
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT blocked_reason FROM tasks WHERE id = 'a'"
+            ).fetchone()[0]
+        )
         self.consistent()
         second = self.running("a")
         store.queue_fail(self.conn, self.present(second), self.tick())
-        self.assertEqual((self.state("a")["state"], self.lifecycle("a")), ("failed", "failed"))
+        self.assertEqual(
+            (self.state("a")["state"], self.lifecycle("a")), ("failed", "failed")
+        )
         store.queue_reopen(self.conn, "a", "human", "Try again.", self.tick())
         self.assertEqual(self.state("a")["state"], "ready")
         self.consistent()
@@ -297,8 +465,17 @@ class OperationTests(Base):
         self.task("b")
         first, second = self.claim("a"), self.claim("b")
         store.queue_fail(self.conn, self.present(first), self.tick())
-        store.queue_hold(self.conn, self.present(second), "ci", "A check is red.", "check-1", self.tick())
-        self.assertEqual((self.lifecycle("a"), self.lifecycle("b")), ("failed", "blocked"))
+        store.queue_hold(
+            self.conn,
+            self.present(second),
+            "ci",
+            "A check is red.",
+            "check-1",
+            self.tick(),
+        )
+        self.assertEqual(
+            (self.lifecycle("a"), self.lifecycle("b")), ("failed", "blocked")
+        )
         self.assertEqual(self.state("b")["state"], "hold-ci")
         self.consistent()
 
@@ -306,12 +483,43 @@ class OperationTests(Base):
         self.task("a")
         lease = self.claim("a")
         before = self.count("queue_entries")
-        self.assertEqual(code_of(store.queue_hold, self.conn, self.present(lease), "other", "r", "i", self.tick()), errors.USAGE)
+        self.assertEqual(
+            code_of(
+                store.queue_hold,
+                self.conn,
+                self.present(lease),
+                "other",
+                "r",
+                "i",
+                self.tick(),
+            ),
+            errors.USAGE,
+        )
         for reason in ("", "bad" + chr(0) + "text", "tab" + chr(9) + "here", 5):
-            self.assertEqual(code_of(store.queue_hold, self.conn, self.present(lease), "owner", reason, "i", self.tick()),
-                             errors.REJECTED)
-        self.assertEqual(code_of(store.queue_hold, self.conn, self.present(lease), "owner", "x" * 501, "i", self.tick()),
-                         errors.REJECTED)
+            self.assertEqual(
+                code_of(
+                    store.queue_hold,
+                    self.conn,
+                    self.present(lease),
+                    "owner",
+                    reason,
+                    "i",
+                    self.tick(),
+                ),
+                errors.REJECTED,
+            )
+        self.assertEqual(
+            code_of(
+                store.queue_hold,
+                self.conn,
+                self.present(lease),
+                "owner",
+                "x" * 501,
+                "i",
+                self.tick(),
+            ),
+            errors.REJECTED,
+        )
         self.assertEqual(self.count("queue_entries"), before)
         self.consistent()
 
@@ -320,11 +528,28 @@ class OperationTests(Base):
         config = {"max_attempts": 1}
         lease = self.running("a")
         store.queue_fail(self.conn, self.present(lease), self.tick())
-        self.assertEqual(code_of(store.queue_reopen, self.conn, "a", "human", "again", self.tick(), config=config),
-                         errors.HUMAN_APPROVAL)
+        self.assertEqual(
+            code_of(
+                store.queue_reopen,
+                self.conn,
+                "a",
+                "human",
+                "again",
+                self.tick(),
+                config=config,
+            ),
+            errors.HUMAN_APPROVAL,
+        )
         seen = []
-        store.queue_reopen(self.conn, "a", "human", "again", self.tick(), config=config,
-                           decided=lambda stamp: seen.append(stamp) or True)
+        store.queue_reopen(
+            self.conn,
+            "a",
+            "human",
+            "again",
+            self.tick(),
+            config=config,
+            decided=lambda stamp: seen.append(stamp) or True,
+        )
         self.assertEqual(len(seen), 1)
         self.assertEqual(self.state("a")["state"], "ready")
         self.consistent()
@@ -332,41 +557,80 @@ class OperationTests(Base):
     def test_complete_needs_review_approval_and_the_check(self):
         self.task("a")
         lease = self.running("a")
-        self.assertEqual(code_of(store.queue_complete, self.conn, "a", "human", "done", self.tick()),
-                         errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(store.queue_complete, self.conn, "a", "human", "done", self.tick()),
+            errors.ILLEGAL_TRANSITION,
+        )
         store.queue_submit(self.conn, self.present(lease), self.tick())
-        self.assertEqual(code_of(store.queue_complete, self.conn, "a", "human", "done", self.tick()),
-                         errors.ILLEGAL_TRANSITION)  # review, not yet approved
+        self.assertEqual(
+            code_of(store.queue_complete, self.conn, "a", "human", "done", self.tick()),
+            errors.ILLEGAL_TRANSITION,
+        )  # review, not yet approved
         store.transition_task(self.conn, "a", "approved", "human", "ok", self.tick())
         self.consistent()
-        self.assertEqual(code_of(store.queue_complete, self.conn, "a", "model", "done", self.tick()),
-                         errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(store.queue_complete, self.conn, "a", "model", "done", self.tick()),
+            errors.ILLEGAL_TRANSITION,
+        )
 
         def refuse(row):
             raise ShitError(errors.PRECONDITION)
 
-        self.assertEqual(code_of(store.queue_complete, self.conn, "a", "human", "done", self.tick(), check=refuse),
-                         errors.PRECONDITION)
+        self.assertEqual(
+            code_of(
+                store.queue_complete,
+                self.conn,
+                "a",
+                "human",
+                "done",
+                self.tick(),
+                check=refuse,
+            ),
+            errors.PRECONDITION,
+        )
         seen = []
-        store.queue_complete(self.conn, "a", "human", "done", self.tick(), check=seen.append)
+        store.queue_complete(
+            self.conn, "a", "human", "done", self.tick(), check=seen.append
+        )
         self.assertEqual(seen[0]["state"], "approved")
-        self.assertEqual((self.state("a")["state"], self.lifecycle("a")), ("done", "closed"))
+        self.assertEqual(
+            (self.state("a")["state"], self.lifecycle("a")), ("done", "closed")
+        )
         self.consistent()
-        self.assertEqual(code_of(store.queue_reopen, self.conn, "a", "human", "x", self.tick()), errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(store.queue_reopen, self.conn, "a", "human", "x", self.tick()),
+            errors.ILLEGAL_TRANSITION,
+        )
 
     def test_reclaim_is_human_only_and_a_running_lease_ends_failed(self):
         self.task("a")
         self.task("b")
         first, second = self.claim("a"), self.running("b")
-        self.assertEqual(code_of(store.queue_reclaim, self.conn, "a", "wrapper", self.tick()), errors.HUMAN_APPROVAL)
-        self.assertEqual(code_of(store.queue_reclaim, self.conn, "ghost", "human", self.tick()), errors.PRECONDITION)
+        self.assertEqual(
+            code_of(store.queue_reclaim, self.conn, "a", "wrapper", self.tick()),
+            errors.HUMAN_APPROVAL,
+        )
+        self.assertEqual(
+            code_of(store.queue_reclaim, self.conn, "ghost", "human", self.tick()),
+            errors.PRECONDITION,
+        )
         store.queue_reclaim(self.conn, "a", "human", self.tick())
         store.queue_reclaim(self.conn, "b", "human", self.tick())
-        self.assertEqual(self.state("a")["state"], "ready")  # a dispatched lease goes back to ready
-        self.assertEqual((self.state("b")["state"], self.lifecycle("b")), ("failed", "failed"))  # a running one fails
-        self.assertEqual(code_of(store.queue_reclaim, self.conn, "a", "human", self.tick()), errors.PRECONDITION)
+        self.assertEqual(
+            self.state("a")["state"], "ready"
+        )  # a dispatched lease goes back to ready
+        self.assertEqual(
+            (self.state("b")["state"], self.lifecycle("b")), ("failed", "failed")
+        )  # a running one fails
+        self.assertEqual(
+            code_of(store.queue_reclaim, self.conn, "a", "human", self.tick()),
+            errors.PRECONDITION,
+        )
         self.assertEqual(self.count("leases"), 0)
-        self.assertEqual(code_of(store.queue_release, self.conn, self.present(first), self.tick()), errors.LEASE_REFUSED)
+        self.assertEqual(
+            code_of(store.queue_release, self.conn, self.present(first), self.tick()),
+            errors.LEASE_REFUSED,
+        )
         self.assertEqual(second["generation"], 1)
         self.consistent()
 
@@ -378,9 +642,18 @@ class OperationTests(Base):
         # The next operation, by anyone, expires the lease first: the running task fails, in the same transaction.
         other = {"task_id": "b", "step": "draft", "worker": "w2", "worker_kind": "ai"}
         lease_b = store.queue_claim(self.conn, other, later)
-        self.assertEqual((self.state("a")["state"], self.lifecycle("a")), ("failed", "failed"))
-        self.assertEqual(code_of(store.queue_submit, self.conn, self.present(stale), store._plus(later, 1)),
-                         errors.LEASE_REFUSED)
+        self.assertEqual(
+            (self.state("a")["state"], self.lifecycle("a")), ("failed", "failed")
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_submit,
+                self.conn,
+                self.present(stale),
+                store._plus(later, 1),
+            ),
+            errors.LEASE_REFUSED,
+        )
         self.assertEqual(self.state("b")["lease"]["lease_id"], lease_b["lease_id"])
         self.consistent()
 
@@ -395,9 +668,13 @@ class OperationTests(Base):
     def test_a_clock_earlier_than_the_log_fails_closed(self):
         self.task("a")
         before = self.count("queue_entries")
-        self.assertEqual(code_of(store.queue_maintain, self.conn, at(0)), errors.FAILED_CLOSED)
+        self.assertEqual(
+            code_of(store.queue_maintain, self.conn, at(0)), errors.FAILED_CLOSED
+        )
         request = {"task_id": "a", "step": "draft", "worker": "w", "worker_kind": "ai"}
-        self.assertEqual(code_of(store.queue_claim, self.conn, request, at(1)), errors.FAILED_CLOSED)
+        self.assertEqual(
+            code_of(store.queue_claim, self.conn, request, at(1)), errors.FAILED_CLOSED
+        )
         self.assertEqual(self.count("queue_entries"), before)
         self.consistent()
 
@@ -417,7 +694,12 @@ class OperationTests(Base):
 
         def claim(name, task_id):
             try:
-                request = {"task_id": task_id, "step": "draft", "worker": name, "worker_kind": "ai"}
+                request = {
+                    "task_id": task_id,
+                    "step": "draft",
+                    "worker": name,
+                    "worker_kind": "ai",
+                }
                 results[name] = store_queue.claim(self.proj, request, now=None)
             except Exception as exc:  # noqa: BLE001 - report errors from either thread
                 results[name] = exc
@@ -437,7 +719,11 @@ class OperationTests(Base):
         self.assertFalse(y.is_alive())
         self.assertNotIsInstance(results["y"], Exception)
         self.assertNotIsInstance(results["x"], Exception)
-        entry = next(e for e in store.queue_entries(self.conn) if e["kind"] == "claimed" and e["task_id"] == "a")
+        entry = next(
+            e
+            for e in store.queue_entries(self.conn)
+            if e["kind"] == "claimed" and e["task_id"] == "a"
+        )
         self.assertGreaterEqual(entry["timestamp"], at(200))
         self.consistent()
 
@@ -464,7 +750,12 @@ class OperationTests(Base):
 
         def claim_other():
             try:
-                request = {"task_id": "b", "step": "draft", "worker": "y", "worker_kind": "ai"}
+                request = {
+                    "task_id": "b",
+                    "step": "draft",
+                    "worker": "y",
+                    "worker_kind": "ai",
+                }
                 store_queue.claim(self.proj, request)
             except Exception as exc:  # noqa: BLE001 - preserve the thread's result
                 results["y"] = exc
@@ -482,7 +773,65 @@ class OperationTests(Base):
         self.assertFalse(x.is_alive())
         self.assertFalse(y.is_alive())
         self.assertEqual(results, {})
-        entry = next(e for e in store.queue_entries(self.conn) if e["kind"] == "started" and e["task_id"] == "a")
+        entry = next(
+            e
+            for e in store.queue_entries(self.conn)
+            if e["kind"] == "started" and e["task_id"] == "a"
+        )
+        self.assertGreaterEqual(entry["timestamp"], at(200))
+        self.consistent()
+
+    def test_release_clock_is_read_under_the_write_lock(self):
+        self.task("a")
+        self.task("b")
+        lease = self.claim("a")
+        audit_export.sync(self.proj, self.conn, accept=True)
+        clock_read = threading.Event()
+        other_finished = threading.Event()
+        results = {}
+
+        def clock():
+            if threading.current_thread().name == "release-x":
+                clock_read.set()
+                return at(100) if other_finished.wait(1) else at(200)
+            return at(200)
+
+        def release():
+            try:
+                store_queue.release(self.proj, self.present(lease))
+            except Exception as exc:  # noqa: BLE001 - preserve the thread's result
+                results["x"] = exc
+
+        def claim_other():
+            try:
+                request = {
+                    "task_id": "b",
+                    "step": "draft",
+                    "worker": "y",
+                    "worker_kind": "ai",
+                }
+                store_queue.claim(self.proj, request)
+            except Exception as exc:  # noqa: BLE001 - preserve the thread's result
+                results["y"] = exc
+            finally:
+                other_finished.set()
+
+        with mock.patch.object(store_queue, "_now", side_effect=clock):
+            x = threading.Thread(target=release, name="release-x")
+            y = threading.Thread(target=claim_other, name="claim-y")
+            x.start()
+            self.assertTrue(clock_read.wait(5))
+            y.start()
+            x.join(10)
+            y.join(10)
+        self.assertFalse(x.is_alive())
+        self.assertFalse(y.is_alive())
+        self.assertEqual(results, {})
+        entry = next(
+            e
+            for e in store.queue_entries(self.conn)
+            if e["kind"] == "released" and e["task_id"] == "a"
+        )
         self.assertGreaterEqual(entry["timestamp"], at(200))
         self.consistent()
 
@@ -503,13 +852,20 @@ class OperationTests(Base):
 
         def hold():
             try:
-                store_queue.hold(self.proj, self.present(lease), "owner", "Waiting.", "item-1")
+                store_queue.hold(
+                    self.proj, self.present(lease), "owner", "Waiting.", "item-1"
+                )
             except Exception as exc:  # noqa: BLE001 - preserve the thread's result
                 results["x"] = exc
 
         def claim_other():
             try:
-                request = {"task_id": "b", "step": "draft", "worker": "y", "worker_kind": "ai"}
+                request = {
+                    "task_id": "b",
+                    "step": "draft",
+                    "worker": "y",
+                    "worker_kind": "ai",
+                }
                 store_queue.claim(self.proj, request)
             except Exception as exc:  # noqa: BLE001 - preserve the thread's result
                 results["y"] = exc
@@ -527,7 +883,11 @@ class OperationTests(Base):
         self.assertFalse(x.is_alive())
         self.assertFalse(y.is_alive())
         self.assertEqual(results, {})
-        entry = next(e for e in store.queue_entries(self.conn) if e["kind"] == "held" and e["task_id"] == "a")
+        entry = next(
+            e
+            for e in store.queue_entries(self.conn)
+            if e["kind"] == "held" and e["task_id"] == "a"
+        )
         self.assertGreaterEqual(entry["timestamp"], at(200))
         self.consistent()
 
@@ -539,7 +899,9 @@ class OperationTests(Base):
         store.queue_enqueue(self.conn, "a", "human", self.tick())
         self.assertEqual(self.state("b")["state"], "waiting")
         store.queue_maintain(self.conn, self.tick())
-        self.assertEqual(self.state("b")["state"], "waiting")  # nothing reached the milestone
+        self.assertEqual(
+            self.state("b")["state"], "waiting"
+        )  # nothing reached the milestone
         store.queue_maintain(self.conn, self.tick(), met=reached_all)
         self.assertEqual(self.state("b")["state"], "ready")
         self.consistent()
@@ -549,7 +911,10 @@ class OperationTests(Base):
         self.task("b")
         lease = self.running("b")
         store.add_edge(self.conn, "b", "a", "draft")
-        self.assertEqual(code_of(store.queue_submit, self.conn, self.present(lease), self.tick()), errors.PRECONDITION)
+        self.assertEqual(
+            code_of(store.queue_submit, self.conn, self.present(lease), self.tick()),
+            errors.PRECONDITION,
+        )
         store.queue_submit(self.conn, self.present(lease), self.tick(), met=reached_all)
         self.assertEqual(self.state("b")["state"], "review")
         self.consistent()
@@ -561,18 +926,45 @@ class OperationTests(Base):
         store.queue_enqueue(self.conn, "a", "human", self.tick())
         store.queue_enqueue(self.conn, "b", "human", self.tick())
         snap = store.queue_snapshot(self.conn)
-        self.assertEqual((snap["a"]["state"], snap["b"]["state"], snap["b"]["waiting_on"]), ("ready", "waiting", ["a"]))
+        self.assertEqual(
+            (snap["a"]["state"], snap["b"]["state"], snap["b"]["waiting_on"]),
+            ("ready", "waiting", ["a"]),
+        )
         self.claim("a")
         self.assertEqual(store.queue_snapshot(self.conn)["a"]["lease"]["worker"], "w1")
 
     def test_arguments_are_checked_before_the_transaction(self):
         self.task("a")
         before = self.count("queue_entries")
-        self.assertEqual(code_of(store.queue_maintain, self.conn, self.tick(), config={"nope": 1}), errors.REJECTED)
-        self.assertEqual(code_of(store.queue_maintain, self.conn, self.tick(), config={"lease_ttl_seconds": 1}), errors.REJECTED)
-        self.assertEqual(code_of(store.queue_maintain, self.conn, self.tick(), config="x"), errors.USAGE)
-        self.assertEqual(code_of(store.queue_enqueue, self.conn, "a", "human", self.tick(), key="Bad Key"), errors.USAGE)
-        self.assertEqual(code_of(store.queue_enqueue, self.conn, "a", "human", "2026-13-45T25:61:61Z"), errors.REJECTED)
+        self.assertEqual(
+            code_of(store.queue_maintain, self.conn, self.tick(), config={"nope": 1}),
+            errors.REJECTED,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_maintain,
+                self.conn,
+                self.tick(),
+                config={"lease_ttl_seconds": 1},
+            ),
+            errors.REJECTED,
+        )
+        self.assertEqual(
+            code_of(store.queue_maintain, self.conn, self.tick(), config="x"),
+            errors.USAGE,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_enqueue, self.conn, "a", "human", self.tick(), key="Bad Key"
+            ),
+            errors.USAGE,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_enqueue, self.conn, "a", "human", "2026-13-45T25:61:61Z"
+            ),
+            errors.REJECTED,
+        )
         self.assertEqual(self.count("queue_entries"), before)
         self.assertFalse(self.conn.in_transaction)
 
@@ -586,19 +978,39 @@ class ApplyTests(Base):
 
     def test_apply_markers_once_each_and_slots_follow_the_lease(self):
         lease = self.apply_lease("a")
-        self.assertEqual(code_of(store.queue_apply_finish, self.conn, self.present(lease), self.tick()),
-                         errors.ILLEGAL_TRANSITION)  # not started
-        store.queue_apply_start(self.conn, self.present(lease), ["src/b.py", "src/a.py"], self.tick())
-        slots = self.conn.execute("SELECT target FROM apply_slots ORDER BY target").fetchall()
+        self.assertEqual(
+            code_of(
+                store.queue_apply_finish, self.conn, self.present(lease), self.tick()
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )  # not started
+        store.queue_apply_start(
+            self.conn, self.present(lease), ["src/b.py", "src/a.py"], self.tick()
+        )
+        slots = self.conn.execute(
+            "SELECT target FROM apply_slots ORDER BY target"
+        ).fetchall()
         self.assertEqual([row[0] for row in slots], ["src/a.py", "src/b.py"])
         self.consistent()
-        self.assertEqual(code_of(store.queue_apply_start, self.conn, self.present(lease), ["src/c.py"], self.tick()),
-                         errors.ILLEGAL_TRANSITION)  # once per attempt
+        self.assertEqual(
+            code_of(
+                store.queue_apply_start,
+                self.conn,
+                self.present(lease),
+                ["src/c.py"],
+                self.tick(),
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )  # once per attempt
         store.queue_apply_finish(self.conn, self.present(lease), self.tick())
         self.assertEqual(self.count("apply_slots"), 0)
         self.assertTrue(self.state("a")["apply_finished"])
-        self.assertEqual(code_of(store.queue_apply_finish, self.conn, self.present(lease), self.tick()),
-                         errors.ILLEGAL_TRANSITION)  # once
+        self.assertEqual(
+            code_of(
+                store.queue_apply_finish, self.conn, self.present(lease), self.tick()
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )  # once
         self.consistent()
         store.queue_submit(self.conn, self.present(lease), self.tick())
         self.consistent()
@@ -608,15 +1020,27 @@ class ApplyTests(Base):
         second = self.apply_lease("b")
         store.queue_apply_start(self.conn, self.present(first), ["x.txt"], self.tick())
         before = self.count("queue_entries")
-        self.assertEqual(code_of(store.queue_apply_start, self.conn, self.present(second), ["y.txt", "x.txt"], self.tick()),
-                         errors.ILLEGAL_TRANSITION)
-        self.assertEqual((self.count("apply_slots"), self.count("queue_entries")), (1, before))
+        self.assertEqual(
+            code_of(
+                store.queue_apply_start,
+                self.conn,
+                self.present(second),
+                ["y.txt", "x.txt"],
+                self.tick(),
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )
+        self.assertEqual(
+            (self.count("apply_slots"), self.count("queue_entries")), (1, before)
+        )
         self.consistent()
 
     def test_canonical_and_ancestor_targets_share_one_slot_identity(self):
         first = self.apply_lease("canonical-a")
         second = self.apply_lease("canonical-b")
-        store.queue_apply_start(self.conn, self.present(first), ["Src/Caf\u00e9"], self.tick())
+        store.queue_apply_start(
+            self.conn, self.present(first), ["Src/Caf\u00e9"], self.tick()
+        )
         for target in ("src/cafe\u0301", "SRC", "src/caf\u00e9/child"):
             with self.subTest(target=target):
                 self.assertEqual(
@@ -665,39 +1089,80 @@ class ApplyTests(Base):
             with self.subTest(how=how):
                 name = "t-" + how
                 lease = self.apply_lease(name)
-                store.queue_apply_start(self.conn, self.present(lease), ["f-" + how], self.tick())
+                store.queue_apply_start(
+                    self.conn, self.present(lease), ["f-" + how], self.tick()
+                )
                 self.assertEqual(self.count("apply_slots"), 1)
                 if how == "submit":
                     store.queue_submit(self.conn, self.present(lease), self.tick())
                 elif how == "fail":
                     store.queue_fail(self.conn, self.present(lease), self.tick())
                 elif how == "hold":
-                    store.queue_hold(self.conn, self.present(lease), "owner", "r", "i", self.tick())
+                    store.queue_hold(
+                        self.conn, self.present(lease), "owner", "r", "i", self.tick()
+                    )
                 elif how == "reclaim":
                     store.queue_reclaim(self.conn, name, "human", self.tick())
                 else:
                     self.clock += 5000
                     store.queue_maintain(self.conn, at(self.clock))
-                self.assertEqual((self.count("apply_slots"), self.count("leases")), (0, 0))
+                self.assertEqual(
+                    (self.count("apply_slots"), self.count("leases")), (0, 0)
+                )
                 self.consistent()
 
     def test_apply_needs_an_apply_step_a_running_task_and_good_targets(self):
         self.task("a")
         lease = self.claim("a", step="draft")
-        self.assertEqual(code_of(store.queue_apply_start, self.conn, self.present(lease), ["x"], self.tick()),
-                         errors.ILLEGAL_TRANSITION)  # dispatched, and not an apply step
+        self.assertEqual(
+            code_of(
+                store.queue_apply_start,
+                self.conn,
+                self.present(lease),
+                ["x"],
+                self.tick(),
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )  # dispatched, and not an apply step
         store.queue_start(self.conn, self.present(lease), self.tick())
-        self.assertEqual(code_of(store.queue_apply_start, self.conn, self.present(lease), ["x"], self.tick()),
-                         errors.ILLEGAL_TRANSITION)  # a draft step
+        self.assertEqual(
+            code_of(
+                store.queue_apply_start,
+                self.conn,
+                self.present(lease),
+                ["x"],
+                self.tick(),
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )  # a draft step
         other = self.apply_lease("b")
-        cases = ((["../x"], errors.CONFINEMENT), (["/abs"], errors.CONFINEMENT), ([".shit/store"], errors.CONFINEMENT),
-                 (["a//b"], errors.CONFINEMENT), (["./a"], errors.CONFINEMENT), ([""], errors.REJECTED),
-                 ([], errors.REJECTED), (["x", "x"], errors.REJECTED), ("x", errors.REJECTED), ([5], errors.REJECTED),
-                 (["bad" + chr(0)], errors.REJECTED), (["a" * 501], errors.REJECTED),
-                 ([f"f{n}" for n in range(40)], errors.REJECTED))
+        cases = (
+            (["../x"], errors.CONFINEMENT),
+            (["/abs"], errors.CONFINEMENT),
+            ([".shit/store"], errors.CONFINEMENT),
+            (["a//b"], errors.CONFINEMENT),
+            (["./a"], errors.CONFINEMENT),
+            ([""], errors.REJECTED),
+            ([], errors.REJECTED),
+            (["x", "x"], errors.REJECTED),
+            ("x", errors.REJECTED),
+            ([5], errors.REJECTED),
+            (["bad" + chr(0)], errors.REJECTED),
+            (["a" * 501], errors.REJECTED),
+            ([f"f{n}" for n in range(40)], errors.REJECTED),
+        )
         for bad, expected in cases:
             with self.subTest(targets=bad):
-                self.assertEqual(code_of(store.queue_apply_start, self.conn, self.present(other), bad, self.tick()), expected)
+                self.assertEqual(
+                    code_of(
+                        store.queue_apply_start,
+                        self.conn,
+                        self.present(other),
+                        bad,
+                        self.tick(),
+                    ),
+                    expected,
+                )
         self.assertEqual(self.count("apply_slots"), 0)
         self.consistent()
 
@@ -706,9 +1171,13 @@ class ApplyTests(Base):
         self.task("dep", enqueue=False)
         store.add_edge(self.conn, "dep", "pre", "apply")
         store.queue_enqueue(self.conn, "dep", "human", self.tick())
-        self.assertEqual(code_of(self.claim, "dep", step="apply"), errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(self.claim, "dep", step="apply"), errors.ILLEGAL_TRANSITION
+        )
         store.queue_apply_start(self.conn, self.present(pre), ["p"], self.tick())
-        self.assertEqual(code_of(self.claim, "dep", step="apply"), errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(self.claim, "dep", step="apply"), errors.ILLEGAL_TRANSITION
+        )
         store.queue_apply_finish(self.conn, self.present(pre), self.tick())
         lease = self.claim("dep", step="apply")
         self.assertEqual(lease["step"], "apply")
@@ -722,35 +1191,111 @@ class GraphEntryTests(Base):
         self.task("c", enqueue=False)
         additions = [("b", "a", "draft"), ("b", "c", "review"), ("c", "a", "apply")]
         store.queue_add_edges(self.conn, additions, "human", self.tick())
-        entries = [e for e in store.queue_entries(self.conn) if e["kind"] == "graph_changed"]
+        entries = [
+            e for e in store.queue_entries(self.conn) if e["kind"] == "graph_changed"
+        ]
         self.assertEqual(len(entries), 1)
         self.assertEqual([item["task_id"] for item in entries[0]["shards"]], ["b", "c"])
-        needs = [{"needs_id": "a", "type": "draft"}, {"needs_id": "c", "type": "review"}]
+        needs = [
+            {"needs_id": "a", "type": "draft"},
+            {"needs_id": "c", "type": "review"},
+        ]
         expected = hashlib.sha256(dependencies.dump_shard("b", needs)).hexdigest()
         self.assertEqual(entries[0]["shards"][0]["sha256"], expected)
         self.assertEqual(len(store.list_edges(self.conn)), 3)
         self.consistent()
         store.queue_remove_edge(self.conn, "c", "a", "apply", "wrapper", self.tick())
-        last = [e for e in store.queue_entries(self.conn) if e["kind"] == "graph_changed"][-1]
-        self.assertEqual(last["shards"], [{"task_id": "c", "sha256": queue_records.ABSENT}])
+        last = [
+            e for e in store.queue_entries(self.conn) if e["kind"] == "graph_changed"
+        ][-1]
+        self.assertEqual(
+            last["shards"], [{"task_id": "c", "sha256": queue_records.ABSENT}]
+        )
         self.consistent()
 
     def test_refusals_leave_nothing_behind(self):
         self.task("a", enqueue=False)
         self.task("b", enqueue=False)
-        self.assertEqual(code_of(store.queue_add_edges, self.conn, [("a", "b", "draft")], "model", self.tick()),
-                         errors.HUMAN_APPROVAL)
-        self.assertEqual(code_of(store.queue_add_edges, self.conn, [("a", "ghost", "draft")], "human", self.tick()),
-                         errors.PRECONDITION)
-        self.assertEqual(code_of(store.queue_add_edges, self.conn, [("a", "a", "draft")], "human", self.tick()), errors.REJECTED)
-        self.assertEqual(code_of(store.queue_add_edges, self.conn, "nope", "human", self.tick()), errors.REJECTED)
+        self.assertEqual(
+            code_of(
+                store.queue_add_edges,
+                self.conn,
+                [("a", "b", "draft")],
+                "model",
+                self.tick(),
+            ),
+            errors.HUMAN_APPROVAL,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_add_edges,
+                self.conn,
+                [("a", "ghost", "draft")],
+                "human",
+                self.tick(),
+            ),
+            errors.PRECONDITION,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_add_edges,
+                self.conn,
+                [("a", "a", "draft")],
+                "human",
+                self.tick(),
+            ),
+            errors.REJECTED,
+        )
+        self.assertEqual(
+            code_of(store.queue_add_edges, self.conn, "nope", "human", self.tick()),
+            errors.REJECTED,
+        )
         store.queue_add_edges(self.conn, [("a", "b", "draft")], "human", self.tick())
         before = (self.count("edges"), self.count("queue_entries"))
-        self.assertEqual(code_of(store.queue_add_edges, self.conn, [("b", "a", "draft")], "human", self.tick()), errors.REJECTED)
-        self.assertEqual(code_of(store.queue_add_edges, self.conn, [("a", "b", "draft")], "human", self.tick()), errors.REJECTED)
-        self.assertEqual(code_of(store.queue_remove_edge, self.conn, "a", "b", "apply", "human", self.tick()), errors.PRECONDITION)
-        self.assertEqual(code_of(store.queue_remove_edge, self.conn, "a", "b", "draft", "model", self.tick()),
-                         errors.HUMAN_APPROVAL)
+        self.assertEqual(
+            code_of(
+                store.queue_add_edges,
+                self.conn,
+                [("b", "a", "draft")],
+                "human",
+                self.tick(),
+            ),
+            errors.REJECTED,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_add_edges,
+                self.conn,
+                [("a", "b", "draft")],
+                "human",
+                self.tick(),
+            ),
+            errors.REJECTED,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_remove_edge,
+                self.conn,
+                "a",
+                "b",
+                "apply",
+                "human",
+                self.tick(),
+            ),
+            errors.PRECONDITION,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_remove_edge,
+                self.conn,
+                "a",
+                "b",
+                "draft",
+                "model",
+                self.tick(),
+            ),
+            errors.HUMAN_APPROVAL,
+        )
         self.assertEqual((self.count("edges"), self.count("queue_entries")), before)
         self.consistent()
 
@@ -758,8 +1303,24 @@ class GraphEntryTests(Base):
         # `queue.remove_edge` checks the clock and applies maintenance first (found by the differential test).
         self.task("a", enqueue=False)
         self.task("b", enqueue=False)
-        self.assertEqual(code_of(store.queue_remove_edge, self.conn, "a", "b", "bogus", "human", at(0)), errors.FAILED_CLOSED)
-        self.assertEqual(code_of(store.queue_remove_edge, self.conn, "a", "b", "bogus", "human", self.tick()), errors.REJECTED)
+        self.assertEqual(
+            code_of(
+                store.queue_remove_edge, self.conn, "a", "b", "bogus", "human", at(0)
+            ),
+            errors.FAILED_CLOSED,
+        )
+        self.assertEqual(
+            code_of(
+                store.queue_remove_edge,
+                self.conn,
+                "a",
+                "b",
+                "bogus",
+                "human",
+                self.tick(),
+            ),
+            errors.REJECTED,
+        )
         self.consistent()
 
     def test_an_edge_cannot_be_removed_from_a_task_with_a_live_lease(self):
@@ -767,8 +1328,18 @@ class GraphEntryTests(Base):
         self.task("b")
         store.queue_add_edges(self.conn, [("b", "a", "apply")], "human", self.tick())
         self.claim("b")
-        self.assertEqual(code_of(store.queue_remove_edge, self.conn, "b", "a", "apply", "human", self.tick()),
-                         errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(
+                store.queue_remove_edge,
+                self.conn,
+                "b",
+                "a",
+                "apply",
+                "human",
+                self.tick(),
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )
         self.assertEqual(self.count("edges"), 1)
         self.consistent()
 
@@ -779,12 +1350,25 @@ class PopulationTests(Base):
             for name in ("a", "b", "c", "d"):
                 self.task(name, enqueue=False)
             store.queue_enqueue(self.conn, "a", "human", self.tick())
-            store.queue_add_edges(self.conn, [("b", "a", "draft")], "human", self.tick())  # owners: b; queued: a
+            store.queue_add_edges(
+                self.conn, [("b", "a", "draft")], "human", self.tick()
+            )  # owners: b; queued: a
             store.queue_enqueue(self.conn, "c", "human", self.tick())  # a, b, c
             before = self.count("queue_entries")
-            self.assertEqual(code_of(store.queue_enqueue, self.conn, "d", "human", self.tick()), errors.INPUT_LIMIT)
-            self.assertEqual(code_of(store.queue_add_edges, self.conn, [("d", "a", "draft")], "human", self.tick()),
-                             errors.INPUT_LIMIT)
+            self.assertEqual(
+                code_of(store.queue_enqueue, self.conn, "d", "human", self.tick()),
+                errors.INPUT_LIMIT,
+            )
+            self.assertEqual(
+                code_of(
+                    store.queue_add_edges,
+                    self.conn,
+                    [("d", "a", "draft")],
+                    "human",
+                    self.tick(),
+                ),
+                errors.INPUT_LIMIT,
+            )
             self.assertEqual(self.count("queue_entries"), before)
             self.assertEqual(self.count("edges"), 1)
             self.consistent()
@@ -797,8 +1381,18 @@ class QueueLiveStateTests(Base):
         self.task("a")
         lease = self.claim("a")
         recorder = Recorder(self.conn)
-        self.assertEqual(code_of(store.transition_task, recorder, "a", "failed", "wrapper", "x", self.tick()),
-                         errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(
+                store.transition_task,
+                recorder,
+                "a",
+                "failed",
+                "wrapper",
+                "x",
+                self.tick(),
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )
         self.assertEqual(recorder.sql[0], "BEGIN IMMEDIATE")
         self.assertTrue(any("FROM queue_entries" in sql for sql in recorder.sql[1:]))
         self.assertEqual(recorder.sql[-1], "ROLLBACK")
@@ -810,27 +1404,72 @@ class QueueLiveStateTests(Base):
         self.task("a")
         lease = self.claim("a")
         for to in ("running", "blocked", "failed"):
-            self.assertEqual(code_of(store.transition_task, self.conn, "a", to, "wrapper", "x", self.tick()),
-                             errors.ILLEGAL_TRANSITION, to)
+            self.assertEqual(
+                code_of(
+                    store.transition_task,
+                    self.conn,
+                    "a",
+                    to,
+                    "wrapper",
+                    "x",
+                    self.tick(),
+                ),
+                errors.ILLEGAL_TRANSITION,
+                to,
+            )
         store.queue_start(self.conn, self.present(lease), self.tick())
-        self.assertEqual(code_of(store.transition_task, self.conn, "a", "review", "wrapper", "x", self.tick()),
-                         errors.ILLEGAL_TRANSITION)
-        self.assertEqual((self.state("a")["state"], self.lifecycle("a")), ("running", "running"))
+        self.assertEqual(
+            code_of(
+                store.transition_task,
+                self.conn,
+                "a",
+                "review",
+                "wrapper",
+                "x",
+                self.tick(),
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )
+        self.assertEqual(
+            (self.state("a")["state"], self.lifecycle("a")), ("running", "running")
+        )
         self.consistent()
 
     def test_an_unqueued_task_and_the_review_approval_still_move_freely(self):
         self.task("loose", enqueue=False)
-        store.transition_task(self.conn, "loose", "blocked", "human", "x", self.tick(), blocked_reason="r",
-                              blocking_item="i")
+        store.transition_task(
+            self.conn,
+            "loose",
+            "blocked",
+            "human",
+            "x",
+            self.tick(),
+            blocked_reason="r",
+            blocking_item="i",
+        )
         self.task("a")
         lease = self.claim("a")
         store.queue_start(self.conn, self.present(lease), self.tick())
         store.queue_submit(self.conn, self.present(lease), self.tick())
         store.transition_task(self.conn, "a", "approved", "human", "ok", self.tick())
-        self.assertEqual(code_of(store.transition_task, self.conn, "a", "closed", "human", "x", self.tick()),
-                         errors.ILLEGAL_TRANSITION)  # closing a queued task is `queue_complete`
-        self.assertEqual(code_of(store.transition_task, self.conn, "a", "open", "human", "x", self.tick()),
-                         errors.ILLEGAL_TRANSITION)
+        self.assertEqual(
+            code_of(
+                store.transition_task,
+                self.conn,
+                "a",
+                "closed",
+                "human",
+                "x",
+                self.tick(),
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )  # closing a queued task is `queue_complete`
+        self.assertEqual(
+            code_of(
+                store.transition_task, self.conn, "a", "open", "human", "x", self.tick()
+            ),
+            errors.ILLEGAL_TRANSITION,
+        )
         self.consistent()
 
 

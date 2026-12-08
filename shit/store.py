@@ -3512,10 +3512,14 @@ def queue_renew(conn, presented, now, *, config=None, met=None, key=None):
     )
 
 
-def queue_release(conn, presented, now, *, config=None, met=None, key=None):
+def queue_release(conn, presented, now, *, config=None, met=None, key=None, clock=None):
     """Give back a lease before the worker started. A running task cannot return to ready (exit code 4)."""
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _task_of(presented), ("released",)) is not None:
             return
         _begin(conn, now, met)
