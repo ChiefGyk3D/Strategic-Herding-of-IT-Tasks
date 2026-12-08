@@ -71,6 +71,8 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None):
                 f"{json.dumps(task, ensure_ascii=True)[1:-1]} {outcome} {reason or 'none'}",
                 file=out,
             )
+        if result["cause"]:
+            print(result["cause"], file=err)
         if any(reason == "plan-exists" for _, _, reason in result["entries"]):
             print(
                 "dispatch: a plan for this task already exists in the export directory",

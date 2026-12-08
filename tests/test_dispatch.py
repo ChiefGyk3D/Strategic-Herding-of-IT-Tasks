@@ -1275,6 +1275,7 @@ class RoundTwoTests(AdapterCase):
         self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
         self.assertFalse(os.path.lexists(folder / "a.json"))
         self.assertEqual(target.read_bytes(), b"substitute")
+        self.assertEqual(len(list(folder.glob(".plan-*"))), 1)
         self.assertEqual(self.status()["a"]["state"], "failed")
 
     def test_named_regular_substitution_refused(self):
@@ -1329,7 +1330,7 @@ class RoundTwoTests(AdapterCase):
             any(call.args[0] == "a.json" for call in opened.call_args_list)
         )
         self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
-        self.assertFalse(os.path.lexists(folder / "a.json"))
+        self.assertTrue((folder / "a.json").is_symlink())
         self.assertEqual(target.read_bytes(), b"substitute")
         self.assertEqual(self.status()["a"]["state"], "failed")
 
@@ -1337,7 +1338,13 @@ class RoundTwoTests(AdapterCase):
         import errno
         import os
 
-        for error in (errno.EOPNOTSUPP, errno.EINVAL, errno.EISDIR, errno.EACCES):
+        for error in (
+            errno.EOPNOTSUPP,
+            errno.EINVAL,
+            errno.EISDIR,
+            errno.ENOENT,
+            errno.EACCES,
+        ):
             with self.subTest(error=error):
                 # Each pass needs an independent task and exporter.
                 task_id = "t" + str(error)
@@ -1347,7 +1354,13 @@ class RoundTwoTests(AdapterCase):
         (self.repo / ".shit/briefs").mkdir()
         from _helpers import BRIEF
 
-        for error in (errno.EOPNOTSUPP, errno.EINVAL, errno.EISDIR, errno.EACCES):
+        for error in (
+            errno.EOPNOTSUPP,
+            errno.EINVAL,
+            errno.EISDIR,
+            errno.ENOENT,
+            errno.EACCES,
+        ):
             task_id = "t" + str(error)
             self.proj.create_exclusive("briefs/" + task_id + ".md", BRIEF.encode())
         export = dispatch.plan_exporter(self.proj, None)
@@ -1359,7 +1372,13 @@ class RoundTwoTests(AdapterCase):
                 raise OSError(current[0], "test")
             return real_open(path, flags, *args, **kwargs)
 
-        for error in (errno.EOPNOTSUPP, errno.EINVAL, errno.EISDIR, errno.EACCES):
+        for error in (
+            errno.EOPNOTSUPP,
+            errno.EINVAL,
+            errno.EISDIR,
+            errno.ENOENT,
+            errno.EACCES,
+        ):
             current[0] = error
             with mock.patch.object(dispatch.os, "open", side_effect=fake_open):
                 task_id = "t" + str(error)
@@ -1370,6 +1389,100 @@ class RoundTwoTests(AdapterCase):
                     self.assertEqual(
                         export(task_id, {"generation": 1}), task_id + ".json"
                     )
+
+    def test_final_replacement_survives(self):
+        import os
+
+        export = self.setup_export()
+        folder = self.repo / ".shit/exports"
+        victim = self.repo / "victim"
+        victim.write_bytes(b"victim bytes")
+
+        def replace():
+            os.replace(victim, folder / "a.json")
+
+        with mock.patch.object(dispatch, "after_plan_link", replace):
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
+        self.assertEqual((folder / "a.json").read_bytes(), b"victim bytes")
+        self.assertEqual(
+            result["cause"],
+            "dispatch: the plan name was replaced by another object; left in place",
+        )
+
+    def test_final_directory_replacement_survives(self):
+        export = self.setup_export()
+        folder = self.repo / ".shit/exports"
+
+        def replace():
+            (folder / "a.json").unlink()
+            (folder / "a.json").mkdir()
+
+        with mock.patch.object(dispatch, "after_plan_link", replace):
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "failed", "plan-refused"),))
+        self.assertTrue((folder / "a.json").is_dir())
+
+    def test_verified_written_descriptor_close_failure(self):
+        import os
+
+        export = self.setup_export()
+        real_open, real_close = os.open, os.close
+        written = [None]
+        published = [False]
+
+        def opening(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            if flags & os.O_WRONLY and (
+                flags & os.O_CREAT or flags & os.O_TMPFILE == os.O_TMPFILE
+            ):
+                written[0] = fd
+            return fd
+
+        def closing(fd):
+            if fd == written[0] and published[0]:
+                written[0] = None
+                real_close(fd)
+                raise OSError("close")
+            return real_close(fd)
+
+        def after():
+            published[0] = True
+
+        with (
+            mock.patch.object(dispatch.os, "open", side_effect=opening),
+            mock.patch.object(dispatch.os, "close", side_effect=closing),
+            mock.patch.object(dispatch, "after_plan_link", after),
+        ):
+            result = dispatch.dispatch_pass(self.proj, export, now=self.tick())
+        self.assertEqual(result["entries"], (("a", "exported", "a.json"),))
+        self.assertEqual(self.status()["a"]["state"], "running")
+
+    def test_link_enoent_falls_back_and_eacces_refuses(self):
+        import errno
+        import os
+
+        export = self.setup_export()
+        real_link = os.link
+        errors = [errno.ENOENT, errno.EACCES]
+        for error in errors:
+
+            def linking(source, *args, error=error, **kwargs):
+                if str(source).startswith("/proc/"):
+                    raise OSError(error, "test")
+                return real_link(source, *args, **kwargs)
+
+            with mock.patch.object(dispatch.os, "link", side_effect=linking):
+                if error == errno.ENOENT:
+                    self.assertEqual(export("a", {"generation": 1}), "a.json")
+                    (self.repo / ".shit/exports/a.json").unlink()
+                else:
+                    with self.assertRaises(dispatch.PlanRefused):
+                        export("a", {"generation": 1})
+
+    def test_named_verified_descriptor_close_failure(self):
+        with mock.patch.object(dispatch, "_force_named_plan", True):
+            self.test_verified_written_descriptor_close_failure()
 
     def test_named_modes_and_bytes(self):
         import json

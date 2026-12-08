@@ -29,7 +29,7 @@ class AdapterMissing(Exception):
 class _Summary(tuple):
     """A small immutable, string-keyed result."""
 
-    def __new__(cls, counts, entries, reason, untouched):
+    def __new__(cls, counts, entries, reason, untouched, cause):
         return super().__new__(
             cls,
             (
@@ -38,6 +38,7 @@ class _Summary(tuple):
                 reason is not None,
                 reason,
                 untouched,
+                cause,
             ),
         )
 
@@ -49,6 +50,7 @@ class _Summary(tuple):
                 "stopped_early": 2,
                 "reason": 3,
                 "untouched": 4,
+                "cause": 5,
             }[key]
         )
 
@@ -120,6 +122,7 @@ def dispatch_pass(
         state["state"] in ("dispatched", "running") for state in snapshot.values()
     )
     stop_reason = None
+    cause = None
     for task_id in ready:
         if len(entries) >= limit:
             stop_reason = "item-limit"
@@ -207,6 +210,11 @@ def dispatch_pass(
                 filename = exporter(task_id, lease)
         except Exception as exc:  # noqa: BLE001 - isolate each task without exposing exception text
             if isinstance(exc, PlanRefused):
+                if (
+                    str(exc)
+                    == "dispatch: the plan name was replaced by another object; left in place"
+                ):
+                    cause = str(exc)
                 outcome_reason = (
                     "plan-exists" if str(exc) == "plan-exists" else "plan-refused"
                 )
@@ -252,6 +260,7 @@ def dispatch_pass(
         tuple(entries),
         stop_reason,
         len(ready) - len(entries),
+        cause,
     )
 
 
@@ -364,8 +373,10 @@ def plan_exporter(project, output_dir, settings=None):
                 fd = None
                 linked = False
                 verified = False
-                observed = None
+                identity = None
                 try:
+                    # Fall back on EOPNOTSUPP, EINVAL, EISDIR and ENOENT from
+                    # the unnamed open or link; every other error fails export.
                     if not _force_named_plan and getattr(os, "O_TMPFILE", 0):
                         try:
                             fd = os.open(
@@ -411,7 +422,9 @@ def plan_exporter(project, output_dir, settings=None):
                             or stat.S_IMODE(info.st_mode) != 0o600
                             or info.st_uid != os.getuid()
                         ):
-                            raise PlanRefused()
+                            raise PlanRefused(
+                                "dispatch: the plan name was replaced by another object; left in place"
+                            )
                     try:
                         if temporary is None:
                             os.link(
@@ -430,6 +443,56 @@ def plan_exporter(project, output_dir, settings=None):
                             )
                     except FileExistsError:
                         raise PlanRefused("plan-exists") from None
+                    except OSError as exc:
+                        if temporary is not None or exc.errno not in (
+                            errno.EOPNOTSUPP,
+                            errno.EINVAL,
+                            errno.EISDIR,
+                            errno.ENOENT,
+                        ):
+                            raise
+                        closing, fd = fd, None
+                        os.close(closing)
+                        temporary = ".plan-" + task_id + "-" + secrets.token_hex(16)
+                        fd = os.open(
+                            temporary,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600,
+                            dir_fd=directory,
+                        )
+                        os.fchmod(fd, 0o600)
+                        remaining = memoryview(data)
+                        while remaining:
+                            written = os.write(fd, remaining)
+                            if written <= 0:
+                                raise OSError()
+                            remaining = remaining[written:]
+                        os.fsync(fd)
+                        expected = os.fstat(fd)
+                        identity = (expected.st_dev, expected.st_ino)
+                        info = os.stat(
+                            temporary, dir_fd=directory, follow_symlinks=False
+                        )
+                        if (
+                            (info.st_dev, info.st_ino) != identity
+                            or not stat.S_ISREG(info.st_mode)
+                            or info.st_nlink != 1
+                            or stat.S_IMODE(info.st_mode) != 0o600
+                            or info.st_uid != os.getuid()
+                        ):
+                            raise PlanRefused(
+                                "dispatch: the plan name was replaced by another object; left in place"
+                            )
+                        try:
+                            os.link(
+                                temporary,
+                                filename,
+                                src_dir_fd=directory,
+                                dst_dir_fd=directory,
+                                follow_symlinks=False,
+                            )
+                        except FileExistsError:
+                            raise PlanRefused("plan-exists") from None
                     linked = True
                     after_plan_link()
                     observed = os.stat(
@@ -439,7 +502,9 @@ def plan_exporter(project, output_dir, settings=None):
                         observed.st_dev,
                         observed.st_ino,
                     ) != identity or not stat.S_ISREG(observed.st_mode):
-                        raise PlanRefused()
+                        raise PlanRefused(
+                            "dispatch: the plan name was replaced by another object; left in place"
+                        )
                     read_fd = os.open(
                         filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory
                     )
@@ -463,25 +528,35 @@ def plan_exporter(project, output_dir, settings=None):
                     except BaseException:  # noqa: BLE001, S110 - verified publication is final
                         pass
                 finally:
-                    if linked and not verified:
+                    replaced = False
+                    for cleanup_name in (
+                        filename if linked and not verified else None,
+                        temporary,
+                    ):
+                        if cleanup_name is None or identity is None:
+                            continue
                         try:
                             current = os.stat(
-                                filename, dir_fd=directory, follow_symlinks=False
+                                cleanup_name, dir_fd=directory, follow_symlinks=False
                             )
-                            if observed is None or (current.st_dev, current.st_ino) == (
-                                observed.st_dev,
-                                observed.st_ino,
-                            ):
-                                os.unlink(filename, dir_fd=directory)
-                        except OSError:
-                            pass
-                    if temporary is not None:
-                        try:
-                            os.unlink(temporary, dir_fd=directory)
+                            if (current.st_dev, current.st_ino) == identity:
+                                os.unlink(cleanup_name, dir_fd=directory)
+                            else:
+                                replaced = True
                         except OSError:
                             pass
                     if fd is not None:
-                        os.close(fd)
+                        closing, fd = fd, None
+                        try:
+                            os.close(closing)
+                        except OSError:
+                            if not verified:
+                                raise
+                    if replaced:
+                        raise PlanRefused(
+                            "dispatch: the plan name was replaced by another object; left in place"
+                        )
+
             finally:
                 try:
                     os.close(directory)

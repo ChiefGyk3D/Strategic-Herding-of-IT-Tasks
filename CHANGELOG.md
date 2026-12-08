@@ -1,5 +1,9 @@
 # Changelog
 
+- Preserve substituted objects during plan cleanup.
+- Keep verified plan exports successful when closing the written descriptor fails.
+- Fall back to named plan files when unnamed opens or links are unavailable.
+
 - Refuse substituted or corrupted dispatch plans on the portable publication path.
 
 
