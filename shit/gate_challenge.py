@@ -31,10 +31,14 @@ def _validate(data):
         raise ChallengeError("invalid challenge")
     if type(data["v"]) is not int or data["v"] != 1:
         raise ChallengeError("invalid challenge")
-    for field in ("action", "worker", "policy_id", "key_id"):
+    for field in ("action", "worker", "policy_id"):
         value = data[field]
         if type(value) is not str or not _IDENT.fullmatch(value):
             raise ChallengeError("invalid challenge")
+    if type(data["key_id"]) is not str or not re.fullmatch(
+        r"(?:[A-Za-z0-9][A-Za-z0-9_.-]{0,127}|SHA256:[A-Za-z0-9+/]{43})", data["key_id"]
+    ):
+        raise ChallengeError("invalid challenge")
     for field, size in (("nonce", 32), ("request_sha256", 64)):
         value = data[field]
         if type(value) is not str or len(value) != size or not _HEX.fullmatch(value):

@@ -1,5 +1,6 @@
 """Approval verifier ordering and message-binding tests."""
 
+import base64
 import hashlib
 
 from test_gate_signature import fixture
@@ -11,12 +12,22 @@ from shit import gate_challenge, gate_signature, gate_store, gate_verify
 class VerifyTests(Base):
     def setUp(self):
         super().setUp()
-        self.message = gate_challenge.canonical_challenge(
-            "apply", b"request", b"a" * 16, 100, 200, "worker", "policy", "key"
-        )
-        self.digest = hashlib.sha256(b"request").hexdigest()
         self.sig = fixture()
         self.key = gate_signature.parse_signature(self.sig).public_key
+        self.fingerprint = "SHA256:" + base64.b64encode(
+            hashlib.sha256(self.key).digest()
+        ).rstrip(b"=").decode("ascii")
+        self.message = gate_challenge.canonical_challenge(
+            "apply",
+            b"request",
+            b"a" * 16,
+            100,
+            200,
+            "worker",
+            "policy",
+            self.fingerprint,
+        )
+        self.digest = hashlib.sha256(b"request").hexdigest()
         gate_store.issue_challenge(
             self.conn,
             challenge_bytes=self.message,
@@ -53,6 +64,8 @@ class VerifyTests(Base):
             "challenge_bytes": self.message,
             "signature_bytes": self.sig,
             "public_key_blob": self.key,
+            "expected_worker": "worker",
+            "expected_policy_id": "policy",
             "expected_action_class": "apply",
             "expected_request_digest": self.digest,
             "now": 150,
@@ -61,6 +74,55 @@ class VerifyTests(Base):
         }
         args.update(changes)
         return gate_verify.verify_approval(self.conn, **args)
+
+    def test_identity_binding_before_backend_and_store(self):
+        class Untouchable:
+            def __getattr__(self, name):
+                raise AssertionError("store touched")
+
+        for field, value, reason in (
+            ("expected_worker", "other", "worker-mismatch"),
+            ("expected_policy_id", "other", "policy-mismatch"),
+            (
+                "challenge_bytes",
+                gate_challenge.canonical_challenge(
+                    "apply",
+                    b"request",
+                    b"a" * 16,
+                    100,
+                    200,
+                    "worker",
+                    "policy",
+                    "other",
+                ),
+                "key-mismatch",
+            ),
+        ):
+            calls = []
+
+            def backend(*args, calls=calls):
+                calls.append(True)
+                return self.strict_backend(*args)
+
+            args = {
+                "challenge_bytes": self.message,
+                "signature_bytes": self.sig,
+                "public_key_blob": self.key,
+                "expected_worker": "worker",
+                "expected_policy_id": "policy",
+                "expected_action_class": "apply",
+                "expected_request_digest": self.digest,
+                "now": 150,
+                "config": {},
+                "verify_signature": backend,
+            }
+            args[field] = value
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(gate_verify.GateVerifyError, reason),
+            ):
+                gate_verify.verify_approval(Untouchable(), **args)
+            self.assertEqual(calls, [])
 
     def test_strict_real_helper_contract(self):
         self.assertTrue(self.verify().verified)
@@ -121,6 +183,8 @@ class VerifyTests(Base):
                 challenge_bytes=self.message,
                 signature_bytes=fixture(flags=0),
                 public_key_blob=self.key,
+                expected_worker="worker",
+                expected_policy_id="policy",
                 expected_action_class="apply",
                 expected_request_digest=self.digest,
                 now=150,

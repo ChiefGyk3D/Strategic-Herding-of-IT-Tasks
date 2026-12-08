@@ -27,6 +27,8 @@ def verify_approval(
     challenge_bytes,
     signature_bytes,
     public_key_blob,
+    expected_worker,
+    expected_policy_id,
     expected_action_class,
     expected_request_digest,
     now,
@@ -42,6 +44,15 @@ def verify_approval(
         challenge = gate_challenge.parse_challenge(challenge_bytes)
     except gate_challenge.ChallengeError:
         raise GateVerifyError("invalid challenge") from None
+    if challenge["worker"] != expected_worker:
+        raise GateVerifyError("worker-mismatch")
+    if challenge["policy_id"] != expected_policy_id:
+        raise GateVerifyError("policy-mismatch")
+    fingerprint = "SHA256:" + base64.b64encode(
+        hashlib.sha256(public_key_blob).digest()
+    ).rstrip(b"=").decode("ascii")
+    if challenge["key_id"] != fingerprint:
+        raise GateVerifyError("key-mismatch")
     if (
         challenge["action"] != expected_action_class
         or challenge["request_sha256"] != expected_request_digest
@@ -65,9 +76,6 @@ def verify_approval(
         raise GateVerifyError("signature invalid") from None
     if valid is not True:
         raise GateVerifyError("signature invalid")
-    fingerprint = "SHA256:" + base64.b64encode(
-        hashlib.sha256(public_key_blob).digest()
-    ).rstrip(b"=").decode("ascii")
     try:
         result = gate_store.consume_challenge(
             conn,

@@ -1,5 +1,7 @@
 # Changelog
 
+- Bind approval verification to the expected worker, policy and presented key fingerprint.
+
 - Bind challenge consumption to the digest of the presented challenge bytes.
 - Verify version 2 store backups against their pinned schema and recorded version.
 - Bind issued gate challenges to canonical bytes and their worker, policy and key identifiers.
