@@ -89,27 +89,24 @@ The experimental verifier selects only fixed system candidates and requires root
 
 ## Review-fix inventory
 
-Round 1 found four High and five Medium findings; round 2 found one Medium,
-round 3 one High, and round 4 three Low. Four independent review rounds ran.
-The original mapping for HWG-01 through HWG-09 is unavailable in this checkout;
-individual severities, fixes and proving tests cannot be attributed reliably.
+Rounds run: four independent review rounds. Round 1: four High and five Medium; round 2: one Medium; round 3: one High; round 4: three Low. The physical-key hands-on step has not been done.
 
 | ID | Severity | Fix | Proving test |
 | --- | --- | --- | --- |
-| HWG-01 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
-| HWG-02 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
-| HWG-03 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
-| HWG-04 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
-| HWG-05 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
-| HWG-06 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
-| HWG-07 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
-| HWG-08 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
-| HWG-09 | High or Medium (individual mapping unavailable) | Mapping unavailable | Unavailable |
+| HWG-01 | High | Bind consumption to the digest of the exact issued challenge. | `ConsumeTests.test_presented_digest_must_match_issued_challenge` |
+| HWG-02 | High | Bind worker, policy and key identity before backend or store access. | `VerifyTests.test_identity_binding_before_backend_and_store` |
+| HWG-03 | High | Enforce a typed verifier seam with strict fakes and a real helper. | `VerifyTests.test_truthy_non_bool_backends_refused`, `VerifierTests.test_real_seam_fixture_and_flipped_signature` |
+| HWG-04 | High | Require trusted root-owned executable paths and descriptor execution without caller-selected executables. | `ExecutableTrustTests.test_same_user_owner_refused`, `ExecutableTrustTests.test_execution_uses_open_descriptor_after_swap` |
+| HWG-05 | Medium | Persist a clock floor and refuse rollback and not-yet-valid challenges. | `ConsumeTests.test_clock_floor_and_not_yet_valid`, `ConsumeTests.test_floor_persists_and_failed_consume_does_not_advance` |
+| HWG-06 | Medium | Require user verification by default before backend or store access. | `VerifyTests.test_required_uv_refuses_before_backend_and_store` |
+| HWG-07 | Medium | Enforce gate table constraints and verify gate state integrity. | `GateConstraintTests.test_invalid_rows_are_rejected`, `GateIntegrityTests.test_gate_corruption_is_reported` |
+| HWG-08 | Medium | Verify a backup before migration and verify each migration step. | `CommandTests.test_v2_chain_and_backup_refusal`, `CommandTests.test_v2_chain_crash_between_steps_keeps_verified_v3` |
+| HWG-09 | Medium | Pin the diagnostic environment and run the verifier by absolute path. | `HandsOnTests.test_poisoned_path_and_environment` |
 | HWG-10 | Medium | Return a boolean at the verification seam | `VerifyTests.test_real_helper_accepts_and_consumes_once` |
-| HWG-11 | High | Bind verifier input to sealed descriptors | `HandoffTests.test_real_child_reads_original_after_path_swap` (closest) |
-| HWG-12 | Low | Remove diagnostic tool overrides | `HandsOnTests.test_real_script_ignores_override_environment` |
-| HWG-13 | Low | Reject execution before challenge consumption | `ExecutionChronologyTests.test_execution_chronology_and_clock_floor` (closest) |
-| HWG-14 | Low | Assert explicit parser mutation outcomes | `SignatureTests.test_mutations` |
+| HWG-11 | High | Bind verifier input to sealed descriptors | `HandoffTests.test_sealed_signature_resists_swap`, `HandoffTests.test_real_child_reads_original_after_path_swap` |
+| HWG-12 | Low | Remove diagnostic tool overrides | `HandsOnTests.test_real_script_has_no_tool_overrides` |
+| HWG-13 | Low | Reject execution before challenge consumption | `ExecutionChronologyTests.test_verify_execution_before_consumption` |
+| HWG-14 | Low | Assert explicit parser mutation outcomes | `SignatureTests.test_mutation_sweep_rejects_accept_all_parser` |
 
 Owner physical-key work remains: genuine touch and no-UP rejection, UV where
 required, supported key types, signed layout and flags, and end-to-end signing

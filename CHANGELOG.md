@@ -1,5 +1,7 @@
 # Changelog
 
+- Complete the hardware-key review inventory with verified test references.
+
 - Assert structural signature mutation outcomes and record the review inventory.
 
 - Refuse and detect execution timestamps earlier than challenge consumption.
