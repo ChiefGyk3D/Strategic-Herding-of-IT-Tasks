@@ -27,6 +27,30 @@ class VerifyTests(Base):
             created_by="worker",
         )
 
+    def strict_backend(
+        self,
+        public_key_blob,
+        namespace,
+        message,
+        signature_blob,
+        executable="ssh-keygen",
+    ):
+        if not all(
+            (
+                isinstance(public_key_blob, bytes),
+                isinstance(namespace, str),
+                isinstance(message, bytes),
+                isinstance(signature_blob, bytes),
+            )
+        ):
+            raise TypeError("invalid backend argument type")
+        return (
+            public_key_blob == self.key
+            and namespace == "shit-approval"
+            and message == self.message
+            and signature_blob == self.sig
+        )
+
     def verify(self, **changes):
         args = {
             "challenge_bytes": self.message,
@@ -36,12 +60,13 @@ class VerifyTests(Base):
             "expected_request_digest": self.digest,
             "now": 150,
             "config": {"skew": 0},
-            "verify_signature": lambda key, namespace, message, signature: (
-                message == self.message
-            ),
+            "verify_signature": self.strict_backend,
         }
         args.update(changes)
         return gate_verify.verify_approval(self.conn, **args)
+
+    def test_strict_real_helper_contract(self):
+        self.assertTrue(self.verify().verified)
 
     def test_success_replay(self):
         result = self.verify()

@@ -83,3 +83,5 @@ Before acceptance, the owner still needs to perform the physical-key checks
 above. An independent Daybreak review remains outstanding for the verifier,
 trusted boundary, enrollment, replay and recovery behavior; neither the
 review nor the physical-key experiment has been completed by these tests.
+
+The verification seam is `verify_signature(public_key_blob: bytes, namespace: str, message: bytes, signature_blob: bytes) -> bool`. The namespace is ASCII; the signature blob is the complete armored SSHSIG.

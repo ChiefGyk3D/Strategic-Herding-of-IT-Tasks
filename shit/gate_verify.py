@@ -54,11 +54,12 @@ def verify_approval(
     if verify_signature is None:
         raise GateVerifyError("no-signature-backend")
     try:
+        # Seam: verify_signature(bytes, ASCII str, bytes, armored SSHSIG bytes) -> bool.
         valid = verify_signature(
             public_key_blob,
-            signature.namespace,
+            signature.namespace.decode("ascii"),
             challenge_bytes,
-            signature.signature_blob,
+            signature_bytes,
         )
     except Exception:  # noqa: BLE001 - backend errors must not expose sensitive data
         raise GateVerifyError("signature invalid") from None

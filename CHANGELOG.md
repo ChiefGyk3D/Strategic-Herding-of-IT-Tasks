@@ -1,5 +1,6 @@
 # Changelog
 
+- Pass the ASCII namespace and complete armored signature to the approval verification backend.
 - Add a physical security-key diagnostic script and limited signature inspection.
 
 - Exercise both SSH signature capability probes before checking an approval signature.

@@ -41,6 +41,12 @@ class VerifierTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_real_seam_fixture_and_flipped_signature(self):
+        sig = verifier._FIXTURE.read_bytes()
+        args = (key_from_signature(sig), "shit-approval", verifier._MESSAGE)
+        self.assertTrue(verifier.verify_signature(*args, sig))
+        self.assertFalse(verifier.verify_signature(*args, verifier._flip(sig)))
+
     def test_fixture_and_mutations(self):
         sig = verifier._FIXTURE.read_bytes()
         key = key_from_signature(sig)
