@@ -94,7 +94,11 @@ class ModelOutputRejected(ValueError):
     """A fixed, content-free model-output refusal."""
 
     def __init__(
-        self, reason: str, *, counts: Mapping[str, int] | None = None, code: int | None = None
+        self,
+        reason: str,
+        *,
+        counts: Mapping[str, int] | None = None,
+        code: int | None = None,
     ):
         if reason not in _REASONS:
             raise ValueError("unknown rejection reason")

@@ -68,3 +68,7 @@ Ready tasks are processed by the sequence of their latest ready-making entry, as
 All three entry points share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for bounds and output.
 
 Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.
+
+## Hardware-key diagnostic: needs the owner's key for the hands-on step
+
+After independent review of the diagnostic interface, run `sh tools/approval-hands-on.sh` from the repository root with a compatible physical key attached. It creates and cleans up throwaway keys and prints a notice and one line of non-secret signature facts. The output is not physical-key evidence unless the key type starts with `sk-`. The script uses fixed system tool paths; automated tests substitute tools only in a temporary copy. This is a diagnostic, not an authorization decision; see the [stage 2 plan](design/hardware-key-gate-stage2-plan.md#needs-the-owners-physical-key).

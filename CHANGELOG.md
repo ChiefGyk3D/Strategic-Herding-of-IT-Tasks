@@ -1,5 +1,6 @@
 # Changelog
 
+<<<<<<< HEAD
 - Make report dispatch comparisons robust across a clock second boundary.
 
 - Verify successive dispatch passes read the queue clock under the write lock.
@@ -20,6 +21,13 @@
 
 - Retry unreadable queue state briefly after a dispatch claim error.
 - Check dispatch and queue test modules independently and bootstrap the claim recorder.
+=======
+
+- Bound inspection helper input reads and reject blocking or non-regular files.
+- Verify canonical gate challenge digests and require exactly one action outcome.
+
+- Validate approval inputs and security-key counters before verification or writes; advance the persistent clock floor when execution is recorded.
+>>>>>>> origin/main
 
 - Retry export lease verification with fresh timestamps and report unconfirmed reads accurately.
 
@@ -34,6 +42,68 @@
 
 - Make shared test helpers importable from a clean tests directory and check modules independently.
 - Refuse unpaired surrogates in bounded model-output text.
+- Complete the hardware-key review inventory with verified test references.
+
+- Assert structural signature mutation outcomes and record the review inventory.
+
+- Refuse and detect execution timestamps earlier than challenge consumption.
+
+- Remove environment-controlled tool overrides from the hands-on diagnostic.
+
+- Bind approval signature verification to sealed Linux descriptors, including capability probes.
+
+- Fix the approval verifier seam to return a boolean while retaining detailed executable identity separately.
+- Clarify recovery after migration failures and report ambiguous commits.
+
+
+- Migrate older stores through the current schema with one verified backup and a pre-commit backup check at each step.
+- Verify backups for schemas 1 through 4 and record per-table row counts.
+
+- Require user verification by default for approval signatures, with an explicit opt-out.
+
+- Bind approval verification to the expected worker, policy and presented key fingerprint.
+
+- Bind challenge consumption to the digest of the presented challenge bytes.
+- Verify version 2 store backups against their pinned schema and recorded version.
+- Bind issued gate challenges to canonical bytes and their worker, policy and key identifiers.
+
+- Keep gate integrity queries within the store's literal, read-only SQL guard.
+- Reconcile gate challenge state, digest, action, counter and clock integrity during store checks.
+
+- Enforce gate bookkeeping constraints for challenge state, identifiers, counters and clock floor.
+
+- Record verifier executable identity with each verification result.
+- Harden the hands-on diagnostic against poisoned paths and environment variables.
+
+- Harden the experimental SSH signature verifier with trusted ownership checks and descriptor execution.
+
+- Pass the ASCII namespace and complete armored signature to the approval verification backend.
+- Add a physical security-key diagnostic script and limited signature inspection.
+
+- Exercise both SSH signature capability probes before checking an approval signature.
+
+- Bind approval challenge consumption to a verified security-key signature.
+
+- Add durable challenge execution and crash-reissue bookkeeping.
+- Preserve challenge identity and request digest when rebuilding a crash reissue, and return its canonical bytes.
+
+- Exercise concurrent challenge consumption and rollback after a counter update failure.
+
+- Atomically consume approval challenges and enforce increasing key counters.
+
+
+- Add persistent challenge issue, revocation and expiry pruning.
+- Add schema v3 approval challenge and key counter tables.
+
+- Verify ordinary SSHSIG signatures after a positive and negative capability self-test.
+
+- Add an experimental SSHSIG capability check; it does not authorize actions.
+
+- Add preliminary canonical challenge encoding; it does not authorize actions.
+
+- Parse bounded security-key SSH signatures and refuse missing user presence; this does not verify signatures.
+
+- Plan the independent hardware-key verifier and challenge flow.
 
 - Verify report and idle dispatch failure reasons against their real handlers.
 
@@ -174,6 +244,8 @@
 
 ## Unreleased
 
+- Refuse approval challenge clock rollback and persist the accepted clock floor transactionally.
+
 - Save prune manifest paths as filesystem-byte hex with escaped display names; clean up safely after Unicode errors or report the remaining partial save.
 
 - Bound prune inventory and snapshot totals, use iterative traversal, and check state filesystem free space.
@@ -269,3 +341,5 @@
 - Add a chained library for recording no-key approval acknowledgements.
 
 - Refuse project mutations and store write transactions while a prune marker exists.
+
+- Check package modules can be imported in separate interpreters.
