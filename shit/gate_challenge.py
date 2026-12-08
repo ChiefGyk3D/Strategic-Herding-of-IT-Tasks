@@ -4,6 +4,8 @@ import hashlib
 import json
 import re
 
+MAX_CHALLENGE_BYTES = 8192
+
 
 class ChallengeError(ValueError):
     """A fixed, content-free challenge refusal."""
@@ -97,7 +99,7 @@ def challenge_from_digest(
 
 def parse_challenge(blob):
     """Refuse alternate encodings and all malformed or oversized inputs."""
-    if type(blob) is not bytes or len(blob) > 8192:
+    if type(blob) is not bytes or len(blob) > MAX_CHALLENGE_BYTES:
         raise ChallengeError("invalid challenge")
 
     def unique(pairs):

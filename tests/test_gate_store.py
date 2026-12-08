@@ -153,6 +153,43 @@ class IssuePruneTests(Base):
 
 
 class ConsumeTests(IssuePruneTests):
+    def test_counter_uint32_validation(self):
+        from shit import store
+
+        self.issue()
+        for value in (4294967296, -1, True, 1.5, "1"):
+            with self.subTest(value=value):
+                self.refused("bad-counter", counter=value)
+                self.assertEqual(
+                    store.gate_consume(
+                        self.conn,
+                        "a" * 32,
+                        "key",
+                        value,
+                        200,
+                        0,
+                        challenge_digest="0" * 64,
+                    ),
+                    "bad-counter",
+                )
+        self.assertTrue(self.consume(counter=4294967295)["ok"])
+
+    def test_execution_advances_persistent_floor(self):
+        from shit import store
+
+        self.issue()
+        self.issue("b" * 32, expires_at=2000)
+        self.consume(now=200)
+        gate_store.mark_executed(self.conn, "a" * 32, now=1000)
+        self.conn.close()
+        self.conn = store.connect(self.proj)
+        self.assertEqual(
+            self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0], 1000
+        )
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^clock-rollback$"):
+            self.issue("c" * 32, issued_at=500, expires_at=600)
+        self.refused("clock-rollback", nonce="b" * 32, now=500)
+
     def test_clock_floor_and_not_yet_valid(self):
         self.issue()
         self.conn.execute("UPDATE gate_clock SET floor = 0")
@@ -538,7 +575,7 @@ class RecoveryTests(ConsumeTests):
         with self.assertRaisesRegex(gate_store.GateStoreError, "^already-executed$"):
             gate_store.reissue_after_crash(self.conn, "a" * 32, 202, 100)
         self.issue("c" * 32)
-        self.consume(nonce="c" * 32, counter=1)
+        self.consume(nonce="c" * 32, counter=1, now=201)
         gate_store.reissue_after_crash(self.conn, "c" * 32, 201, 100)
         with self.assertRaisesRegex(gate_store.GateStoreError, "^already-reissued$"):
             gate_store.reissue_after_crash(self.conn, "c" * 32, 202, 100)

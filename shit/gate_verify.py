@@ -37,6 +37,30 @@ def verify_approval(
     require_uv: bool = True,
 ):
     """Verify the signed challenge before atomically consuming its nonce."""
+    if (
+        any(
+            type(value) is not bytes or not 1 <= len(value) <= limit
+            for value, limit in (
+                (challenge_bytes, gate_challenge.MAX_CHALLENGE_BYTES),
+                (signature_bytes, gate_signature.MAX_SIGNATURE_BYTES),
+                (public_key_blob, gate_signature.MAX_SIGNATURE_BYTES),
+            )
+        )
+        or any(
+            type(value) is not str
+            for value in (
+                expected_worker,
+                expected_policy_id,
+                expected_action_class,
+                expected_request_digest,
+            )
+        )
+        or type(now) is not int
+        or type(require_uv) is not bool
+        or type(config) is not dict
+        or (verify_signature is not None and not callable(verify_signature))
+    ):
+        raise GateVerifyError("bad-input")
     try:
         signature = gate_signature.parse_signature(signature_bytes)
     except gate_signature.SignatureError as exc:

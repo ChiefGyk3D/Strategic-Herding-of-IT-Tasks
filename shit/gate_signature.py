@@ -5,6 +5,8 @@ import binascii
 import hashlib
 from dataclasses import dataclass
 
+MAX_SIGNATURE_BYTES = 16384
+
 
 class SignatureError(ValueError):
     """A fixed, non-sensitive signature refusal."""
@@ -65,7 +67,7 @@ class _Reader:
 
 def parse_signature(blob: bytes) -> ParsedSignature:
     """Parse an armored SSHSIG; this does not verify its cryptography."""
-    if not isinstance(blob, bytes) or len(blob) > 16384:
+    if not isinstance(blob, bytes) or len(blob) > MAX_SIGNATURE_BYTES:
         raise SignatureError("invalid signature")
     lines = blob.split(b"\n")
     if (

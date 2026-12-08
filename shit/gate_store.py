@@ -82,11 +82,11 @@ def consume_challenge(
     expected_request_digest=None,
 ):
     """Atomically consume an issued challenge and advance its key counter."""
+    if type(counter) is not int or not 0 <= counter <= 4294967295:
+        raise GateStoreError("bad-counter")
     if (
         not isinstance(key_fingerprint, str)
         or not key_fingerprint
-        or type(counter) is not int
-        or not 0 <= counter <= 9223372036854775807
         or type(now) is not int
         or not 0 <= now <= 9223372036854775807
         or type(skew) is not int

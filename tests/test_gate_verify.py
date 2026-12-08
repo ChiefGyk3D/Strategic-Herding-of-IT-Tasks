@@ -82,6 +82,50 @@ class VerifyTests(Base):
         args.update(changes)
         return gate_verify.verify_approval(self.conn, **args)
 
+    def test_bad_inputs_precede_backend_and_store(self):
+        class Untouchable:
+            def __getattr__(self, name):
+                raise AssertionError("store touched")
+
+        args = {
+            "challenge_bytes": self.message,
+            "signature_bytes": self.sig,
+            "public_key_blob": self.key,
+            "expected_worker": "worker",
+            "expected_policy_id": "policy",
+            "expected_action_class": "apply",
+            "expected_request_digest": self.digest,
+            "now": 150,
+            "config": {},
+            "require_uv": True,
+            "verify_signature": mock.Mock(),
+        }
+        for field, value in (
+            ("public_key_blob", "key"),
+            ("challenge_bytes", 1),
+            ("signature_bytes", None),
+            ("expected_worker", 1),
+            ("expected_policy_id", 1),
+            ("expected_action_class", 1),
+            ("expected_request_digest", 1),
+            ("now", True),
+            ("require_uv", 1),
+            ("config", None),
+            ("verify_signature", 1),
+            ("public_key_blob", b""),
+            ("challenge_bytes", b""),
+            ("signature_bytes", b""),
+            ("public_key_blob", b"x" * 16385),
+            ("challenge_bytes", b"x" * 8193),
+            ("signature_bytes", b"x" * 16385),
+        ):
+            with (
+                self.subTest(field=field, value_type=type(value)),
+                self.assertRaisesRegex(gate_verify.GateVerifyError, "^bad-input$"),
+            ):
+                gate_verify.verify_approval(Untouchable(), **(args | {field: value}))
+            args["verify_signature"].assert_not_called()
+
     def test_identity_binding_before_backend_and_store(self):
         class Untouchable:
             def __getattr__(self, name):

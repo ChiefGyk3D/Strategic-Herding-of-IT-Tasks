@@ -4600,6 +4600,8 @@ def gate_consume(
     challenge_digest,
 ):
     """Consume a challenge and advance its counter under one write lock."""
+    if type(counter) is not int or not 0 <= counter <= 4294967295:
+        return "bad-counter"
     with write_transaction(conn):
         floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
         if now + skew < floor:
@@ -4677,6 +4679,7 @@ def gate_mark_executed(conn, nonce, now, skew=0):
             "INSERT INTO gate_actions (nonce, executed_at) VALUES (?, ?) ON CONFLICT(nonce) DO UPDATE SET executed_at = excluded.executed_at",
             (nonce, now),
         )
+        conn.execute("UPDATE gate_clock SET floor = max(floor, ?) WHERE id = 1", (now,))
 
 
 def gate_reissue(conn, nonce, issue):

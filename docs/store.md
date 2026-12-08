@@ -154,3 +154,5 @@ Issued challenges retain the SHA-256 digest of their canonical bytes and the wor
 
 Challenge consumption compares the digest of the presented canonical bytes with the issued digest inside the consumption transaction before changing state, counters, or the clock. A mismatch is refused.
 The crash harness tests a deliberately split claim transaction and checks that a worker killed after the lease write leaves a detectable claim without its lease.
+
+Approval challenge counters must be unsigned 32-bit integers; invalid counters are refused as `bad-counter` before a store write. Approval verification rejects invalid input types and empty or oversized byte inputs as `bad-input` before verification or store access. Recording execution advances the persistent clock floor in the same transaction, preventing later issue or consumption at an earlier time.

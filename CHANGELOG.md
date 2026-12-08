@@ -1,5 +1,7 @@
 # Changelog
 
+- Validate approval inputs and security-key counters before verification or writes; advance the persistent clock floor when execution is recorded.
+
 - Retry export lease verification with fresh timestamps and report unconfirmed reads accurately.
 
 - Classify stale dispatch claims using the recorded queue state.
