@@ -92,3 +92,57 @@ class GateConstraintTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(sqlite3.IntegrityError, "CHECK constraint failed"):
             conn.execute("UPDATE gate_challenges SET state='consumed'")
+
+    def test_action_requires_exactly_one_outcome(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        for statement in store.gate_schema_statements():
+            conn.execute(statement)
+        conn.execute(store.gate_actions_schema())
+        for executed, reissued in ((None, None), (1, "b" * 32)):
+            with (
+                self.subTest(executed=executed),
+                self.assertRaises(sqlite3.IntegrityError),
+            ):
+                conn.execute(
+                    "INSERT INTO gate_actions VALUES (?, ?, ?)",
+                    ("a" * 32, executed, reissued),
+                )
+
+    def test_verify_challenge_digest_and_action_outcome(self):
+        import hashlib
+
+        from shit import gate_challenge
+
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        for statement in store.gate_schema_statements():
+            conn.execute(statement)
+        conn.execute(store.gate_actions_schema())
+        nonce = "a" * 32
+        blob = gate_challenge.challenge_from_digest(
+            "apply", "b" * 64, bytes.fromhex(nonce), 1, 31, "worker", "policy", "key"
+        )
+        conn.execute(
+            "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, challenge_digest, worker, policy_id, key_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                nonce,
+                "apply",
+                "b" * 64,
+                1,
+                31,
+                hashlib.sha256(blob).hexdigest(),
+                "worker",
+                "policy",
+                "key",
+            ),
+        )
+        found = set()
+        store._verify_gate(conn, found, 4)
+        self.assertEqual(found, set())
+        conn.execute("UPDATE gate_challenges SET challenge_digest = ?", ("c" * 64,))
+        conn.execute("PRAGMA ignore_check_constraints=ON")
+        conn.execute("INSERT INTO gate_actions (nonce) VALUES (?)", (nonce,))
+        store._verify_gate(conn, found, 4)
+        self.assertIn("gate_challenge_digest_mismatch: aaaaaaaa", found)
+        self.assertIn("gate_action_outcome_invalid", found)

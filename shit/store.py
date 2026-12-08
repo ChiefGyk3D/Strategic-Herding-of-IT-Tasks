@@ -24,7 +24,7 @@ import time
 import unicodedata
 from datetime import UTC, datetime, timedelta
 
-from . import dependencies, lifecycle, queue_records, records
+from . import dependencies, gate_challenge, lifecycle, queue_records, records
 from ._text import check_text
 from .errors import (
     BUSY,
@@ -1071,7 +1071,8 @@ def gate_schema_statements():
 def gate_actions_schema():
     return (
         "CREATE TABLE gate_actions (nonce TEXT NOT NULL PRIMARY KEY REFERENCES gate_challenges(nonce), "
-        "executed_at INTEGER, reissued_as TEXT REFERENCES gate_challenges(nonce)) STRICT, WITHOUT ROWID"
+        "executed_at INTEGER, reissued_as TEXT REFERENCES gate_challenges(nonce), "
+        "CHECK ((executed_at IS NULL) != (reissued_as IS NULL))) STRICT, WITHOUT ROWID"
     )
 
 
@@ -1119,7 +1120,7 @@ PINNED_FINGERPRINT_V3 = (
     "ca46e23539fc26fedbae67726c8519be0e3d0f70d1ec4135ef80414d081bc18a"
 )
 
-PINNED_FINGERPRINT = "6666c2e8dfc214fced778672d98201f0eafaddadaace2dd2adb3fddecc301852"
+PINNED_FINGERPRINT = "f0fcd72d5bd518a6adc0f99ae6201a5dacd84d7bf11b9380f791bc0e8691338b"
 
 
 @functools.lru_cache(maxsize=1)
@@ -1818,6 +1819,48 @@ def _verify_unmapped(conn, deep):
 
 
 def _verify_gate(conn, found, version):
+    for (
+        nonce,
+        action,
+        request,
+        digest,
+        worker,
+        policy,
+        key,
+        issued,
+        expires,
+    ) in conn.execute(
+        "SELECT nonce, action_class, request_digest, challenge_digest, worker, policy_id, key_id, issued_at, expires_at FROM gate_challenges"
+    ):
+        try:
+            blob = gate_challenge.challenge_from_digest(
+                action,
+                request,
+                bytes.fromhex(nonce),
+                issued,
+                expires,
+                worker,
+                policy,
+                key,
+            )
+            matches = hashlib.sha256(blob).hexdigest() == digest
+        except (ValueError, TypeError):
+            matches = False
+        if not matches:
+            prefix = (
+                nonce[:8]
+                if isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce)
+                else "invalid"
+            )
+            found.add(f"gate_challenge_digest_mismatch: {prefix}")
+    if (
+        version >= 4
+        and conn.execute(
+            "SELECT 1 FROM gate_actions WHERE (executed_at IS NULL) = (reissued_as IS NULL) LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        found.add("gate_action_outcome_invalid")
     if (
         conn.execute(
             "SELECT 1 FROM gate_challenges WHERE state NOT IN ('issued','consumed','revoked') OR expires_at <= issued_at OR (state IN ('issued','revoked') AND (consumed_at IS NOT NULL OR consumed_key_fingerprint IS NOT NULL OR consumed_counter IS NOT NULL)) OR (state = 'consumed' AND (consumed_at IS NULL OR consumed_key_fingerprint IS NULL OR consumed_counter IS NULL OR consumed_counter NOT BETWEEN 0 AND 4294967295)) LIMIT 1"
@@ -4579,7 +4622,8 @@ def gate_prune(conn, cutoff):
 def migration_add_gate_actions(conn):
     conn.execute(
         "CREATE TABLE gate_actions (nonce TEXT NOT NULL PRIMARY KEY REFERENCES gate_challenges(nonce), "
-        "executed_at INTEGER, reissued_as TEXT REFERENCES gate_challenges(nonce)) STRICT, WITHOUT ROWID"
+        "executed_at INTEGER, reissued_as TEXT REFERENCES gate_challenges(nonce), "
+        "CHECK ((executed_at IS NULL) != (reissued_as IS NULL))) STRICT, WITHOUT ROWID"
     )
 
 

@@ -4,6 +4,7 @@ Real databases in temporary repositories. Every scenario runs `check.run_check` 
 of every table, the export's bytes and modification time, and the files under `.shit/` are the same afterwards.
 """
 
+import hashlib
 import os
 import sqlite3
 import unittest
@@ -12,7 +13,16 @@ import _bootstrap  # noqa: F401
 from _helpers import BRIEF, CLEANUP, REPORT
 from test_audit_export import Flow, code_of
 
-from shit import audit_export, check, errors, records, store, store_check, store_queue
+from shit import (
+    audit_export,
+    check,
+    errors,
+    gate_challenge,
+    records,
+    store,
+    store_check,
+    store_queue,
+)
 
 
 def lines_with(lines, prefix):
@@ -390,21 +400,33 @@ class GateIntegrityTests(StoreCheckCase):
         conn = store.connect(self.proj)
         try:
             nonce = "b" * 32
+            digest = hashlib.sha256(
+                gate_challenge.challenge_from_digest(
+                    "apply",
+                    "d" * 64,
+                    bytes.fromhex(nonce),
+                    1,
+                    31,
+                    "worker",
+                    "policy",
+                    "key",
+                )
+            ).hexdigest()
             store.gate_issue(
                 conn,
                 nonce,
                 "apply",
                 "d" * 64,
-                "c" * 64,
+                digest,
                 "worker",
                 "policy",
                 "key",
                 1,
-                10,
+                31,
                 "",
             )
             store.gate_consume(
-                conn, nonce, "SHA256:key", 3, 2, 0, challenge_digest="c" * 64
+                conn, nonce, "SHA256:key", 3, 2, 0, challenge_digest=digest
             )
             self.assertEqual(store.verify(conn), [])
             self.assertEqual(
@@ -423,9 +445,21 @@ class GateIntegrityTests(StoreCheckCase):
         raw = sqlite3.connect(self.db_path(), isolation_level=None)
         try:
             raw.execute("PRAGMA ignore_check_constraints=ON")
+            digest = hashlib.sha256(
+                gate_challenge.challenge_from_digest(
+                    "apply",
+                    "d" * 64,
+                    bytes.fromhex(nonce),
+                    1,
+                    31,
+                    "worker",
+                    "policy",
+                    "key",
+                )
+            ).hexdigest()
             raw.execute(
-                "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, challenge_digest, worker, policy_id, key_id) VALUES (?, 'apply', ?, 1, 2, 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc', 'worker', 'policy', 'key')",
-                (nonce, "d" * 64),
+                "INSERT INTO gate_challenges (nonce, action_class, request_digest, issued_at, expires_at, challenge_digest, worker, policy_id, key_id) VALUES (?, 'apply', ?, 1, 31, ?, 'worker', 'policy', 'key')",
+                (nonce, "d" * 64, digest),
             )
             self.assertEqual(self.run_checked()[0], 0)
             cases = (

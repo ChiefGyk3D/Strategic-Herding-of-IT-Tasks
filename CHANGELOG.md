@@ -1,5 +1,7 @@
 # Changelog
 
+- Verify canonical gate challenge digests and require exactly one action outcome.
+
 - Validate approval inputs and security-key counters before verification or writes; advance the persistent clock floor when execution is recorded.
 
 - Retry export lease verification with fresh timestamps and report unconfirmed reads accurately.
