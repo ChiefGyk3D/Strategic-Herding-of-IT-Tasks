@@ -1,5 +1,7 @@
 # Changelog
 
+- Document the MVP roadmap and measured stage targets.
+
 - Read all queue mutation clocks after acquiring the write lock.
 
 - Preserve locked timestamps and joined approval transactions together.

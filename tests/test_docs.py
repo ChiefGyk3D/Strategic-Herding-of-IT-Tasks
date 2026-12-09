@@ -84,6 +84,35 @@ def broken_links(page_path, text):
 
 
 class Coverage(unittest.TestCase):
+    def test_roadmap_scope_and_registration(self):
+        page = (DOCS / "roadmap.md").read_text(encoding="utf-8")
+        for text in (
+            "epic #1",
+            "epic #6",
+            "epic #138",
+            "#214",
+            "#220 through #223",
+            "#278",
+            "OPEN QUESTION",
+            "epic #7",
+            "60 minutes",
+            "30 minutes",
+            "100 percent",
+            "zero network calls",
+            "Epic lines",
+            "no weighting",
+            "not a quality score",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, page)
+        for path, link in (
+            (ROOT / "README.md", "docs/roadmap.md"),
+            (DOCS / "home.md", "roadmap.md"),
+            (DOCS / "_sidebar.md", "roadmap.md"),
+        ):
+            with self.subTest(path=path):
+                self.assertIn(f"]({link})", path.read_text(encoding="utf-8"))
+
     def test_gate_documented_reasons_match_code(self):
         page = (DOCS / "design/hardware-key-gate-stage2-plan.md").read_text()
         section = page.split("<!-- gate-reasons -->", 1)[1].split(

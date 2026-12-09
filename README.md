@@ -19,6 +19,8 @@ shit --help
 
 Use [attach](docs/attach.md) to record an explicit work attachment.
 
+See the [roadmap](docs/roadmap.md) for the MVP definition and measured targets.
+
 For a coworker pilot, see the [team testing guide](docs/team-testing.md).
 
 ## Starter set (stage 1)
