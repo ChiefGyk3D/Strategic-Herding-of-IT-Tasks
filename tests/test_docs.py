@@ -19,6 +19,14 @@ DOCS = ROOT / "docs"
 _SHIT_WORD = re.compile(r"`shit ([a-z][a-z-]*)")
 _LINK = re.compile(r"\]\(([^)#\s]+)(?:#[^)\s]*)?\)")
 
+ROADMAP_REVIEW_TEXT = (
+    "is an MVP option, recommended by default.",
+    "A person without a key confirms that and accepts the risks.",
+    "The macOS test set (#278), after the gate hands-on (#221)",
+    "the pilots (#15 and #22) and sync (#23)",
+    "Until the owner decides, the MVP percent is reported two ways: without Stage 3 and with Stage 3.",
+)
+
 
 def missing_from_readme(readme, routes):
     """Route names the README does not list as `name` in backticks."""
@@ -84,6 +92,59 @@ def broken_links(page_path, text):
 
 
 class Coverage(unittest.TestCase):
+    def test_roadmap_scope_and_registration(self):
+        page = (DOCS / "roadmap.md").read_text(encoding="utf-8")
+        for text in (
+            "epic #1",
+            "epic #6",
+            "epic #138",
+            "#214",
+            "#220 through #223",
+            "#278",
+            "OPEN QUESTION",
+            "epic #7",
+            "60 minutes",
+            "30 minutes",
+            "100 percent",
+            "zero network calls",
+            "Epic lines",
+            "no weighting",
+            "not a quality score",
+        ):
+            with self.subTest(text=text):
+                self.assertIn(text, page)
+        for path, link in (
+            (ROOT / "README.md", "docs/roadmap.md"),
+            (DOCS / "home.md", "roadmap.md"),
+            (DOCS / "_sidebar.md", "roadmap.md"),
+        ):
+            with self.subTest(path=path):
+                self.assertIn(f"]({link})", path.read_text(encoding="utf-8"))
+
+    def test_roadmap_review_requirements(self):
+        page = (DOCS / "roadmap.md").read_text(encoding="utf-8")
+        for text in ROADMAP_REVIEW_TEXT:
+            self.assertIn(text, page)
+
+    def test_roadmap_review_requirements_bite(self):
+        original = Path.read_text
+        for text in ROADMAP_REVIEW_TEXT:
+
+            def read_without_requirement(path, *args, text=text, **kwargs):
+                content = original(path, *args, **kwargs)
+                return (
+                    content.replace(text, "")
+                    if path == DOCS / "roadmap.md"
+                    else content
+                )
+
+            with (
+                self.subTest(text=text),
+                patch.object(Path, "read_text", read_without_requirement),
+                self.assertRaises(AssertionError),
+            ):
+                self.test_roadmap_review_requirements()
+
     def test_gate_documented_reasons_match_code(self):
         page = (DOCS / "design/hardware-key-gate-stage2-plan.md").read_text()
         section = page.split("<!-- gate-reasons -->", 1)[1].split(

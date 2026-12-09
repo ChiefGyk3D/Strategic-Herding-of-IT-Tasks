@@ -1,6 +1,7 @@
 **Start**
 
 - [Home](home.md)
+- [Roadmap](roadmap.md)
 - [How it works](how-it-works.md)
 - [Getting started](getting-started.md)
 - [Team testing](team-testing.md)
