@@ -1658,7 +1658,7 @@ def _end_ambiguous(conn):
 
 
 @contextlib.contextmanager
-def write_transaction(conn, *, joined=False):
+def write_transaction(conn, *, clock=None, joined=False):
     """BEGIN IMMEDIATE, then commit on success or roll back on any exception (including KeyboardInterrupt).
 
     - A failed rollback, or a connection still in a transaction after it, closes the connection and raises exit 8.
@@ -1678,6 +1678,8 @@ def write_transaction(conn, *, joined=False):
     except sqlite3.Error as exc:
         raise map_error(exc) from None
     try:
+        if clock is not None:
+            conn.locked_now = clock()
         yield conn
     except BaseException as exc:
         _fail_transaction(conn, exc)  # always raises
@@ -2177,21 +2179,23 @@ def _image(task, history):
 # -- writes: one helper, one transaction ------------------------------------------------------------------
 
 
-def create_task(conn, task, actor, body_sha256, body_size):
+def create_task(conn, task, actor, body_sha256, body_size, *, clock=None):
     """Create a task: its row, the index row of its body file and the `task_created` event, in one transaction.
 
     `task` is the validated image the body file holds (state open, no history, created equals updated)."""
-    records.validate_task(task)
-    if (
-        task["state"] != "open"
-        or task["history"]
-        or task["created_at"] != task["updated_at"]
-        or "blocked_reason" in task
-        or "blocking_item" in task
-    ):
-        raise ShitError(REJECTED)
-    _digest_or_reject(body_sha256, body_size)
-    with write_transaction(conn):
+    with write_transaction(conn, clock=clock):
+        if callable(task):
+            task, body_sha256, body_size = task(conn.locked_now)
+        records.validate_task(task)
+        if (
+            task["state"] != "open"
+            or task["history"]
+            or task["created_at"] != task["updated_at"]
+            or "blocked_reason" in task
+            or "blocking_item" in task
+        ):
+            raise ShitError(REJECTED)
+        _digest_or_reject(body_sha256, body_size)
         if (
             conn.execute("SELECT 1 FROM tasks WHERE id = ?", (task["id"],)).fetchone()
             is not None
@@ -2246,13 +2250,16 @@ def transition_task(
     blocked_reason=None,
     blocking_item=None,
     precheck=None,
+    clock=None,
 ):
     """Move a task: the new state, the history row and the `state_transition` event, in one transaction.
 
     `precheck(current)` runs inside the transaction on the task row as read there (not the body file) and may raise.
     Returns the task row after the change."""
     _slug_or_reject(task_id)
-    with write_transaction(conn):
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
         current = _task_row(conn, task_id)
         if current is None:
             raise ShitError(PRECONDITION)
@@ -2336,7 +2343,7 @@ def transition_task(
     return after
 
 
-def add_record(conn, kind, record, body_sha256, body_size, check=None):
+def add_record(conn, kind, record, body_sha256, body_size, check=None, *, clock=None):
     """Index a record body and write its event, in one transaction (a `handoff` has no event, only the row).
 
     `record` holds the id, task id, actor and creation time of the body. `check(task)` runs inside the
@@ -2344,13 +2351,15 @@ def add_record(conn, kind, record, body_sha256, body_size, check=None):
     _kind_or_reject(kind, RECORD_KINDS)
     if kind == "task":
         raise ShitError(REJECTED)  # a task's index row is written by create_task
-    record_id, task_id = (
-        _slug_or_reject(record.get("id")),
-        _slug_or_reject(record.get("task_id")),
-    )
-    actor, stamp = record.get("actor"), record.get("created_at")
-    _digest_or_reject(body_sha256, body_size)
-    with write_transaction(conn):
+    with write_transaction(conn, clock=clock):
+        if callable(record):
+            record, body_sha256, body_size = record(conn.locked_now)
+        record_id, task_id = (
+            _slug_or_reject(record.get("id")),
+            _slug_or_reject(record.get("task_id")),
+        )
+        actor, stamp = record.get("actor"), record.get("created_at")
+        _digest_or_reject(body_sha256, body_size)
         current = _task_row(conn, task_id)
         if current is None:
             raise ShitError(PRECONDITION)
@@ -3414,20 +3423,30 @@ def _begin(conn, now, met):
 # -- the operations -------------------------------------------------------------------------------------------
 
 
-def queue_maintain(conn, now, *, config=None, met=None):
+def queue_maintain(conn, now, *, config=None, met=None, clock=None):
     """Apply expiry and promotion now, in one transaction (`queue_*` operations do the same before their own step)."""
-    _options(now, config, None)
-    with write_transaction(conn):
+    if clock is None:
+        _options(now, config, None)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            _options(now, config, None)
         _begin(conn, now, met)
 
 
-def queue_enqueue(conn, task_id, actor, now, *, config=None, met=None, key=None):
+def queue_enqueue(
+    conn, task_id, actor, now, *, config=None, met=None, key=None, clock=None
+):
     """Put an open task into the queue as `waiting` or `ready`. A task id is enqueued once, ever (Q-RES-01)."""
     if actor not in ("human", "wrapper"):
         raise ShitError(HUMAN_APPROVAL)
     _slug_or_reject(task_id)
-    _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            _options(now, config, key)
         previous = _keyed(conn, key, task_id, ("enqueued",))
         if previous is not None:
             return _entry_state(conn, previous)
@@ -3465,7 +3484,15 @@ class ProviderCapacityError(ShitError):
 
 
 def queue_claim(
-    conn, request, now, *, config=None, met=None, key=None, provider_policy=None
+    conn,
+    request,
+    now,
+    *,
+    config=None,
+    met=None,
+    key=None,
+    provider_policy=None,
+    clock=None,
 ):
     """Claim one step of a ready task under a new lease; returns the lease record.
 
@@ -3498,8 +3525,12 @@ def queue_claim(
             or provider not in provider_policy.instances
         ):
             raise ShitError(USAGE)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         seen = _keyed(conn, key, task_id, ("claimed",))
         if seen is not None:
             prior = _lease_at(conn, task_id, seen)
@@ -3572,10 +3603,14 @@ def queue_claim(
     return lease
 
 
-def queue_start(conn, presented, now, *, config=None, met=None, key=None):
+def queue_start(conn, presented, now, *, config=None, met=None, key=None, clock=None):
     """The worker starts the step: dispatched to running, open to running in the lifecycle."""
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _task_of(presented), ("started",)) is not None:
             return
         _begin(conn, now, met)
@@ -3602,12 +3637,16 @@ def queue_start(conn, presented, now, *, config=None, met=None, key=None):
         )
 
 
-def queue_renew(conn, presented, now, *, config=None, met=None, key=None):
+def queue_renew(conn, presented, now, *, config=None, met=None, key=None, clock=None):
     """Extend the lease by one TTL, bounded by `lease_max_seconds` and `lease_max_renewals` (Q-LEASE-03).
 
     The `renewed` entry and the lease row's new expiry are written in the same transaction."""
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         seen = _keyed(conn, key, _task_of(presented), ("renewed",))
         if seen is not None:
             return _lease_at(conn, presented["task_id"], seen)
@@ -3643,10 +3682,14 @@ def queue_renew(conn, presented, now, *, config=None, met=None, key=None):
     )
 
 
-def queue_release(conn, presented, now, *, config=None, met=None, key=None):
+def queue_release(conn, presented, now, *, config=None, met=None, key=None, clock=None):
     """Give back a lease before the worker started. A running task cannot return to ready (exit code 4)."""
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _task_of(presented), ("released",)) is not None:
             return
         _begin(conn, now, met)
@@ -3660,10 +3703,14 @@ def queue_release(conn, presented, now, *, config=None, met=None, key=None):
         _drop_lease(conn, task_id)
 
 
-def queue_submit(conn, presented, now, *, config=None, met=None, key=None):
+def queue_submit(conn, presented, now, *, config=None, met=None, key=None, clock=None):
     """Report finished work: running to review. Refused with exit code 9 while a blocking edge is unmet (Q-DEP-09)."""
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _task_of(presented), ("submitted",)) is not None:
             return
         _begin(conn, now, met)
@@ -3682,10 +3729,14 @@ def queue_submit(conn, presented, now, *, config=None, met=None, key=None):
         _drop_lease(conn, task_id)
 
 
-def queue_fail(conn, presented, now, *, config=None, met=None, key=None):
+def queue_fail(conn, presented, now, *, config=None, met=None, key=None, clock=None):
     """The worker reports a failed attempt. The task stays failed until a human reopens it (Q-RET-02)."""
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _task_of(presented), ("failed",)) is not None:
             return
         _begin(conn, now, met)
@@ -3710,14 +3761,19 @@ def queue_hold(
     config=None,
     met=None,
     key=None,
+    clock=None,
 ):
     """The worker identifies a blocker: the lease and any apply slot end and the task waits for a human or a check."""
     if hold_kind not in queue_records.HOLD_KINDS:
         raise ShitError(USAGE)
     _clean(blocked_reason)
     _clean(blocking_item)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _task_of(presented), ("held",)) is not None:
             return
         _begin(conn, now, met)
@@ -3747,14 +3803,20 @@ def queue_hold(
         _drop_lease(conn, task_id)
 
 
-def queue_hold_task(conn, task_id, reason, now, *, config=None, met=None, key=None):
+def queue_hold_task(
+    conn, task_id, reason, now, *, config=None, met=None, key=None, clock=None
+):
     """Hold an eligible task under the same transaction and lease rules as worker holds."""
     _slug_or_reject(task_id)
     _clean(reason)
     if len(reason.encode("utf-8")) > queue_records.MAX_MESSAGE or "\n" in reason:
         raise ShitError(REJECTED)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, task_id, ("held",)) is not None:
             return
         _begin(conn, now, met)
@@ -3798,6 +3860,7 @@ def queue_reopen(
     key=None,
     decided=None,
     retry_only=False,
+    clock=None,
 ):
     """Human only: review, a hold or failed back to ready (or waiting when an edge is unmet).
 
@@ -3805,8 +3868,12 @@ def queue_reopen(
     after the failure (Q-RET-03); the callback runs inside the transaction."""
     _slug_or_reject(task_id)
     _clean(reason)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, task_id, ("reopened",)) is not None:
             return
         _begin(conn, now, met)
@@ -3844,15 +3911,29 @@ def queue_reopen(
 
 
 def queue_complete(
-    conn, task_id, actor, reason, now, *, config=None, met=None, key=None, check=None
+    conn,
+    task_id,
+    actor,
+    reason,
+    now,
+    *,
+    config=None,
+    met=None,
+    key=None,
+    check=None,
+    clock=None,
 ):
     """Close an approved task and mark it done. Terminal (Q-ST-05).
 
     `check(task_row)` runs inside the transaction and may raise: the adapter proves the `close` rules there."""
     _slug_or_reject(task_id)
     _clean(reason)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, task_id, ("done",)) is not None:
             return
         _begin(conn, now, met)
@@ -3876,13 +3957,19 @@ def queue_complete(
         _lifecycle_step(conn, task_id, "approved", "closed", actor, reason, now)
 
 
-def queue_reclaim(conn, task_id, actor, now, *, config=None, met=None, key=None):
+def queue_reclaim(
+    conn, task_id, actor, now, *, config=None, met=None, key=None, clock=None
+):
     """A human forces a live lease to expire. The entries are exactly those of a natural expiry (Q-REC-05)."""
     _slug_or_reject(task_id)
     if actor != "human":
         raise ShitError(HUMAN_APPROVAL)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, task_id, ("expired",)) is not None:
             return
         _begin(conn, now, met)
@@ -3921,7 +4008,16 @@ def _target_or_reject(target):
 
 
 def queue_apply_start(
-    conn, presented, targets, now, *, config=None, met=None, key=None, project=None
+    conn,
+    presented,
+    targets,
+    now,
+    *,
+    config=None,
+    met=None,
+    key=None,
+    project=None,
+    clock=None,
 ):
     """Mark the apply step started (once per attempt) and take a slot for every target, all or none (Q-SER-02).
 
@@ -3937,8 +4033,12 @@ def queue_apply_start(
         for child in wanted[index + 1 :]
     ):
         raise ShitError(REJECTED)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _task_of(presented), ("apply_started",)) is not None:
             return
         _begin(conn, now, met)
@@ -3971,10 +4071,16 @@ def queue_apply_start(
             _take_slot(conn, target, {"task_id": task_id, **lease}, now)
 
 
-def queue_apply_finish(conn, presented, now, *, config=None, met=None, key=None):
+def queue_apply_finish(
+    conn, presented, now, *, config=None, met=None, key=None, clock=None
+):
     """Mark the apply step finished (after its start, once) and release its slots."""
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _task_of(presented), ("apply_finished",)) is not None:
             return
         _begin(conn, now, met)
@@ -4010,7 +4116,9 @@ def _shard_proof(conn, task_ids):
     return proof
 
 
-def queue_add_edges(conn, additions, actor, now, *, config=None, met=None, key=None):
+def queue_add_edges(
+    conn, additions, actor, now, *, config=None, met=None, key=None, clock=None
+):
     """Add typed edges and write the `graph_changed` entry in one transaction, or change nothing (Q-DEP-07).
 
     Only `human` or `wrapper` may change the graph (exit code 10 otherwise). The checks and codes are those of
@@ -4019,8 +4127,12 @@ def queue_add_edges(conn, additions, actor, now, *, config=None, met=None, key=N
         raise ShitError(HUMAN_APPROVAL)
     if not isinstance(additions, (list, tuple)):
         raise ShitError(REJECTED)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _ANY_TASK, ("graph_changed",)) is not None:
             return
         _begin(conn, now, met)
@@ -4048,13 +4160,27 @@ def queue_add_edges(conn, additions, actor, now, *, config=None, met=None, key=N
 
 
 def queue_remove_edge(
-    conn, task_id, needs_id, kind, actor, now, *, config=None, met=None, key=None
+    conn,
+    task_id,
+    needs_id,
+    kind,
+    actor,
+    now,
+    *,
+    config=None,
+    met=None,
+    key=None,
+    clock=None,
 ):
     """Remove one edge and write the `graph_changed` entry in one transaction (see `remove_edge` for the codes)."""
     if actor not in ("human", "wrapper"):
         raise ShitError(HUMAN_APPROVAL)
-    config, key = _options(now, config, key)
-    with write_transaction(conn):
+    if clock is None:
+        config, key = _options(now, config, key)
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            config, key = _options(now, config, key)
         if _keyed(conn, key, _ANY_TASK, ("graph_changed",)) is not None:
             return
         _begin(conn, now, met)

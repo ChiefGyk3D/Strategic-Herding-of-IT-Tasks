@@ -3,8 +3,8 @@
 This is the store adapter layer: a caller that used `task.create_task`, `task.transition` or one of the `commands`
 functions finds the same name and arguments here and gets the same result and the same exit codes.
 
-A record BODY is still a file under `.shit/`, written to its final name before the database transaction and compared
-with its digest in the records index after it. The index row, the event and (for a task) the state change are one
+A record BODY is still a file under `.shit/`, written to its final name inside the database transaction before indexing and compared
+with its digest in the records index after commit. The index row, the event and (for a task) the state change are one
 `store` write transaction, so a crash leaves either all of them or only a body file with no index row. A repeated
 call adopts such a body: the bytes on disk win, as in the file protocol. A task body holds the task as created; its
 state, owner, history and times come from the database, and `get_task` joins the two.
@@ -144,7 +144,9 @@ def verify_bodies(project, conn, *, include_orphans=False):
                 os.close(fd)
     for row in rows:
         try:
-            data = project.read(_body_path(row["kind"], row["record_id"]), limit=_MAX_BODY)
+            data = project.read(
+                _body_path(row["kind"], row["record_id"]), limit=_MAX_BODY
+            )
         except ShitError as exc:
             if exc.code == PRECONDITION:
                 found.add("body_missing")
@@ -169,9 +171,18 @@ def _assemble(project, conn, task_id):
     if row is None or index is None:
         raise ShitError(PRECONDITION)
     body = records.parse(_read_body(project, "task", task_id, index))
-    task = {key: value for key, value in body.items() if key not in ("blocked_reason", "blocking_item")}
-    task.update(state=row["state"], owner=row["owner"], created_at=row["created_at"], updated_at=row["updated_at"],
-                history=row["history"])
+    task = {
+        key: value
+        for key, value in body.items()
+        if key not in ("blocked_reason", "blocking_item")
+    }
+    task.update(
+        state=row["state"],
+        owner=row["owner"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        history=row["history"],
+    )
     for key in ("blocked_reason", "blocking_item"):
         if key in row:
             task[key] = row[key]
@@ -185,31 +196,55 @@ def _adopt_task(existing, record):
     except ShitError:
         raise ShitError(USAGE) from None
     same = ("id", "title", "summary", "owner")
-    if (any(found[key] != record[key] for key in same) or found["state"] != "open" or found["history"]
-            or found["created_at"] != found["updated_at"] or "blocked_reason" in found):
+    if (
+        any(found[key] != record[key] for key in same)
+        or found["state"] != "open"
+        or found["history"]
+        or found["created_at"] != found["updated_at"]
+        or "blocked_reason" in found
+    ):
         raise ShitError(USAGE)
     return found
 
 
-def create_task(project, *, task_id, title, summary, owner, actor, now=None, busy_timeout_ms=None):
-    now = now or _now()
-    record = {
-        "schema": "task", "schema_version": 1, "id": task_id, "title": title, "summary": summary,
-        "state": "open", "owner": owner, "created_at": now, "updated_at": now, "history": [],
-    }
-    records.validate_task(record)
-    data = records.dump_task(record)
-
+def create_task(
+    project, *, task_id, title, summary, owner, actor, now=None, busy_timeout_ms=None
+):
     def run():
         conn = _connect(project, True, busy_timeout_ms, write=True)
         try:
-            if store.get_task(conn, task_id) is not None:
-                raise ShitError(USAGE)
-            existing = _publish(project, "task", task_id, data)
-            image = record if existing == data else _adopt_task(existing, record)
-            sha256, size = _digest(existing)
-            _fault("body-published")
-            store.create_task(conn, image, actor, sha256, size)
+            image = None
+
+            def prepare(stamp):
+                nonlocal image
+                record = {
+                    "schema": "task",
+                    "schema_version": 1,
+                    "id": task_id,
+                    "title": title,
+                    "summary": summary,
+                    "state": "open",
+                    "owner": owner,
+                    "created_at": stamp,
+                    "updated_at": stamp,
+                    "history": [],
+                }
+                records.validate_task(record)
+                data = records.dump_task(record)
+                existing = _publish(project, "task", task_id, data)
+                image = record if existing == data else _adopt_task(existing, record)
+                sha256, size = _digest(existing)
+                _fault("body-published")
+                return image, sha256, size
+
+            store.create_task(
+                conn,
+                prepare,
+                actor,
+                None,
+                None,
+                clock=_now if now is None else lambda: now,
+            )
             audit_export.after_commit(project, conn)
             _fault("committed")
             _check_published(project, conn, "task", task_id)
@@ -220,11 +255,21 @@ def create_task(project, *, task_id, title, summary, owner, actor, now=None, bus
     return task_mod._guarded(run)
 
 
-def new_task(project, *, task_id, title, summary, owner, actor, now=None, busy_timeout_ms=None):
+def new_task(
+    project, *, task_id, title, summary, owner, actor, now=None, busy_timeout_ms=None
+):
     commands._text(title)
     commands._text(summary)
-    return create_task(project, task_id=task_id, title=title, summary=summary, owner=owner, actor=actor, now=now,
-                       busy_timeout_ms=busy_timeout_ms)
+    return create_task(
+        project,
+        task_id=task_id,
+        title=title,
+        summary=summary,
+        owner=owner,
+        actor=actor,
+        now=now,
+        busy_timeout_ms=busy_timeout_ms,
+    )
 
 
 def get_task(project, task_id, *, busy_timeout_ms=None):
@@ -240,18 +285,38 @@ def get_task(project, task_id, *, busy_timeout_ms=None):
     return task_mod._guarded(run)
 
 
-def transition(project, task_id, to, actor, reason, *, now=None, blocked_reason=None, blocking_item=None,
-               precheck=None, busy_timeout_ms=None):
+def transition(
+    project,
+    task_id,
+    to,
+    actor,
+    reason,
+    *,
+    now=None,
+    blocked_reason=None,
+    blocking_item=None,
+    precheck=None,
+    busy_timeout_ms=None,
+):
     """As `task.transition`. `precheck(current)` gets the task row from the database (state, owner, times), inside
     the transaction; the title and summary are not read for it."""
-    now = now or _now()
     _body_path("task", task_id)
 
     def run():
         conn = _connect(project, False, busy_timeout_ms, write=True)
         try:
-            store.transition_task(conn, task_id, to, actor, reason, now, blocked_reason=blocked_reason,
-                                  blocking_item=blocking_item, precheck=precheck)
+            store.transition_task(
+                conn,
+                task_id,
+                to,
+                actor,
+                reason,
+                now,
+                blocked_reason=blocked_reason,
+                blocking_item=blocking_item,
+                precheck=precheck,
+                clock=_now if now is None else None,
+            )
             audit_export.after_commit(project, conn)
             return _assemble(project, conn, task_id)
         finally:
@@ -270,8 +335,13 @@ def _load(project, conn, kind, record_id, task_id=None):
     if index is None or event is None:
         raise ShitError(PRECONDITION)
     record = artifacts.load(kind, _read_body(project, kind, record_id, index))
-    if (event["message"] != store.record_message(kind, index["sha256"]) or record["task_id"] != index["task_id"]
-            or record["task_id"] != event["task_id"] or record["actor"] != event["actor"] or record["id"] != record_id):
+    if (
+        event["message"] != store.record_message(kind, index["sha256"])
+        or record["task_id"] != index["task_id"]
+        or record["task_id"] != event["task_id"]
+        or record["actor"] != event["actor"]
+        or record["id"] != record_id
+    ):
         raise ShitError(REJECTED)
     if task_id is not None and record["task_id"] != task_id:
         raise ShitError(PRECONDITION)
@@ -300,7 +370,11 @@ def show(project, kind, record_id, *, busy_timeout_ms=None):
         try:
             with store.read_snapshot(conn):
                 record = _load(project, conn, kind, record_id)
-                return _review_result(project, conn, record) if kind == "review" else record
+                return (
+                    _review_result(project, conn, record)
+                    if kind == "review"
+                    else record
+                )
         finally:
             conn.close()
 
@@ -308,31 +382,50 @@ def show(project, kind, record_id, *, busy_timeout_ms=None):
 
 
 def _add(project, kind, record, check, busy_timeout_ms):
-    data = artifacts.dump(kind, record)
-    task_id, record_id = record["task_id"], record["id"]
+    record_id = record["id"]
     _body_path(kind, record_id)
 
     def run():
         conn = _connect(project, False, busy_timeout_ms, write=True)
         try:
-            task = store.get_task(conn, task_id)
-            if task is None:
-                raise ShitError(PRECONDITION)
-            if task["state"] == "closed":
-                raise ShitError(ILLEGAL_TRANSITION)
-            if store.get_record(conn, kind, record_id) is not None:
-                raise ShitError(USAGE)
-            existing = _publish(project, kind, record_id, data)
-            if _digest(existing) != _digest(data):
-                raise ShitError(REJECTED)
-            current = artifacts.load(kind, existing)
-            sha256, size = _digest(existing)
-            _fault("body-published")
-            store.add_record(conn, kind, current, sha256, size, check=lambda row: check(conn, row, current))
+            current = None
+
+            def prepare(stamp):
+                nonlocal current
+                task = store.get_task(conn, record["task_id"])
+                if task is None:
+                    raise ShitError(PRECONDITION)
+                if task["state"] == "closed":
+                    raise ShitError(ILLEGAL_TRANSITION)
+                if store.get_record(conn, kind, record_id) is not None:
+                    raise ShitError(USAGE)
+                image = {**record, "created_at": stamp}
+                data = artifacts.dump(kind, image)
+                existing = _publish(project, kind, record_id, data)
+                if _digest(existing) != _digest(data):
+                    raise ShitError(REJECTED)
+                current = artifacts.load(kind, existing)
+                sha256, size = _digest(existing)
+                _fault("body-published")
+                return current, sha256, size
+
+            store.add_record(
+                conn,
+                kind,
+                prepare,
+                None,
+                None,
+                check=lambda row: check(conn, row, current),
+                clock=_now
+                if record["created_at"] is None
+                else lambda: record["created_at"],
+            )
             audit_export.after_commit(project, conn)
             _fault("committed")
             _check_published(project, conn, kind, record_id)
-            return _review_result(project, conn, current) if kind == "review" else current
+            return (
+                _review_result(project, conn, current) if kind == "review" else current
+            )
         finally:
             conn.close()
 
@@ -347,18 +440,55 @@ def _hash_in_root(project, rel):
         os.close(fd)
 
 
-def add_evidence(project, *, task_id, evidence_id, path, description, actor, now=None, busy_timeout_ms=None):
+def add_evidence(
+    project,
+    *,
+    task_id,
+    evidence_id,
+    path,
+    description,
+    actor,
+    now=None,
+    busy_timeout_ms=None,
+):
     commands._rel_parts(path)
     commands._text(description)
     digest, size = _hash_in_root(project, path)
-    record = commands._base("evidence", evidence_id, task_id, actor, now, description=description, path=path,
-                            sha256=digest, size=size)
-    return _add(project, "evidence", record, lambda conn, task, rec: None, busy_timeout_ms)
+    record = commands._base(
+        "evidence",
+        evidence_id,
+        task_id,
+        actor,
+        now,
+        description=description,
+        path=path,
+        sha256=digest,
+        size=size,
+    )
+    return _add(
+        project, "evidence", record, lambda conn, task, rec: None, busy_timeout_ms
+    )
 
 
-def add_report(project, *, task_id, report_id, outcome, summary, evidence_ids, actor, log_reference=None,
-               model=None, gated_project=None, gated_reason=None, gated_first_pass_ci_result=None,
-               gated_findings=None, gated_rework_rounds=None, now=None, busy_timeout_ms=None):
+def add_report(
+    project,
+    *,
+    task_id,
+    report_id,
+    outcome,
+    summary,
+    evidence_ids,
+    actor,
+    log_reference=None,
+    model=None,
+    gated_project=None,
+    gated_reason=None,
+    gated_first_pass_ci_result=None,
+    gated_findings=None,
+    gated_rework_rounds=None,
+    now=None,
+    busy_timeout_ms=None,
+):
     optional = {
         "log_reference": log_reference,
         "model": model,
@@ -369,8 +499,17 @@ def add_report(project, *, task_id, report_id, outcome, summary, evidence_ids, a
         "gated_rework_rounds": gated_rework_rounds,
     }
     extra = {key: value for key, value in optional.items() if value is not None}
-    record = commands._base("report", report_id, task_id, actor, now, outcome=outcome, summary=summary,
-                            evidence_ids=list(evidence_ids), **extra)
+    record = commands._base(
+        "report",
+        report_id,
+        task_id,
+        actor,
+        now,
+        outcome=outcome,
+        summary=summary,
+        evidence_ids=list(evidence_ids),
+        **extra,
+    )
 
     def check(conn, task, rec):
         for evidence_id in rec["evidence_ids"]:
@@ -379,11 +518,31 @@ def add_report(project, *, task_id, report_id, outcome, summary, evidence_ids, a
     return _add(project, "report", record, check, busy_timeout_ms)
 
 
-def add_review(project, *, task_id, review_id, report_id, verdict, summary, actor, reviewer_tool=None, now=None,
-               busy_timeout_ms=None):
+def add_review(
+    project,
+    *,
+    task_id,
+    review_id,
+    report_id,
+    verdict,
+    summary,
+    actor,
+    reviewer_tool=None,
+    now=None,
+    busy_timeout_ms=None,
+):
     extra = {} if reviewer_tool is None else {"reviewer_tool": reviewer_tool}
-    record = commands._base("review", review_id, task_id, actor, now, report_id=report_id, verdict=verdict,
-                            summary=summary, **extra)
+    record = commands._base(
+        "review",
+        review_id,
+        task_id,
+        actor,
+        now,
+        report_id=report_id,
+        verdict=verdict,
+        summary=summary,
+        **extra,
+    )
 
     def check(conn, task, rec):
         if task["state"] != "review":
@@ -393,12 +552,33 @@ def add_review(project, *, task_id, review_id, report_id, verdict, summary, acto
     return _add(project, "review", record, check, busy_timeout_ms)
 
 
-def add_decision(project, *, task_id, decision_id, status, question, choice, rationale, actor, supersedes_id=None,
-                 now=None, busy_timeout_ms=None):
+def add_decision(
+    project,
+    *,
+    task_id,
+    decision_id,
+    status,
+    question,
+    choice,
+    rationale,
+    actor,
+    supersedes_id=None,
+    now=None,
+    busy_timeout_ms=None,
+):
     extra = {} if supersedes_id is None else {"supersedes_id": supersedes_id}
-    record = commands._base("decision", decision_id, task_id, actor, now, status=status, question=question,
-                            choice=choice, rationale=rationale, **extra)
-    artifacts.validate("decision", record)
+    record = commands._base(
+        "decision",
+        decision_id,
+        task_id,
+        actor,
+        now,
+        status=status,
+        question=question,
+        choice=choice,
+        rationale=rationale,
+        **extra,
+    )
     if status == "accepted" and actor != "human":
         raise ShitError(HUMAN_APPROVAL)
 
@@ -460,7 +640,9 @@ def _check_cleanup(project, task_id):
     for line in lines:
         heading = line.lstrip()
         marks = len(heading) - len(heading.lstrip("#"))
-        is_heading = 1 <= marks <= 6 and len(heading) > marks and heading[marks].isspace()
+        is_heading = (
+            1 <= marks <= 6 and len(heading) > marks and heading[marks].isspace()
+        )
         if is_heading:
             if found:
                 break
@@ -470,17 +652,29 @@ def _check_cleanup(project, task_id):
         elif found:
             content_lines.append(line)
     content = "\n".join(content_lines).strip()
-    if not content or re.fullmatch(r"(?is)[\s*_.:-]*(?:nothing|none|n/a|nothing (?:was )?(?:cleaned|removed)|no(?:thing)? cleanup)[\s*_.:-]*", content):
+    if not content or re.fullmatch(
+        r"(?is)[\s*_.:-]*(?:nothing|none|n/a|nothing (?:was )?(?:cleaned|removed)|no(?:thing)? cleanup)[\s*_.:-]*",
+        content,
+    ):
         raise ShitError(PRECONDITION, "cleanup section must describe what was cleaned")
 
 
 def _check_closable(project, conn, task_id):
-    loaded = {kind: [_load(project, conn, kind, rid, task_id) for rid in store.record_ids(conn, kind, task_id)]
-              for kind in commands.KINDS_ORDER}
+    loaded = {
+        kind: [
+            _load(project, conn, kind, rid, task_id)
+            for rid in store.record_ids(conn, kind, task_id)
+        ]
+        for kind in commands.KINDS_ORDER
+    }
     reports = {r["id"]: r for r in loaded["report"]}
     if not any(r["outcome"] == "success" for r in reports.values()):
         raise ShitError(PRECONDITION)
-    if not loaded["review"] or loaded["review"][-1]["verdict"] != "pass" or loaded["review"][-1]["actor"] != "human":
+    if (
+        not loaded["review"]
+        or loaded["review"][-1]["verdict"] != "pass"
+        or loaded["review"][-1]["actor"] != "human"
+    ):
         raise ShitError(PRECONDITION)
     reviewed = reports.get(loaded["review"][-1]["report_id"])
     if reviewed is None or reviewed["outcome"] != "success":
@@ -490,25 +684,45 @@ def _check_closable(project, conn, task_id):
         evidence = by_id.get(evidence_id)
         if evidence is None:
             raise ShitError(PRECONDITION)
-        if _hash_in_root(project, evidence["path"]) != (evidence["sha256"], evidence["size"]):
+        if _hash_in_root(project, evidence["path"]) != (
+            evidence["sha256"],
+            evidence["size"],
+        ):
             raise ShitError(REJECTED)
     _check_cleanup(project, task_id)
-    superseded = {d["supersedes_id"] for d in loaded["decision"] if "supersedes_id" in d}
-    effective = [d for d in loaded["decision"] if d["id"] not in superseded and d["status"] in ("accepted", "rejected")]
-    if not effective or effective[-1]["status"] != "accepted" or effective[-1]["actor"] != "human":
+    superseded = {
+        d["supersedes_id"] for d in loaded["decision"] if "supersedes_id" in d
+    }
+    effective = [
+        d
+        for d in loaded["decision"]
+        if d["id"] not in superseded and d["status"] in ("accepted", "rejected")
+    ]
+    if (
+        not effective
+        or effective[-1]["status"] != "accepted"
+        or effective[-1]["actor"] != "human"
+    ):
         raise ShitError(HUMAN_APPROVAL)
 
 
 def close_task(project, task_id, actor, reason, *, now=None, busy_timeout_ms=None):
     """As `commands.close_task`: the checks run inside the closing transaction, so nothing can change between them."""
-    now = now or _now()
     _body_path("task", task_id)
 
     def run():
         conn = _connect(project, False, busy_timeout_ms, write=True)
         try:
-            store.transition_task(conn, task_id, "closed", actor, reason, now,
-                                  precheck=lambda row: _check_closable(project, conn, task_id))
+            store.transition_task(
+                conn,
+                task_id,
+                "closed",
+                actor,
+                reason,
+                now,
+                precheck=lambda row: _check_closable(project, conn, task_id),
+                clock=_now if now is None else None,
+            )
             audit_export.after_commit(project, conn)
             return _assemble(project, conn, task_id)
         finally:

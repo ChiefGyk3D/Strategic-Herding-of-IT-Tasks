@@ -60,3 +60,7 @@ Assign a pilot lead, a human-only tester, and a second tester who can also try t
 ## Triage
 
 The pilot lead reviews each report, removes sensitive information from the sharing path, and proposes labels such as `bug`, `documentation`, `usability`, or `question` and a priority. These are suggested labels, not a claim that they already exist. Stop the affected test and notify the lead for data exposure, unexpected data loss, or a blocked safety check; use the private security reporting path when appropriate. The maintainer decides priority, whether the pilot can resume, and whether to fix, defer, or close each item after consulting the testers. Do not publish sensitive details in a public issue.
+
+## Standalone test modules
+
+Test helpers bootstrap the repository path before importing the package. The standalone module sweep includes dispatch and queue tests by default and runs at most four modules concurrently. Set `SHIT_TEST_EACH_MODULE=all` to sweep all test modules.

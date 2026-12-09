@@ -601,8 +601,8 @@ class Mutation:
 MUTATIONS = (
     Mutation(
         "drop-begin-immediate",
-        'try:\n        conn.execute("BEGIN IMMEDIATE")\n    except sqlite3.Error as exc:\n        raise map_error(exc) from None\n    try:\n        yield conn',
-        'try:\n        conn.execute("BEGIN")\n    except sqlite3.Error as exc:\n        raise map_error(exc) from None\n    try:\n        yield conn',
+        'try:\n        conn.execute("BEGIN IMMEDIATE")\n    except sqlite3.Error as exc:\n        raise map_error(exc) from None\n    try:\n        if clock is not None:\n            conn.locked_now = clock()\n        yield conn',
+        'try:\n        conn.execute("BEGIN")\n    except sqlite3.Error as exc:\n        raise map_error(exc) from None\n    try:\n        if clock is not None:\n            conn.locked_now = clock()\n        yield conn',
         "barrier",
         "drop-begin-immediate busy-snapshot exit code 13",
     ),

@@ -1,5 +1,29 @@
 # Changelog
 
+- Read all queue mutation clocks after acquiring the write lock.
+
+- Preserve locked timestamps and joined approval transactions together.
+
+- Make report dispatch comparisons robust across a clock second boundary.
+
+- Verify successive dispatch passes read the queue clock under the write lock.
+
+- Read record creation timestamps under the store write lock.
+
+
+- Read task lifecycle timestamps under the store write lock.
+- Read the real clock for enqueue and queue maintenance after acquiring the write lock.
+
+- Read the real clock for worker holds after acquiring the write lock.
+
+- Read the real clock for queue failures after acquiring the write lock.
+- Read the real clock for queue claims after acquiring the write lock.
+- Read the real clock for queue starts after acquiring the write lock.
+- Read the real clock for queue releases after acquiring the write lock.
+
+
+- Retry unreadable queue state briefly after a dispatch claim error.
+- Check dispatch and queue test modules independently and bootstrap the claim recorder.
 
 - Bound inspection helper input reads and reject blocking or non-regular files.
 - Verify canonical gate challenge digests and require exactly one action outcome.

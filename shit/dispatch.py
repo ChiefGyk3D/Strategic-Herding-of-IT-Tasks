@@ -149,10 +149,6 @@ def run_configured_pass(
         if max_seconds is not None
         else bounds.get("max_seconds", default_seconds)
     )
-    if now is None:
-        from .commands import _now
-
-        now = _now
     if exporter is None and not dry_run:
         factory = exporter_factory_hook or plan_exporter
         try:
@@ -328,15 +324,33 @@ def dispatch_pass(
                 stop_reason = "capacity"
                 break
             except Exception as exc:  # noqa: BLE001 - isolate tasks without exposing details
-                try:
-                    state = (
-                        store_queue.current_lease(
-                            project, task_id, busy_timeout_ms=busy_timeout_ms
+                state = None
+                for read_attempt in range(3):
+                    remaining = max_seconds - (clock() - started)
+                    if remaining <= 0:
+                        break
+                    try:
+                        configured = (
+                            store.DEFAULT_BUSY_TIMEOUT_MS
+                            if busy_timeout_ms is None
+                            else busy_timeout_ms
                         )
-                        or {}
-                    )
-                except Exception:  # noqa: BLE001 - unreadable is not proof of contention
-                    state = {}
+                        state = store_queue.current_lease(
+                            project,
+                            task_id,
+                            busy_timeout_ms=max(
+                                1, min(configured, int(remaining * 1000))
+                            ),
+                        )
+                    except Exception:  # noqa: BLE001 - unreadable is not proof of contention
+                        state = None
+                    if state is not None or read_attempt == 2:
+                        break
+                    remaining = max_seconds - (clock() - started)
+                    if remaining <= 0:
+                        break
+                    sleep(min(0.02 * (read_attempt + 1), remaining))
+                state = state or {}
                 if state.get("state") in set(queue_records.STATES) - {"ready"}:
                     outcome = ("contended", "claimed-elsewhere")
                     break

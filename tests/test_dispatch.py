@@ -3,8 +3,10 @@
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC
 from unittest import mock
 
+from claim_recorder import record_claim_calls
 from test_config import GOOD
 from test_store_queue_adapter import AdapterCase
 
@@ -23,6 +25,56 @@ SUMMARY_KEYS = (
 
 
 class DispatchTests(AdapterCase):
+    def test_two_passes_read_queue_clock_under_lock(self):
+        import contextlib
+
+        from test_store_queue_adapter import at
+
+        for i in range(4):
+            self.task(f"clock-{i}")
+        original = dispatch.store.write_transaction
+        active = []
+        ticks = [200]
+
+        @contextlib.contextmanager
+        def transaction(conn, **kwargs):
+            active.append(conn)
+            try:
+                with original(conn, **kwargs):
+                    yield conn
+            finally:
+                active.pop()
+
+        def queue_clock():
+            if active and active[-1].in_transaction:
+                ticks[0] += 1
+                return at(ticks[0])
+            ticks[0] -= 1
+            return at(ticks[0])
+
+        with (
+            mock.patch.object(dispatch.store, "write_transaction", transaction),
+            mock.patch.object(store_queue, "_now", side_effect=queue_clock),
+        ):
+            for _ in range(2):
+                result = dispatch.dispatch_pass(
+                    self.proj, lambda *_: None, now=None, config={}, limit=2
+                )
+                self.assertEqual(result["counts"]["failed"], 0)
+                self.assertEqual(result["counts"]["exported"], 2)
+
+    def test_recorder_captures_status_and_start(self):
+        self.task("recorded")
+        with record_claim_calls() as calls:
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), config={}
+            )
+        self.assertEqual(result["counts"]["failed"], 0, msg=repr(calls))
+        self.assertTrue(
+            {"status", "claim", "start", "lease"} <= {c["call"] for c in calls},
+            msg=repr(calls),
+        )
+
     def test_stale_snapshot_after_completed_pass(self):
         for i in range(4):
             self.task(f"t{i}")
@@ -193,6 +245,43 @@ class DispatchTests(AdapterCase):
         self.assertEqual(result["reason"], "time-limit")
         self.assertEqual(result["stopped_early"], 1)
         self.assertEqual(self.status()["a"]["state"], "ready")
+
+    def test_claim_error_unreadable_then_owned(self):
+        # Recorded calls: code 8 / claimed; lifecycle refusal / claimed. The old
+        # recorder logged only top-level lease IDs, not nested read results.
+        from shit.errors import FAILED_CLOSED, ILLEGAL_TRANSITION, ShitError
+
+        self.task("a")
+        for error in (
+            ShitError(ILLEGAL_TRANSITION),
+            ShitError(FAILED_CLOSED),
+            sqlite3.OperationalError("database is locked"),
+        ):
+            for reads, expected in (
+                ([{"state": "dispatched"}], "contended"),
+                ([None, {"state": "dispatched"}], "contended"),
+                ([None] * 10, "failed"),
+            ):
+                with self.subTest(error=type(error).__name__, reads=reads):
+                    values = iter(reads)
+                    with (
+                        mock.patch.object(store_queue, "claim", side_effect=error),
+                        mock.patch.object(
+                            store_queue,
+                            "current_lease",
+                            side_effect=lambda *a, values=values, **k: next(
+                                values, None
+                            ),
+                        ),
+                    ):
+                        result = dispatch.dispatch_pass(
+                            self.proj,
+                            mock.Mock(),
+                            now=self.tick(),
+                            config={},
+                            sleep=lambda _: None,
+                        )
+                    self.assertEqual(result["entries"][0][1], expected)
 
     def test_busy_claim_retries_and_exports(self):
         self.task("a")
@@ -788,6 +877,7 @@ class DispatchTests(AdapterCase):
         with (
             mock.patch.object(dispatch, "after_initial_status", snapshot, create=True),
             mock.patch.object(store_queue, "claim", side_effect=claim),
+            record_claim_calls() as calls,
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             futures = [
@@ -802,13 +892,22 @@ class DispatchTests(AdapterCase):
                 for _ in range(2)
             ]
             results = [future.result(timeout=60) for future in futures]
+        message = f"results={results!r} calls={calls!r}"
         self.assertCountEqual(
-            [item[0] for item in seen], [f"t{i:02}" for i in range(12)]
+            [item[0] for item in seen], [f"t{i:02}" for i in range(12)], msg=message
         )
-        self.assertTrue(all(lease_id == claimed_id for _, lease_id, claimed_id in seen))
-        self.assertEqual(sum(result["counts"]["exported"] for result in results), 12)
-        self.assertTrue(all(result["counts"]["failed"] == 0 for result in results))
-        self.assertEqual(sum(result["counts"]["contended"] for result in results), 12)
+        self.assertTrue(
+            all(lease_id == claimed_id for _, lease_id, claimed_id in seen), msg=message
+        )
+        self.assertEqual(
+            sum(result["counts"]["exported"] for result in results), 12, msg=message
+        )
+        self.assertTrue(
+            all(result["counts"]["failed"] == 0 for result in results), msg=message
+        )
+        self.assertEqual(
+            sum(result["counts"]["contended"] for result in results), 12, msg=message
+        )
         self.consistent()
 
     def test_capacity_leaves_remaining_ready(self):
@@ -896,6 +995,29 @@ class DispatchCLITests(AdapterCase):
         finally:
             conn.close()
 
+    def test_ambiguous_claim_with_readable_lease_is_contended_and_not_replayed(self):
+        self.task("a")
+        real_claim = store_queue.claim
+
+        def ambiguous(*args, **kwargs):
+            real_claim(*args, **kwargs)
+            raise sqlite3.OperationalError("database is locked")
+
+        with (
+            mock.patch.object(store_queue, "claim", side_effect=ambiguous),
+            record_claim_calls() as calls,
+        ):
+            result = dispatch.dispatch_pass(
+                self.proj, lambda *_: None, now=self.tick(), config={}
+            )
+        self.assertEqual(result["entries"], (("a", "contended", "claimed-elsewhere"),))
+        self.assertEqual(sum(c["call"] == "claim" for c in calls), 1)
+        self.assertIn(
+            "OperationalError",
+            next(c for c in calls if c["call"] == "claim")["exception"],
+        )
+        self.assertIn(self.status()["a"]["state"], ("dispatched", "running"))
+
     def test_simultaneous_cli_passes_exit_zero(self):
         import io
 
@@ -919,21 +1041,31 @@ class DispatchCLITests(AdapterCase):
         with (
             mock.patch.object(dispatch, "after_initial_status", barrier.wait),
             mock.patch.object(dispatch, "exporter_factory_hook", lambda p, d: export),
+            record_claim_calls() as calls,
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             results = [
                 future.result(timeout=60)
                 for future in (pool.submit(invoke), pool.submit(invoke))
             ]
-        self.assertEqual([result[0] for result in results], [0, 0], msg=repr(results))
-        self.assertCountEqual(seen, [f"t{i}" for i in range(4)], msg=repr(results))
+        self.assertEqual(
+            [result[0] for result in results],
+            [0, 0],
+            msg=f"results={results!r} calls={calls!r}",
+        )
+        self.assertCountEqual(
+            seen,
+            [f"t{i}" for i in range(4)],
+            msg=f"results={results!r} calls={calls!r}",
+        )
         self.assertTrue(
-            all("failed=0" in result[1] for result in results), msg=repr(results)
+            all("failed=0" in result[1] for result in results),
+            msg=f"results={results!r} calls={calls!r}",
         )
         self.assertEqual(
             sum(result[1].count("contended claimed-elsewhere") for result in results),
             4,
-            msg=repr(results),
+            msg=f"results={results!r} calls={calls!r}",
         )
 
     def test_restrictive_umask_refuses_before_claim(self):
@@ -2251,6 +2383,7 @@ class RoundTwoTests(AdapterCase):
 
         with (
             mock.patch.object(dispatch, "before_plan_link", hook),
+            record_claim_calls() as calls,
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
             first = pool.submit(
@@ -2262,16 +2395,21 @@ class RoundTwoTests(AdapterCase):
                 dispatch.dispatch_pass, self.proj, export, now=self.tick()
             )
             results = [first.result(), second.result()]
+        message = f"results={results!r} calls={calls!r}"
         self.assertEqual(
-            sorted(p.name for p in (self.repo / ".shit/exports").iterdir()), ["a.json"]
+            sorted(p.name for p in (self.repo / ".shit/exports").iterdir()),
+            ["a.json"],
+            msg=message,
         )
         self.assertEqual(
             self.status()["a"]["state"],
             "failed" if results[1]["counts"]["failed"] else "running",
+            msg=message,
         )
         self.assertEqual(
             sum(r["counts"]["exported"] for r in results),
             int(results[1]["counts"]["exported"]),
+            msg=message,
         )
 
     def test_verification_survives_concurrent_newer_queue_event(self):
@@ -2610,10 +2748,12 @@ class ConfiguredPassTests(AdapterCase):
 
 
 class ReportDispatchTests(AdapterCase):
-    def _failure_matrix(self, origin):
+    def _failure_matrix(self, origin, bounds=None):
         import io
+        import json
         import shutil
         from contextlib import nullcontext
+        from datetime import datetime
 
         from shit import cli_tasks
         from shit.errors import PRECONDITION, ShitError
@@ -2641,9 +2781,11 @@ class ReportDispatchTests(AdapterCase):
             "human",
         ]
         out, err = io.StringIO(), io.StringIO()
+        before = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         code = cli_tasks.main(
             args + ["--no-dispatch"], cwd=str(baseline), stdout=out, stderr=err
         )
+        baseline_after = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         expected, expected_err = out.getvalue(), err.getvalue()
         if origin == "exporter-unavailable":
             exports = self.repo / ".shit" / "exports"
@@ -2670,13 +2812,27 @@ class ReportDispatchTests(AdapterCase):
         }
         out, err = io.StringIO(), io.StringIO()
         with patches.get(origin, nullcontext()):
+            actual_before = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             actual_code = cli_tasks.main(
                 args, cwd=str(self.repo), stdout=out, stderr=err
             )
+            after = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         text = out.getvalue()
         primary, line = text.rsplit("dispatch (report): ", 1)
+        expected_record, actual_record = json.loads(expected), json.loads(primary)
+        # Each independent write reads the clock under its own lock.
+        for record, lower, upper in (
+            (expected_record, before, baseline_after),
+            (actual_record, actual_before, after),
+        ):
+            if bounds is not None:
+                lower, upper = bounds
+            stamp = record.pop("created_at")
+            self.assertLessEqual(lower, stamp)
+            self.assertLessEqual(stamp, upper)
         self.assertEqual(
-            (actual_code, primary, err.getvalue()), (code, expected, expected_err)
+            (actual_code, actual_record, err.getvalue()),
+            (code, expected_record, expected_err),
         )
         self.assertEqual(line, f"not run (reason {origin})\n")
         self.assertNotIn("private exception", text + err.getvalue())
@@ -2692,6 +2848,15 @@ class ReportDispatchTests(AdapterCase):
 
     def test_report_internal(self):
         self._failure_matrix("internal")
+
+    def test_report_internal_across_second_boundary(self):
+        with mock.patch(
+            "shit.store_tasks._now",
+            side_effect=["2026-11-27T11:00:00Z", "2026-11-27T11:00:01Z"],
+        ):
+            self._failure_matrix(
+                "internal", ("2026-11-27T11:00:00Z", "2026-11-27T11:00:01Z")
+            )
 
     def test_real_cli_report_fanout_plans(self):
         import os
