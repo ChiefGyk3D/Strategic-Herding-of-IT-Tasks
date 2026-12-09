@@ -19,6 +19,14 @@ DOCS = ROOT / "docs"
 _SHIT_WORD = re.compile(r"`shit ([a-z][a-z-]*)")
 _LINK = re.compile(r"\]\(([^)#\s]+)(?:#[^)\s]*)?\)")
 
+ROADMAP_REVIEW_TEXT = (
+    "is an MVP option, recommended by default.",
+    "A person without a key confirms that and accepts the risks.",
+    "The macOS test set (#278), after the gate hands-on (#221)",
+    "the pilots (#15 and #22) and sync (#23)",
+    "Until the owner decides, the MVP percent is reported two ways: without Stage 3 and with Stage 3.",
+)
+
 
 def missing_from_readme(readme, routes):
     """Route names the README does not list as `name` in backticks."""
@@ -112,6 +120,30 @@ class Coverage(unittest.TestCase):
         ):
             with self.subTest(path=path):
                 self.assertIn(f"]({link})", path.read_text(encoding="utf-8"))
+
+    def test_roadmap_review_requirements(self):
+        page = (DOCS / "roadmap.md").read_text(encoding="utf-8")
+        for text in ROADMAP_REVIEW_TEXT:
+            self.assertIn(text, page)
+
+    def test_roadmap_review_requirements_bite(self):
+        original = Path.read_text
+        for text in ROADMAP_REVIEW_TEXT:
+
+            def read_without_requirement(path, *args, text=text, **kwargs):
+                content = original(path, *args, **kwargs)
+                return (
+                    content.replace(text, "")
+                    if path == DOCS / "roadmap.md"
+                    else content
+                )
+
+            with (
+                self.subTest(text=text),
+                patch.object(Path, "read_text", read_without_requirement),
+                self.assertRaises(AssertionError),
+            ):
+                self.test_roadmap_review_requirements()
 
     def test_gate_documented_reasons_match_code(self):
         page = (DOCS / "design/hardware-key-gate-stage2-plan.md").read_text()
