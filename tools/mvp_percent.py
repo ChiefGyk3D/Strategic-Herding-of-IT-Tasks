@@ -1,22 +1,58 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Count closed issues in configured MVP groups from a local gh JSON export."""
+r"""Count closed issues in configured MVP groups from a local gh JSON export.
+
+Membership uses r"^\s*Epic:\s*#(\d+)\b" with re.MULTILINE.
+"""
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
-from pathlib import Path
 from typing import Any
 
 DEFAULT_CONFIG = {
     "epics": [1, 6, 7, 138, 123],
     "extra_issues": [214, 220, 221, 222, 223],
 }
-EPIC_LINE = re.compile(r"^\s*Epic:\s*#(\d+)\s*$", re.MULTILINE)
+EPIC_LINE = re.compile(r"^\s*Epic:\s*#(\d+)\b", re.MULTILINE)
+
+
+MAX_BYTES = 16 * 1024 * 1024
+
+
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def reject_constant(value: str) -> Any:
+    raise ValueError("non-finite JSON number")
 
 
 def read_json(path: str) -> Any:
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("input must be a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        if info.st_size > MAX_BYTES:
+            raise ValueError("input exceeds 16 MiB")
+        data = stream.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise ValueError("input exceeds 16 MiB")
+    return json.loads(
+        data, object_pairs_hook=unique_object, parse_constant=reject_constant
+    )
 
 
 def calculate(issues: Any, config: Any) -> list[tuple[str, int, int]]:
@@ -97,7 +133,10 @@ def main() -> int:
             read_json(args.config) if args.config else DEFAULT_CONFIG,
         )
     except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as exc:
-        print(f"mvp_percent: {exc}", file=sys.stderr)
+        print(
+            f"mvp_percent: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__}",
+            file=sys.stderr,
+        )
         return 1
     for label, closed, total in groups:
         print(f"{label}: {closed}/{total} ({closed * 100 // total if total else 0}%)")
