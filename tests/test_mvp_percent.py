@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import importlib.util
 import json
 import os
 import subprocess
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "tools/mvp_percent.py"
@@ -76,6 +78,58 @@ class MvpPercentTests(unittest.TestCase):
                     self.assertNotIn("Traceback", result.stderr)
                     if target != link:
                         self.assertIn("input must be a regular file", result.stderr)
+
+    def test_export_warning_limit(self):
+        at_limit = self.run_script(FIXTURE, "--warning-limit", "4")
+        self.assertNotEqual(at_limit.returncode, 0)
+        self.assertEqual(len(at_limit.stderr.splitlines()), 1)
+        self.assertIn("limit", at_limit.stderr)
+        below_limit = self.run_script(FIXTURE, "--warning-limit", "5")
+        self.assertEqual(below_limit.returncode, 0, below_limit.stderr)
+
+    def test_path_components_and_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nested = root / "real" / "deep"
+            nested.mkdir(parents=True)
+            issue = nested / "issues.json"
+            issue.write_text(FIXTURE.read_text())
+            config = nested / "config.json"
+            config.write_text(json.dumps({"epics": [1], "extra_issues": []}))
+            alias = root / "alias"
+            alias.symlink_to(root / "real", target_is_directory=True)
+            middle = root / "real" / "alias"
+            middle.symlink_to(nested, target_is_directory=True)
+            final = nested / "link.json"
+            final.symlink_to(issue)
+            self.assertEqual(self.run_script(issue, config).returncode, 0)
+            for path in (alias / "deep" / "issues.json", middle / "issues.json", final):
+                with self.subTest(path=path):
+                    self.assertNotEqual(self.run_script(path).returncode, 0)
+            self.assertNotEqual(
+                self.run_script(issue, alias / "deep" / "config.json").returncode, 0
+            )
+
+    def test_swap_between_lstat_and_open_is_refused(self):
+        spec = importlib.util.spec_from_file_location("mvp_percent", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "issues.json"
+            replacement = Path(directory) / "replacement.json"
+            path.write_text(FIXTURE.read_text())
+            replacement.write_text(FIXTURE.read_text())
+            real_open = module.os.open
+
+            def swap_then_open(*args, **kwargs):
+                os.replace(replacement, path)
+                return real_open(*args, **kwargs)
+
+            with (
+                patch.object(module.os, "open", side_effect=swap_then_open),
+                self.assertRaises(ValueError),
+            ):
+                module.read_json(str(path))
 
     def test_config_and_invalid_inputs(self):
         import tempfile

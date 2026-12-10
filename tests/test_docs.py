@@ -122,6 +122,12 @@ class Coverage(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn(f"]({link})", path.read_text(encoding="utf-8"))
 
+    def test_roadmap_export_command_is_complete(self):
+        page = (DOCS / "roadmap.md").read_text(encoding="utf-8")
+        command = re.search(r"`(gh issue list [^`]+)`", page).group(1)
+        self.assertRegex(command, r"--state(?:=|\s+)all\b")
+        self.assertRegex(command, r"--limit(?:=|\s+)\d+\b")
+
     def test_roadmap_review_requirements(self):
         page = (DOCS / "roadmap.md").read_text(encoding="utf-8")
         for text in ROADMAP_REVIEW_TEXT:

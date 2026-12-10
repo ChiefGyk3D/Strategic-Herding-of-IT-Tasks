@@ -36,9 +36,21 @@ def reject_constant(value: str) -> Any:
 
 
 def read_json(path: str) -> Any:
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    absolute = os.path.abspath(path)
+    current = os.path.sep
+    checked = os.lstat(current)
+    for component in absolute.split(os.path.sep)[1:]:
+        if not component:
+            continue
+        current = os.path.join(current, component)
+        checked = os.lstat(current)
+        if stat.S_ISLNK(checked.st_mode):
+            raise ValueError("no path component may be a symlink")
+    fd = os.open(absolute, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != (checked.st_dev, checked.st_ino):
+            raise ValueError("input changed during open")
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("input must be a regular file")
     except BaseException:
@@ -126,10 +138,16 @@ def main() -> int:
     parser.add_argument(
         "config", nargs="?", help="JSON file with epics and extra_issues arrays"
     )
+    parser.add_argument("--warning-limit", type=int, default=1000)
     args = parser.parse_args()
     try:
+        if args.warning_limit <= 0:
+            raise ValueError("warning limit must be positive")
+        issues = read_json(args.issues)
+        if isinstance(issues, list) and len(issues) >= args.warning_limit:
+            raise ValueError("export reached warning limit and may be truncated")
         groups = calculate(
-            read_json(args.issues),
+            issues,
             read_json(args.config) if args.config else DEFAULT_CONFIG,
         )
     except (OSError, UnicodeError, ValueError, TypeError, RecursionError) as exc:

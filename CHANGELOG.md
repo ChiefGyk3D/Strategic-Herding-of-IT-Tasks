@@ -1,5 +1,6 @@
 # Changelog
 
+- Require complete MVP issue exports and reject symlinks in any input path component.
 - Count line-start epic references with trailing text and reject unsafe MVP percent JSON inputs.
 
 - Include Stage 3 and the pre-clone check in the MVP roadmap and add a local issue-count script.
