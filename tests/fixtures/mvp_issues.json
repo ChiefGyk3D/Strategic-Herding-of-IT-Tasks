@@ -1,0 +1,6 @@
+[
+  {"number": 1, "state": "OPEN", "body": "Epic"},
+  {"number": 2, "state": "CLOSED", "body": "Epic: #1\n"},
+  {"number": 3, "state": "CLOSED", "body": "No epic"},
+  {"number": 214, "state": "CLOSED", "body": "Gate"}
+]

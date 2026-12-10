@@ -1,5 +1,7 @@
 # Changelog
 
+- Include Stage 3 and the pre-clone check in the MVP roadmap and add a local issue-count script.
+
 - Add a fail-closed pre-prompt helper for the future signing approval flow.
 
 - Clarify the gate recommendation, test sequence and Stage 3 reporting in the roadmap.
