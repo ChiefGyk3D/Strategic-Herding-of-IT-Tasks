@@ -1,5 +1,7 @@
 # Changelog
 
+- Add a fail-closed pre-prompt helper for the future signing approval flow.
+
 - Clarify the gate recommendation, test sequence and Stage 3 reporting in the roadmap.
 
 - Document the MVP roadmap and measured stage targets.
