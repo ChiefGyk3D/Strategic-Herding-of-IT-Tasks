@@ -351,19 +351,23 @@ class ConfinementTests(Base):
                 def stat(path, *args, name=name, links=links, **kwargs):
                     if path == name:
                         # The sidecar is looked up under its own name; its stat is the database's, with `links` links.
-                        fields = list(tuple(real_stat(store.DB_NAME, *args, **kwargs))[:10])
+                        fields = list(
+                            tuple(real_stat(store.DB_NAME, *args, **kwargs))[:10]
+                        )
                         fields[3] = links
                         return os.stat_result(fields)
                     return real_stat(path, *args, **kwargs)
 
-                with self.subTest(links=links, sidecar=suffix):
-                    with mock.patch.object(store.os, "stat", stat):
-                        if refused:
-                            with self.assertRaises(ShitError) as caught:
-                                store._verify_sidecars(self.proj)
-                            self.assertEqual(caught.exception.code, errors.CONFINEMENT)
-                        else:
+                with (
+                    self.subTest(links=links, sidecar=suffix),
+                    mock.patch.object(store.os, "stat", stat),
+                ):
+                    if refused:
+                        with self.assertRaises(ShitError) as caught:
                             store._verify_sidecars(self.proj)
+                        self.assertEqual(caught.exception.code, errors.CONFINEMENT)
+                    else:
+                        store._verify_sidecars(self.proj)
 
     def _fd_table(self, readlinks, stat_of):
         """Patch the descriptor table seen by `_opened_identities`: one descriptor, scripted readlink answers."""
@@ -407,9 +411,13 @@ class ConfinementTests(Base):
         foreign.write_bytes(b"x")
         before = os.stat(path)
         patches = self._fd_table((path, path), foreign)
-        with patches[0], patches[1], patches[2]:
-            with self.assertRaises(ShitError) as caught:
-                store._verify_opened(path, before)
+        with (
+            patches[0],
+            patches[1],
+            patches[2],
+            self.assertRaises(ShitError) as caught,
+        ):
+            store._verify_opened(path, before)
         self.assertEqual(caught.exception.code, errors.CONFINEMENT)
 
     def test_fifo_sidecar_is_refused_without_blocking(self):

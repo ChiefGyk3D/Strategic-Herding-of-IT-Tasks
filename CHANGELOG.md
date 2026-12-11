@@ -1,5 +1,7 @@
 # Changelog
 
+- Stop transient confinement refusals when two connections open the store at once (a sidecar unlinked mid-stat, a reused descriptor number).
+
 - Require complete MVP issue exports and reject symlinks in any input path component.
 - Count line-start epic references with trailing text and reject unsafe MVP percent JSON inputs.
 
