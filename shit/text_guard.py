@@ -33,6 +33,9 @@ from datetime import UTC, datetime
 from . import config, project
 
 MAX_INPUT = 256 * 1024
+READ_BOUND = (
+    MAX_INPUT * 64
+)  # 16 MB: an event can be far over the 256 KB command cap and still be read whole
 MAX_BODY_FILE = 256 * 1024
 SCAN_DEADLINE = 2.0
 SCAN_BUDGET = 64 * 1024 * 1024
@@ -689,18 +692,39 @@ def gh_options(tokens):
 def heredoc_body_for(name, command):
     """Text of a here-document this command redirects into `name`, or None."""
     quoted = r"['\"]?" + re.escape(name) + r"['\"]?"
-    delim = r"<<-?\s*['\"]?(\w+)['\"]?"
+    delim = r"<<-?\s*(['\"]?)(\w+)['\"]?"
+    found = {}
     for pattern in (
         r"(?m)^[^\n]*>>?\s*" + quoted + r"[^\n<]*" + delim + r"[^\n]*\n",
         r"(?m)^[^\n]*" + delim + r"[^\n]*?>>?\s*" + quoted + r"(?=\s|$)[^\n]*\n",
     ):
         for m in re.finditer(pattern, command):
             end = re.search(
-                r"(?m)^[ \t]*" + re.escape(m.group(1)) + r"[ \t]*$", command[m.end() :]
+                r"(?m)^[ \t]*" + re.escape(m.group(2)) + r"[ \t]*$", command[m.end() :]
             )
             if end:
-                return command[m.end() : m.end() + end.start()].rstrip("\n")
-    return None
+                found.setdefault(
+                    m.start(), (m.group(1), command[m.end() : m.end() + end.start()])
+                )
+    # Several writes to one file: the final contents depend on shell order, so they are unresolved.
+    if len(found) != 1:
+        return None
+    quote, body = next(iter(found.values()))
+    # An unquoted delimiter lets the shell expand the body before the command reads it.
+    if not quote and re.search(r"[$`\\]", body):
+        return None
+    return body  # keeps the newline before the delimiter: the shell writes it
+
+
+def shell_dependent_path(name, command):
+    """True when the shell can turn `name` into another path before the command runs (expansion, or a cd)."""
+    if name.startswith("~") or re.search(r"[*?\[{]", name):
+        return True
+    if os.path.isabs(name):
+        return False
+    return any(
+        os.path.basename(w[0]) in ("cd", "pushd") for w in iter_commands(command) if w
+    )
 
 
 def analyse_invocation(tokens, cwd, command, limit, measured):
@@ -708,7 +732,7 @@ def analyse_invocation(tokens, cwd, command, limit, measured):
     (length, source) pairs for the block message."""
     i = 1
     while i < len(tokens) and tokens[i].startswith("-"):
-        i += 2 if tokens[i] in ("-R", "--repo") else 1
+        i += 2 if tokens[i] in ("-R", "--repo", "--hostname") else 1
     if i >= len(tokens):
         return None
     rest = tokens[i:]
@@ -717,7 +741,9 @@ def analyse_invocation(tokens, cwd, command, limit, measured):
     unwritten = []
 
     def add_file(name, flag):
-        txt = read_file(name, cwd) if name != "-" else None
+        txt = None
+        if name != "-" and not shell_dependent_path(name, command):
+            txt = read_file(name, cwd)
         if txt is OVERSIZE:
             state["oversize"] = True
             measured.append(
@@ -736,8 +762,7 @@ def analyse_invocation(tokens, cwd, command, limit, measured):
                 )
             else:
                 state["unreadable"] = True
-                if "<<" in command:
-                    unwritten.append(f"{flag} {name}")
+                unwritten.append(f"{flag} {name}")
         else:
             lens.append(len(txt))
             extra.append(txt)
@@ -795,8 +820,7 @@ def analyse_invocation(tokens, cwd, command, limit, measured):
         measured.append(
             (
                 None,
-                "; ".join(unwritten)
-                + " (written by this command, not readable at hook time)",
+                "; ".join(unwritten) + " (not readable or not resolvable at hook time)",
             )
         )
         return kind, limit + 1, ""
@@ -997,8 +1021,11 @@ def evaluate(event, cfg):
     cwd = str(event.get("cwd") or os.getcwd())
     too_large = len(command) > MAX_INPUT
     if too_large:
+        # The gh write may sit in the omitted middle: test the whole text before cutting it down.
+        if not mentions_gh(command):
+            return verdict
         command = command[:65536] + "\n" + command[-65536:]
-    if not mentions_gh(command):
+    elif not mentions_gh(command):
         return verdict
     measured = []
     found = None if too_large else find_body(command, cwd, limit, measured)
@@ -1101,11 +1128,21 @@ def main(argv=None):
     try:
         if argv:
             return 0
-        data = sys.stdin.buffer.read(MAX_INPUT * 2 + 1)
+        data = sys.stdin.buffer.read(READ_BOUND + 1)
         try:
             event = json.loads(data)
         except ValueError:
-            return 0
+            if len(data) <= READ_BOUND or b'"Bash"' not in data:
+                return 0
+            # A valid event cut short by the read bound: judge the text as an oversized command.
+            text = data.decode("utf-8", "replace")
+            event = {
+                "tool_name": "Bash",
+                "tool_input": {"command": text + " " * (MAX_INPUT + 1)},
+            }
+            m = re.search(r'"transcript_path"\s*:\s*"([^"\\]*)"', text)
+            if m:
+                event["transcript_path"] = m.group(1)
         if not isinstance(event, dict) or event.get("tool_name") != "Bash":
             return 0
         root, identity = project.discover_root_identity(".")

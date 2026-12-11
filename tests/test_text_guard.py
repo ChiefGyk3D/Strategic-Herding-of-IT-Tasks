@@ -119,9 +119,11 @@ def hook(tmp_path, event):
     os.chdir(tmp_path)
     try:
         stdin = io.TextIOWrapper(io.BytesIO(json.dumps(event).encode()))
-        with mock.patch.object(text_guard.sys, "stdin", stdin):
-            with contextlib.redirect_stdout(out):
-                status = text_guard.main([])
+        with (
+            mock.patch.object(text_guard.sys, "stdin", stdin),
+            contextlib.redirect_stdout(out),
+        ):
+            status = text_guard.main([])
     finally:
         os.chdir(previous)
     return status, out.getvalue()
@@ -142,9 +144,7 @@ class TextGuard(unittest.TestCase):
 
     def test_short_body_is_allowed(self):
         tmp_path = self.tmp()
-        self.assertEqual(
-            judge(create("short"), tmp_path, human())["decision"], "allow"
-        )
+        self.assertEqual(judge(create("short"), tmp_path, human())["decision"], "allow")
 
     def test_limit_is_a_setting(self):
         tmp_path = self.tmp()
@@ -283,7 +283,7 @@ class TextGuard(unittest.TestCase):
         verdict = judge(long, tmp_path, human())
         self.assertEqual(verdict["decision"], "deny")
         self.assertIn("here-document", verdict["reason"])
-        self.assertIn("500 characters", verdict["reason"])
+        self.assertIn("501 characters", verdict["reason"])  # includes the final newline
 
     def test_unreadable_body_file_written_by_this_command_blocks_with_a_reason(self):
         tmp_path = self.tmp()
@@ -291,6 +291,53 @@ class TextGuard(unittest.TestCase):
         verdict = judge(command, tmp_path, human())
         self.assertEqual(verdict["decision"], "deny")
         self.assertIn("could not be measured", verdict["reason"])
+
+    def test_unresolvable_body_files_and_heredocs_block_until_a_local_run(self):
+        tmp_path = self.tmp()
+        stamp = "gh pr create --title t --body-file "
+        cases = {
+            "missing file": stamp + "missing.md",
+            "tilde": stamp + "~/long.md",
+            "glob": stamp + "b*.md",
+            "cd first": "cd sub && " + stamp + "b.md",
+            "two writes": (
+                "cat > b.md <<'EOF'\nshort\nEOF\n"
+                f"cat >> b.md <<'EOF'\n{LONG}\nEOF\n" + stamp + "b.md"
+            ),
+            "unquoted heredoc expands": (
+                "cat > b.md <<EOF\n$(cat long.md)\nEOF\n" + stamp + "b.md"
+            ),
+        }
+        for name, command in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(judge(command, tmp_path, human())["decision"], "deny")
+        # negative case: a short quoted here-document with one write stays allowed
+        ok = "cat > b.md <<'EOF'\nshort $x\nEOF\n" + stamp + "b.md"
+        self.assertEqual(judge(ok, tmp_path, human())["decision"], "allow")
+
+    def test_heredoc_final_newline_counts_toward_the_limit(self):
+        tmp_path = self.tmp()
+        body = "x" * 400
+        command = (
+            f"cat > b.md <<'EOF'\n{body}\nEOF\ngh pr create --title t --body-file b.md"
+        )
+        self.assertEqual(judge(command, tmp_path, human())["decision"], "deny")
+
+    def test_gh_global_hostname_option_does_not_hide_the_body(self):
+        tmp_path = self.tmp()
+        command = (
+            "gh --hostname api.example issue create --title t --body '" + LONG + "'"
+        )
+        self.assertEqual(judge(command, tmp_path, human())["decision"], "deny")
+
+    def test_oversized_command_with_gh_in_the_omitted_middle_blocks(self):
+        tmp_path = self.tmp()
+        middle = "gh issue create --body x\n"
+        command = "echo a\n" * 40000 + middle + "echo b\n" * 40000
+        self.assertGreater(len(command), text_guard.MAX_INPUT)
+        self.assertEqual(judge(command, tmp_path, human())["decision"], "deny")
+        plain = "echo a\n" * 80000
+        self.assertEqual(judge(plain, tmp_path, human())["decision"], "allow")
 
     def test_read_only_gh_and_git_text_are_not_measured_as_prose(self):
         for command in (
@@ -303,9 +350,7 @@ class TextGuard(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 tmp_path = self.tmp()
-                self.assertEqual(
-                    judge(command, tmp_path, human())["decision"], "allow"
-                )
+                self.assertEqual(judge(command, tmp_path, human())["decision"], "allow")
 
     def test_dynamic_or_writing_gh_text_still_blocks(self):
         for command in (
@@ -317,9 +362,7 @@ class TextGuard(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 tmp_path = self.tmp()
-                self.assertEqual(
-                    judge(command, tmp_path, human())["decision"], "deny"
-                )
+                self.assertEqual(judge(command, tmp_path, human())["decision"], "deny")
 
     def test_gh_api_write_with_a_long_body_blocks(self):
         tmp_path = self.tmp()
@@ -349,9 +392,7 @@ class TextGuard(unittest.TestCase):
             ],
             "allow",
         )
-        self.assertEqual(
-            judge("echo " + LONG, tmp_path, human())["decision"], "allow"
-        )
+        self.assertEqual(judge("echo " + LONG, tmp_path, human())["decision"], "allow")
 
     def test_warn_mode_allows_and_reports(self):
         tmp_path = self.tmp()
@@ -408,6 +449,26 @@ class TextGuard(unittest.TestCase):
         log = (tmp_path / ".shit" / "text-guard.jsonl").read_text()
         self.assertNotIn(LONG, log)
         self.assertIn("deny", log)
+
+    def test_hook_judges_an_event_larger_than_the_read_bound(self):
+        tmp_path = self.tmp()
+        make_project(tmp_path, '\n[text_guard]\nenabled = true\nmode = "block"\n')
+        path = transcript(tmp_path, human())
+        command = "echo a\n" * 80000 + "gh issue create --body x\n" + "echo b\n" * 80000
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {"command": command},
+            "cwd": str(tmp_path),
+            "transcript_path": path,
+        }
+        status, out = hook(tmp_path, event)
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny"
+        )
+        # negative case: an oversized event that never mentions gh stays silent
+        event["tool_input"]["command"] = "echo a\n" * 200000
+        self.assertEqual(hook(tmp_path, event), (0, ""))
 
     def test_hook_is_silent_when_disabled_and_fails_open(self):
         tmp_path = self.tmp()
