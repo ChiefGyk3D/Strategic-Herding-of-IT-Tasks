@@ -24,7 +24,9 @@ ROADMAP_REVIEW_TEXT = (
     "A person without a key confirms that and accepts the risks.",
     "The macOS test set (#278), after the gate hands-on (#221)",
     "the pilots (#15 and #22) and sync (#23)",
-    "Until the owner decides, the MVP percent is reported two ways: without Stage 3 and with Stage 3.",
+    "Stage 3 delegation, routing and optional sync (epic #7)",
+    "git-bouncer pre-clone check (epic #123), pinned to the inspected build",
+    "tools/mvp_percent.py",
 )
 
 
@@ -101,13 +103,12 @@ class Coverage(unittest.TestCase):
             "#214",
             "#220 through #223",
             "#278",
-            "OPEN QUESTION",
             "epic #7",
             "60 minutes",
             "30 minutes",
-            "100 percent",
+            "every case in a fixed fixture set",
             "zero network calls",
-            "Epic lines",
+            "Epic: #N",
             "no weighting",
             "not a quality score",
         ):
@@ -121,10 +122,17 @@ class Coverage(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn(f"]({link})", path.read_text(encoding="utf-8"))
 
+    def test_roadmap_export_command_is_complete(self):
+        page = (DOCS / "roadmap.md").read_text(encoding="utf-8")
+        command = re.search(r"`(gh issue list [^`]+)`", page).group(1)
+        self.assertRegex(command, r"--state(?:=|\s+)all\b")
+        self.assertRegex(command, r"--limit(?:=|\s+)\d+\b")
+
     def test_roadmap_review_requirements(self):
         page = (DOCS / "roadmap.md").read_text(encoding="utf-8")
         for text in ROADMAP_REVIEW_TEXT:
             self.assertIn(text, page)
+        self.assertNotIn("open owner question", page.lower())
 
     def test_roadmap_review_requirements_bite(self):
         original = Path.read_text
