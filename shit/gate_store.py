@@ -10,7 +10,9 @@ class GateStoreError(Exception):
     """A content-free challenge refusal."""
 
 
-def issue_challenge(conn, *, challenge_bytes, created_by, now, skew=0, _locked=False):
+def issue_challenge(
+    conn, *, challenge_bytes, created_by, now, skew=0, _locked=False, clock=None
+):
     """Create an issued challenge from its canonical bytes."""
     try:
         data = gate_challenge.parse_challenge(challenge_bytes)
@@ -24,7 +26,7 @@ def issue_challenge(conn, *, challenge_bytes, created_by, now, skew=0, _locked=F
         or not 0 <= skew <= 120
     ):
         raise GateStoreError("invalid challenge")
-    if data["issued_at"] > now + skew:
+    if clock is None and data["issued_at"] > now + skew:
         raise GateStoreError("not-yet-valid")
     result = store.gate_issue(
         conn,
@@ -40,6 +42,7 @@ def issue_challenge(conn, *, challenge_bytes, created_by, now, skew=0, _locked=F
         created_by,
         skew,
         _locked=_locked,
+        clock=clock,
     )
     if isinstance(result, str):
         raise GateStoreError(result)
@@ -80,6 +83,7 @@ def consume_challenge(
     challenge_digest,
     expected_action_class=None,
     expected_request_digest=None,
+    clock=None,
 ):
     """Atomically consume an issued challenge and advance its key counter."""
     if type(counter) is not int or not 0 <= counter <= 4294967295:
@@ -103,13 +107,14 @@ def consume_challenge(
         expected_action_class,
         expected_request_digest,
         challenge_digest=challenge_digest,
+        clock=clock,
     )
     if isinstance(result, str):
         raise GateStoreError(result)
     return result
 
 
-def mark_executed(conn, nonce, now=None, skew=0):
+def mark_executed(conn, nonce, now=None, skew=0, clock=None):
     """Record execution of a consumed challenge once."""
     if (
         (
@@ -120,7 +125,7 @@ def mark_executed(conn, nonce, now=None, skew=0):
         or not 0 <= skew <= 120
     ):
         raise GateStoreError("invalid challenge")
-    result = store.gate_mark_executed(conn, nonce, now, skew)
+    result = store.gate_mark_executed(conn, nonce, now, skew, clock=clock)
     if result:
         raise GateStoreError(result)
 
