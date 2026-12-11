@@ -18,7 +18,24 @@ class Action:
     )
 
 
+def validate(actions):
+    """Raise ValueError unless every action is complete, unique by id and key, and maps to a CLI route."""
+    from ..cli import ROUTES
+
+    ids, keys = set(), set()
+    for a in actions:
+        if not (a.id and a.label and a.key and a.argv) or not isinstance(a.argv, tuple):
+            raise ValueError(f"action {a.id!r} has an empty field or a non-tuple argv")
+        if a.argv[0] not in ROUTES:
+            raise ValueError(f"action {a.id!r} maps to no CLI command: {a.argv[0]!r}")
+        if a.id in ids or a.key in keys:
+            raise ValueError(f"action {a.id!r} repeats an id or a key")
+        ids.add(a.id)
+        keys.add(a.key)
+
+
 ACTIONS = (Action("doctor", "Check project readiness", "d", ("doctor",)),)
+validate(ACTIONS)  # a bad registry fails at import, not at the key press
 
 
 def get(action_id):

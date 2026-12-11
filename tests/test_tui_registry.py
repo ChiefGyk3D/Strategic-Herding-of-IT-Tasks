@@ -46,9 +46,26 @@ class RegistryShape(unittest.TestCase):
         for a in registry.ACTIONS:
             self.assertIn(a.argv[0], cli.ROUTES, a.id)
 
-    def test_guard_bites_on_an_unmapped_action(self):
+    def test_validate_accepts_the_registry(self):
+        registry.validate(registry.ACTIONS)
+
+    def test_validate_refuses_an_unmapped_action(self):
         bad = registry.Action("x", "X", "x", ("no-such-command",))
-        self.assertNotIn(bad.argv[0], cli.ROUTES)
+        with self.assertRaises(ValueError):
+            registry.validate((bad,))
+
+    def test_validate_refuses_a_duplicate_id_or_key(self):
+        a = registry.Action("a", "A", "a", ("doctor",))
+        with self.assertRaises(ValueError):
+            registry.validate((a, registry.Action("a", "B", "b", ("doctor",))))
+        with self.assertRaises(ValueError):
+            registry.validate((a, registry.Action("b", "B", "a", ("doctor",))))
+
+    def test_validate_refuses_an_empty_field_or_non_tuple_argv(self):
+        with self.assertRaises(ValueError):
+            registry.validate((registry.Action("a", "", "a", ("doctor",)),))
+        with self.assertRaises(ValueError):
+            registry.validate((registry.Action("a", "A", "a", ["doctor"]),))
 
     def test_run_calls_the_cli_entry_with_the_action_argv(self):
         seen = []
@@ -88,10 +105,38 @@ class CoreStaysDependencyFree(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertTrue(done.stdout.startswith("shit "))
 
+    def test_a_broken_textual_is_not_reported_as_a_missing_extra(self):
+        finder = (
+            "class F:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'textual':\n"
+            "            raise %s\n"
+            "sys.meta_path.insert(0, F())\n"
+        )
+        for raised in (
+            "ImportError('broken')",
+            "ModuleNotFoundError('x', name='rich')",
+        ):
+            code = (
+                "import sys\n"
+                + finder % raised
+                + "from shit.tui import launch\nsys.exit(launch())"
+            )
+            done = run_python(code)
+            self.assertNotEqual(done.returncode, 2, done.stderr)
+            self.assertNotIn("pip install", done.stderr)
+            self.assertIn("Error", done.stderr)
+
     def test_launching_without_textual_is_a_clear_refusal(self):
         code = (
-            BLOCK_TEXTUAL
-            + "import sys; from shit.tui import launch; sys.exit(launch())"
+            "import sys\n"
+            "class F:\n"
+            "    def find_spec(self, name, path=None, target=None):\n"
+            "        if name == 'textual':\n"
+            "            raise ModuleNotFoundError(\"No module named 'textual'\", name='textual')\n"
+            "sys.meta_path.insert(0, F())\n"
+            "from shit.tui import launch\n"
+            "sys.exit(launch())"
         )
         done = run_python(code)
         self.assertEqual(done.returncode, 2, done.stderr)

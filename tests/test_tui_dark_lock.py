@@ -9,7 +9,11 @@ import _bootstrap  # noqa: F401  (puts the repository root on sys.path)
 
 try:
     import textual
-except ImportError:  # the extra is optional
+except (
+    ModuleNotFoundError
+) as error:  # the extra is optional; any other import failure must fail
+    if error.name != "textual":
+        raise
     textual = None
 
 from shit.tui import registry
@@ -81,7 +85,7 @@ class DarkLock(unittest.IsolatedAsyncioTestCase):
         async with app.run_test() as pilot:
             await pilot.press("q")
             await pilot.pause()
-        self.assertFalse(app.is_running)
+            self.assertFalse(app.is_running)
 
 
 if __name__ == "__main__":

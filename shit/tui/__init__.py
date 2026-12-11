@@ -12,7 +12,11 @@ def launch():
     """Run the terminal interface. Exit code 2 with a fixed message when Textual is not installed."""
     try:
         from .app import ShitApp
-    except ImportError:
+    except ModuleNotFoundError as error:
+        if (
+            error.name != "textual"
+        ):  # a broken install is not a missing extra: let it surface
+            raise
         print(MISSING, file=sys.stderr)
         return 2
     ShitApp().run()
