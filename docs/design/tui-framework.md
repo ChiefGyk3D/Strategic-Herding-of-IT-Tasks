@@ -48,19 +48,19 @@ Textual's dark-only lock is inferred, not proven; a theme API alone does not est
 
 Measurement read on 2026-12-11 (issue #215). Method: a fresh virtual environment (Python 3.13.5, pip 25.1.1) installed the `tui` extra of this project; `pip check` reported no broken requirements. Size is the sum of the bytes of every file in each distribution's RECORD (including compiled `.pyc` files). Upload dates are from the PyPI JSON API for that exact release. Each pin is the newest release at least 7 days old on the read date: platformdirs 4.14.10 was uploaded 2026-12-09 and is held back, so `platformdirs==4.14.9` is pinned.
 
-Tree: `textual` requires `markdown-it-py[linkify]` (which brings `linkify-it-py`), `mdit-py-plugins`, `platformdirs`, `pygments`, `rich` and `typing-extensions`; `rich` requires `markdown-it-py` and `pygments`; `markdown-it-py` requires `mdurl`; `mdit-py-plugins` requires `markdown-it-py`. Nine packages in all, none with a further dependency.
+Tree: `textual` requires `markdown-it-py[linkify]` (which brings `linkify-it-py`), `mdit-py-plugins`, `platformdirs`, `pygments`, `rich` and `typing-extensions`; `rich` requires `markdown-it-py` and `pygments`; `markdown-it-py` requires `mdurl`; `mdit-py-plugins` requires `markdown-it-py`. Nine packages in all. `linkify-it-py` 2.2.0 declares no runtime dependency (its METADATA lists only test, dev, benchmark and doc extras), so no `uc-micro-py` is installed; a `pip freeze` of the clean venv equals the nine pins (checked again 2026-12-11). The Requires column is read from each installed package's METADATA.
 
-| Package | Version | Uploaded | Installed bytes |
-| --- | --- | --- | --- |
-| textual | 8.2.8 | 2026-06-30 | 6130415 |
-| rich | 15.0.0 | 2026-04-12 | 2592771 |
-| Pygments | 2.21.0 | 2026-08-17 | 8553648 |
-| markdown-it-py | 4.3.0 | 2026-11-10 | 530603 |
-| mdit-py-plugins | 0.7.0 | 2026-11-10 | 376636 |
-| mdurl | 0.1.2 | 2022-08-14 | 40755 |
-| linkify-it-py | 2.2.0 | 2026-08-29 | 115922 |
-| platformdirs | 4.14.9 | 2026-11-27 | 901459 |
-| typing-extensions | 4.16.0 | 2026-07-02 | 348681 |
+| Package | Version | Uploaded | Installed bytes | Requires |
+| --- | --- | --- | --- | --- |
+| textual | 8.2.8 | 2026-06-30 | 6130415 | markdown-it-py, linkify-it-py, mdit-py-plugins, platformdirs, pygments, rich, typing-extensions |
+| rich | 15.0.0 | 2026-04-12 | 2592771 | markdown-it-py, pygments |
+| Pygments | 2.21.0 | 2026-08-17 | 8553648 | none |
+| markdown-it-py | 4.3.0 | 2026-11-10 | 530603 | mdurl |
+| mdit-py-plugins | 0.7.0 | 2026-11-10 | 376636 | markdown-it-py |
+| mdurl | 0.1.2 | 2022-08-14 | 40755 | none |
+| linkify-it-py | 2.2.0 | 2026-08-29 | 115922 | none |
+| platformdirs | 4.14.9 | 2026-11-27 | 901459 | none |
+| typing-extensions | 4.16.0 | 2026-07-02 | 348681 | none |
 
 Installed size of the extra: 18.7 MiB (19590890 bytes), on top of an install that has no dependencies. The core install stays dependency-free (`dependencies = []`).
 
