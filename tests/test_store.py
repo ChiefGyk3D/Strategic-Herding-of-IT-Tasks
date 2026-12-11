@@ -340,6 +340,78 @@ class ConfinementTests(Base):
         with mock.patch.object(store.os, "open", unlink_after_open):
             store._verify_sidecars(self.proj)
 
+    def test_a_sidecar_unlinked_between_lookup_and_stat_is_accepted(self):
+        """Issue 267: a path stat can report zero links for a sidecar that SQLite removes at that instant."""
+        self.init_store()
+        real_stat = os.stat
+        for links, refused in ((0, False), (2, True)):
+            for suffix in ("-wal", "-shm", "-journal"):
+                name = store.DB_NAME + suffix
+
+                def stat(path, *args, name=name, links=links, **kwargs):
+                    if path == name:
+                        # The sidecar is looked up under its own name; its stat is the database's, with `links` links.
+                        fields = list(tuple(real_stat(store.DB_NAME, *args, **kwargs))[:10])
+                        fields[3] = links
+                        return os.stat_result(fields)
+                    return real_stat(path, *args, **kwargs)
+
+                with self.subTest(links=links, sidecar=suffix):
+                    with mock.patch.object(store.os, "stat", stat):
+                        if refused:
+                            with self.assertRaises(ShitError) as caught:
+                                store._verify_sidecars(self.proj)
+                            self.assertEqual(caught.exception.code, errors.CONFINEMENT)
+                        else:
+                            store._verify_sidecars(self.proj)
+
+    def _fd_table(self, readlinks, stat_of):
+        """Patch the descriptor table seen by `_opened_identities`: one descriptor, scripted readlink answers."""
+        answers = iter(readlinks)
+        real_stat = os.stat
+
+        def stat(path, *args, **kwargs):
+            if isinstance(path, str) and path.startswith("/proc/self/fd/"):
+                return real_stat(stat_of, *args, **kwargs)
+            return real_stat(path, *args, **kwargs)
+
+        return (
+            mock.patch.object(store.os, "listdir", lambda _p: ["7"]),
+            mock.patch.object(store.os, "readlink", lambda _p: next(answers)),
+            mock.patch.object(store.os, "stat", stat),
+        )
+
+    def test_a_descriptor_reused_between_readlink_and_stat_is_not_counted(self):
+        """Issue 267: another thread closing and reusing a descriptor number must not look like a swapped database."""
+        self.init_store()
+        path = str(self.db)
+        foreign = self.repo / ".shit" / "foreign"
+        foreign.write_bytes(b"x")
+        for sequence, want in (
+            # The number was the database when read, a different file when stat ran, and is a different file again.
+            ((path, str(foreign)), set()),
+            # The same descriptor pointed at the database before and after the stat: it is counted.
+            ((path, path), {(os.stat(path).st_dev, os.stat(path).st_ino)}),
+        ):
+            with self.subTest(sequence=sequence):
+                stat_target = foreign if want == set() else self.db
+                patches = self._fd_table(sequence, stat_target)
+                with patches[0], patches[1], patches[2]:
+                    self.assertEqual(store._opened_identities(path), want)
+
+    def test_a_stable_foreign_descriptor_on_the_database_path_is_still_refused(self):
+        """Negative case: a descriptor that really names the database path but another file keeps being refused."""
+        self.init_store()
+        path = str(self.db)
+        foreign = self.repo / ".shit" / "foreign"
+        foreign.write_bytes(b"x")
+        before = os.stat(path)
+        patches = self._fd_table((path, path), foreign)
+        with patches[0], patches[1], patches[2]:
+            with self.assertRaises(ShitError) as caught:
+                store._verify_opened(path, before)
+        self.assertEqual(caught.exception.code, errors.CONFINEMENT)
+
     def test_fifo_sidecar_is_refused_without_blocking(self):
         self.init_store()
         os.mkfifo(str(self.db) + "-journal", 0o600)

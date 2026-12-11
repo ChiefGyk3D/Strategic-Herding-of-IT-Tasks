@@ -1206,13 +1206,18 @@ def _opened_identities(path):
     found = set()
     for name in names:
         link = "/proc/self/fd/" + name
+        names = (path, path + " (deleted)")
         try:
             target = os.readlink(link)
-            if target not in (path, path + " (deleted)"):
+            if target not in names:
                 continue
             st = os.stat(
                 link
             )  # follows the descriptor link: the file that is actually open
+            # Another thread may close this descriptor number and reuse it for a different file between the two
+            # calls. The stat is trusted only if the number still names the same path afterwards.
+            if os.readlink(link) != target:
+                continue
         except OSError:
             continue
         found.add((st.st_dev, st.st_ino))
@@ -1265,7 +1270,9 @@ def _verify_sidecars(project, db_name=DB_NAME):
         except OSError as exc:
             raise _os_error(exc) from None
         if named is not None:
-            _check_file(named)
+            # A path stat can report zero links for a sidecar that SQLite unlinks between the lookup and the read of
+            # its attributes; the open below decides whether the name still exists. Two or more links stay refused.
+            _check_file(named, allow_unlinked=True)
         try:
             fd = os.open(
                 name, _SIDECAR_OPEN | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=project._fd
