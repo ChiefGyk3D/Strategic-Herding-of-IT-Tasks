@@ -691,3 +691,87 @@ class LockedClockTests(Base):
         self.assertEqual(
             gate_store.get_challenge(self.conn, "a" * 32)["state"], "issued"
         )
+
+    def blob(self, nonce="d", issued_at=100, expires_at=200):
+        return gate_challenge.canonical_challenge(
+            "apply",
+            b"r",
+            bytes.fromhex(nonce * 32),
+            issued_at,
+            expires_at,
+            "worker",
+            "policy",
+            "key",
+        )
+
+    def snapshot(self):
+        return (
+            self.conn.execute("SELECT count(*) FROM gate_challenges").fetchone()[0],
+            self.conn.execute("SELECT floor FROM gate_clock").fetchone()[0],
+            self.conn.execute("SELECT count(*) FROM gate_actions").fetchone()[0],
+        )
+
+    def test_bad_clock_values_refused_by_issue(self):
+        before = self.snapshot()
+        for value in (True, 1.5, "200", -1, 2**63):
+            with self.subTest(value=value):
+                clock, _ = self.probe(value)
+                with self.assertRaisesRegex(
+                    gate_store.GateStoreError, "^invalid challenge$"
+                ):
+                    gate_store.issue_challenge(
+                        self.conn,
+                        challenge_bytes=self.blob(),
+                        created_by="w",
+                        now=100,
+                        clock=clock,
+                    )
+        self.assertEqual(self.snapshot(), before)
+
+    def test_locked_issue_reads_clock_inside_the_held_transaction(self):
+        self.conn.execute("BEGIN IMMEDIATE")
+        clock, seen = self.probe(50)
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^not-yet-valid$"):
+            gate_store.issue_challenge(
+                self.conn,
+                challenge_bytes=self.blob(issued_at=100),
+                created_by="w",
+                now=100,
+                _locked=True,
+                clock=clock,
+            )
+        self.assertEqual(seen, [True])
+        self.conn.execute("ROLLBACK")
+        self.assertEqual(self.snapshot()[0], 0)
+
+    def test_locked_issue_refuses_bad_clock_values(self):
+        for value in (True, 1.5, -1, 2**63):
+            with self.subTest(value=value):
+                self.conn.execute("BEGIN IMMEDIATE")
+                clock, _ = self.probe(value)
+                with self.assertRaisesRegex(
+                    gate_store.GateStoreError, "^invalid challenge$"
+                ):
+                    gate_store.issue_challenge(
+                        self.conn,
+                        challenge_bytes=self.blob(),
+                        created_by="w",
+                        now=100,
+                        _locked=True,
+                        clock=clock,
+                    )
+                self.conn.execute("ROLLBACK")
+                self.assertEqual(self.snapshot()[0], 0)
+
+    def test_bad_clock_values_refused_by_mark_executed(self):
+        self.issue()
+        self.consume(now=200)
+        before = self.snapshot()
+        for value in (True, 1.5, "300", -1, 2**63):
+            with self.subTest(value=value):
+                clock, _ = self.probe(value)
+                with self.assertRaisesRegex(
+                    gate_store.GateStoreError, "^invalid challenge$"
+                ):
+                    gate_store.mark_executed(self.conn, "a" * 32, clock=clock)
+                self.assertEqual(self.snapshot(), before)

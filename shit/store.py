@@ -4688,8 +4688,9 @@ def gate_issue(
     clock=None,
 ):
     with write_transaction(conn, joined=_locked, clock=None if _locked else clock):
-        if clock is not None and not _locked:
-            now = conn.locked_now
+        if clock is not None:
+            # Joined: the caller already holds the lock, so read the clock here, inside it.
+            now = clock() if _locked else conn.locked_now
             if type(now) is not int or not 0 <= now <= 9223372036854775807:
                 return "invalid challenge"
             if issued_at > now + skew:
