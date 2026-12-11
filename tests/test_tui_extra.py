@@ -11,7 +11,7 @@ from _bootstrap import ROOT
 
 HOLD_DAYS = 7
 PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9]+(?:\.[0-9]+)*)$")
-ROW = re.compile(r"^\| ([A-Za-z0-9._-]+) \| ([0-9][0-9.]*) \| (\d{4}-\d{2}-\d{2}) \| (\d+) \| ([^|\n]+) \|", re.M)
+ROW = re.compile(r"^\| ([A-Za-z0-9._-]+) \| ([0-9][0-9.]*) \| (\d{4}-\d{2}-\d{2}) \| (\d+) \| ([^|\n]+) \|", re.MULTILINE)
 READ = re.compile(r"Measurement read on (\d{4}-\d{2}-\d{2})")
 
 
@@ -108,7 +108,7 @@ class Record(unittest.TestCase):
 class DependabotHold(unittest.TestCase):
     def test_pip_updates_wait_seven_days(self):
         text = (ROOT / ".github/dependabot.yml").read_text()
-        m = re.search(r"package-ecosystem: pip\b(.*?)(?=\n  - package-ecosystem|\Z)", text, re.S)
+        m = re.search(r"package-ecosystem: pip\b(.*?)(?=\n  - package-ecosystem|\Z)", text, re.DOTALL)
         self.assertIsNotNone(m, "no pip ecosystem in dependabot.yml")
         days = re.search(r"default-days:\s*(\d+)", m.group(1))
         self.assertIsNotNone(days)
