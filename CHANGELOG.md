@@ -1,5 +1,7 @@
 # Changelog
 
+- Add `shit digest`: reads captured output on standard input, saves the full text privately and prints a capped, framed deterministic digest (digest_mode local falls back until the local client exists).
+
 - Require complete MVP issue exports and reject symlinks in any input path component.
 - Count line-start epic references with trailing text and reject unsafe MVP percent JSON inputs.
 

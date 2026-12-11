@@ -63,6 +63,8 @@
 
 - [Weekly quota meter](quota.md)
 
+- [Digest wrapper](digest.md)
+
 - [Merge watcher](merge-watch.md)
 
 - [GitHub merge watcher adapter](merge-watch-github.md)
