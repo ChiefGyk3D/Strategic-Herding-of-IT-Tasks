@@ -61,7 +61,7 @@ jobs:
     with:
       python-versions: '["3.11", "3.12", "3.13"]'
       pr-python-versions: '["3.11", "3.13"]'   # pull requests: oldest and newest; push, schedule and dispatch run all three
-      install-command: python -m pip --version   # standard library only, nothing to install
+      install-command: python -m pip install '.[tui]'   # the optional tui extra (exact pins) so the Pilot tests run instead of skipping; the core stays dependency-free
       test-command: python -m unittest discover -s tests -v
       docker-build: false
       egress-policy: block
