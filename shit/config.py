@@ -110,6 +110,7 @@ _MODES = ("warn", "fail")
 _IDLE_MODES = ("off", "warn", "block")
 _IDLE_SOURCES = ("queue", "file")
 _MODEL_REJECT_MODES = ("block", "flag")
+_DIGEST_MODES = ("deterministic", "local")
 _BACKENDS = (backend_name.SQLITE,)
 # Data only: the package never invokes these backends.
 SECRET_BACKENDS = frozenset(
@@ -184,6 +185,11 @@ SCHEMA = {
         "message": "line",
     },
     "quota": {"path": "line", "max_age_seconds": "quota_age"},
+    "digest": {
+        "threshold_bytes": "digest_threshold",
+        "max_output_bytes": "digest_max",
+        "mode": "digest_mode",
+    },
     "pace_guard": {
         "enabled": "bool",
         "shift_threshold": "pace",
@@ -258,6 +264,11 @@ DEFAULTS = {
         "message": "dispatch ready work before ending the turn",
     },
     "quota": {"max_age_seconds": 1800},
+    "digest": {
+        "threshold_bytes": 2000,
+        "max_output_bytes": 4000,
+        "mode": "deterministic",
+    },
     "pace_guard": {
         "enabled": False,
         "max_age_seconds": 1800,
@@ -499,6 +510,22 @@ def _check_value(kind, value):
             raise rejected(
                 "idle: max_blocks_per_hour must be an integer from 0 to 1000"
             )
+        return value
+    if kind == "digest_threshold":
+        if type(value) is not int or not 1 <= value <= _MAX_LIMIT:
+            raise rejected(
+                "digest: threshold_bytes must be an integer from 1 to 10000000"
+            )
+        return value
+    if kind == "digest_max":
+        if type(value) is not int or not 1024 <= value <= 65536:
+            raise rejected(
+                "digest: max_output_bytes must be an integer from 1024 to 65536"
+            )
+        return value
+    if kind == "digest_mode":
+        if value not in _DIGEST_MODES:
+            raise rejected("digest: mode must be deterministic or local")
         return value
     if kind == "model_bytes":
         if type(value) is not int or not 1 <= value <= _MAX_LIMIT:

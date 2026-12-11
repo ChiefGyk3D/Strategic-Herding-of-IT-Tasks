@@ -212,6 +212,16 @@ The team must copy external usage data into the repository; see [getting the dat
 | `path` | none | A snapshot file or session-events directory relative to and confined under the repository root; absolute paths, `..`, and symlink components are rejected. |
 | `max_age_seconds` | `1800` | Maximum age of the reading in seconds, an integer from 0 to 10000000. |
 
+## `[digest]`
+
+Optional settings for `shit digest`; see [digest](digest.md). The defaults apply when the table is absent.
+
+| Key | Default | Effect |
+|---|---|---|
+| `threshold_bytes` | `2000` | Integer from 1 to 10000000. Input at or under this size is printed whole (framed, not saved) when the frame fits the cap. |
+| `max_output_bytes` | `4000` | Integer from 1024 to 65536. The most bytes the digest may print. |
+| `mode` | `"deterministic"` | `deterministic` or `local`. `local` asks for a local-model digest; no local client exists yet, so it falls back to the deterministic digest and the header says `requested=local`. |
+
 ## `[merge_watch]`
 
 Optional standalone watcher settings; the gate, method, forge CLI and required checks are required when the table exists. See [merge watcher](merge-watch.md).
