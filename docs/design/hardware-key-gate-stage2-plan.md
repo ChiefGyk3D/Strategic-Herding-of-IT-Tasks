@@ -129,3 +129,19 @@ The helper requires Linux memfd sealing and `/proc/self/fd`: each signature, inc
 Execution records refuse timestamps before consumption or earlier than the gate clock floor beyond the allowed skew. Store verification reports an execution recorded before its consumption with only a nonce prefix.
 
 The inspection helper reads caller-selected inputs only from regular files without following final symlinks. It checks file size before reading and caps reads, including when a file grows during the read.
+
+## Verification status (stage 2, issue 221)
+
+Verified offline, without hardware (unit tests, no physical key):
+
+- The parser refuses a signature whose user-present flag is missing, for both `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com` envelopes (`test_signature_without_user_presence_refused`, `test_sk_ecdsa_flags_and_presence`). The fixtures are synthetic and prove parsing and flag policy only.
+- Canonical challenge, one-use nonce consumption, expiry, clock floor, counters and crash recovery in the store.
+- The store functions `issue_challenge`, `consume_challenge` and `mark_executed` accept an optional `clock` callable that is read after the write lock is taken, so the time that decides expiry is read under the lock (`LockedClockTests`). A caller-supplied `now` is used only when no `clock` is given.
+
+NOT verified, needs the owner's physical key (hands-on checklist, unchanged):
+
+1. A real `sk-ssh-ed25519` and `sk-ecdsa` signature through the verifier.
+2. A genuine touch; whether a no-touch-required key really yields a signature with the user-present bit clear.
+3. User verification (PIN) where policy requires it.
+4. The exact flag bit positions and signed layout against the OpenSSH source and the device.
+5. End-to-end signing, restart and recovery with the device.

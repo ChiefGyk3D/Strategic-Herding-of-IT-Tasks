@@ -579,3 +579,115 @@ class RecoveryTests(ConsumeTests):
         gate_store.reissue_after_crash(self.conn, "c" * 32, 201, 100)
         with self.assertRaisesRegex(gate_store.GateStoreError, "^already-reissued$"):
             gate_store.reissue_after_crash(self.conn, "c" * 32, 202, 100)
+
+
+class LockedClockTests(Base):
+    """The clock is read under the write lock (follow-up to #267), never before it."""
+
+    issue = IssuePruneTests.issue
+    consume = ConsumeTests.consume
+
+    def probe(self, value):
+        seen = []
+
+        def clock():
+            seen.append(self.conn.in_transaction)
+            return value
+
+        return clock, seen
+
+    def test_consume_reads_clock_under_the_lock(self):
+        self.issue()
+        clock, seen = self.probe(200)
+        digest = gate_store.get_challenge(self.conn, "a" * 32)["challenge_digest"]
+        gate_store.consume_challenge(
+            self.conn,
+            "a" * 32,
+            "SHA256:key",
+            0,
+            0,
+            0,
+            challenge_digest=digest,
+            clock=clock,
+        )
+        self.assertEqual(seen, [True])
+
+    def test_locked_clock_overrides_the_caller_time(self):
+        self.issue()
+        digest = gate_store.get_challenge(self.conn, "a" * 32)["challenge_digest"]
+        clock, _ = self.probe(5000)
+        with self.assertRaisesRegex(gate_store.GateStoreError, "^expired$"):
+            gate_store.consume_challenge(
+                self.conn,
+                "a" * 32,
+                "SHA256:key",
+                0,
+                150,
+                0,
+                challenge_digest=digest,
+                clock=clock,
+            )
+
+    def test_mark_executed_and_issue_read_clock_under_the_lock(self):
+        self.issue()
+        self.consume(now=200)
+        clock, seen = self.probe(300)
+        gate_store.mark_executed(self.conn, "a" * 32, clock=clock)
+        self.assertEqual(seen, [True])
+        self.assertEqual(
+            self.conn.execute("SELECT executed_at FROM gate_actions").fetchone()[0],
+            300,
+        )
+        blob = gate_challenge.canonical_challenge(
+            "apply", b"r", bytes.fromhex("b" * 32), 300, 400, "worker", "policy", "key"
+        )
+        clock, seen = self.probe(300)
+        gate_store.issue_challenge(
+            self.conn, challenge_bytes=blob, created_by="w", now=0, clock=clock
+        )
+        self.assertEqual(seen, [True])
+
+    def test_clock_failure_leaves_no_change(self):
+        self.issue()
+        digest = gate_store.get_challenge(self.conn, "a" * 32)["challenge_digest"]
+
+        def broken():
+            raise OSError("clock")
+
+        with self.assertRaises(OSError):
+            gate_store.consume_challenge(
+                self.conn,
+                "a" * 32,
+                "SHA256:key",
+                0,
+                200,
+                0,
+                challenge_digest=digest,
+                clock=broken,
+            )
+        self.assertEqual(
+            gate_store.get_challenge(self.conn, "a" * 32)["state"], "issued"
+        )
+
+    def test_bad_clock_values_refused(self):
+        self.issue()
+        digest = gate_store.get_challenge(self.conn, "a" * 32)["challenge_digest"]
+        for value in (True, 1.5, "200", -1, 2**63):
+            with self.subTest(value=value):
+                clock, _ = self.probe(value)
+                with self.assertRaisesRegex(
+                    gate_store.GateStoreError, "^invalid challenge$"
+                ):
+                    gate_store.consume_challenge(
+                        self.conn,
+                        "a" * 32,
+                        "SHA256:key",
+                        0,
+                        200,
+                        0,
+                        challenge_digest=digest,
+                        clock=clock,
+                    )
+        self.assertEqual(
+            gate_store.get_challenge(self.conn, "a" * 32)["state"], "issued"
+        )
