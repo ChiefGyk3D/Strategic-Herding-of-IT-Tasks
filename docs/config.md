@@ -191,6 +191,21 @@ Optional advisory hook; see [pace-guard.md](pace-guard.md).
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
 | `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |
 
+## `[text_guard]`
+
+Optional hook for long issue and pull request text; see [text-guard.md](text-guard.md). Off by default.
+
+| Key | Default | Effect |
+|---|---|---|
+| `enabled` | `false` | Enable the guard. |
+| `mode` | `"warn"` | `warn` reports and allows; `block` denies. |
+| `max_chars` | `400` | A body longer than this needs evidence. Integer from 1 to 1000000. |
+| `local_commands` | `["ollama"]` | Command names whose run earlier in the turn counts as evidence: 1 to 16 names of letters, digits, `.`, `_` and `-`. |
+| `marker` | `"local-llm"` | The word before `: n/a` in the opt-out line. A lowercase word of letters, digits and `-`. |
+| `allowed_reasons` | `code`, `implementation`, `state-change`, `security`, `credentials`, `verbatim` | Words the opt-out reason must contain: 1 to 32 lowercase words; `-` matches a space. |
+| `log_path` | `.shit/text-guard.jsonl` | Confined decision log path (counts and labels only). |
+| `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; the decision continues. |
+
 ## `[secrets.PROVIDER]`
 
 Optional, one table per AI provider. Reference only: SHIT never fetches or stores a secret. See [Secrets backends](secrets-backends.md) for each backend's helper.
@@ -211,6 +226,16 @@ The team must copy external usage data into the repository; see [getting the dat
 |---|---|---|
 | `path` | none | A snapshot file or session-events directory relative to and confined under the repository root; absolute paths, `..`, and symlink components are rejected. |
 | `max_age_seconds` | `1800` | Maximum age of the reading in seconds, an integer from 0 to 10000000. |
+
+## `[digest]`
+
+Optional settings for `shit digest`; see [digest](digest.md). The defaults apply when the table is absent.
+
+| Key | Default | Effect |
+|---|---|---|
+| `threshold_bytes` | `2000` | Integer from 1 to 10000000. Input at or under this size is printed whole (framed, not saved) when the frame fits the cap. |
+| `max_output_bytes` | `4000` | Integer from 1024 to 65536. The most bytes the digest may print. |
+| `mode` | `"deterministic"` | `deterministic` or `local`. `local` asks for a local-model digest; no local client exists yet, so it falls back to the deterministic digest and the header says `requested=local`. |
 
 ## `[merge_watch]`
 

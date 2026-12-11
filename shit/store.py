@@ -1197,6 +1197,9 @@ def _check_directory(project):
         raise ShitError(CONFINEMENT)
 
 
+_FD_READ_ATTEMPTS = 5
+
+
 def _opened_identities(path):
     """(device, inode) of every descriptor this process holds on `path`, or None without /proc/self/fd."""
     try:
@@ -1204,23 +1207,30 @@ def _opened_identities(path):
     except OSError:
         return None
     found = set()
+    accepted = (path, path + " (deleted)")
     for name in names:
         link = "/proc/self/fd/" + name
-        names = (path, path + " (deleted)")
-        try:
-            target = os.readlink(link)
-            if target not in names:
-                continue
-            st = os.stat(
-                link
-            )  # follows the descriptor link: the file that is actually open
-            # Another thread may close this descriptor number and reuse it for a different file between the two
-            # calls. The stat is trusted only if the number still names the same path afterwards.
-            if os.readlink(link) != target:
-                continue
-        except OSError:
-            continue
-        found.add((st.st_dev, st.st_ino))
+        for _ in range(_FD_READ_ATTEMPTS):
+            try:
+                target = os.readlink(link)
+                if target not in accepted:
+                    break
+                # Follows the descriptor link: the file that is actually open.
+                st = os.stat(link)
+                # Another thread may close this descriptor number and reuse it between the calls, so the stat is
+                # trusted only if the number still names the same path afterwards.
+                stable = os.readlink(link) == target
+            except FileNotFoundError:
+                break  # the descriptor was closed: it holds nothing
+            except OSError:
+                raise ShitError(CONFINEMENT) from None
+            if stable:
+                found.add((st.st_dev, st.st_ino))
+                break
+        else:
+            raise ShitError(
+                CONFINEMENT
+            )  # never stable: fail closed, never drop a descriptor on the path
     return found
 
 

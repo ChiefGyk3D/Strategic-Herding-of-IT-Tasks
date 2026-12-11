@@ -18,6 +18,21 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 
+[project.optional-dependencies]
+# Optional terminal interface (docs/design/tui-framework.md). Every entry of the transitive tree is pinned
+# exactly; a release is held at least 7 days before it is pinned. The core install stays dependency-free.
+tui = [
+    "textual==8.2.8",
+    "linkify-it-py==2.2.0",
+    "markdown-it-py==4.3.0",
+    "mdit-py-plugins==0.7.0",
+    "mdurl==0.1.2",
+    "platformdirs==4.14.9",
+    "Pygments==2.21.0",
+    "rich==15.0.0",
+    "typing-extensions==4.16.0",
+]
+
 [project.urls]
 Source = "https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks"
 

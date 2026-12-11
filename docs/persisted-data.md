@@ -10,6 +10,7 @@ The store is local project state under `.shit/`. Add it to `.gitignore` if it mu
 | `store.sqlite3-wal`, `store.sqlite3-shm`, `store.sqlite3-journal` | SQLite sidecars when needed. |
 | `lock` | Project lock file. |
 | `tasks/`, `evidence/`, `reports/`, `reviews/`, `decisions/` | Canonical JSON bodies, named by record ID. |
+| `digests/` | Full captured output saved by `shit digest` when it exceeds the threshold, one file per run, mode 0600. See [digest.md](digest.md). |
 | `audit-export.txt` | Deterministic export of the database event and queue hash chains. |
 
 Optional user-supplied `config.toml` lives at the project root, outside `.shit/`; `shit init` does not create it. See [config.md](config.md).
