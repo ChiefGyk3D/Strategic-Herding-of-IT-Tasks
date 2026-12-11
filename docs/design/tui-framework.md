@@ -8,7 +8,7 @@ Status: decided; implementation and validation pending.
 
 SHIT needs an optional terminal interface. macOS and Linux are primary targets; Windows support is best effort. The interface is dark theme only. Python 3.11 or later is required. The existing CLI must work without the TUI or its dependencies, and every TUI action must have full CLI parity. The plain CLI is the accessible primary path; this is a requirement of the TUI epic, not a claim that every terminal or assistive technology combination has been verified.
 
-The interface must be testable without a real terminal. All dependencies must be pinned, and new releases must be held at least seven days before merging. Installed size and the complete transitive dependency tree remain unverified.
+The interface must be testable without a real terminal. All dependencies must be pinned, and new releases must be held at least seven days before merging. Installed size and the complete transitive dependency tree were measured under issue #215 (see Measurement).
 
 ## Comparison
 
@@ -26,7 +26,7 @@ Accessibility documentation for urwid and prompt_toolkit was not verified. Secon
 
 ## Decision
 
-Choose Textual as an optional `shit[tui]` extra. Trade: its widget and headless testing facilities add a dependency tree whose installed size has not yet been measured.
+Choose Textual as an optional `shit[tui]` extra. Trade: its widget and headless testing facilities add a dependency tree of nine packages and about 18.7 MiB installed (see Measurement).
 
 Keep the plain CLI as the accessible primary path with full parity for every TUI action. Trade: maintaining and testing two interfaces takes work, but preserves a path that does not require the TUI.
 
@@ -42,10 +42,32 @@ Reject blessed as the primary framework: it is a terminal-control layer, not a w
 
 The extra and interface are design targets, not shipped features. A normal CLI installation must not import or require Textual. TUI actions must use the same underlying behavior as the CLI and retain parity as features change. Windows remains best effort, and the existing installation guide's Windows and WSL2 limitations still apply.
 
-Textual's dark-only lock is inferred, not proven; a theme API alone does not establish that users cannot switch to a light theme. Headless testing must be demonstrated in this project. The transitive tree, installed size and accessibility across real environments remain unknown; a fallback decision depends on measurement. No documented screen-reader support is not proof that all screen readers fail, and CLI parity alone does not establish accessibility for every user.
+Textual's dark-only lock is inferred, not proven; a theme API alone does not establish that users cannot switch to a light theme. Headless testing must be demonstrated in this project. Accessibility across real environments remains unknown. The tree and size are measured (see Measurement); the fallback to prompt_toolkit stays open if that weight proves too heavy. No documented screen-reader support is not proof that all screen readers fail, and CLI parity alone does not establish accessibility for every user.
+
+## Measurement
+
+Measurement read on 2026-12-11 (issue #215). Method: a fresh virtual environment (Python 3.13.5, pip 25.1.1) installed the `tui` extra of this project; `pip check` reported no broken requirements. Size is the sum of the bytes of every file in each distribution's RECORD (including compiled `.pyc` files). Upload dates are from the PyPI JSON API for that exact release. Each pin is the newest release at least 7 days old on the read date: platformdirs 4.14.10 was uploaded 2026-12-09 and is held back, so `platformdirs==4.14.9` is pinned.
+
+Tree: `textual` requires `markdown-it-py[linkify]` (which brings `linkify-it-py`), `mdit-py-plugins`, `platformdirs`, `pygments`, `rich` and `typing-extensions`; `rich` requires `markdown-it-py` and `pygments`; `markdown-it-py` requires `mdurl`; `mdit-py-plugins` requires `markdown-it-py`. Nine packages in all, none with a further dependency.
+
+| Package | Version | Uploaded | Installed bytes |
+| --- | --- | --- | --- |
+| textual | 8.2.8 | 2026-06-30 | 6130415 |
+| rich | 15.0.0 | 2026-04-12 | 2592771 |
+| Pygments | 2.21.0 | 2026-08-17 | 8553648 |
+| markdown-it-py | 4.3.0 | 2026-11-10 | 530603 |
+| mdit-py-plugins | 0.7.0 | 2026-11-10 | 376636 |
+| mdurl | 0.1.2 | 2022-08-14 | 40755 |
+| linkify-it-py | 2.2.0 | 2026-08-29 | 115922 |
+| platformdirs | 4.14.9 | 2026-11-27 | 901459 |
+| typing-extensions | 4.16.0 | 2026-07-02 | 348681 |
+
+Installed size of the extra: 18.7 MiB (19590890 bytes), on top of an install that has no dependencies. The core install stays dependency-free (`dependencies = []`).
+
+Enforcement: `tests/test_tui_extra.py` fails if any `tui` entry is not an exact `name==version` pin, if this table and the pins differ, or if a pin was less than 7 days old on the read date; `.github/dependabot.yml` carries a 7 day cooldown for the pip ecosystem. Unverified: that Dependabot's pip updater rewrites pins inside `optional-dependencies` (the cooldown is configured; the first update PR will show it). Re-measure and update the table with every bump.
 
 ## Follow-ups to file
 
 1. Spike a dark-only lock and a headless Pilot test without a terminal.
-2. Measure installed size and the complete transitive dependency tree; pin every dependency and enforce the seven-day hold on new releases.
+2. Measure installed size and the complete transitive dependency tree; pin every dependency and enforce the seven-day hold on new releases. Done in #215 (see Measurement).
 3. Add a CLI-parity test for every TUI action.

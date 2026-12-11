@@ -11,3 +11,10 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    # The pinned optional tui extra: the same 7 day hold as the actions above.
+    cooldown:
+      default-days: 7
