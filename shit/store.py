@@ -4685,8 +4685,16 @@ def gate_issue(
     skew=0,
     *,
     _locked=False,
+    clock=None,
 ):
-    with write_transaction(conn, joined=_locked):
+    with write_transaction(conn, joined=_locked, clock=None if _locked else clock):
+        if clock is not None:
+            # Joined: the caller already holds the lock, so read the clock here, inside it.
+            now = clock() if _locked else conn.locked_now
+            if type(now) is not int or not 0 <= now <= 9223372036854775807:
+                return "invalid challenge"
+            if issued_at > now + skew:
+                return "not-yet-valid"
         floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
         if issued_at + skew < floor:
             return "clock-rollback"
@@ -4768,11 +4776,16 @@ def gate_consume(
     expected_request_digest=None,
     *,
     challenge_digest,
+    clock=None,
 ):
     """Consume a challenge and advance its counter under one write lock."""
     if type(counter) is not int or not 0 <= counter <= 4294967295:
         return "bad-counter"
-    with write_transaction(conn):
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            if type(now) is not int or not 0 <= now <= 9223372036854775807:
+                return "invalid challenge"
         floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]
         if now + skew < floor:
             return "clock-rollback"
@@ -4823,8 +4836,12 @@ def gate_consume(
         }
 
 
-def gate_mark_executed(conn, nonce, now, skew=0):
-    with write_transaction(conn):
+def gate_mark_executed(conn, nonce, now, skew=0, *, clock=None):
+    with write_transaction(conn, clock=clock):
+        if clock is not None:
+            now = conn.locked_now
+            if type(now) is not int or not 0 <= now <= 9223372036854775807:
+                return "invalid challenge"
         if now is None:
             now = int(time.time())
         floor = conn.execute("SELECT floor FROM gate_clock WHERE id = 1").fetchone()[0]

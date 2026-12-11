@@ -17,7 +17,15 @@ def string(value):
 def fixture(
     flags=1, key_type=b"sk-ssh-ed25519@openssh.com", namespace=b"shit-approval"
 ):
-    key = string(key_type) + string(b"k" * 32) + string(b"ssh:")
+    if key_type == b"sk-ecdsa-sha2-nistp256@openssh.com":
+        key = (
+            string(key_type)
+            + string(b"nistp256")
+            + string(bytes([4]) + b"k" * 64)
+            + string(b"ssh:")
+        )
+    else:
+        key = string(key_type) + string(b"k" * 32) + string(b"ssh:")
     sig = string(key_type) + string(b"s" * 64) + bytes([flags]) + struct.pack(">I", 7)
     raw = (
         b"SSHSIG"
@@ -51,6 +59,16 @@ class SignatureTests(unittest.TestCase):
     def test_signature_without_user_presence_refused(self):
         with self.assertRaisesRegex(SignatureError, "^presence required$"):
             parse_signature(fixture(0))
+
+    def test_sk_ecdsa_flags_and_presence(self):
+        ecdsa = b"sk-ecdsa-sha2-nistp256@openssh.com"
+        self.assertFalse(parse_signature(fixture(1, ecdsa)).user_verified)
+        self.assertTrue(parse_signature(fixture(5, ecdsa)).user_verified)
+        for flags in (0, 4):
+            with self.assertRaisesRegex(SignatureError, "^presence required$"):
+                parse_signature(fixture(flags, ecdsa))
+        with self.assertRaisesRegex(SignatureError, "^invalid signature$"):
+            parse_signature(fixture(0x81, ecdsa))
 
     def test_all_truncations(self):
         value = fixture()

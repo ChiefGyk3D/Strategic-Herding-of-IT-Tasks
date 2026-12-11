@@ -258,6 +258,7 @@
 
 ## Unreleased
 
+- Document the CIA design principles and add an optional CIA note to task briefs.
 - Refuse approval challenge clock rollback and persist the accepted clock floor transactionally.
 
 - Save prune manifest paths as filesystem-byte hex with escaped display names; clean up safely after Unicode errors or report the remaining partial save.
