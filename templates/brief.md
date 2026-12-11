@@ -26,7 +26,7 @@ review_destination: <who or what reviews the result, and where the report goes>
 
 ## Notes (ignored by the validator)
 
-- Optional CIA: <effect on confidentiality, integrity and availability, and chosen hardening level>.
+- Required CIA: <one line each for the effect on confidentiality, integrity and availability, and the chosen hardening level>.
 
 - Base commit, worktree (absolute path) and permitted files.
 - Fix round number and prior findings: round 1 (none), or round N addressing findings <numbers>. A third round on the same finding class is not dispatched; the lead escalates instead.

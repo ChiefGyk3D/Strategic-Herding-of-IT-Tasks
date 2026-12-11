@@ -29,6 +29,6 @@ Every design record, security-relevant issue and pull request must state one lin
 
 ## Human decisions
 
-An operator or team lead records a risk acceptance with their own name and date through the configured approval step. See the [approval tier record](approval.md) for its scope and limits. Nobody else can accept a risk for them.
+The configured approval step records only a local, unauthenticated acknowledgement. It is not authentication, does not prove that a human typed it, and stores no approver identity. See the [approval tier record](approval.md) for its scope and limits. An attributable risk acceptance by an operator or team lead, with their own name and date, needs an external or team process, such as a signed record in the team's tracker. Nobody else can accept a risk for them.
 
 The configured owner role decides spending, project direction, anything in the public voice, destructive steps, and changes to guard or rule files.
