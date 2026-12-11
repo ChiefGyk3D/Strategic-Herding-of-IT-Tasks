@@ -254,4 +254,6 @@ class RunTests(unittest.TestCase):
         self.assertEqual(len(data["argv"]), 3)
         self.assertEqual(sum("touch nope" in a for a in data["argv"]), 1)
         self.assertNotIn("sentinel", out)
-        self.assertTrue(all(name.isupper() for name in data["environment"]))
+        self.assertEqual(
+            data["environment"], ["PATH", "LANG", "LC_ALL", "TERM", "HOME", "TZ"]
+        )
