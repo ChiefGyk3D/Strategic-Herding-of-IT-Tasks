@@ -14,11 +14,13 @@ from .errors import INTERNAL, MESSAGES, OK, USAGE, ShitError
 PRIVACY_HIT = 6
 HOOK_FAILED_CLOSED = 8
 TOOL_UNAVAILABLE = 11
+COMMAND_FAILED = 14
 ALL_MESSAGES = {
     **MESSAGES,
     PRIVACY_HIT: "privacy scan hit",
     HOOK_FAILED_CLOSED: "hook verification failed",
     TOOL_UNAVAILABLE: "subprocess or tool unavailable",
+    COMMAND_FAILED: "reported command failed",
 }
 
 

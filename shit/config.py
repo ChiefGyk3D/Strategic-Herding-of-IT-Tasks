@@ -106,10 +106,13 @@ _MAX_TEXT = 500
 _MAX_ROLES = 16
 _MAX_MODELS = 64
 _MAX_LIMIT = 10_000_000
+_GUARD_WORD = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_GUARD_COMMAND = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _MODES = ("warn", "fail")
 _IDLE_MODES = ("off", "warn", "block")
 _IDLE_SOURCES = ("queue", "file")
 _MODEL_REJECT_MODES = ("block", "flag")
+_DIGEST_MODES = ("deterministic", "local")
 _BACKENDS = (backend_name.SQLITE,)
 # Data only: the package never invokes these backends.
 SECRET_BACKENDS = frozenset(
@@ -184,6 +187,11 @@ SCHEMA = {
         "message": "line",
     },
     "quota": {"path": "line", "max_age_seconds": "quota_age"},
+    "digest": {
+        "threshold_bytes": "digest_threshold",
+        "max_output_bytes": "digest_max",
+        "mode": "digest_mode",
+    },
     "pace_guard": {
         "enabled": "bool",
         "shift_threshold": "pace",
@@ -194,6 +202,16 @@ SCHEMA = {
         "log_path": "log",
         "pace_file": "ready",
         "max_age_seconds": "pace_age",
+        "log_max_bytes": "limit",
+    },
+    "text_guard": {
+        "enabled": "bool",
+        "mode": "guard_mode",
+        "max_chars": "guard_chars",
+        "local_commands": "guard_commands",
+        "marker": "guard_word",
+        "allowed_reasons": "guard_words",
+        "log_path": "log",
         "log_max_bytes": "limit",
     },
     "merge_watch": {
@@ -258,6 +276,11 @@ DEFAULTS = {
         "message": "dispatch ready work before ending the turn",
     },
     "quota": {"max_age_seconds": 1800},
+    "digest": {
+        "threshold_bytes": 2000,
+        "max_output_bytes": 4000,
+        "mode": "deterministic",
+    },
     "pace_guard": {
         "enabled": False,
         "max_age_seconds": 1800,
@@ -272,6 +295,23 @@ DEFAULTS = {
             "review-non-security",
         ],
         "log_path": ".shit/pace-guard.jsonl",
+        "log_max_bytes": 1048576,
+    },
+    "text_guard": {
+        "enabled": False,
+        "mode": "warn",
+        "max_chars": 400,
+        "local_commands": ["ollama"],
+        "marker": "local-llm",
+        "allowed_reasons": [
+            "code",
+            "implementation",
+            "state-change",
+            "security",
+            "credentials",
+            "verbatim",
+        ],
+        "log_path": ".shit/text-guard.jsonl",
         "log_max_bytes": 1048576,
     },
     "merge_watch": {
@@ -429,6 +469,29 @@ def _check_value(kind, value):
         ):
             raise rejected("pace_guard: threshold must be a non-negative finite number")
         return value
+    if kind == "guard_mode":
+        if value not in ("warn", "block"):
+            raise rejected("text_guard: mode must be warn or block")
+        return value
+    if kind == "guard_chars":
+        if type(value) is not int or not 1 <= value <= 1_000_000:
+            raise rejected("text_guard: max_chars must be an integer from 1 to 1000000")
+        return value
+    if kind in ("guard_commands", "guard_words"):
+        pattern = _GUARD_COMMAND if kind == "guard_commands" else _GUARD_WORD
+        limit = 16 if kind == "guard_commands" else 32
+        if not isinstance(value, list) or not 1 <= len(value) <= limit:
+            raise rejected(f"text_guard: {kind[6:]} must be a non-empty list")
+        for item in value:
+            if not isinstance(item, str) or not pattern.fullmatch(item):
+                raise rejected(f"text_guard: invalid entry in {kind[6:]}")
+        if len(set(value)) != len(value):
+            raise rejected(f"text_guard: duplicate entry in {kind[6:]}")
+        return list(value)
+    if kind == "guard_word":
+        if not isinstance(value, str) or not _GUARD_WORD.fullmatch(value):
+            raise rejected("text_guard: marker must be a lowercase word")
+        return value
     if kind == "weight":
         if type(value) is not int or not 0 <= value <= _MAX_WEIGHT:
             raise rejected("yardstick: weight must be an integer from 0 to 1000")
@@ -499,6 +562,22 @@ def _check_value(kind, value):
             raise rejected(
                 "idle: max_blocks_per_hour must be an integer from 0 to 1000"
             )
+        return value
+    if kind == "digest_threshold":
+        if type(value) is not int or not 1 <= value <= _MAX_LIMIT:
+            raise rejected(
+                "digest: threshold_bytes must be an integer from 1 to 10000000"
+            )
+        return value
+    if kind == "digest_max":
+        if type(value) is not int or not 1024 <= value <= 65536:
+            raise rejected(
+                "digest: max_output_bytes must be an integer from 1024 to 65536"
+            )
+        return value
+    if kind == "digest_mode":
+        if value not in _DIGEST_MODES:
+            raise rejected("digest: mode must be deterministic or local")
         return value
     if kind == "model_bytes":
         if type(value) is not int or not 1 <= value <= _MAX_LIMIT:

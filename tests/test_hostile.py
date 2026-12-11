@@ -1796,6 +1796,7 @@ OS_ALLOWED_ATTRS = frozenset(
 OS_PATH_ALLOWED = frozenset(
     {
         "abspath",
+        "basename",
         "commonpath",
         "dirname",
         "isabs",
