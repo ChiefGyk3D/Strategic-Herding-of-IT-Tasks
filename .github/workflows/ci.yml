@@ -61,7 +61,7 @@ jobs:
     with:
       python-versions: '["3.11", "3.12", "3.13"]'
       pr-python-versions: '["3.11", "3.13"]'   # pull requests: oldest and newest; push, schedule and dispatch run all three
-      install-command: python -m pip --version   # standard library only, nothing to install
+      install-command: python -m pip install $(python -c "import tomllib; print(*tomllib.load(open('pyproject.toml', 'rb'))['project']['optional-dependencies']['tui'])")   # only the tui extra's exact pins, not the shit package (tests import the repo copy); the Pilot tests run instead of skipping
       test-command: python -m unittest discover -s tests -v
       docker-build: false
       egress-policy: block
