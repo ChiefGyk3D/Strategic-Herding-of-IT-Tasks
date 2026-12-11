@@ -43,9 +43,10 @@ def unmapped(actions):
 
 
 def uncovered(actions, cases):
-    """Ids of actions with no parity case, and case ids that match no action."""
+    """Ids of actions with no parity case, case ids that match no action, and actions with no fixture."""
     ids = {a.id for a in actions}
-    return sorted(ids - set(cases)), sorted(set(cases) - ids)
+    empty = sorted(i for i in ids & set(cases) if not cases[i])
+    return sorted(ids - set(cases)), sorted(set(cases) - ids), empty
 
 
 def capture(call, *args):
@@ -79,7 +80,7 @@ class Guards(unittest.TestCase):
         self.assertEqual(unmapped(registry.ACTIONS), [])
 
     def test_every_action_has_a_parity_case(self):
-        self.assertEqual(uncovered(registry.ACTIONS, PARITY_CASES), ([], []))
+        self.assertEqual(uncovered(registry.ACTIONS, PARITY_CASES), ([], [], []))
 
     def test_guard_bites_on_an_action_without_a_route(self):
         extra = registry.Action("ghost", "Ghost", "g", ("no-such-command",))
@@ -90,12 +91,19 @@ class Guards(unittest.TestCase):
     def test_guard_bites_on_an_action_without_a_case(self):
         extra = registry.Action("newone", "New", "n", ("doctor",))
         self.assertEqual(
-            uncovered(registry.ACTIONS + (extra,), PARITY_CASES), (["newone"], [])
+            uncovered(registry.ACTIONS + (extra,), PARITY_CASES), (["newone"], [], [])
+        )
+
+    def test_guard_bites_on_an_action_with_no_fixture(self):
+        self.assertEqual(
+            uncovered(registry.ACTIONS, {**PARITY_CASES, "doctor": ()}),
+            ([], [], ["doctor"]),
         )
 
     def test_guard_bites_on_a_stale_case(self):
         self.assertEqual(
-            uncovered(registry.ACTIONS, {**PARITY_CASES, "gone": ()}), ([], ["gone"])
+            uncovered(registry.ACTIONS, {**PARITY_CASES, "gone": ()}),
+            ([], ["gone"], []),
         )
 
 
@@ -113,19 +121,44 @@ class SameCodePath(unittest.TestCase):
                 self.assertEqual(spy.call_args_list[0], spy.call_args_list[1])
 
 
+def observe(action, fixture):
+    """Run the action through the registry and through the CLI, each in its own fresh fixture repository."""
+    with fresh_repo(fixture):
+        via_registry = capture(registry.run, action)
+    with fresh_repo(fixture):
+        via_cli = capture(cli.main, list(action.argv))
+    return via_registry, via_cli
+
+
 class BehaviorParity(unittest.TestCase):
     def test_same_exit_code_and_output_for_every_action_and_fixture(self):
-        checked = 0
         for action in registry.ACTIONS:
-            for fixture in PARITY_CASES[action.id]:
+            fixtures = PARITY_CASES[action.id]
+            self.assertTrue(fixtures, f"{action.id} has no fixture")
+            for fixture in fixtures:
                 with self.subTest(action=action.id, fixture=fixture.__name__):
-                    with fresh_repo(fixture):
-                        via_registry = capture(registry.run, action)
-                        via_cli = capture(cli.main, list(action.argv))
+                    via_registry, via_cli = observe(action, fixture)
                     self.assertEqual(via_registry, via_cli)
-                    self.assertTrue(via_registry[1] or via_registry[2])
-                    checked += 1
-        self.assertGreaterEqual(checked, len(registry.ACTIONS))
+
+    def test_a_silent_action_is_allowed(self):
+        action = registry.get("doctor")
+        with mock.patch.object(cli, "main", lambda argv=None: 0):
+            via_registry, via_cli = observe(action, fixture_empty)
+        self.assertEqual(via_registry, (0, "", ""))
+        self.assertEqual(via_registry, via_cli)
+
+    def test_a_repo_mutating_action_sees_the_same_start_state_on_both_sides(self):
+        def mutating(argv=None):
+            marker = Path("marker")
+            print("seen" if marker.exists() else "fresh")
+            marker.write_text("x")
+            return 0
+
+        action = registry.get("doctor")
+        with mock.patch.object(cli, "main", mutating):
+            via_registry, via_cli = observe(action, fixture_empty)
+        self.assertEqual(via_registry, (0, "fresh\n", ""))
+        self.assertEqual(via_registry, via_cli)
 
     def test_comparison_bites_when_the_runner_diverges(self):
         action = registry.get("doctor")
