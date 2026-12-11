@@ -34,6 +34,11 @@ _FAILURE_LINE = re.compile(
     rb"^[^\n]*(?:fail|error|traceback|panic|fatal|exception|assert)[^\n]*",
     re.IGNORECASE | re.MULTILINE,
 )
+_KEYWORD = re.compile(
+    rb"fail|error|traceback|panic|fatal|exception|assert", re.IGNORECASE
+)
+LEAD = 60
+_MARK = "[...] "
 _ESCAPE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^\[\]]?"
 )
@@ -78,6 +83,19 @@ def _clean(raw, collapse=True):
     text = _ESCAPE.sub("", text.replace("\t", " "))
     text = "".join(c for c in text if unicodedata.category(c) not in _DROP)
     return text[:LINE_CAP].rstrip()
+
+
+def _failure_text(line):
+    """A failure line for display, always containing the matched keyword.
+
+    A line whose keyword lies beyond LEAD bytes is shown as a window that starts LEAD bytes before it,
+    behind a visible marker, so the cut never removes the text that matched.
+    """
+    found = _KEYWORD.search(line)
+    if found is None or found.start() <= LEAD:
+        return _clean(line, collapse=False)
+    shown = _clean(line[found.start() - LEAD :], collapse=False)
+    return f"{_MARK}{shown}"[:LINE_CAP]
 
 
 def _size(lines):
@@ -181,7 +199,7 @@ def render(data, cfg, *, name, exit_code, saved=None):
     if exit_code:
         # Matched on the whole raw line, before any carriage-return collapsing, so no failure is hidden.
         for found in itertools.islice(_FAILURE_LINE.finditer(data), MAX_FAILURES):
-            failures.append(f"| {_clean(found.group(), collapse=False)}")
+            failures.append(f"| {_failure_text(found.group())}")
     base = _frame(
         token, header(saved or "none"), [("first-failures", []), ("output", [])]
     )

@@ -124,6 +124,28 @@ class Render(unittest.TestCase):
             self.assertLessEqual(len(result.text.encode()), CFG["max_output_bytes"])
             self.assertIn("lines=2097152", result.text)
 
+    def failure_section(self, line):
+        data = line + b"\n" + b"filler line\n" * 500
+        result = digest.render(data, CFG, name="t", exit_code=1, saved="a.log")
+        text = result.text
+        start = text.index("shit-digest: first-failures\n") + len(
+            "shit-digest: first-failures\n"
+        )
+        return text[start : text.index("\nshit-digest: output")]
+
+    def test_failure_after_long_leading_space_shows_the_match(self):
+        shown = self.failure_section(b" " * 800 + b"ERROR: actual failure")
+        self.assertIn("ERROR: actual failure", shown)
+
+    def test_failure_at_the_end_of_a_long_line_shows_the_match(self):
+        shown = self.failure_section(b"x" * 5000 + b" Traceback boom")
+        self.assertIn("Traceback boom", shown)
+        self.assertLessEqual(len(shown), digest.LINE_CAP + 20)
+
+    def test_failure_in_the_middle_of_a_long_line_shows_the_match(self):
+        shown = self.failure_section(b"a" * 3000 + b" panic here " + b"b" * 3000)
+        self.assertIn("panic here", shown)
+
     def test_failure_before_a_carriage_return_is_still_reported(self):
         data = b"ERROR: actual failure\rOK\n" + b"filler line\n" * 500
         result = digest.render(data, CFG, name="t", exit_code=1, saved="a.log")
