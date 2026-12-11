@@ -287,7 +287,11 @@ class CommandLine(unittest.TestCase):
         os.mkdir(self.root / ".shit" / "digests", 0o700)
         self.assertEqual(self.run_cli(big())[0], 0)
 
-    def test_guard_bites_when_cap_is_ignored(self):
+    def test_digest_never_exceeds_the_cap(self):
+        result = digest.render(big(), CFG, name="t", exit_code=1, saved="a.log")
+        self.assertLessEqual(len(result.text.encode()), CFG["max_output_bytes"])
+
+    def test_cap_holds_even_if_the_line_fitter_is_broken(self):
         original = digest._fit
         digest._fit = lambda front, back, budget, total: (
             [f"| {r.decode()}" if isinstance(r, bytes) else r for r in front],
@@ -295,7 +299,10 @@ class CommandLine(unittest.TestCase):
         )
         self.addCleanup(setattr, digest, "_fit", original)
         result = digest.render(big(), CFG, name="t", exit_code=1, saved="a.log")
-        self.assertGreater(len(result.text.encode()), CFG["max_output_bytes"])
+        self.assertLessEqual(len(result.text.encode()), CFG["max_output_bytes"])
+        self.assertTrue(result.save)
+        self.assertIn("cut at the byte cap", result.text)
+        self.assertTrue(result.text.rstrip().endswith("END " + result.token))
 
 
 if __name__ == "__main__":

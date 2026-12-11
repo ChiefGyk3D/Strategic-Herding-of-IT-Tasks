@@ -214,7 +214,14 @@ def render(data, cfg, *, name, exit_code, saved=None):
     body += tail
     sections = [("first-failures", shown_failures)] if shown_failures else []
     sections.append(("output", body))
-    return Result(_frame(token, header(saved or "none"), sections), True, token)
+    text = _frame(token, header(saved or "none"), sections)
+    if len(text.encode("utf-8")) > cap:
+        # Last bound, independent of the line fitter: drop the body, keep the frame and say so.
+        sections = [
+            ("output", ["shit-digest: cut at the byte cap, see the saved file"])
+        ]
+        text = _frame(token, header(saved or "none"), sections)
+    return Result(text, True, token)
 
 
 def _settings(proj):
