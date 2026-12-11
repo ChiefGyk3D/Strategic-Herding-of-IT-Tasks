@@ -202,3 +202,56 @@ class RunTests(unittest.TestCase):
         for value in (0, 86401, True):
             with self.assertRaises(ContractError):
                 config._check_value("run_timeout", value)
+
+    # Audit of the exported plan for issue #231: safe default, logged override, one argument, names only.
+    def _cli(self, *args):
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["run", "t1", *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_default_plan_is_safe_for_every_adapter(self):
+        for name in ("codex", "claude", "copilot", "prompt"):
+            with self.subTest(adapter=name):
+                plan = run.resolve_plan(self.proj, "t1", name, [])
+                self.assertEqual(plan.overrides, ())
+                self.assertEqual(run.plan_data(plan, self.repo)["overrides"], [])
+                for arg in plan.argv or ():
+                    self.assertNotIn(
+                        arg, ("--full-auto", "--yolo", "--allow-all-tools")
+                    )
+        self.assertEqual(
+            run.resolve_plan(self.proj, "t1", "codex", []).argv,
+            ("codex", "exec", "--sandbox", "read-only", "-"),
+        )
+
+    def test_override_is_listed_in_text_and_json_and_unsafe_one_refused(self):
+        code, text, _ = self._cli(
+            "--adapter", "codex", "--override=--skip-git-repo-check"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn('override: "--skip-git-repo-check"', text)
+        code, out, err = self._cli("--adapter", "codex", "--override=--full-auto")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertNotIn("--full-auto", out + err)
+
+    def test_hostile_task_text_is_one_argument_and_environment_is_names_only(self):
+        hostile = "x'; $(touch nope) --full-auto\n-p"
+        path = self.repo / ".shit" / "briefs" / "t1.md"
+        path.write_text(BRIEF.replace("Do the thing.", hostile.replace("\n", " ")))
+        with patch.dict(os.environ, {"PATH": "/p-sentinel", "HOME": "/h-sentinel"}):
+            plan = run.resolve_plan(self.proj, "t1", "copilot", [])
+            code, out, _ = self._cli("--adapter", "copilot", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(plan.argv[:2], ("copilot", "-p"))
+        self.assertEqual(len(plan.argv), 3)
+        self.assertIn("--full-auto", plan.argv[2])
+        data = json.loads(out)
+        self.assertEqual(len(data["argv"]), 3)
+        self.assertEqual(sum("touch nope" in a for a in data["argv"]), 1)
+        self.assertNotIn("sentinel", out)
+        self.assertTrue(all(name.isupper() for name in data["environment"]))
