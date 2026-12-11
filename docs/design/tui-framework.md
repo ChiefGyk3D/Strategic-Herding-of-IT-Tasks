@@ -48,7 +48,7 @@ Textual's dark-only lock is inferred, not proven; a theme API alone does not est
 
 Measurement read on 2026-12-11 (issue #215). Method: a fresh virtual environment (Python 3.13.5, pip 25.1.1) installed the `tui` extra of this project; `pip check` reported no broken requirements. Size is the sum of the bytes of every file in each distribution's RECORD (including compiled `.pyc` files). Upload dates are from the PyPI JSON API for that exact release. Each pin is the newest release at least 7 days old on the read date: platformdirs 4.14.10 was uploaded 2026-12-09 and is held back, so `platformdirs==4.14.9` is pinned.
 
-Tree: `textual` requires `markdown-it-py[linkify]` (which brings `linkify-it-py`), `mdit-py-plugins`, `platformdirs`, `pygments`, `rich` and `typing-extensions`; `rich` requires `markdown-it-py` and `pygments`; `markdown-it-py` requires `mdurl`; `mdit-py-plugins` requires `markdown-it-py`. Nine packages in all. `linkify-it-py` 2.2.0 declares no runtime dependency (its METADATA lists only test, dev, benchmark and doc extras), so no `uc-micro-py` is installed; a `pip freeze` of the clean venv equals the nine pins (checked again 2026-12-11). The Requires column is read from each installed package's METADATA.
+Tree: `textual` requires `markdown-it-py[linkify]` (which brings `linkify-it-py`), `mdit-py-plugins`, `platformdirs`, `pygments`, `rich` and `typing-extensions`; `rich` requires `markdown-it-py` and `pygments`; `markdown-it-py` requires `mdurl`; `mdit-py-plugins` requires `markdown-it-py`. Nine packages in all (the Requires column and the closure test cover any package added later). `linkify-it-py` 2.2.0 declares no runtime dependency (its METADATA lists only test, dev, benchmark and doc extras), so no `uc-micro-py` is installed; a `pip freeze` of the clean venv equals the nine pins (checked again 2026-12-11). The Requires column is read from each installed package's METADATA.
 
 | Package | Version | Uploaded | Installed bytes | Requires |
 | --- | --- | --- | --- | --- |
@@ -65,6 +65,8 @@ Tree: `textual` requires `markdown-it-py[linkify]` (which brings `linkify-it-py`
 Installed size of the extra: 18.7 MiB (19590890 bytes), on top of an install that has no dependencies. The core install stays dependency-free (`dependencies = []`).
 
 Enforcement: `tests/test_tui_extra.py` fails if any `tui` entry is not an exact `name==version` pin, if this table and the pins differ, or if a pin was less than 7 days old on the read date; `.github/dependabot.yml` carries a 7 day cooldown for the pip ecosystem. Unverified: that Dependabot's pip updater rewrites pins inside `optional-dependencies` (the cooldown is configured; the first update PR will show it). Re-measure and update the table with every bump.
+
+CIA of the pinned extra. Confidentiality: nine third-party packages run in the user's terminal with the user's file access, so each is pinned, held 7 days and installed only on request; the core install stays dependency-free. Integrity: exact pins plus a test that fails on an unpinned or unrecorded package stop a silent upgrade. Availability: the plain CLI never imports these packages, so a bad release or a failed install cannot block it. Hardening level: moderate (exact pins, 7 day hold, closure test); hash-locked installs were not added because the extra is optional, traded against the upkeep of regenerating hashes on every bump.
 
 ## Follow-ups to file
 

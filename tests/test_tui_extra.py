@@ -99,10 +99,13 @@ class Record(unittest.TestCase):
         for name, (_, uploaded, _) in rec.items():
             self.assertGreaterEqual((read - uploaded).days, HOLD_DAYS, name)
 
-    def test_installed_size_is_recorded(self):
+    def test_installed_size_matches_the_rows(self):
         text, rec = record()
-        self.assertGreater(sum(s for _, _, s in rec.values()), 0)
-        self.assertRegex(text, r"Installed size of the extra: [0-9.]+ MiB")
+        total = sum(s for _, _, s in rec.values())
+        m = re.search(r"Installed size of the extra: ([0-9.]+) MiB \((\d+) bytes\)", text)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.group(2)), total)
+        self.assertEqual(m.group(1), f"{total / 2**20:.1f}")
 
 
 class DependabotHold(unittest.TestCase):
