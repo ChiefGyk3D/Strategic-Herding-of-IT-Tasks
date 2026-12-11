@@ -1217,11 +1217,16 @@ def _opened_identities(path):
                     break
                 # Follows the descriptor link: the file that is actually open.
                 st = os.stat(link)
+            except FileNotFoundError:
+                break  # the descriptor was closed: it holds nothing
+            except OSError:
+                raise ShitError(CONFINEMENT) from None
+            try:
                 # Another thread may close this descriptor number and reuse it between the calls, so the stat is
                 # trusted only if the number still names the same path afterwards.
                 stable = os.readlink(link) == target
             except FileNotFoundError:
-                break  # the descriptor was closed: it holds nothing
+                stable = True  # closed after the identity was read: count what was seen, as before
             except OSError:
                 raise ShitError(CONFINEMENT) from None
             if stable:

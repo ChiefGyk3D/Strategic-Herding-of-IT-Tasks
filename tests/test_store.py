@@ -457,6 +457,11 @@ class ConfinementTests(Base):
                 },
                 {"7": foreign, "8": self.db},
             ),
+            # A descriptor whose identity was read and that closed right after is still counted.
+            "closed after the read": (
+                {"7": [path, FileNotFoundError()], "8": [path]},
+                {"7": foreign, "8": self.db},
+            ),
             # Anything but a closed descriptor that cannot be read is not skipped.
             "unreadable": (
                 {"7": [PermissionError()], "8": [path]},
