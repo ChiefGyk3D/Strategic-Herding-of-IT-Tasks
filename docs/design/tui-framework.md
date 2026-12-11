@@ -2,7 +2,7 @@
 
 Issue: ChiefGyk3D/Strategic-Herding-of-IT-Tasks#139  
 Epic: #138  
-Status: decided; implementation and validation pending.
+Status: decided; dark-only lock and headless test proven in #217 (see Dark-only lock and the action registry).
 
 ## Context and constraints
 
@@ -68,8 +68,20 @@ Enforcement: `tests/test_tui_extra.py` fails if any `tui` entry is not an exact 
 
 CIA of the pinned extra. Confidentiality: nine third-party packages run in the user's terminal with the user's file access, so each is pinned, held 7 days and installed only on request; the core install stays dependency-free. Integrity: exact pins plus a test that fails on an unpinned or unrecorded package stop a silent upgrade. Availability: the plain CLI never imports these packages, so a bad release or a failed install cannot block it. Hardening level: moderate (exact pins, 7 day hold, closure test); hash-locked installs were not added because the extra is optional, traded against the upkeep of regenerating hashes on every bump.
 
+## Dark-only lock and the action registry
+
+Spike from issue #217; code in `shit/tui/`, tests in `tests/test_tui_dark_lock.py` and `tests/test_tui_registry.py`.
+
+Dark-only lock (proven, Textual 8.2.8). `ShitApp` skips every built-in theme whose `dark` flag is false while Textual registers them, then sets `textual-dark`. After construction `register_theme` raises `ValueError` for a light theme, so `app.theme = "textual-light"` raises Textual's `InvalidThemeError` (the theme is not registered) and the theme stays dark. `ENABLE_COMMAND_PALETTE` is false (no palette, so no theme entry), and `action_change_theme` and `search_themes` are inert. Not covered: an ANSI-colored terminal paints its own background, and a user who sets `TEXTUAL_THEME` or a terminal light palette is outside this lock.
+
+Headless test. `run_test()` with Pilot needs no terminal and runs under the repo's unittest command (`unittest.IsolatedAsyncioTestCase`). It needs the `tui` extra: without it the app tests skip. The CI adapter still to add: `python -m pip install '.[tui]'` in the python job's install command (today it installs nothing), otherwise these tests never run in CI.
+
+Core stays dependency-free. `shit.tui` and `shit.tui.registry` import no Textual; `shit.tui.app` is imported only by `shit.tui.launch()`, which prints a fixed message and returns exit code 2 when the extra is absent. Tests run the CLI in a subprocess with `textual` blocked.
+
+Action registry (the single source that #216 enumerates). `shit/tui/registry.py` holds `ACTIONS`, a tuple of frozen `Action(id, label, key, argv)`: `id` is unique and stable, `key` is the unique key binding, and `argv` is the CLI arguments after `shit`, with `argv[0]` a command in `shit.cli.ROUTES`. The app builds its bindings and screen text from `ACTIONS`, and an action runs through `registry.run(action)`, which calls `shit.cli.main(list(action.argv))`: the TUI action and the CLI command are the same code path. `registry.get(id)` looks one up. The parity test (#216) iterates `ACTIONS` and checks each `argv[0]` against `ROUTES`; adding an action means editing only this tuple. Registered so far: `doctor`.
+
 ## Follow-ups to file
 
-1. Spike a dark-only lock and a headless Pilot test without a terminal.
+1. Spike a dark-only lock and a headless Pilot test without a terminal. Done in #217 (see Dark-only lock and the action registry).
 2. Measure installed size and the complete transitive dependency tree; pin every dependency and enforce the seven-day hold on new releases. Done in #215 (see Measurement).
 3. Add a CLI-parity test for every TUI action.
