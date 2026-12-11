@@ -106,6 +106,8 @@ _MAX_TEXT = 500
 _MAX_ROLES = 16
 _MAX_MODELS = 64
 _MAX_LIMIT = 10_000_000
+_GUARD_WORD = re.compile(r"[a-z][a-z0-9-]{0,31}")
+_GUARD_COMMAND = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _MODES = ("warn", "fail")
 _IDLE_MODES = ("off", "warn", "block")
 _IDLE_SOURCES = ("queue", "file")
@@ -202,6 +204,16 @@ SCHEMA = {
         "max_age_seconds": "pace_age",
         "log_max_bytes": "limit",
     },
+    "text_guard": {
+        "enabled": "bool",
+        "mode": "guard_mode",
+        "max_chars": "guard_chars",
+        "local_commands": "guard_commands",
+        "marker": "guard_word",
+        "allowed_reasons": "guard_words",
+        "log_path": "log",
+        "log_max_bytes": "limit",
+    },
     "merge_watch": {
         "gate": "check_name",
         "method": "merge_method",
@@ -283,6 +295,23 @@ DEFAULTS = {
             "review-non-security",
         ],
         "log_path": ".shit/pace-guard.jsonl",
+        "log_max_bytes": 1048576,
+    },
+    "text_guard": {
+        "enabled": False,
+        "mode": "warn",
+        "max_chars": 400,
+        "local_commands": ["ollama"],
+        "marker": "local-llm",
+        "allowed_reasons": [
+            "code",
+            "implementation",
+            "state-change",
+            "security",
+            "credentials",
+            "verbatim",
+        ],
+        "log_path": ".shit/text-guard.jsonl",
         "log_max_bytes": 1048576,
     },
     "merge_watch": {
@@ -439,6 +468,29 @@ def _check_value(kind, value):
             or not math.isfinite(value)
         ):
             raise rejected("pace_guard: threshold must be a non-negative finite number")
+        return value
+    if kind == "guard_mode":
+        if value not in ("warn", "block"):
+            raise rejected("text_guard: mode must be warn or block")
+        return value
+    if kind == "guard_chars":
+        if type(value) is not int or not 1 <= value <= 1_000_000:
+            raise rejected("text_guard: max_chars must be an integer from 1 to 1000000")
+        return value
+    if kind in ("guard_commands", "guard_words"):
+        pattern = _GUARD_COMMAND if kind == "guard_commands" else _GUARD_WORD
+        limit = 16 if kind == "guard_commands" else 32
+        if not isinstance(value, list) or not 1 <= len(value) <= limit:
+            raise rejected(f"text_guard: {kind[6:]} must be a non-empty list")
+        for item in value:
+            if not isinstance(item, str) or not pattern.fullmatch(item):
+                raise rejected(f"text_guard: invalid entry in {kind[6:]}")
+        if len(set(value)) != len(value):
+            raise rejected(f"text_guard: duplicate entry in {kind[6:]}")
+        return list(value)
+    if kind == "guard_word":
+        if not isinstance(value, str) or not _GUARD_WORD.fullmatch(value):
+            raise rejected("text_guard: marker must be a lowercase word")
         return value
     if kind == "weight":
         if type(value) is not int or not 0 <= value <= _MAX_WEIGHT:

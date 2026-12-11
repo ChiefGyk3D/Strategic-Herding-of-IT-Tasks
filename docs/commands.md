@@ -30,6 +30,7 @@
 | `shit ready` | print the ready task ids | [idle-policy.md](idle-policy.md) |
 | `shit pace-guard` | advise on dispatch pace | [pace-guard.md](pace-guard.md) |
 | `shit quota` | read weekly quota pace | [quota.md](quota.md) |
+| `shit text-guard` | require local-model evidence for long issue and pull request text | [text-guard.md](text-guard.md) |
 | `shit digest` | save big captured output and print a capped digest | [digest.md](digest.md) |
 | `shit idle` | the idle policy (idle check) | [idle-policy.md](idle-policy.md) |
 | `shit privacy-scan` | scan the working tree for secrets and private terms | [privacy-scan.md](privacy-scan.md) |

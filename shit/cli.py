@@ -29,6 +29,7 @@ from . import (
     prune,
     quota,
     run,
+    text_guard,
     threads,
     yardstick,
 )
@@ -58,6 +59,7 @@ ROUTES = {
     "idle": (cli_tasks, True),
     "pace-guard": (pace_guard, False),
     "quota": (quota, False),
+    "text-guard": (text_guard, False),
     "digest": (digest, False),
     "privacy-scan": (privacy, False),
     "prune": (prune, False),
@@ -87,6 +89,7 @@ SUMMARY = {
     "idle": "the idle policy (idle check)",
     "pace-guard": "advise on dispatch pace",
     "quota": "read weekly quota pace",
+    "text-guard": "require local-model evidence for long issue and pull request text",
     "digest": "save big captured output and print a capped digest",
     "privacy-scan": "scan the working tree for secrets and private terms",
     "prune": "preview the project store, or save and delete it",
