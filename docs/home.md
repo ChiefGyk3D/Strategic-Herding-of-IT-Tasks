@@ -4,6 +4,7 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 
 ## Read in this order
 
+- [Design principles](design-principles.md): weigh confidentiality, integrity and availability in every change.
 - [Roadmap](roadmap.md): the MVP definition and measured targets.
 - [How it works](how-it-works.md): follow a task from creation through review and closure.
 - [Records](records.md): add evidence, reports, reviews and decisions, including review tool labels.

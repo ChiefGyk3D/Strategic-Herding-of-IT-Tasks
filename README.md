@@ -21,6 +21,8 @@ Use [attach](docs/attach.md) to record an explicit work attachment.
 
 See the [roadmap](docs/roadmap.md) for the MVP definition and measured targets.
 
+The [design principles](docs/design-principles.md) guide every change.
+
 For a coworker pilot, see the [team testing guide](docs/team-testing.md).
 
 ## Starter set (stage 1)
