@@ -13,6 +13,8 @@ line carries a per-run token, so output cannot forge the frame. A frame marks da
 data harmless.
 """
 
+import itertools
+import os
 import re
 import secrets
 import sys
@@ -21,14 +23,16 @@ from datetime import UTC, datetime
 from typing import NamedTuple
 
 from . import _cli, config, project
-from .errors import INPUT_LIMIT, INTERNAL, OK, ShitError, rejected
+from ._cli import COMMAND_FAILED
+from .errors import CONFINEMENT, INPUT_LIMIT, INTERNAL, OK, ShitError, rejected
 
 MAX_INPUT = 16 * 1024 * 1024
 LINE_CAP = 200
 MAX_FAILURES = 5
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_FAILURE = re.compile(
-    r"fail|error|traceback|panic|fatal|exception|assert", re.IGNORECASE
+_FAILURE_LINE = re.compile(
+    rb"^[^\n]*(?:fail|error|traceback|panic|fatal|exception|assert)[^\n]*",
+    re.IGNORECASE | re.MULTILINE,
 )
 _ESCAPE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^\[\]]?"
@@ -59,10 +63,18 @@ def read_input(stream):
         chunks.append(block)
 
 
-def _clean(raw):
-    """One output line as safe text: no escapes, no hidden or control characters, bounded."""
-    text = raw.decode("utf-8", "replace")
-    text = text.rstrip("\r").rsplit("\r", 1)[-1]
+def _clean(raw, collapse=True):
+    """One output line as safe text: no escapes, no hidden or control characters, bounded.
+
+    With `collapse` the text before the last carriage return is dropped (progress bars); without it
+    the carriage returns become spaces, so nothing the line said is hidden.
+    """
+    raw = raw.rstrip(b"\r")
+    if collapse:
+        raw = raw.rsplit(b"\r", 1)[-1]
+    else:
+        raw = raw.replace(b"\r", b" ")
+    text = raw[: LINE_CAP * 4].decode("utf-8", "replace")
     text = _ESCAPE.sub("", text.replace("\t", " "))
     text = "".join(c for c in text if unicodedata.category(c) not in _DROP)
     return text[:LINE_CAP].rstrip()
@@ -72,22 +84,55 @@ def _size(lines):
     return sum(len(line.encode("utf-8")) + 1 for line in lines)
 
 
-def _fit(lines, budget):
-    """Return (head, tail): lines taken from both ends, alternating, within `budget` bytes."""
-    head, tail, low, high = [], [], 0, len(lines)
-    left, turn = budget, 0
-    while low < high:
-        pick = lines[low] if turn == 0 else lines[high - 1]
+def _count(data):
+    return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+
+
+def _front(data):
+    """Yield the raw lines from the start, one at a time."""
+    pos = 0
+    while True:
+        end = data.find(b"\n", pos)
+        yield data[pos : len(data) if end < 0 else end]
+        if end < 0:
+            return
+        pos = end + 1
+
+
+def _back(data):
+    """Yield the raw lines from the end, one at a time."""
+    end = len(data) - 1 if data.endswith(b"\n") else len(data)
+    while True:
+        start = data.rfind(b"\n", 0, end) + 1
+        yield data[start:end]
+        if start == 0:
+            return
+        end = start - 1
+
+
+def _fit(front, back, budget, total):
+    """Return (head, tail): prefixed lines taken from both ends alternately within `budget` bytes.
+
+    `front` and `back` are iterators; nothing beyond what fits is read, so memory follows the budget.
+    """
+    head, tail, left, turn = [], [], budget, 0
+    while len(head) + len(tail) < total:
+        source = back if turn else front
+        raw = next(source, None)
+        if raw is None:
+            if turn:
+                break
+            turn ^= 1
+            continue
+        pick = f"| {_clean(raw)}" if isinstance(raw, bytes) else raw
         cost = len(pick.encode("utf-8")) + 1
         if cost > left:
             break
         left -= cost
-        if turn == 0:
-            head.append(pick)
-            low += 1
-        else:
+        if turn:
             tail.insert(0, pick)
-            high -= 1
+        else:
+            head.append(pick)
         turn ^= 1
     return head, tail
 
@@ -116,35 +161,35 @@ def render(data, cfg, *, name, exit_code, saved=None):
     cap = cfg["max_output_bytes"]
     requested = cfg["mode"]
     token = secrets.token_hex(6)
-    raw = data.split(b"\n")
-    if raw and raw[-1] == b"":
-        raw.pop()
-    lines = [_clean(item) for item in raw]
+    total = _count(data)
 
     def header(path):
         extra = f" requested={requested}" if requested != "deterministic" else ""
         code = "unknown" if exit_code is None else exit_code
         return (
-            f"shit-digest: name={name} exit={code} lines={len(raw)} bytes={len(data)} "
+            f"shit-digest: name={name} exit={code} lines={total} bytes={len(data)} "
             f"mode=deterministic{extra} saved={path}"
         )
 
-    if len(data) <= cfg["threshold_bytes"]:
-        text = _frame(token, header("none"), [("output", _prefixed(lines))])
+    if len(data) <= min(cfg["threshold_bytes"], cap):
+        shown = [f"| {_clean(raw)}" for raw in _front(data)] if total else []
+        text = _frame(token, header("none"), [("output", shown)])
         if len(text.encode("utf-8")) <= cap:
             return Result(text, False, token)
 
     failures = []
     if exit_code:
-        failures = [line for line in lines if _FAILURE.search(line)][:MAX_FAILURES]
+        # Matched on the whole raw line, before any carriage-return collapsing, so no failure is hidden.
+        for found in itertools.islice(_FAILURE_LINE.finditer(data), MAX_FAILURES):
+            failures.append(f"| {_clean(found.group(), collapse=False)}")
     base = _frame(
         token, header(saved or "none"), [("first-failures", []), ("output", [])]
     )
     budget = cap - len(base.encode("utf-8")) - 80  # room for the omitted-lines line
-    shown_failures, _ = _fit(_prefixed(failures), budget // 3)
+    shown_failures, _ = _fit(iter(failures), iter(()), budget // 3, len(failures))
     budget -= _size(shown_failures)
-    head, tail = _fit(_prefixed(lines), budget)
-    omitted = len(lines) - len(head) - len(tail)
+    head, tail = _fit(_front(data), _back(data), budget, total)
+    omitted = total - len(head) - len(tail)
     body = list(head)
     if omitted:
         body.append(f"shit-digest: omitted {omitted} lines, see the saved file")
@@ -157,6 +202,22 @@ def render(data, cfg, *, name, exit_code, saved=None):
 def _settings(proj):
     found = config.read_in(proj)
     return (found or {"digest": config.DEFAULTS["digest"]})["digest"]
+
+
+def _check_private(proj, parts, forbidden):
+    """Refuse a store directory owned by someone else or open to more access than `forbidden` allows."""
+    fd = proj._walk(parts)
+    try:
+        info = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if info.st_uid != os.geteuid() or info.st_mode & forbidden:
+        raise ShitError(CONFINEMENT)
+
+
+def _done(args, text):
+    code = COMMAND_FAILED if args.exit_code else OK
+    return code, [text.rstrip("\n")]
 
 
 def _run(args):
@@ -176,10 +237,12 @@ def _run(args):
                 saved=f".shit/{rel}",
             )
             if not result.save:
-                return OK, [result.text.rstrip("\n")]
+                return _done(args, result.text)
+            _check_private(proj, [], 0o022)
             proj.ensure_dir("digests")
+            _check_private(proj, ["digests"], 0o077)
             if proj.create_exclusive(rel, data, limit=MAX_INPUT):
-                return OK, [result.text.rstrip("\n")]
+                return _done(args, result.text)
         raise ShitError(INTERNAL)
     finally:
         proj.close()

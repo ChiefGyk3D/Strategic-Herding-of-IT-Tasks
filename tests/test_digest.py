@@ -4,10 +4,12 @@ import re
 import stat
 import subprocess
 import sys
+import tracemalloc
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 import _bootstrap  # noqa: F401
 from test_config import GOOD
@@ -107,6 +109,28 @@ class Render(unittest.TestCase):
         self.assertEqual(caught.exception.code, 7)
         self.assertEqual(len(digest.read_input(io.BytesIO(b"abc"))), 3)
 
+    def test_memory_stays_near_the_output_cap_for_newline_only_input(self):
+        data = b"\n" * (2 * 1024 * 1024)
+        for code in (0, 1):
+            tracemalloc.start()
+            try:
+                result = digest.render(
+                    data, CFG, name="t", exit_code=code, saved="a.log"
+                )
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            self.assertLess(peak, 20 * 1024 * 1024)
+            self.assertLessEqual(len(result.text.encode()), CFG["max_output_bytes"])
+            self.assertIn("lines=2097152", result.text)
+
+    def test_failure_before_a_carriage_return_is_still_reported(self):
+        data = b"ERROR: actual failure\rOK\n" + b"filler line\n" * 500
+        result = digest.render(data, CFG, name="t", exit_code=1, saved="a.log")
+        self.assertIn("first-failures", result.text)
+        self.assertIn("| ERROR: actual failure", result.text)
+        self.assertIn("| OK", result.text)
+
 
 class Config(unittest.TestCase):
     def test_defaults_and_values(self):
@@ -162,7 +186,7 @@ class CommandLine(unittest.TestCase):
     def test_saves_full_output_privately_and_prints_digest(self):
         data = big()
         code, out, _ = self.run_cli(data, "--name", "pytest", "--exit-code", "1")
-        self.assertEqual(code, 0)
+        self.assertEqual(code, 14)
         saved = re.search(r"saved=(\.shit/digests/\S+)", out).group(1)
         path = self.root / saved
         self.assertEqual(path.read_bytes(), data)
@@ -204,9 +228,49 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((code, out), (7, ""))
         self.assertFalse((self.root / ".shit/digests").exists())
 
+    def test_reported_failure_is_the_exit_status(self):
+        code, out, err = self.run_cli(b"boom\n", "--exit-code", "3")
+        self.assertEqual(code, 14)
+        self.assertIn("| boom", out)
+        self.assertIn("reported command failed (exit 14)", err)
+        self.assertEqual(self.run_cli(b"fine\n", "--exit-code", "0")[0], 0)
+        self.assertEqual(self.run_cli(b"fine\n")[0], 0)
+
+    def test_own_errors_stay_distinct_from_the_reported_failure(self):
+        self.assertEqual(
+            self.run_cli(b"x" * (digest.MAX_INPUT + 1), "--exit-code", "1")[0], 7
+        )
+        self.assertEqual(self.run_cli(b"x", "--exit-code", "300")[0], 3)
+
+    def test_open_digest_directory_is_refused(self):
+        os.mkdir(self.root / ".shit" / "digests", 0o770)
+        os.chmod(self.root / ".shit" / "digests", 0o770)
+        code, out, err = self.run_cli(big())
+        self.assertEqual((code, out), (5, ""))
+        self.assertIn("confinement violation", err)
+        self.assertEqual(list((self.root / ".shit" / "digests").iterdir()), [])
+
+    def test_open_store_directory_is_refused(self):
+        os.chmod(self.root / ".shit", 0o770)
+        code, out, _ = self.run_cli(big())
+        self.assertEqual((code, out), (5, ""))
+
+    def test_digest_directory_of_another_owner_is_refused(self):
+        os.mkdir(self.root / ".shit" / "digests", 0o700)
+        with mock.patch.object(digest.os, "geteuid", return_value=os.geteuid() + 1):
+            code, out, _ = self.run_cli(big())
+        self.assertEqual((code, out), (5, ""))
+
+    def test_private_directory_is_accepted(self):
+        os.mkdir(self.root / ".shit" / "digests", 0o700)
+        self.assertEqual(self.run_cli(big())[0], 0)
+
     def test_guard_bites_when_cap_is_ignored(self):
         original = digest._fit
-        digest._fit = lambda lines, budget: (list(lines), [])
+        digest._fit = lambda front, back, budget, total: (
+            [f"| {r.decode()}" if isinstance(r, bytes) else r for r in front],
+            [],
+        )
         self.addCleanup(setattr, digest, "_fit", original)
         result = digest.render(big(), CFG, name="t", exit_code=1, saved="a.log")
         self.assertGreater(len(result.text.encode()), CFG["max_output_bytes"])

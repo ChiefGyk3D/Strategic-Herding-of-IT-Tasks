@@ -6,12 +6,19 @@ A lead session that reads thousands of lines of test, build or CI output pays fo
 some-command 2>&1 | shit digest --name tests --exit-code 1
 ```
 
-`shit digest` reads the captured output from standard input. It never launches a command, never takes a file path and never opens the network. Pass the command's exit code with `--exit-code` (0 to 255); without it the header says `exit=unknown`. `--name` is a lowercase slug of up to 32 characters (default `output`).
+`shit digest` reads the captured output from standard input. It never launches a command, never takes a file path and never opens the network. Pass the command's exit code with `--exit-code` (0 to 255); without it the header says `exit=unknown`.
+
+## Exit status
+
+The wrapper's status reflects the reported command: `0` when the reported exit code is 0 or not given, and `14` (reported command failed) when `--exit-code` is non-zero, so a pipeline or caller never sees success for a failed command. The digest is still printed and saved. The reported code itself is in the header (`exit=N`). The wrapper's own errors keep their shared codes, for example 2 usage, 3 rejected value, 5 unsafe store directory, 7 input over the limit. The table is in [exit-codes.md](exit-codes.md). `--name` is a lowercase slug of up to 32 characters (default `output`).
 
 ## What happens
 
 - Input at or under `threshold_bytes` is printed whole inside the frame and is not saved, when the frame fits `max_output_bytes`.
 - Larger input is saved byte for byte to `.shit/digests/UTC-RANDOM-NAME.log` (directory 0700, file 0600, created exclusively, never overwritten) and a digest of at most `max_output_bytes` is printed. The save happens first; if it fails, nothing is printed and the exit code is non-zero.
+- The directories `.shit` and `.shit/digests` must belong to you; `.shit/digests` must have no group or other access and `.shit` must not be group or world writable, or the run is refused with exit 5 before anything is saved or printed.
+- Memory follows the output cap, not the input size: lines are read from both ends only as far as the digest needs.
+- Failure lines are matched on the whole raw line, before carriage-return collapsing, so a failure followed by a carriage return is still reported (the display of such a line replaces the carriage return with a space).
 - Input over 16 MiB is refused with exit 7 and nothing is saved.
 - The digest holds the first failure lines (only when the exit code is not 0: lines with fail, error, traceback, panic, fatal, exception or assert, at most 5), then the head and the tail of the output, and a count of omitted lines.
 - The printed path is relative to the project root. Files are never deleted by this command; `shit prune` covers the store.
