@@ -75,7 +75,7 @@ class Settings:
         long = os.environ.get("SHIT_HARNESS_LONG") == "1"
         seed = os.environ.get("SHIT_HARNESS_SEED")
         return cls(
-            seed=int(seed) if seed else (secrets.randbelow(2 ** 31) if long else 1729),
+            seed=int(seed) if seed else (secrets.randbelow(2**31) if long else 1729),
             workers=_int("SHIT_HARNESS_WORKERS", 6 if long else 3),
             ops=_int("SHIT_HARNESS_OPS", 1500 if long else 80),
             seconds=_float("SHIT_HARNESS_SECONDS", 120.0 if long else 20.0),
@@ -85,11 +85,14 @@ class Settings:
             busy_ms=_int("SHIT_HARNESS_BUSY_MS", 30000),
             model_seeds=_int("SHIT_HARNESS_MODEL_SEEDS", 40 if long else 3),
             model_length=_int("SHIT_HARNESS_MODEL_LENGTH", 300 if long else 120),
-            long=long)
+            long=long,
+        )
 
     def failure_note(self):
-        return (f"seed={self.seed}: repeat with SHIT_HARNESS_SEED={self.seed} (the operation stream of every worker and the kill "
-                "schedule repeat; the interleaving of processes does not)")
+        return (
+            f"seed={self.seed}: repeat with SHIT_HARNESS_SEED={self.seed} (the operation stream of every worker and the kill "
+            "schedule repeat; the interleaving of processes does not)"
+        )
 
 
 class Arena:
@@ -108,17 +111,33 @@ class Arena:
         self.tasks = ["t" + str(n) for n in range(SETUP_TASKS)]
         for number, name in enumerate(self.tasks):
             stamp = store_worker.stamp(number)
-            task = {"schema": "task", "schema_version": 1, "id": name, "title": "Title", "summary": "Summary",
-                    "state": "open", "owner": "human", "created_at": stamp, "updated_at": stamp, "history": []}
+            task = {
+                "schema": "task",
+                "schema_version": 1,
+                "id": name,
+                "title": "Title",
+                "summary": "Summary",
+                "state": "open",
+                "owner": "human",
+                "created_at": stamp,
+                "updated_at": stamp,
+                "history": [],
+            }
             data = records.dump_task(task)
-            store.create_task(self.conn, task, "human", hashlib.sha256(data).hexdigest(), len(data))
+            store.create_task(
+                self.conn, task, "human", hashlib.sha256(data).hexdigest(), len(data)
+            )
             if number < SETUP_TASKS // 2:
-                store.queue_enqueue(self.conn, name, "human", stamp, config=store_worker.CONFIG)
+                store.queue_enqueue(
+                    self.conn, name, "human", stamp, config=store_worker.CONFIG
+                )
         self.epoch = time.time()
         self.journals = []
 
     def now(self):
-        return store_worker.stamp(CLOCK_BASE + int((time.time() - self.epoch) * self.settings.scale))
+        return store_worker.stamp(
+            CLOCK_BASE + int((time.time() - self.epoch) * self.settings.scale)
+        )
 
     def close(self):
         self.conn.close()
@@ -143,7 +162,11 @@ class Report:
     exit_codes: list
 
     def ok_kinds(self):
-        return {key.split(":")[0] for key, n in self.counts.items() if key.endswith(":ok") and n}
+        return {
+            key.split(":")[0]
+            for key, n in self.counts.items()
+            if key.endswith(":ok") and n
+        }
 
     def total(self, suffix):
         return sum(n for key, n in self.counts.items() if key.endswith(":" + suffix))
@@ -163,8 +186,20 @@ def _read_journal(path):
     return lines
 
 
-def run_workers(arena, *, seed, round_no=0, workers=None, ops=None, seconds=None, kills=(), selfkill=False,
-                check_every=3, root=None, watch=True):
+def run_workers(
+    arena,
+    *,
+    seed,
+    round_no=0,
+    workers=None,
+    ops=None,
+    seconds=None,
+    kills=(),
+    selfkill=False,
+    check_every=3,
+    root=None,
+    watch=True,
+):
     """Run worker processes against `arena` and return a `Report`.
 
     `kills` is a list of `(delay seconds, worker index)`: this process sends SIGKILL to that worker at that time after
@@ -183,25 +218,50 @@ def run_workers(arena, *, seed, round_no=0, workers=None, ops=None, seconds=None
         for index in range(workers):
             journal = arena.dir / f"journal-{round_no}-{index}.jsonl"
             journals.append(journal)
-            spec = {"root": str(root), "repo": str(arena.repo), "seed": rng.randrange(2 ** 31), "index": index,
-                    "round": round_no, "ops": ops, "deadline": deadline, "epoch": arena.epoch,
-                    "clock_base": CLOCK_BASE, "scale": settings.scale, "busy_ms": settings.busy_ms,
-                    "journal": str(journal), "tasks": arena.tasks, "check_every": check_every,
-                    "selfkill": selfkill}
-            procs.append(subprocess.Popen([sys.executable, "-I", WORKER, json.dumps(spec)],
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE))
-        killed = _kill_on_schedule(arena, procs, sorted(kills), deadline, problems, watch)
+            spec = {
+                "root": str(root),
+                "repo": str(arena.repo),
+                "seed": rng.randrange(2**31),
+                "index": index,
+                "round": round_no,
+                "ops": ops,
+                "deadline": deadline,
+                "epoch": arena.epoch,
+                "clock_base": CLOCK_BASE,
+                "scale": settings.scale,
+                "busy_ms": settings.busy_ms,
+                "journal": str(journal),
+                "tasks": arena.tasks,
+                "check_every": check_every,
+                "selfkill": selfkill,
+            }
+            procs.append(
+                subprocess.Popen(
+                    [sys.executable, "-I", WORKER, json.dumps(spec)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            )
+        killed = _kill_on_schedule(
+            arena, procs, sorted(kills), deadline, problems, watch
+        )
         counts, exit_codes = {}, []
         for index, proc in enumerate(procs):
             try:
-                out, err = proc.communicate(timeout=max(5.0, deadline - time.time() + 60))
+                out, err = proc.communicate(
+                    timeout=max(5.0, deadline - time.time() + 60)
+                )
             except subprocess.TimeoutExpired:
                 proc.kill()
                 out, err = proc.communicate()
                 problems.append(f"worker {index} did not finish")
             exit_codes.append(proc.returncode)
             if proc.returncode not in (0, -signal.SIGKILL):
-                problems.append("worker {} exited {}: {}".format(index, proc.returncode, err[-300:].decode(errors="replace")))
+                problems.append(
+                    "worker {} exited {}: {}".format(
+                        index, proc.returncode, err[-300:].decode(errors="replace")
+                    )
+                )
             for line in out.decode().splitlines():
                 for key, n in json.loads(line)["counts"].items():
                     counts[key] = counts.get(key, 0) + n
@@ -216,9 +276,15 @@ def run_workers(arena, *, seed, round_no=0, workers=None, ops=None, seconds=None
             if entry["kind"] == "claim":
                 claims.append(entry)
             elif entry["kind"] == "violation":
-                problems.append("snapshot check in {}: {}".format(entry["worker"], entry["found"]))
+                problems.append(
+                    "snapshot check in {}: {}".format(entry["worker"], entry["found"])
+                )
             elif entry["kind"] == "suspicious":
-                problems.append("{} got exit code {} from {}".format(entry["worker"], entry["code"], entry["op"]))
+                problems.append(
+                    "{} got exit code {} from {}".format(
+                        entry["worker"], entry["code"], entry["op"]
+                    )
+                )
     return Report(problems, counts, claims, killed, exit_codes)
 
 
@@ -267,14 +333,21 @@ def check_invariants(conn, claims=()):
         found += ["verify: " + name for name in store.verify(conn, deep=True)]
         found += ["verify_tasks: " + name for name in store.verify_tasks(conn)]
         entries = store.queue_entries(conn)
-        rows = conn.execute("SELECT seq, prev_hash, hash FROM queue_entries ORDER BY seq").fetchall()
-        leases = {row[0]: row[1] for row in conn.execute("SELECT task_id, lease_id FROM leases").fetchall()}
+        rows = conn.execute(
+            "SELECT seq, prev_hash, hash FROM queue_entries ORDER BY seq"
+        ).fetchall()
+        leases = {
+            row[0]: row[1]
+            for row in conn.execute("SELECT task_id, lease_id FROM leases").fetchall()
+        }
     try:
         replayed = queue_records.replay(entries)
     except ShitError as exc:
         return found + [f"replay refused the log (exit {exc.code})"]
     previous = GENESIS
-    for number, ((seq, prev_hash, digest), entry) in enumerate(zip(rows, entries, strict=True), start=1):
+    for number, ((seq, prev_hash, digest), entry) in enumerate(
+        zip(rows, entries, strict=True), start=1
+    ):
         if seq != number or prev_hash != previous:
             found.append(f"queue hash chain broken at entry {number}")
             break
@@ -287,7 +360,11 @@ def check_invariants(conn, claims=()):
             continue
         seen = generations.setdefault(entry["task_id"], [])
         if entry["generation"] != len(seen) + 1:
-            found.append("claim generation {} of {} follows {} claims".format(entry["generation"], entry["task_id"], len(seen)))
+            found.append(
+                "claim generation {} of {} follows {} claims".format(
+                    entry["generation"], entry["task_id"], len(seen)
+                )
+            )
         seen.append(entry["generation"])
         if entry["lease_id"] in lease_ids:
             found.append("lease id {} claimed twice".format(entry["lease_id"]))
@@ -298,13 +375,23 @@ def check_invariants(conn, claims=()):
         if key in told and told[key] != claim["lease_id"]:
             found.append(f"two winners for {key}")
         told[key] = claim["lease_id"]
-        matches = [e for e in entries if e["kind"] == "claimed" and e["task_id"] == claim["task"]
-                   and e["generation"] == claim["generation"] and e["lease_id"] == claim["lease_id"]]
+        matches = [
+            e
+            for e in entries
+            if e["kind"] == "claimed"
+            and e["task_id"] == claim["task"]
+            and e["generation"] == claim["generation"]
+            and e["lease_id"] == claim["lease_id"]
+        ]
         if len(matches) != 1:
-            found.append(f"a claim the worker was told succeeded is in the log {len(matches)} times: {key}")
+            found.append(
+                f"a claim the worker was told succeeded is in the log {len(matches)} times: {key}"
+            )
     for task_id, queued in replayed.items():
         lease = queued["lease"]
-        if (lease is None) != (task_id not in leases) or (lease is not None and lease["lease_id"] != leases[task_id]):
+        if (lease is None) != (task_id not in leases) or (
+            lease is not None and lease["lease_id"] != leases[task_id]
+        ):
             found.append(f"lease row of {task_id} differs from the log")
     for task_id in leases:
         if task_id not in replayed:
@@ -330,23 +417,42 @@ def kill_rounds(settings, root=ROOT, rounds=None):
     Odd rounds also make each worker kill itself at a random fault point of one random operation. Returns
     `(problems, summary)`; `summary` counts what happened so a caller can assert the run did something."""
     rng = random.Random(settings.seed)
-    problems, summary = [], {"rounds": 0, "killed": 0, "ops_ok": 0, "claims": 0, "selfkilled": 0}
+    problems, summary = (
+        [],
+        {"rounds": 0, "killed": 0, "ops_ok": 0, "claims": 0, "selfkilled": 0},
+    )
     claims = []
     with Arena(settings, root) as arena:
         for round_no in range(settings.rounds if rounds is None else rounds):
-            plan = [(rng.uniform(0.05, settings.round_seconds * 0.9), rng.randrange(settings.workers))
-                    for _ in range(rng.randint(1, settings.workers))]
-            report = run_workers(arena, seed=rng.randrange(2 ** 31), round_no=round_no, ops=10 ** 6,
-                                 seconds=settings.round_seconds, kills=plan, selfkill=round_no % 2 == 1)
+            plan = [
+                (
+                    rng.uniform(0.05, settings.round_seconds * 0.9),
+                    rng.randrange(settings.workers),
+                )
+                for _ in range(rng.randint(1, settings.workers))
+            ]
+            report = run_workers(
+                arena,
+                seed=rng.randrange(2**31),
+                round_no=round_no,
+                ops=10**6,
+                seconds=settings.round_seconds,
+                kills=plan,
+                selfkill=round_no % 2 == 1,
+            )
             claims += report.claims
             problems += [f"round {round_no}: {p}" for p in report.problems]
-            problems += [f"round {round_no}: {p}" for p in check_invariants(arena.conn, claims)]
+            problems += [
+                f"round {round_no}: {p}" for p in check_invariants(arena.conn, claims)
+            ]
             problems += [f"round {round_no}: {p}" for p in probe_writable(arena)]
             summary["rounds"] += 1
             summary["killed"] += len(report.killed)
             summary["ops_ok"] += report.total("ok")
             summary["claims"] += len(report.claims)
-            summary["selfkilled"] += report.exit_codes.count(-signal.SIGKILL) - len(report.killed)
+            summary["selfkilled"] += report.exit_codes.count(-signal.SIGKILL) - len(
+                report.killed
+            )
     return problems, summary
 
 
@@ -386,7 +492,11 @@ def stage_sweep(settings, root=ROOT):
 
         def present(task):
             lease = store.queue_state(conn, task)["lease"]
-            return {"task_id": task, "lease_id": lease["lease_id"], "generation": lease["generation"]}
+            return {
+                "task_id": task,
+                "lease_id": lease["lease_id"],
+                "generation": lease["generation"],
+            }
 
         for label in ("claim", "renew", "submit"):
             kill_at = 0
@@ -395,28 +505,60 @@ def stage_sweep(settings, root=ROOT):
                 name = f"sw-{label}-{kill_at}"
                 _new_task(conn, name, stamp())
                 if label != "claim":
-                    request = {"task_id": name, "step": "draft", "worker": "w1", "worker_kind": "ai"}
+                    request = {
+                        "task_id": name,
+                        "step": "draft",
+                        "worker": "w1",
+                        "worker_kind": "ai",
+                    }
                     store.queue_claim(conn, request, stamp(), config=config)
                     if label == "submit":
                         store.queue_start(conn, present(name), stamp(), config=config)
                 if label == "claim":
-                    op, args = "queue_claim", [{"task_id": name, "step": "draft", "worker": "w1", "worker_kind": "ai"},
-                                              stamp()]
+                    op, args = (
+                        "queue_claim",
+                        [
+                            {
+                                "task_id": name,
+                                "step": "draft",
+                                "worker": "w1",
+                                "worker_kind": "ai",
+                            },
+                            stamp(),
+                        ],
+                    )
                 else:
                     op, args = "queue_" + label, [present(name), stamp()]
-                spec = {"root": str(arena.root), "repo": str(arena.repo), "kill_at": kill_at, "op": op, "args": args,
-                        "config": config}
-                proc = subprocess.run([sys.executable, "-I", "-c", SWEEP_CHILD, json.dumps(spec)],
-                                      capture_output=True, timeout=120, check=False)
+                spec = {
+                    "root": str(arena.root),
+                    "repo": str(arena.repo),
+                    "kill_at": kill_at,
+                    "op": op,
+                    "args": args,
+                    "config": config,
+                }
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-c", SWEEP_CHILD, json.dumps(spec)],
+                    capture_output=True,
+                    timeout=120,
+                    check=False,
+                )
                 if proc.returncode == 0:
                     stages[label] = json.loads(proc.stdout.decode())
                     break
                 if proc.returncode != -signal.SIGKILL:
-                    problems.append("{} sweep child exited {}: {}".format(label, proc.returncode,
-                                                                          proc.stderr[-300:].decode(errors="replace")))
+                    problems.append(
+                        "{} sweep child exited {}: {}".format(
+                            label,
+                            proc.returncode,
+                            proc.stderr[-300:].decode(errors="replace"),
+                        )
+                    )
                     break
                 found = check_invariants(conn)
-                problems += [f"{label} killed at fault point {kill_at}: {p}" for p in found]
+                problems += [
+                    f"{label} killed at fault point {kill_at}: {p}" for p in found
+                ]
                 kill_at += 1
                 if kill_at > 40:
                     problems.append(f"{label} sweep did not end")
@@ -425,8 +567,18 @@ def stage_sweep(settings, root=ROOT):
 
 
 def _new_task(conn, name, stamp):
-    task = {"schema": "task", "schema_version": 1, "id": name, "title": "Title", "summary": "Summary",
-            "state": "open", "owner": "human", "created_at": stamp, "updated_at": stamp, "history": []}
+    task = {
+        "schema": "task",
+        "schema_version": 1,
+        "id": name,
+        "title": "Title",
+        "summary": "Summary",
+        "state": "open",
+        "owner": "human",
+        "created_at": stamp,
+        "updated_at": stamp,
+        "history": [],
+    }
     data = records.dump_task(task)
     store.create_task(conn, task, "human", hashlib.sha256(data).hexdigest(), len(data))
     store.queue_enqueue(conn, name, "human", stamp, config=store_worker.CONFIG)
@@ -440,31 +592,55 @@ class Mutation:
     name: str
     old: str  # text that occurs exactly once in shit/store.py
     new: str
-    detector: str  # which part of the harness must notice: "processes", "sweep" or "model"
+    detector: (
+        str  # which part of the harness must notice: "processes", "sweep" or "model"
+    )
     expected: str = ""
 
 
 MUTATIONS = (
-    Mutation("drop-begin-immediate", 'try:\n        conn.execute("BEGIN IMMEDIATE")\n    except sqlite3.Error as exc:\n        raise map_error(exc) from None\n    try:\n        yield conn',
-             'try:\n        conn.execute("BEGIN")\n    except sqlite3.Error as exc:\n        raise map_error(exc) from None\n    try:\n        yield conn', "barrier", "drop-begin-immediate busy-snapshot exit code 13"),
-    Mutation("ignore-busy-timeout", "    timeout = _timeout(busy_timeout_ms)\n", "    timeout = 0\n", "barrier",
-             "ignore-busy-timeout premature exit code 13"),
-    Mutation("skip-lease-row", "def _insert_lease(conn, lease):\n    _require_transaction(conn)\n",
-             "def _insert_lease(conn, lease):\n    _require_transaction(conn)\n    return\n", "processes", "claim_without_lease"),
-    Mutation("drop-lease-before-slots",
-             '    conn.execute("DELETE FROM apply_slots WHERE task_id = ?", (task_id,))\n    _fault("slots-dropped")\n'
-             '    conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))\n    _fault("lease-dropped")',
-             '    conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))\n    _fault("slots-dropped")\n'
-             '    conn.execute("DELETE FROM apply_slots WHERE task_id = ?", (task_id,))\n    _fault("lease-dropped")',
-             "model", "submit"),
-    Mutation("commit-between-entry-and-lease-row",
-             '    _require_transaction(conn)\n    conn.execute("INSERT INTO leases (task_id,',
-             '    _require_transaction(conn)\n    conn.execute("COMMIT")\n    conn.execute("BEGIN IMMEDIATE")\n'
-             '    conn.execute("INSERT INTO leases (task_id,', "sweep", "claim_without_lease"),
+    Mutation(
+        "drop-begin-immediate",
+        'try:\n        conn.execute("BEGIN IMMEDIATE")\n    except sqlite3.Error as exc:\n        raise map_error(exc) from None\n    try:\n        if clock is not None:\n            conn.locked_now = clock()\n        yield conn',
+        'try:\n        conn.execute("BEGIN")\n    except sqlite3.Error as exc:\n        raise map_error(exc) from None\n    try:\n        if clock is not None:\n            conn.locked_now = clock()\n        yield conn',
+        "barrier",
+        "drop-begin-immediate busy-snapshot exit code 13",
+    ),
+    Mutation(
+        "ignore-busy-timeout",
+        "    timeout = _timeout(busy_timeout_ms)\n",
+        "    timeout = 0\n",
+        "barrier",
+        "ignore-busy-timeout premature exit code 13",
+    ),
+    Mutation(
+        "skip-lease-row",
+        "def _insert_lease(conn, lease):\n    _require_transaction(conn)\n",
+        "def _insert_lease(conn, lease):\n    _require_transaction(conn)\n    return\n",
+        "processes",
+        "claim_without_lease",
+    ),
+    Mutation(
+        "drop-lease-before-slots",
+        '    conn.execute("DELETE FROM apply_slots WHERE task_id = ?", (task_id,))\n    _fault("slots-dropped")\n'
+        '    conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))\n    _fault("lease-dropped")',
+        '    conn.execute("DELETE FROM leases WHERE task_id = ?", (task_id,))\n    _fault("slots-dropped")\n'
+        '    conn.execute("DELETE FROM apply_slots WHERE task_id = ?", (task_id,))\n    _fault("lease-dropped")',
+        "model",
+        "submit",
+    ),
+    Mutation(
+        "commit-between-entry-and-lease-row",
+        '    _require_transaction(conn)\n    conn.execute(\n        "INSERT INTO leases (task_id,',
+        '    _require_transaction(conn)\n    conn.execute("COMMIT")\n    conn.execute("BEGIN IMMEDIATE")\n'
+        '    conn.execute(\n        "INSERT INTO leases (task_id,',
+        "sweep",
+        "claim_without_lease",
+    ),
 )
 
 
-BARRIER_CHILD = r'''import json, sqlite3, sys, threading, time
+BARRIER_CHILD = r"""import json, sqlite3, sys, threading, time
 from pathlib import Path
 spec = json.loads(sys.argv[1])
 sys.path.insert(0, spec["root"])
@@ -516,7 +692,7 @@ elif spec["name"] == "ignore-busy-timeout":
     finally:
         timer.join(); candidate.close(); holder.close()
 print(json.dumps({"finding": finding}))
-'''
+"""
 
 
 def mutated_root(directory, mutation):
@@ -525,9 +701,16 @@ def mutated_root(directory, mutation):
     The mutation must match exactly once: a breakage that silently changes nothing would prove nothing."""
     text = (ROOT / "shit" / "store.py").read_text()
     if text.count(mutation.old) != 1:
-        raise AssertionError(f"mutation {mutation.name} matches {text.count(mutation.old)} times")
+        raise AssertionError(
+            f"mutation {mutation.name} matches {text.count(mutation.old)} times"
+        )
     root = Path(directory) / mutation.name
-    shutil.copytree(ROOT / "shit", root / "shit", ignore=shutil.ignore_patterns("__pycache__"), dirs_exist_ok=True)
+    shutil.copytree(
+        ROOT / "shit",
+        root / "shit",
+        ignore=shutil.ignore_patterns("__pycache__"),
+        dirs_exist_ok=True,
+    )
     (root / "shit" / "store.py").write_text(text.replace(mutation.old, mutation.new))
     return root
 
@@ -535,20 +718,41 @@ def mutated_root(directory, mutation):
 def run_model_in_process(root, seeds, length):
     """The model comparison (`tests/store_model.py`) run as a child that imports `shit` from `root`."""
     spec = {"root": str(root), "seeds": list(seeds), "length": length}
-    proc = subprocess.run([sys.executable, "-I", str(Path(__file__).resolve().parent / "store_model.py"),
-                           json.dumps(spec)], capture_output=True, timeout=600, check=False)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            str(Path(__file__).resolve().parent / "store_model.py"),
+            json.dumps(spec),
+        ],
+        capture_output=True,
+        timeout=600,
+        check=False,
+    )
     if proc.returncode != 0:
-        return ["the model run exited {}: {}".format(proc.returncode, proc.stderr[-300:].decode(errors="replace"))], {}
+        return [
+            "the model run exited {}: {}".format(
+                proc.returncode, proc.stderr[-300:].decode(errors="replace")
+            )
+        ], {}
     result = json.loads(proc.stdout.decode().splitlines()[-1])
     return result["problems"], result["seen"]
 
 
 def barrier_detect(root, mutation, directory):
     """Causal checks for the two concurrency mutations, with the competing write/lock under explicit barriers."""
-    spec = {"root": str(root), "name": mutation.name, "directory": str(Path(directory) / (mutation.name + "-barrier")),
-            "tests": str(Path(__file__).resolve().parent)}
-    proc = subprocess.run([sys.executable, "-I", "-c", BARRIER_CHILD, json.dumps(spec)], capture_output=True,
-                          timeout=30, check=False)
+    spec = {
+        "root": str(root),
+        "name": mutation.name,
+        "directory": str(Path(directory) / (mutation.name + "-barrier")),
+        "tests": str(Path(__file__).resolve().parent),
+    }
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", BARRIER_CHILD, json.dumps(spec)],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
     if proc.returncode != 0:
         return [f"barrier detector exited {proc.returncode}"]
     finding = json.loads(proc.stdout.decode())["finding"]
@@ -565,5 +769,7 @@ def detect(settings, mutation, directory):
     if mutation.detector == "sweep":
         return stage_sweep(settings, root)[0]
     with Arena(settings, root) as arena:
-        report = run_workers(arena, seed=settings.seed, ops=60, seconds=20.0, check_every=1)
+        report = run_workers(
+            arena, seed=settings.seed, ops=60, seconds=20.0, check_every=1
+        )
         return report.problems + check_invariants(arena.conn, report.claims)

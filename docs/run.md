@@ -1,0 +1,19 @@
+# Export a task plan
+
+SHIT never launches; export the plan and give it to a launcher you control. Use `shit run TASK_ID --adapter codex` to print the argument array, one JSON-encoded element per line. By default a brief argument is replaced with `<brief: N bytes>`; use `--show-brief` for the exact text array. `--json` always exports the exact array, including any brief argument. An export containing the brief is as sensitive as the brief itself and must be stored owner-only. The command prints to standard output only; protect any file created by shell redirection. `--dry-run` is a compatibility no-op: every invocation exports only.
+
+Codex and Claude carry the validated prompt, including the brief, on standard input. Copilot carries the complete prompt as a single argument array element after `-p`, with empty standard input. The text-only prompt adapter has no command array or standard input. Both CLI and dispatch JSON exports contain `format` (integer 1), `adapter`, `argv`, `environment`, `cwd`, `stdin`, `stdin_bytes`, `stdin_text` (the exact standard input text, or null when absent), `overrides`, and `timeout`. When there is no command array, `prompt` contains the copyable prompt. Text output reports standard input use and byte length without printing its content.
+
+The plan includes the project root working directory, accepted overrides, and the recommended timeout. An adapter may allow individual extra arguments with `--override=NAME`; other overrides are refused. Supply `--class CLASS` to apply model routing; a configured cyber model requires a class.
+
+The minimal environment allowlist is exported as data too: it names the variables the launcher should pass. Environment values are never printed. Set `[run]` `timeout` in `config.toml` to recommend 1 through 86400 seconds; the default is 600. The launcher is responsible for applying it.
+
+`shit dispatch` uses `[run] adapter` to select the adapter and writes each plan
+under `.shit/exports` by default. `[dispatch] export_dir` can select an absolute
+path to a single directory directly under the project's `.shit` state directory.
+The directory is opened relative to the validated state directory handle.
+The directory must be owned by the caller and not group or world writable, and
+must not be a symlink. Plans are created exclusively with owner-only permissions;
+the filename contains the task ID only (`TASK.json`). Plan files contain the
+brief and are as sensitive as the brief itself. Create the validated task brief
+before dispatching. The dispatcher reports the filename for each export.

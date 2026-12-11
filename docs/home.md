@@ -5,10 +5,14 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 ## Read in this order
 
 - [Design principles](design-principles.md): weigh confidentiality, integrity and availability in every change.
+- [Roadmap](roadmap.md): the MVP definition and measured targets.
 - [How it works](how-it-works.md): follow a task from creation through review and closure.
+- [Records](records.md): add evidence, reports, reviews and decisions, including review tool labels.
 - [Getting started](getting-started.md): install the command and the role files.
 - [Team testing](team-testing.md): run a small coworker pilot and report feedback.
+- [Doctor](doctor.md): check local readiness without writing.
 - [Command reference](commands.md): every `shit` command.
+- [External launcher](launcher.md): run an exported plan.
 - [Configuration](config.md): every setting, its default and its effect.
 - [FAQ](faq.md): common questions and errors.
 - [Task lifecycle](lifecycle.md): states and the legal moves between them.

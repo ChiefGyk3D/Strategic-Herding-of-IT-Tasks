@@ -27,10 +27,24 @@ For privacy scan findings, output contains only the file path and line number. I
 | 12 | lease_refused | `lease refused` | A queue operation presented a missing, wrong, stale, expired, inconsistent, or over-renewed lease. |
 | 13 | store_busy | `store busy` | The SQLite store (docs/store.md) could not take its write lock within the configured wait because another process holds it. Nothing was written (a rollback that itself fails is exit code 8 instead and the connection is closed). The operation is safe to retry. |
 
+
 ## Per-command exit codes
 
 | Command | Code | Meaning for this command |
 |---|---:|---|
+| `queue enqueue` | 0 | The task was queued. |
+| `queue enqueue` | 3 | The task was already queued or its ID was rejected. |
+| `queue enqueue` | 4 | The task is not open. |
+| `queue enqueue` | 9 | The task or store was not found. |
+| `queue enqueue` | 10 | The actor cannot enqueue tasks. |
+| `dispatch` | 0 | The pass completed without failed tasks, or the dry run completed. |
+| `dispatch` | 3 | A requested dispatch operation failed for one or more tasks (record rejected). |
+| `dispatch` | 2 | Arguments are invalid or outside the dispatch bounds. |
+| `dispatch` | 9 | A required project or store is missing, or the exporter is not yet available. |
+| `dispatch` | 8 | Store verification failed closed. |
+| `doctor` | 0 | No failing check; an uninitialized store and missing adapters are notes. |
+| `doctor` | 2 | Arguments are invalid. |
+| `doctor` | 8 | Unsupported Python, an unreadable or unsupported existing store, overly open store permissions, or an active write-ahead log. |
 | `task` | 0 | The task record was created or displayed. |
 | `task` | 1 | An unexpected internal failure occurred. |
 | `task` | 2 | Task arguments are invalid. |
@@ -122,3 +136,5 @@ For privacy scan findings, output contains only the file path and line number. I
 | `hooks` | 9 | A required hook file or configuration was not found. |
 | `hooks` | 10 | The requested hook operation requires human approval. |
 | `hooks` | 11 | A required allowlisted hook subprocess or tool was unavailable. |
+
+The optional launcher uses its own codes: 15 (`plan-not-regular-or-symlink`) includes a symlink in any plan path component; 30 (`interrupted`) includes a signal captured after execution before handler restoration. See [launcher.md](launcher.md).

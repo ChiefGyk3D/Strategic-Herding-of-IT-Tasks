@@ -16,6 +16,8 @@ A person runs every command below, makes the change, inspects both files and the
 
 This is real output from a local run. Timestamps and the test duration will differ. The sample writes the brief, review header, and cleanup report by hand. The issue is a fictional example, and the hashes in the header are synthetic because this disposable repository has no commits. `check` exits 0. The privacy scan is silent on success.
 
+Because the brief assigns cleanup, close requires a `## Cleanup` section in the report describing the cleanup and retained work.
+
 ```text
 $ git init -q
 [exit 0]
@@ -138,6 +140,9 @@ PACKS LOADED: none
 TREE: n-a - disposable uncommitted sample
 NOT VERIFIED: External CI was not run.
 LOCAL-LLM: n/a - human work
+
+## Cleanup
+Cleaned up the work area: no temporary work files needed removal before review; kept the sample project and test output for review.
 EOF
 [exit 0]
 
@@ -187,7 +192,8 @@ $ python3 -m shit review add rename review-1 --report result --verdict pass --su
   "actor": "human",
   "report_id": "result",
   "verdict": "pass",
-  "summary": "Human inspected both files and test output"
+  "summary": "Human inspected both files and test output",
+  "review_note": "UNKNOWN: author or reviewer tool is unknown"
 }
 [exit 0]
 
@@ -304,7 +310,7 @@ $ python3 -m shit privacy-scan
 
 Use a separate fresh copy and the same lifecycle commands. After moving to `running`, give an assistant the fixture README and ask it to rename the function in both files and run the test. Inspect its changes and run the test yourself, then record evidence, report, human review, decision, approval and close as above. Do not paste secrets into the assistant or record fields.
 
-With only one AI tool, ask for a fresh-session review and manually label its report **SELF-REVIEW**. This label is a written practice, not an automatic CLI field or detection. It does not replace the human review required by `close`.
+Providing the author tool with `--model` on the report and the reviewer tool with `--reviewer-tool` on the review replaces `UNKNOWN` with no note when they differ or **SELF-REVIEW** when they match. With only one AI tool, ask for a fresh-session review; it does not replace the human review required by `close`.
 
 ## Cleanup
 

@@ -30,7 +30,7 @@ FIELDS = {
             "gated_first_pass_ci_result", "gated_findings", "gated_rework_rounds",
         },
     ),
-    "review": (_COMMON | {"report_id", "verdict", "summary"}, set()),
+    "review": (_COMMON | {"report_id", "verdict", "summary"}, {"reviewer_tool"}),
     "decision": (_COMMON | {"status", "question", "choice", "rationale"}, {"supersedes_id"}),
 }
 
@@ -117,6 +117,8 @@ def _report(obj):
 
 
 def _review(obj):
+    if "reviewer_tool" in obj:
+        records._text(obj, "reviewer_tool", 500)
     records._slug(obj, "report_id")
     records._choice(obj, "verdict", VERDICTS)
     records._text(obj, "summary", 4000)

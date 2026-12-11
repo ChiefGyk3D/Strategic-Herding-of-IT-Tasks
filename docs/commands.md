@@ -4,8 +4,20 @@
 
 | Command | What it does | Page |
 |---|---|---|
+| `shit run` | export a task plan through an adapter | [run.md](run.md) |
+| `shit dispatch` | run one bounded dispatch pass | [Dispatch](#dispatch) |
+| `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
+| `shit queue` | inspect the queue, hold tasks or retry failed tasks | [queue.md](queue.md) |
+| `shit queue enqueue` | add an open task to the queue | [queue.md](queue.md) |
+| `shit queue status` | show queue state and failure counts | [queue.md](queue.md) |
+| `shit queue graph` | show task dependencies | [queue.md](queue.md) |
+| `shit queue list` | list tasks, optionally filtered by state | [queue.md](queue.md) |
+| `shit queue hold` | place a task on owner hold | [queue.md](queue.md) |
+| `shit queue retry` | retry a failed task | [queue.md](queue.md) |
 | `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |
+| `shit init` | create the .shit store or manage the privacy hook | [init.md](init.md) |
+| `shit attach` | record a work attachment | [attach.md](attach.md) |
 | `shit init` | create the .shit store | [init.md](init.md) |
 | `shit task` | create, show or move a task | [task.md](task.md) |
 | `shit evidence` | add or show an evidence record | [records.md](records.md) |
@@ -20,6 +32,7 @@
 | `shit quota` | read weekly quota pace | [quota.md](quota.md) |
 | `shit idle` | the idle policy (idle check) | [idle-policy.md](idle-policy.md) |
 | `shit privacy-scan` | scan the working tree for secrets and private terms | [privacy-scan.md](privacy-scan.md) |
+| `shit prune` | preview the project store, or save and delete it | [prune.md](prune.md) |
 | `shit threads` | print the request plan for pull request review threads | [threads.md](threads.md) |
 | `shit yardstick` | print measured counts and labeled estimates for the project | [yardstick.md](yardstick.md) |
 | `shit assets` | list or copy the packaged role, pack, prompt and template files | [assets.md](assets.md) |
@@ -36,3 +49,26 @@ Settings for every command live in [config.md](config.md).
 6. `shit privacy-scan` before you publish anything.
 
 `tests/test_docs.py` also checks that no document names a `shit` command that is not routed.
+
+## Doctor
+
+Run `shit doctor` for read-only readiness checks; see [doctor](doctor.md).
+
+## Dispatch
+
+`shit dispatch [--limit N] [--max-seconds S] [--dry-run]` runs one pass. Limits default to the configured `dispatch.limit` and `dispatch.max_seconds`; accepted ranges are 1–1000 and 1–3600 respectively. A dry run reads the current queue without maintenance or claims, reporting predicted routing holds and exports up to the same item and time limits. Predictions are snapshots and may change before a real pass; provider capacity is not yet modeled. The provider policy is read once per pass from its settings snapshot. Routing uses the role and model from a readable valid brief. An invalid brief reports `brief-invalid`; an unconfirmed lease-ending operation reports `queue-unconfirmed`. A normal pass publishes each plan as `TASK.json` in the private export directory. An existing plan blocks publication; verify it was not run and archive it outside the directory before retrying.
+
+The first line is `exported=N failed=N held=N held-for-capacity=N contended=N stopped-early=yes|no reason=CLASS untouched=N`; `none` means no stop reason. Each subsequent line is `TASK_ID OUTCOME REASON`, with `none` for a successful export. Task IDs are ASCII escaped; task titles and exception messages are never printed. A pass exits 3 if any entry failed; contended entries do not cause a nonzero exit. Dry runs print the same summary line, with `contended=0` because they never claim tasks.
+For the optional external plan launcher, see [launcher.md](launcher.md). It is not installed with the package.
+
+Ready tasks are processed by the sequence of their latest ready-making entry, ascending, with task ID as a tie-breaker. Retried and promoted tasks enter at their new sequence.
+
+`shit report add` optionally runs a bounded dispatch pass when `[dispatch] on_report` is true. Use `--no-dispatch` to skip it. The report result is unchanged if dispatch fails.
+
+All three entry points share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for bounds and output.
+
+Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.
+
+## Hardware-key diagnostic: needs the owner's key for the hands-on step
+
+After independent review of the diagnostic interface, run `sh tools/approval-hands-on.sh` from the repository root with a compatible physical key attached. It creates and cleans up throwaway keys and prints a notice and one line of non-secret signature facts. The output is not physical-key evidence unless the key type starts with `sk-`. The script uses fixed system tool paths; automated tests substitute tools only in a temporary copy. This is a diagnostic, not an authorization decision; see the [stage 2 plan](design/hardware-key-gate-stage2-plan.md#needs-the-owners-physical-key).

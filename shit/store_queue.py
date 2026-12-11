@@ -34,8 +34,10 @@ def _meter(project, conn):
     def loaded(kind, task_id):
         key = (kind, task_id)
         if key not in cache:
-            cache[key] = [store_tasks._load(project, conn, kind, rid, task_id)
-                          for rid in store.record_ids(conn, kind, task_id)]
+            cache[key] = [
+                store_tasks._load(project, conn, kind, rid, task_id)
+                for rid in store.record_ids(conn, kind, task_id)
+            ]
         return cache[key]
 
     def met(edge):
@@ -44,12 +46,24 @@ def _meter(project, conn):
             return any(r["outcome"] == "success" for r in loaded("report", pre))
         if kind == "review":
             reviews = loaded("review", pre)
-            return bool(reviews) and reviews[-1]["verdict"] == "pass" and reviews[-1]["actor"] == "human"
+            return (
+                bool(reviews)
+                and reviews[-1]["verdict"] == "pass"
+                and reviews[-1]["actor"] == "human"
+            )
         if kind == "decision":
             decisions = loaded("decision", pre)
             superseded = {d["supersedes_id"] for d in decisions if "supersedes_id" in d}
-            effective = [d for d in decisions if d["id"] not in superseded and d["status"] in ("accepted", "rejected")]
-            return bool(effective) and effective[-1]["status"] == "accepted" and effective[-1]["actor"] == "human"
+            effective = [
+                d
+                for d in decisions
+                if d["id"] not in superseded and d["status"] in ("accepted", "rejected")
+            ]
+            return (
+                bool(effective)
+                and effective[-1]["status"] == "accepted"
+                and effective[-1]["actor"] == "human"
+            )
         return True
 
     return met
@@ -57,19 +71,28 @@ def _meter(project, conn):
 
 def _decided_after(project, conn, task_id):
     """`decided(stamp)`: an accepted, effective human decision was recorded after `stamp` (Q-RET-03)."""
+
     def decided(stamp):
-        decisions = [store_tasks._load(project, conn, "decision", rid, task_id)
-                     for rid in store.record_ids(conn, "decision", task_id)]
+        decisions = [
+            store_tasks._load(project, conn, "decision", rid, task_id)
+            for rid in store.record_ids(conn, "decision", task_id)
+        ]
         superseded = {d["supersedes_id"] for d in decisions if "supersedes_id" in d}
-        return any(d["status"] == "accepted" and d["actor"] == "human" and d["id"] not in superseded
-                   and (stamp is None or d["created_at"] > stamp) for d in decisions)
+        return any(
+            d["status"] == "accepted"
+            and d["actor"] == "human"
+            and d["id"] not in superseded
+            and (stamp is None or d["created_at"] > stamp)
+            for d in decisions
+        )
 
     return decided
 
 
-def _run(project, call, now, config, busy_timeout_ms):
+def _run(project, call, now, config, busy_timeout_ms, *, locked_clock=False):
     """Run `call(conn, now, key, met)` on a fresh connection; repeat it with the same key after an ambiguous commit."""
-    now = now or _now()
+    if now is None and not locked_clock:
+        now = _now()
     key = secrets.token_hex(16)
 
     def run():
@@ -89,111 +112,424 @@ def _run(project, call, now, config, busy_timeout_ms):
 
 
 def enqueue(project, task_id, actor, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_enqueue(conn, task_id, actor, at, config=config,
-                                                                         met=met, key=key),
-                now, config, busy_timeout_ms)
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_enqueue(
+            conn,
+            task_id,
+            actor,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
-def claim(project, request, *, now=None, config=None, busy_timeout_ms=None, provider_policy=None):
-    if provider_policy is None:
+_POLICY_UNSET = object()
+
+
+def claim(
+    project,
+    request,
+    *,
+    now=None,
+    config=None,
+    busy_timeout_ms=None,
+    provider_policy=_POLICY_UNSET,
+):
+    if provider_policy is _POLICY_UNSET:
         settings = config_mod.read_in(project)
-        provider_policy = config_mod.queue_providers(settings or {"queue_providers": {"instances": [], "caps": {}}})
-    return _run(project, lambda conn, at, key, met: store.queue_claim(conn, request, at, config=config, met=met,
-                                                                       key=key, provider_policy=provider_policy), now, config, busy_timeout_ms)
+        provider_policy = config_mod.queue_providers(
+            settings or {"queue_providers": {"instances": [], "caps": {}}}
+        )
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_claim(
+            conn,
+            request,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            provider_policy=provider_policy,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
 def start(project, presented, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_start(conn, presented, at, config=config, met=met,
-                                                                       key=key), now, config, busy_timeout_ms)
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_start(
+            conn,
+            presented,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
 def renew(project, presented, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_renew(conn, presented, at, config=config, met=met,
-                                                                       key=key), now, config, busy_timeout_ms)
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_renew(
+            conn,
+            presented,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
 def release(project, presented, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_release(conn, presented, at, config=config, met=met,
-                                                                         key=key), now, config, busy_timeout_ms)
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_release(
+            conn,
+            presented,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
 def submit(project, presented, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_submit(conn, presented, at, config=config, met=met,
-                                                                        key=key), now, config, busy_timeout_ms)
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_submit(
+            conn,
+            presented,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
 def fail(project, presented, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_fail(conn, presented, at, config=config, met=met,
-                                                                      key=key), now, config, busy_timeout_ms)
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_fail(
+            conn,
+            presented,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
-def hold(project, presented, hold_kind, blocked_reason, blocking_item, *, now=None, config=None,
-         busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_hold(conn, presented, hold_kind, blocked_reason,
-                                                                      blocking_item, at, config=config, met=met,
-                                                                      key=key), now, config, busy_timeout_ms)
+def hold(
+    project,
+    presented,
+    hold_kind,
+    blocked_reason,
+    blocking_item,
+    *,
+    now=None,
+    config=None,
+    busy_timeout_ms=None,
+):
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_hold(
+            conn,
+            presented,
+            hold_kind,
+            blocked_reason,
+            blocking_item,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
-def reopen(project, task_id, actor, reason, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_reopen(
-        conn, task_id, actor, reason, at, config=config, met=met, key=key,
-        decided=_decided_after(project, conn, task_id)), now, config, busy_timeout_ms)
+def reopen(
+    project, task_id, actor, reason, *, now=None, config=None, busy_timeout_ms=None
+):
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_reopen(
+            conn,
+            task_id,
+            actor,
+            reason,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+            decided=_decided_after(project, conn, task_id),
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
-def complete(project, task_id, actor, reason, *, now=None, config=None, busy_timeout_ms=None):
+def complete(
+    project, task_id, actor, reason, *, now=None, config=None, busy_timeout_ms=None
+):
     """As `queue.complete`: the `close` rules of `store_tasks.close_task` are proven inside the same transaction."""
-    return _run(project, lambda conn, at, key, met: store.queue_complete(
-        conn, task_id, actor, reason, at, config=config, met=met, key=key,
-        check=lambda row: store_tasks._check_closable(project, conn, task_id)), now, config, busy_timeout_ms)
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_complete(
+            conn,
+            task_id,
+            actor,
+            reason,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+            check=lambda row: store_tasks._check_closable(project, conn, task_id),
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
 def reclaim(project, task_id, actor, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_reclaim(conn, task_id, actor, at, config=config,
-                                                                         met=met, key=key),
-                now, config, busy_timeout_ms)
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_reclaim(
+            conn,
+            task_id,
+            actor,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
-def apply_start(project, presented, targets, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_apply_start(conn, presented, targets, at,
-                                                                             config=config, met=met, key=key,
-                                                                             project=project),
-                now, config, busy_timeout_ms)
+def apply_start(
+    project, presented, targets, *, now=None, config=None, busy_timeout_ms=None
+):
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_apply_start(
+            conn,
+            presented,
+            targets,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+            project=project,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
 def apply_finish(project, presented, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_apply_finish(conn, presented, at, config=config,
-                                                                              met=met, key=key),
-                now, config, busy_timeout_ms)
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_apply_finish(
+            conn,
+            presented,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
-def add_edges(project, additions, actor, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_add_edges(conn, additions, actor, at, config=config,
-                                                                           met=met, key=key),
-                now, config, busy_timeout_ms)
+def add_edges(
+    project, additions, actor, *, now=None, config=None, busy_timeout_ms=None
+):
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_add_edges(
+            conn,
+            additions,
+            actor,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
-def add_edge(project, task_id, needs_id, kind, actor, *, now=None, config=None, busy_timeout_ms=None):
-    return add_edges(project, [(task_id, needs_id, kind)], actor, now=now, config=config,
-                     busy_timeout_ms=busy_timeout_ms)
+def add_edge(
+    project,
+    task_id,
+    needs_id,
+    kind,
+    actor,
+    *,
+    now=None,
+    config=None,
+    busy_timeout_ms=None,
+):
+    return add_edges(
+        project,
+        [(task_id, needs_id, kind)],
+        actor,
+        now=now,
+        config=config,
+        busy_timeout_ms=busy_timeout_ms,
+    )
 
 
-def remove_edge(project, task_id, needs_id, kind, actor, *, now=None, config=None, busy_timeout_ms=None):
-    return _run(project, lambda conn, at, key, met: store.queue_remove_edge(conn, task_id, needs_id, kind, actor, at,
-                                                                             config=config, met=met, key=key),
-                now, config, busy_timeout_ms)
+def remove_edge(
+    project,
+    task_id,
+    needs_id,
+    kind,
+    actor,
+    *,
+    now=None,
+    config=None,
+    busy_timeout_ms=None,
+):
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_remove_edge(
+            conn,
+            task_id,
+            needs_id,
+            kind,
+            actor,
+            at,
+            config=config,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        config,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
 
 
-def status(project, *, now=None, config=None, busy_timeout_ms=None):
+def status(
+    project,
+    *,
+    now=None,
+    config=None,
+    busy_timeout_ms=None,
+    include_lease_id=False,
+    include_seq=False,
+):
     """Per-task queue state after maintenance (expiry and promotion are written first, in one transaction)."""
-    def call(conn, at, key, met):
-        store.queue_maintain(conn, at, config=config, met=met)
-        return store.queue_snapshot(conn, met)
 
-    return _run(project, call, now, config, busy_timeout_ms)
+    def call(conn, at, key, met):
+        store.queue_maintain(
+            conn, at, config=config, met=met, clock=_now if at is None else None
+        )
+        return store.queue_snapshot(
+            conn, met, include_lease_id=include_lease_id, include_seq=include_seq
+        )
+
+    return _run(project, call, now, config, busy_timeout_ms, locked_clock=True)
+
+
+def lease(project, task_id, *, now=None, config=None, busy_timeout_ms=None):
+    """Read one task after applying queue maintenance."""
+
+    def call(conn, at, key, met):
+        store.queue_maintain(
+            conn, at, config=config, met=met, clock=_now if at is None else None
+        )
+        return store.queue_lease(conn, task_id)
+
+    return _run(project, call, now, config, busy_timeout_ms, locked_clock=True)
+
+
+def current_lease(project, task_id, *, busy_timeout_ms=None):
+    """Read the recorded state without clock-dependent maintenance."""
+
+    def read():
+        conn = store_tasks._connect(project, False, busy_timeout_ms)
+        try:
+            return store.queue_lease(conn, task_id)
+        finally:
+            conn.close()
+
+    return task_mod._guarded(read)
 
 
 def entry_for_key(project, key, *, busy_timeout_ms=None):
     """The reconciling read after an `AmbiguousCommit` that was raised to the caller: the entry written under `key`."""
+
     def run():
         conn = store_tasks._connect(project, False, busy_timeout_ms)
         try:
@@ -215,6 +551,7 @@ __all__ = [
     "entry_for_key",
     "fail",
     "hold",
+    "lease",
     "reclaim",
     "release",
     "remove_edge",
@@ -224,3 +561,44 @@ __all__ = [
     "status",
     "submit",
 ]
+
+
+def hold_task(project, task_id, reason, *, now=None, busy_timeout_ms=None):
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_hold_task(
+            conn,
+            task_id,
+            reason,
+            at,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+        ),
+        now,
+        None,
+        busy_timeout_ms,
+        locked_clock=True,
+    )
+
+
+def retry_task(project, task_id, *, now=None, busy_timeout_ms=None):
+    return _run(
+        project,
+        lambda conn, at, key, met: store.queue_reopen(
+            conn,
+            task_id,
+            "human",
+            "retry requested",
+            at,
+            met=met,
+            key=key,
+            clock=_now if at is None else None,
+            decided=_decided_after(project, conn, task_id),
+            retry_only=True,
+        ),
+        now,
+        None,
+        busy_timeout_ms,
+        locked_clock=True,
+    )

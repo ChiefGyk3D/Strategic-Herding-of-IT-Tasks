@@ -2,6 +2,7 @@
 
 - [Home](home.md)
 - [Design principles](design-principles.md)
+- [Roadmap](roadmap.md)
 - [How it works](how-it-works.md)
 - [Getting started](getting-started.md)
 - [Team testing](team-testing.md)
@@ -11,9 +12,15 @@
 **Commands**
 
 - [Command reference](commands.md)
+- [Doctor](doctor.md)
 - [init](init.md)
+- [Prune](prune.md)
+- [Privacy hook](hooks.md)
 - [Sample task](sample-task.md)
 - [task](task.md)
+- [Attach](attach.md)
+- [run](run.md)
+- [External launcher](launcher.md)
 - [Records](records.md)
 - [close](close.md)
 - [privacy-scan](privacy-scan.md)

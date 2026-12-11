@@ -1,0 +1,204 @@
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import _bootstrap
+from _helpers import BRIEF
+from test_routing import ROUTING_CONFIG
+
+from shit import adapters, brief, cli, project, run, store, store_tasks
+from shit.errors import ContractError, ShitError
+
+
+class RunTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name) / "repo"
+        self.repo.mkdir()
+        self.repo.chmod(0o755)
+        _bootstrap.make_git_dir(self.repo / ".git")
+        self.proj = project.Project.init(self.repo)
+        self.addCleanup(self.proj.close)
+        store.init_store(self.proj)
+        store_tasks.create_task(
+            self.proj,
+            task_id="t1",
+            title="TITLE_SENTINEL",
+            summary="SUMMARY_SENTINEL",
+            owner="human",
+            actor="human",
+        )
+        (self.repo / ".shit" / "briefs").mkdir()
+        (self.repo / ".shit" / "briefs").chmod(0o755)
+        self.proj.create_exclusive("briefs/t1.md", BRIEF.encode())
+
+    def test_validated_brief_and_refusals(self):
+        plan = run.resolve_plan(self.proj, "t1", "codex", ["--skip-git-repo-check"])
+        self.assertIn("Do the thing.", plan.stdin)
+        self.assertNotIn("TITLE_SENTINEL", plan.stdin)
+        self.assertIn("--skip-git-repo-check", plan.argv)
+        with self.assertRaises(ContractError):
+            run.resolve_plan(self.proj, "t1", "codex", ["--full-auto"])
+        with self.assertRaises(ContractError):
+            run.resolve_plan(self.proj, "t1", "unknown", [])
+        with self.assertRaises(ShitError):
+            run.resolve_plan(self.proj, "missing", "codex", [])
+        path = self.repo / ".shit" / "briefs" / "t1.md"
+        path.write_text("invalid")
+        with self.assertRaises(ContractError):
+            run.resolve_plan(self.proj, "t1", "codex", [])
+        path.write_bytes(b"x" * (brief.MAX_BYTES + 1))
+        with self.assertRaises(ShitError):
+            run.resolve_plan(self.proj, "t1", "codex", [])
+        path.rename(path.with_suffix(".missing"))
+        with self.assertRaises(ShitError):
+            run.resolve_plan(self.proj, "t1", "codex", [])
+
+    def test_export_exactness_and_secret(self):
+        original = adapters.get("codex")
+        nasty = "space ; $(touch nope) 'quoted'"
+
+        class Tiny(type(original)):
+            def command(self, fields, prompt, extra):
+                return ("tool", nasty, *extra), prompt
+
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+
+        def invoke(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(["run", "t1", "--adapter", "codex", *args])
+            return code, out.getvalue(), err.getvalue()
+
+        with (
+            patch("shit.run.adapters.get", return_value=Tiny()),
+            patch.dict(os.environ, {"SECRET_TEST": "secret-value"}),
+        ):
+            code, encoded, _ = invoke("--json", "--override=--skip-git-repo-check")
+            alias_code, alias, _ = invoke(
+                "--dry-run", "--json", "--override=--skip-git-repo-check"
+            )
+            plain_code, plain, _ = invoke(
+                "--show-brief", "--override=--skip-git-repo-check"
+            )
+        self.assertEqual((code, alias_code, plain_code), (0, 0, 0))
+        self.assertEqual(encoded, alias)
+        data = json.loads(encoded)
+        self.assertEqual(data["argv"], ["tool", nasty, "--skip-git-repo-check"])
+        self.assertEqual(
+            [json.loads(line) for line in plain.splitlines()[1:4]], data["argv"]
+        )
+        self.assertEqual(data["cwd"], str(self.repo))
+        self.assertTrue(data["stdin"])
+        plan = run.resolve_plan(self.proj, "t1", "codex", [])
+        self.assertEqual(data["stdin_bytes"], len(plan.stdin.encode()))
+        self.assertIn("Do the thing.", plan.stdin)
+        self.assertNotIn("Do the thing.", str(data["argv"]))
+        self.assertEqual(data["timeout"], 600)
+        self.assertEqual(data["overrides"], ["--skip-git-repo-check"])
+        self.assertIn("PATH", data["environment"])
+        self.assertNotIn("SECRET_TEST", encoded)
+        self.assertNotIn("secret-value", encoded + plain)
+
+    def test_json_plan_fields_for_each_adapter_and_text_stability(self):
+        hostile = "title ; $(touch nope) 'quoted' Ω"
+        for name in ("codex", "claude", "copilot", "prompt"):
+            with self.subTest(adapter=name):
+                plan = adapters.get(name).prepare(
+                    BRIEF.replace("Do the thing.", hostile)
+                )
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    run.show_plan(plan, self.repo, True)
+                data = json.loads(out.getvalue())
+                self.assertEqual(data["format"], 1)
+                self.assertEqual(data["adapter"], name)
+                self.assertEqual(data["stdin_text"], plan.stdin or None)
+                self.assertEqual(
+                    data["environment"],
+                    list(dict.fromkeys((*run.BASE_ENV, *plan.env_allow))),
+                )
+                if plan.stdin:
+                    self.assertIn(hostile, data["stdin_text"])
+                if name == "copilot":
+                    self.assertEqual(sum(hostile in arg for arg in data["argv"]), 1)
+                if plan.argv is None:
+                    self.assertEqual(data["prompt"], plan.prompt)
+                else:
+                    self.assertNotIn("prompt", data)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    run.show_plan(plan, self.repo, False)
+                args = [
+                    f"<brief: {len(arg.encode())} bytes>" if arg == plan.prompt else arg
+                    for arg in plan.argv or ()
+                ]
+                expected = "argv:\n" + "".join(
+                    json.dumps(arg, ensure_ascii=False) + "\n" for arg in args
+                )
+                expected += (
+                    "environment names: " + ", ".join(data["environment"]) + "\n"
+                )
+                expected += (
+                    "working directory: "
+                    + json.dumps(str(self.repo), ensure_ascii=False)
+                    + "\n"
+                )
+                expected += f"stdin: {'yes' if plan.stdin else 'no'} ({len(plan.stdin.encode())} bytes)\n"
+                expected += f"recommended timeout: {plan.timeout} seconds\n"
+                self.assertEqual(out.getvalue(), expected)
+
+    def test_routing_settings_and_class(self):
+        (self.repo / "config.toml").write_text(ROUTING_CONFIG)
+        settings = run.config.read_in(self.proj)
+        with self.assertRaises(ContractError) as expected:
+            adapters.get("codex").prepare(BRIEF, settings=settings)
+        with self.assertRaises(ContractError) as actual:
+            run.resolve_plan(self.proj, "t1", "codex", [])
+        self.assertEqual(str(actual.exception), str(expected.exception))
+        plan = run.resolve_plan(
+            self.proj, "t1", "codex", [], "implementer-well-specified"
+        )
+        self.assertIn("Do the thing.", plan.stdin)
+
+    def test_copilot_brief_redaction_and_exact_export(self):
+        plan = run.resolve_plan(self.proj, "t1", "copilot", [])
+
+        def output(as_json=False, show_brief=False):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                run.show_plan(plan, self.repo, as_json, show_brief)
+            return out.getvalue()
+
+        default = output()
+        self.assertNotIn("Do the thing.", default)
+        self.assertIn(f"<brief: {len(plan.prompt.encode())} bytes>", default)
+        self.assertIn("Do the thing.", output(show_brief=True))
+        self.assertEqual(json.loads(output(as_json=True))["argv"], list(plan.argv))
+        self.assertEqual(plan.stdin, "")
+
+    def test_configured_timeout_bounds(self):
+        from shit import config
+
+        for value in (1, 86400):
+            with patch(
+                "shit.run.config.read_in",
+                return_value={
+                    "run": {"timeout": value},
+                    "store": {"backend": "sqlite", "busy_timeout_ms": 60000},
+                },
+            ):
+                self.assertEqual(
+                    run.resolve_plan(self.proj, "t1", "codex", []).timeout, value
+                )
+        for value in (0, 86401, True):
+            with self.assertRaises(ContractError):
+                config._check_value("run_timeout", value)

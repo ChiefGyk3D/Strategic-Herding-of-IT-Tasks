@@ -121,11 +121,12 @@ Used by `shit ready` and `shit idle check`; see [idle-policy.md](idle-policy.md)
 
 | Key | Default | Effect |
 |---|---|---|
+| `dispatch` | `false` | Run one bounded dispatch pass when the idle verdict finds ready work and no live workers. |
 | `mode` | `warn` | `off` does nothing, `warn` prints one line when workers are free and work is ready, `block` also asks the caller to hold the end of a turn (only when the caller passes `--owner-answered`). |
 | `capacity` | `6` | Worker capacity, 1 to 1000. Idle means fewer live workers than this and at least one ready task. |
 | `min_gap_seconds` | `300` | A block is suppressed while the previous block is newer than this, 0 to 86400. |
 | `max_blocks_per_hour` | `3` | At most this many blocks in any hour, 0 to 1000. 0 never blocks. |
-| `source` | `queue` | Where ready work comes from: `queue` (the SQLite queue) or `file`. |
+| `source` | `queue` | Where ready work comes from: `queue` (the SQLite queue) or `file`. Idle dispatch requires `queue`. |
 | `ready_file` | none | Required when `source` is `file`. A path under `.shit/` holding `{"ready": ["task-id"], "workers": 0}`. |
 | `message` | `dispatch ready work before ending the turn` | Wording after the counts, one line, at most 500 characters, no record text. |
 
@@ -235,3 +236,39 @@ Optional standalone watcher settings; the gate, method, forge CLI and required c
 For example, `bash -n scripts/check.sh` and `python3 --version scripts/check.py` can exit successfully without running the protected script.
 
 A pull request can add a sibling module that shadows an import and exits successfully before a protected Python check runs. Similar sibling files can affect other interpreters, so protecting only the script file is insufficient. List its containing directory as a directory entry such as `scripts/ci/`; a root-level script requires `./` to protect the whole repository.
+
+## `[run]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `adapter` | none | Adapter used by dispatch. |
+
+`[run]` accepts `timeout`, a recommended launcher timeout in seconds from 1 to 86400 (default 600). SHIT exports this value and never launches the tool.
+
+## `[dispatch]`
+
+The dispatcher reads this table and `[routing]` from the validated project `config.toml` when no configuration dictionary is supplied. The dispatcher checks elapsed monotonic time between items; an individual exporter can run longer than the limit.
+
+| Key | Default | Effect |
+|---|---|---|
+| `export_dir` | `.shit/exports` | Absolute path to a private directory directly under project state. |
+| `limit` | `100` | Maximum items per pass, 1 to 1000. |
+| `max_seconds` | `60` | Maximum elapsed seconds before starting another item, 1 to 3600. |
+| `lease_seconds` | `900` | Duration requested for each claim, 60 to 86400 seconds. |
+| `on_report` | `false` | Run a bounded dispatch pass after adding a report. |
+| `task_class` | `implementer-well-specified` | Known routing task class used for each dispatch. |
+
+`[run] adapter` selects the adapter for dispatch: `prompt`, `codex`, `claude`,
+or `copilot`. It has no default; dispatch requires one. `[dispatch] export_dir`
+is an absolute path to a directory directly under the project's `.shit` directory;
+the default is `.shit/exports`. The directory must be owned by the caller and
+must not be a symlink or writable by group or others. Exported plans are as
+sensitive as their briefs.
+
+Dispatch uses one validated configuration snapshot for routing and plan export. Provider instances are tried in their configured order.
+
+Report-triggered passes use `[dispatch] limit` and `max_seconds`, defaulting to 10 items and 5 seconds when unset; an exporter already running may exceed the time bound.
+
+CLI, report, and idle passes share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for their output and bounds.
+
+Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.

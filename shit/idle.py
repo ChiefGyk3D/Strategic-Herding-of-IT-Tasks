@@ -27,7 +27,7 @@ import time
 from collections import namedtuple
 from datetime import UTC, datetime
 
-from . import _cli, config, records, store, store_queue, store_tasks
+from . import _cli, config, dispatch, records, store, store_queue, store_tasks
 from . import project as project_mod
 from .errors import INPUT_LIMIT, OK, REJECTED, ContractError, ShitError
 
@@ -40,7 +40,7 @@ _LIVE = ("dispatched", "running")
 _STAMP = "%Y-%m-%dT%H:%M:%SZ"
 NOTICE = "idle: DEGRADED (the idle rule was not checked)"
 
-Outcome = namedtuple("Outcome", "decision text idle state")
+Outcome = namedtuple("Outcome", "decision text idle state workers")
 
 _clock = time.time  # test seam: the one place the wall clock is read
 
@@ -62,10 +62,10 @@ def evaluate(cfg, ids, workers, state, now, owner_answered):
     ready = len(ids)
     idle = cfg["mode"] != "off" and ready > 0 and workers < cfg["capacity"]
     if not idle:
-        return Outcome("ok", "", False, state)
+        return Outcome("ok", "", False, state, workers)
     text = f"idle: {ready} ready, {workers} of {cfg['capacity']} workers running; {cfg['message']}"
     if cfg["mode"] != "block" or not owner_answered:
-        return Outcome("warn", text, True, state)
+        return Outcome("warn", text, True, state, workers)
     digest = state_hash(ids, workers)
     recent = [t for t in state.get("blocks", []) if _number(t) and now - t < _HOUR]
     last = state.get("last_block")
@@ -73,11 +73,11 @@ def evaluate(cfg, ids, workers, state, now, owner_answered):
     gap = _number(last) and now - last < cfg["min_gap_seconds"]
     capped = len(recent) >= cfg["max_blocks_per_hour"]
     if same or gap or capped:
-        return Outcome("warn", text, True, state)
+        return Outcome("warn", text, True, state, workers)
     fresh = {"hash": digest, "last_block": now, "blocks": [*recent, now]}
     if _number(state.get("degraded_at")):
         fresh["degraded_at"] = state["degraded_at"]
-    return Outcome("block", text, True, fresh)
+    return Outcome("block", text, True, fresh, workers)
 
 
 # -- the sources -------------------------------------------------------------------------------------------------
@@ -95,8 +95,13 @@ def read_queue(project, now, busy_timeout_ms=None):
     finally:
         conn.close()
     ids = sorted(task for task, item in snapshot.items() if item["state"] == "ready")
-    workers = sum(1 for item in snapshot.values()
-                  if item["lease"] is not None and item["stored_state"] in _LIVE and item["lease"]["expires_at"] > stamp)
+    workers = sum(
+        1
+        for item in snapshot.values()
+        if item["lease"] is not None
+        and item["stored_state"] in _LIVE
+        and item["lease"]["expires_at"] > stamp
+    )
     return ids, workers
 
 
@@ -109,7 +114,11 @@ def _no_duplicates(pairs):
 
 def _load_json(data):
     try:
-        return json.loads(data.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_refuse)
+        return json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_no_duplicates,
+            parse_constant=_refuse,
+        )
     except (ValueError, RecursionError):
         raise ShitError(REJECTED) from None
 
@@ -120,7 +129,7 @@ def _refuse(_name):
 
 def read_file(project, rel):
     """(sorted ready ids, workers) from `{"ready": [slug, ...], "workers": n}` under .shit/. Anything else is refused."""
-    data = project.read(rel[len(_SHIT):], _MAX_FILE)
+    data = project.read(rel[len(_SHIT) :], _MAX_FILE)
     body = _load_json(data)
     if not isinstance(body, dict) or set(body) != {"ready", "workers"}:
         raise ShitError(REJECTED)
@@ -129,7 +138,9 @@ def read_file(project, rel):
         raise ShitError(INPUT_LIMIT if isinstance(ids, list) else REJECTED)
     if type(workers) is not int or not 0 <= workers <= _MAX_READY:
         raise ShitError(REJECTED)
-    if any(not isinstance(i, str) or not records.SLUG.fullmatch(i) for i in ids) or len(set(ids)) != len(ids):
+    if any(not isinstance(i, str) or not records.SLUG.fullmatch(i) for i in ids) or len(
+        set(ids)
+    ) != len(ids):
         raise ShitError(REJECTED)
     return sorted(ids), workers
 
@@ -151,7 +162,10 @@ def load_settings(project):
     except ContractError as exc:
         raise ShitError(exc.code) from None
     if found is None:
-        return {"idle": dict(config.DEFAULTS["idle"]), "store": dict(config.DEFAULTS["store"])}
+        return {
+            "idle": dict(config.DEFAULTS["idle"]),
+            "store": dict(config.DEFAULTS["store"]),
+        }
     return found
 
 
@@ -160,16 +174,25 @@ def load_state(project):
         return {}
     state = _load_json(project.read(_STATE, _MAX_FILE))
     blocks = state.get("blocks", []) if isinstance(state, dict) else None
-    if (not isinstance(state, dict) or not set(state) <= {"hash", "last_block", "blocks", "degraded_at"}
-            or not isinstance(state.get("hash", ""), str) or not isinstance(blocks, list) or len(blocks) > _MAX_READY
-            or not all(_number(t) for t in blocks)
-            or not all(_number(state[k]) for k in ("last_block", "degraded_at") if k in state)):
+    if (
+        not isinstance(state, dict)
+        or not set(state) <= {"hash", "last_block", "blocks", "degraded_at"}
+        or not isinstance(state.get("hash", ""), str)
+        or not isinstance(blocks, list)
+        or len(blocks) > _MAX_READY
+        or not all(_number(t) for t in blocks)
+        or not all(
+            _number(state[k]) for k in ("last_block", "degraded_at") if k in state
+        )
+    ):
         raise ShitError(REJECTED)
     return state
 
 
 def save_state(project, state):
-    project.write_atomic(_STATE, json.dumps(state, sort_keys=True).encode("ascii"), _MAX_FILE)
+    project.write_atomic(
+        _STATE, json.dumps(state, sort_keys=True).encode("ascii"), _MAX_FILE
+    )
 
 
 def check(project, settings, owner_answered, now):
@@ -220,7 +243,11 @@ def _ready(ns):
     finally:
         project.close()
     if ns.json:
-        body = {"ready": ids, "workers": workers, "state_hash": state_hash(ids, workers)}
+        body = {
+            "ready": ids,
+            "workers": workers,
+            "state_hash": state_hash(ids, workers),
+        }
         return OK, [json.dumps(body, sort_keys=True, ensure_ascii=True)]
     return OK, ids
 
@@ -228,33 +255,80 @@ def _ready(ns):
 def _idle_check(ns):
     now = _clock()
     project = None
+    dispatch_line = None
     try:
         project = _open(ns)
-        outcome = check(project, load_settings(project), ns.owner_answered, now)
+        settings = load_settings(project)
+        outcome = check(project, settings, ns.owner_answered, now)
         decision, text = outcome.decision, outcome.text
-    except (ShitError, ContractError, ValueError, OSError, LookupError, TypeError, RecursionError, MemoryError):
+        if settings["idle"]["dispatch"] and settings["idle"]["source"] == "file":
+            dispatch_line = "not run (reason source-file)"
+        elif settings["idle"]["dispatch"] and outcome.idle and outcome.workers == 0:
+            try:
+                result = dispatch.run_configured_pass(project, trigger="idle")
+                dispatch_line = dispatch.format_summary(result)
+            except Exception as exc:  # noqa: BLE001 - preserve the idle verdict
+                dispatch_line = f"not run (reason {dispatch.failure_reason(exc)})"
+    except (
+        ShitError,
+        ContractError,
+        ValueError,
+        OSError,
+        LookupError,
+        TypeError,
+        RecursionError,
+        MemoryError,
+    ):
         decision, text = "degraded", degraded(project, now)
     finally:
         if project is not None:
             project.close()
-    if not text:
-        return OK, []
-    if not ns.hook:
-        return OK, [text]
-    body = {"decision": "block", "reason": text} if decision == "block" else {"systemMessage": text}
-    return OK, [json.dumps(body, sort_keys=True, ensure_ascii=True)]
+    lines = []
+    if text:
+        if ns.hook:
+            body = (
+                {"decision": "block", "reason": text}
+                if decision == "block"
+                else {"systemMessage": text}
+            )
+            text = json.dumps(body, sort_keys=True, ensure_ascii=True)
+        lines.append(text)
+    if dispatch_line is not None:
+        lines.append("dispatch (idle): " + dispatch_line)
+    return OK, lines
 
 
 def register(subparsers):
     """Add `ready` and `idle` to an argparse subparsers object; each sets `func`."""
-    ready = subparsers.add_parser("ready", help="print the ready task ids from the configured source")
-    ready.add_argument("--json", action="store_true", help="print ids, worker count and state hash as one JSON object")
+    ready = subparsers.add_parser(
+        "ready", help="print the ready task ids from the configured source"
+    )
+    ready.add_argument(
+        "--json",
+        action="store_true",
+        help="print ids, worker count and state hash as one JSON object",
+    )
     ready.set_defaults(func=_ready)
-    parser = subparsers.add_parser("idle", help="the idle policy: warn or block while workers are free and work is ready")
-    sub = parser.add_subparsers(dest="action", required=True, parser_class=_cli.SafeParser)
-    one = sub.add_parser("check", help="apply the idle rule once; always exits 0 unless the arguments are wrong")
-    one.add_argument("--hook", action="store_true", help="print one JSON object for a tool that reads hook output")
-    one.add_argument("--owner-answered", action="store_true",
-                     help="the caller asserts the owner's last message has been answered (needed to block)")
+    parser = subparsers.add_parser(
+        "idle",
+        help="the idle policy: warn or block while workers are free and work is ready",
+    )
+    sub = parser.add_subparsers(
+        dest="action", required=True, parser_class=_cli.SafeParser
+    )
+    one = sub.add_parser(
+        "check",
+        help="apply the idle rule once; always exits 0 unless the arguments are wrong",
+    )
+    one.add_argument(
+        "--hook",
+        action="store_true",
+        help="print one JSON object for a tool that reads hook output",
+    )
+    one.add_argument(
+        "--owner-answered",
+        action="store_true",
+        help="the caller asserts the owner's last message has been answered (needed to block)",
+    )
     one.set_defaults(func=_idle_check)
     return parser
