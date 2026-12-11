@@ -340,6 +340,146 @@ class ConfinementTests(Base):
         with mock.patch.object(store.os, "open", unlink_after_open):
             store._verify_sidecars(self.proj)
 
+    def test_a_sidecar_unlinked_between_lookup_and_stat_is_accepted(self):
+        """Issue 267: a path stat can report zero links for a sidecar that SQLite removes at that instant."""
+        self.init_store()
+        real_stat = os.stat
+        for links, refused in ((0, False), (2, True)):
+            for suffix in ("-wal", "-shm", "-journal"):
+                name = store.DB_NAME + suffix
+
+                def stat(path, *args, name=name, links=links, **kwargs):
+                    if path == name:
+                        # The sidecar is looked up under its own name; its stat is the database's, with `links` links.
+                        fields = list(
+                            tuple(real_stat(store.DB_NAME, *args, **kwargs))[:10]
+                        )
+                        fields[3] = links
+                        return os.stat_result(fields)
+                    return real_stat(path, *args, **kwargs)
+
+                with (
+                    self.subTest(links=links, sidecar=suffix),
+                    mock.patch.object(store.os, "stat", stat),
+                ):
+                    if refused:
+                        with self.assertRaises(ShitError) as caught:
+                            store._verify_sidecars(self.proj)
+                        self.assertEqual(caught.exception.code, errors.CONFINEMENT)
+                    else:
+                        store._verify_sidecars(self.proj)
+
+    def _fd_table(self, table, stat_of):
+        """Patch the descriptor table seen by `_opened_identities`.
+
+        `table` maps a descriptor name to the scripted readlink answers for it (an exception instance is raised;
+        the last answer repeats). `stat_of` maps a descriptor name to the file its stat reports."""
+        calls = {name: 0 for name in table}
+        real_stat = os.stat
+
+        def fd_of(link):
+            return link.rsplit("/", 1)[1]
+
+        def readlink(link):
+            name = fd_of(link)
+            answers = table[name]
+            answer = answers[min(calls[name], len(answers) - 1)]
+            calls[name] += 1
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        def stat(path, *args, **kwargs):
+            if isinstance(path, str) and path.startswith("/proc/self/fd/"):
+                target = stat_of[fd_of(path)]
+                if isinstance(target, BaseException):
+                    raise target
+                return real_stat(target, *args, **kwargs)
+            return real_stat(path, *args, **kwargs)
+
+        return (
+            mock.patch.object(store.os, "listdir", lambda _p: list(table)),
+            mock.patch.object(store.os, "readlink", readlink),
+            mock.patch.object(store.os, "stat", stat),
+        )
+
+    def _scan(self, table, stat_of, call):
+        patches = self._fd_table(table, stat_of)
+        with patches[0], patches[1], patches[2]:
+            return call()
+
+    def test_a_descriptor_reused_once_then_stable_is_counted_after_a_reread(self):
+        """Issue 267: a descriptor number reused between readlink and stat is read again, and the stable read wins."""
+        self.init_store()
+        path = str(self.db)
+        foreign = self.repo / ".shit" / "foreign"
+        foreign.write_bytes(b"x")
+        mine = os.stat(path)
+        # First pass: the number named the database, then a different file; second pass: stable on the database.
+        found = self._scan(
+            {"7": [path, str(foreign), path, path]},
+            {"7": self.db},
+            lambda: store._opened_identities(path),
+        )
+        self.assertEqual(found, {(mine.st_dev, mine.st_ino)})
+
+    def test_a_closed_descriptor_is_skipped(self):
+        self.init_store()
+        path = str(self.db)
+        mine = os.stat(path)
+        for gone in (
+            {"7": [FileNotFoundError()], "8": [path]},
+            {"7": [path, FileNotFoundError()], "8": [path]},
+        ):
+            with self.subTest(gone=gone):
+                found = self._scan(
+                    gone,
+                    {"7": FileNotFoundError(), "8": self.db},
+                    lambda: store._opened_identities(path),
+                )
+                self.assertEqual(found, {(mine.st_dev, mine.st_ino)})
+
+    def test_a_foreign_descriptor_is_refused_even_beside_the_expected_one(self):
+        """Negative case: a foreign inode on the database path must never be dropped because another descriptor matches."""
+        self.init_store()
+        path = str(self.db)
+        foreign = self.repo / ".shit" / "foreign"
+        foreign.write_bytes(b"x")
+        before = os.stat(path)
+        cases = {
+            # Stable foreign inode next to the expected one.
+            "stable": ({"7": [path], "8": [path]}, {"7": foreign, "8": self.db}),
+            # A descriptor whose target keeps changing never stabilizes.
+            "unstable": (
+                {
+                    "7": [path, "a", path, "b", path, "c", path, "d", path, "e"],
+                    "8": [path],
+                },
+                {"7": foreign, "8": self.db},
+            ),
+            # A descriptor whose identity was read and that closed right after is still counted.
+            "closed after the read": (
+                {"7": [path, FileNotFoundError()], "8": [path]},
+                {"7": foreign, "8": self.db},
+            ),
+            # Anything but a closed descriptor that cannot be read is not skipped.
+            "unreadable": (
+                {"7": [PermissionError()], "8": [path]},
+                {"7": foreign, "8": self.db},
+            ),
+        }
+        for label, (table, stats) in cases.items():
+            with (
+                self.subTest(case=label),
+                self.assertRaises(ShitError) as caught,
+            ):
+                self._scan(table, stats, lambda: store._verify_opened(path, before))
+            self.assertEqual(caught.exception.code, errors.CONFINEMENT)
+        # Control: only the expected descriptor is open.
+        self._scan(
+            {"8": [path]}, {"8": self.db}, lambda: store._verify_opened(path, before)
+        )
+
     def test_fifo_sidecar_is_refused_without_blocking(self):
         self.init_store()
         os.mkfifo(str(self.db) + "-journal", 0o600)

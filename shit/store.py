@@ -1197,6 +1197,9 @@ def _check_directory(project):
         raise ShitError(CONFINEMENT)
 
 
+_FD_READ_ATTEMPTS = 5
+
+
 def _opened_identities(path):
     """(device, inode) of every descriptor this process holds on `path`, or None without /proc/self/fd."""
     try:
@@ -1204,18 +1207,35 @@ def _opened_identities(path):
     except OSError:
         return None
     found = set()
+    accepted = (path, path + " (deleted)")
     for name in names:
         link = "/proc/self/fd/" + name
-        try:
-            target = os.readlink(link)
-            if target not in (path, path + " (deleted)"):
-                continue
-            st = os.stat(
-                link
-            )  # follows the descriptor link: the file that is actually open
-        except OSError:
-            continue
-        found.add((st.st_dev, st.st_ino))
+        for _ in range(_FD_READ_ATTEMPTS):
+            try:
+                target = os.readlink(link)
+                if target not in accepted:
+                    break
+                # Follows the descriptor link: the file that is actually open.
+                st = os.stat(link)
+            except FileNotFoundError:
+                break  # the descriptor was closed: it holds nothing
+            except OSError:
+                raise ShitError(CONFINEMENT) from None
+            try:
+                # Another thread may close this descriptor number and reuse it between the calls, so the stat is
+                # trusted only if the number still names the same path afterwards.
+                stable = os.readlink(link) == target
+            except FileNotFoundError:
+                stable = True  # closed after the identity was read: count what was seen, as before
+            except OSError:
+                raise ShitError(CONFINEMENT) from None
+            if stable:
+                found.add((st.st_dev, st.st_ino))
+                break
+        else:
+            raise ShitError(
+                CONFINEMENT
+            )  # never stable: fail closed, never drop a descriptor on the path
     return found
 
 
@@ -1265,7 +1285,9 @@ def _verify_sidecars(project, db_name=DB_NAME):
         except OSError as exc:
             raise _os_error(exc) from None
         if named is not None:
-            _check_file(named)
+            # A path stat can report zero links for a sidecar that SQLite unlinks between the lookup and the read of
+            # its attributes; the open below decides whether the name still exists. Two or more links stay refused.
+            _check_file(named, allow_unlinked=True)
         try:
             fd = os.open(
                 name, _SIDECAR_OPEN | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=project._fd
