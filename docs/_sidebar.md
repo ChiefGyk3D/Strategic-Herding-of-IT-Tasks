@@ -60,6 +60,8 @@
 
 - [Pace guard](pace-guard.md)
 
+- [Text guard](text-guard.md)
+
 - [Weekly quota meter](quota.md)
 
 - [Merge watcher](merge-watch.md)
