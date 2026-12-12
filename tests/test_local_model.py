@@ -5,6 +5,8 @@ import json
 import os
 import socket
 import socketserver
+import ssl
+import subprocess
 import threading
 import time
 import unittest
@@ -574,6 +576,67 @@ class Lookup(Base):
             self.assertEqual(self.reason("x", cfg, env=env), "endpoint-not-trusted")
         self.assertLess(time.monotonic() - start, 1)
         self.assertEqual(calls, [])
+
+
+class Tls(Base):
+    """https to this machine: the certificate is always verified, against the name the user wrote."""
+
+    def make_cert(self, name):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        cert, key = Path(tmp.name, "c.pem"), Path(tmp.name, "k.pem")
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-keyout", str(key), "-out", str(cert), "-subj", f"/CN={name}",
+                "-addext", f"subjectAltName={name}",
+            ],
+            check=True,
+            capture_output=True,
+        )  # fmt: skip
+        return cert, key
+
+    def tls_server(self, cert, key):
+        server = FakeServer(lambda req, srv: reply("over tls"))
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        server.httpd.socket = context.wrap_socket(server.httpd.socket, server_side=True)
+        self.addCleanup(server.close)
+        return server
+
+    def trust(self, cert):
+        patch = mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_localhost_certificate_verifies_for_localhost(self):
+        cert, key = self.make_cert("DNS:localhost")
+        server = self.tls_server(cert, key)
+        self.trust(cert)
+        port = server.url.rsplit(":", 1)[1]
+        cfg = settings(f"https://localhost:{port}", timeout_seconds=3)
+        self.assertEqual(local_model.generate("x", cfg), "over tls")
+
+    def test_a_certificate_for_another_name_is_still_refused(self):
+        cert, key = self.make_cert("DNS:other.example")
+        server = self.tls_server(cert, key)
+        self.trust(cert)
+        port = server.url.rsplit(":", 1)[1]
+        cfg = settings(f"https://localhost:{port}", timeout_seconds=3)
+        self.assertEqual(self.reason("x", cfg), "unreachable")
+        self.assertEqual(server.requests, [])
+
+    def test_a_listed_address_is_verified_against_the_address(self):
+        cert, key = self.make_cert("DNS:localhost")
+        server = self.tls_server(cert, key)
+        self.trust(cert)
+        port = server.url.rsplit(":", 1)[1]
+        env = {
+            local_model.ENV_HOSTS: "127.0.0.1"
+        }  # loopback needs no listing; the address is checked as is
+        cfg = settings(f"https://127.0.0.1:{port}", timeout_seconds=3)
+        self.assertEqual(self.reason("x", cfg, env=env), "unreachable")
+        self.assertEqual(server.requests, [])
 
 
 class Schema(unittest.TestCase):

@@ -137,8 +137,9 @@ def _parts(cfg, env):
     if scheme == "http" and not _is_loopback(host) and not cfg.get("allow_cleartext"):
         raise LocalModelError("cleartext-remote")
     if host.lower() == "localhost":
-        # Never look a name up: connect to the literal loopback address and say which host was meant.
-        return scheme, "127.0.0.1", port, path + PATH, f"localhost:{port}"
+        # Never look the name up: dial the literal loopback address, but keep the name for the Host header
+        # and for certificate verification, so a certificate for `localhost` verifies in full.
+        return scheme, host, port, path + PATH, "127.0.0.1"
     return scheme, host, port, path + PATH, None
 
 
@@ -162,14 +163,18 @@ def _post(parts, body, timeout, limit):
     and the body, however slowly the server sends them. No name is ever looked up (the host is an IP
     literal; see `_parts`), so nothing blocks outside it. There is no proxy, no redirect and no credential by construction.
     """
-    scheme, host, port, path, host_header = parts
+    scheme, host, port, path, address = parts
     if scheme == "https":
         conn = http.client.HTTPSConnection(host, port, timeout=timeout)
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    if address:
+        # `_create_connection` is the connection's own dial function; only the address it dials changes.
+        dial = conn._create_connection
+        conn._create_connection = lambda target, *args, **kw: dial(
+            (address, target[1]), *args, **kw
+        )
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    if host_header:
-        headers["Host"] = host_header
     expired = threading.Event()
     deadline = time.monotonic() + timeout
     timer = threading.Timer(timeout, _expire, (conn, expired))

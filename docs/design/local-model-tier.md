@@ -300,7 +300,7 @@ Confidentiality
   in normalised form). Residual: an address the user listed is trusted for every repository they work in.
 - R1, names and lookups: a trusted name could resolve to another address by the time of the connection, and a
   lookup cannot be interrupted by the deadline. So no name is ever looked up: `localhost` is mapped to the
-  literal 127.0.0.1 (with `Host: localhost:PORT`), and every other name is refused, even if listed. This
+  literal 127.0.0.1 (the name stays in the Host header and in TLS certificate verification, which is never disabled), and every other name is refused, even if listed. This
   closes rebinding and slow-lookup stalls by removing the lookup. Cost: a self-hosted server must be reached by
   IP address (for TLS, a certificate that names the address).
 - R1, scan coverage: the scan runs on the raw input and on the prompt, not only on the cleaned and truncated
