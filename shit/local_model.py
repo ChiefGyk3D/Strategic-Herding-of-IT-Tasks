@@ -1,0 +1,308 @@
+"""Client for an optional, self-hosted, Ollama-compatible local model (issue #25, docs/design/local-model-tier.md).
+
+The product works with no local model at all. This module is used only when `[local_model] enabled = true`
+and a caller asks for it (today: `shit digest` with mode `local`). Every call is bounded and fails closed:
+a refusal or a failure raises `LocalModelError` with one reason from the closed set `REASONS`, and the
+caller falls back to the plain code path and says so. The reason never carries server text.
+
+Rules this module enforces, each with a test:
+
+- nothing is sent unless the text passed in is within `max_prompt_bytes` and the privacy scan (secret
+  patterns and the owner's deny terms) finds nothing in it or in the raw text it was made from;
+- the endpoint is a plain http(s) URL set in configuration, which may come from a repository, so it must be
+  this machine unless the user lists its IP address in SHIT_LOCAL_MODEL_HOSTS; names are never looked up
+  (`localhost` is the literal 127.0.0.1) and any other name is refused; plain
+  http to a host that is not this machine needs `allow_cleartext = true`;
+- the standard library only (http.client), no proxy, no redirect followed, no credential sent, one
+  wall-clock deadline for the whole exchange, and a cap on the bytes read;
+- the reply is parsed with the shared model-output validator and the text with its dangerous-text rules,
+  and a reply that was cut or whose prompt filled the window is refused.
+
+The returned text is model output: data, never executed, never trusted as an instruction.
+"""
+
+import http.client
+import ipaddress
+import json
+import os
+import threading
+import time
+
+from . import config, modelout, privacy
+from .errors import ShitError
+
+REASONS = (
+    "disabled",
+    "prompt-too-large",
+    "sensitive-text",
+    "endpoint-invalid",
+    "endpoint-not-trusted",
+    "cleartext-remote",
+    "unreachable",
+    "timeout",
+    "redirect",
+    "http-error",
+    "response-too-large",
+    "bad-response",
+    "truncated",
+    "bad-output",
+)
+PATH = "/api/generate"
+ENV_HOSTS = "SHIT_LOCAL_MODEL_HOSTS"
+READ_SIZE = 8192
+_CHARS_PER_TOKEN = (
+    8  # generous: a longer reply than this many characters per allowed token is refused
+)
+_ENVELOPE = modelout.Schema.object(
+    {
+        "response": modelout.Schema.string(),
+        "done": modelout.Schema.boolean(),
+        "done_reason": modelout.Schema.string(),
+        "prompt_eval_count": modelout.Schema.integer(),
+    },
+    required=("response", "done"),
+    allow_extra=True,
+)
+
+
+class LocalModelError(Exception):
+    """A refusal or failure; `reason` is one of REASONS and nothing else is carried."""
+
+    def __init__(self, reason):
+        if reason not in REASONS:
+            raise ValueError("unknown reason")
+        super().__init__(reason)
+        self.reason = reason
+
+
+_LOOPBACK4 = ipaddress.ip_network("127.0.0.0/8")
+_LOOPBACK6 = ipaddress.ip_address("::1")
+
+
+def _is_loopback(host):
+    """True only for `localhost`, an IPv4 address in 127.0.0.0/8 and exactly `::1`.
+
+    An IPv6 form that carries an IPv4 address (mapped, 6to4, Teredo, NAT64) is never loopback here, and an
+    IPv4 spelling the standard library does not accept (decimal, octal, hex, short forms) is just a name.
+    """
+    if host.lower() == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if address.version == 4:
+        return address in _LOOPBACK4
+    return address == _LOOPBACK6
+
+
+def _listed(host, env):
+    """Whether the user listed this IP address in SHIT_LOCAL_MODEL_HOSTS (exact, normalised).
+
+    Names are never listable: a name has to be looked up, and the lookup can change between the check and
+    the connection, or hang. Entries that are not IP literals are ignored.
+    """
+    try:
+        wanted = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    for item in (env.get(ENV_HOSTS) or "").split(","):
+        try:
+            if ipaddress.ip_address(item.strip().strip("[]")) == wanted:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _trusted(host, env):
+    """Whether this endpoint host may receive text when the setting may have come from a repository.
+
+    Configuration can live in the repository, and a repository is not trusted: a malicious one could
+    name a host that collects what is sent. So only this machine (`localhost`, 127.0.0.0/8, `::1`) is
+    trusted by default. Any other host must be an IP literal that the user listed, outside the
+    repository, in the environment variable `SHIT_LOCAL_MODEL_HOSTS` (comma-separated, exact).
+    The one name accepted is `localhost`, and it is never looked up (see `_parts`).
+    """
+    return _is_loopback(host) or _listed(host, env)
+
+
+def _parts(cfg, env):
+    parts = config.parse_endpoint(cfg.get("endpoint"))
+    if parts is None:
+        raise LocalModelError("endpoint-invalid")
+    scheme, host, port, path = parts
+    if not _trusted(host, env):
+        raise LocalModelError("endpoint-not-trusted")
+    if scheme == "http" and not _is_loopback(host) and not cfg.get("allow_cleartext"):
+        raise LocalModelError("cleartext-remote")
+    if host.lower() == "localhost":
+        # Never look the name up: dial the literal loopback address, but keep the name for the Host header
+        # and for certificate verification, so a certificate for `localhost` verifies in full.
+        return scheme, host, port, path + PATH, "127.0.0.1"
+    return scheme, host, port, path + PATH, None
+
+
+def _expire(conn, expired):
+    """The wall-clock deadline: wake whatever the exchange is blocked on, in any phase."""
+    expired.set()
+    sock = conn.sock
+    if sock is not None:
+        try:
+            sock.shutdown(
+                2
+            )  # both directions; wakes a blocked read, write or handshake
+        except OSError:
+            pass
+
+
+def _post(parts, body, timeout, limit):
+    """POST `body`; return at most `limit` reply bytes. The only function here that touches the network.
+
+    One wall-clock deadline covers the whole exchange: connecting, sending, the status line and headers
+    and the body, however slowly the server sends them. No name is ever looked up (the host is an IP
+    literal; see `_parts`), so nothing blocks outside it. There is no proxy, no redirect and no credential by construction.
+    """
+    scheme, host, port, path, address = parts
+    if scheme == "https":
+        conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    if address:
+        # `_create_connection` is the connection's own dial function; only the address it dials changes.
+        dial = conn._create_connection
+        conn._create_connection = lambda target, *args, **kw: dial(
+            (address, target[1]), *args, **kw
+        )
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    expired = threading.Event()
+    deadline = time.monotonic() + timeout
+    timer = threading.Timer(timeout, _expire, (conn, expired))
+    timer.daemon = True
+    timer.start()
+    try:
+        conn.connect()
+        if expired.is_set():
+            raise LocalModelError("timeout")
+        conn.request(
+            "POST",
+            path,
+            body=body,
+            headers=headers,
+        )
+        response = conn.getresponse()
+        if 300 <= response.status < 400:
+            raise LocalModelError("redirect")
+        if response.status != 200:
+            raise LocalModelError("http-error")
+        declared = response.getheader("Content-Length", "")
+        if declared.isdigit() and int(declared) > limit:
+            raise LocalModelError("response-too-large")
+        chunks, size = [], 0
+        while True:
+            if expired.is_set() or time.monotonic() > deadline:
+                raise LocalModelError("timeout")
+            block = response.read1(min(READ_SIZE, limit + 1 - size))
+            if not block:
+                if expired.is_set():
+                    raise LocalModelError("timeout")
+                return b"".join(chunks)
+            size += len(block)
+            if size > limit:
+                raise LocalModelError("response-too-large")
+            chunks.append(block)
+    except LocalModelError:
+        raise
+    except TimeoutError:
+        raise LocalModelError("timeout") from None
+    except (OSError, http.client.HTTPException):
+        # Fail closed: any transport failure is an unreachable or slow model, never an error.
+        raise LocalModelError(
+            "timeout" if expired.is_set() else "unreachable"
+        ) from None
+    finally:
+        timer.cancel()
+        conn.close()
+
+
+def _screen(prompt, raw, cfg, repo, env):
+    """Refuse text that looks like it holds a secret or a deny-listed term; fail closed on a bad deny file."""
+    terms = ()
+    deny = privacy.resolve_deny_path(None)
+    if deny:
+        if repo is None:
+            raise LocalModelError("sensitive-text")
+        try:
+            terms = privacy.load_deny(deny, repo)
+        except ShitError:
+            raise LocalModelError("sensitive-text") from None
+    # The text as the caller received it, before any cleaning or cutting, then the prompt itself.
+    for text in (raw, prompt):
+        if text is None:
+            continue
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "replace")
+        if privacy.scan_text(text, terms):
+            raise LocalModelError("sensitive-text")
+
+
+def generate(prompt, cfg, *, raw=None, repo=None, env=None):
+    """Send `prompt` to the configured model and return its reply text, or raise LocalModelError.
+
+    `raw` is the text the prompt was made from, before any cleaning or cutting; it is scanned too.
+    `repo` is the project root, needed to read the owner's deny file (a deny file that is configured
+    but unusable refuses the send). `env` is the environment (default: the process environment).
+    """
+    env = os.environ if env is None else env
+    if not cfg.get("enabled"):
+        raise LocalModelError("disabled")
+    if type(prompt) is not str:
+        raise LocalModelError("prompt-too-large")
+    data = prompt.encode("utf-8", "replace")
+    if not data.strip() or len(data) > cfg["max_prompt_bytes"]:
+        raise LocalModelError("prompt-too-large")
+    parts = _parts(cfg, env)
+    _screen(prompt, raw, cfg, repo, env)
+    body = json.dumps(
+        {
+            "model": cfg["model"],
+            "prompt": prompt,
+            "stream": False,
+            "options": {
+                "num_ctx": cfg["context_tokens"],
+                "num_predict": cfg["max_output_tokens"],
+                "temperature": 0,
+            },
+        }
+    ).encode("utf-8")
+    reply_bytes = _post(parts, body, cfg["timeout_seconds"], cfg["max_response_bytes"])
+    try:
+        reply = modelout.parse_json_reply(
+            reply_bytes.decode("utf-8"),
+            schema=_ENVELOPE,
+            max_bytes=cfg["max_response_bytes"],
+        )
+    except (modelout.ModelOutputRejected, UnicodeDecodeError):
+        raise LocalModelError("bad-response") from None
+    if reply["done"] is not True:
+        raise LocalModelError("bad-response")
+    # A reply cut at the output limit, or a prompt that filled the window (the server may then have kept
+    # only the tail of it), is not a usable answer.
+    if reply.get("done_reason") == "length" or (
+        reply.get("prompt_eval_count", 0) >= cfg["context_tokens"]
+    ):
+        raise LocalModelError("truncated")
+    text = reply["response"].strip()
+    if not text:
+        raise LocalModelError("bad-output")
+    try:
+        # Links and markup are harmless inside the plain-text frame that prints this; control characters,
+        # bidirectional controls, backticks and shell constructs are always refused.
+        return modelout.bounded_text(
+            text,
+            cfg["max_output_tokens"] * _CHARS_PER_TOKEN,
+            allow_links=True,
+            allow_markup=True,
+        )
+    except modelout.ModelOutputRejected:
+        raise LocalModelError("bad-output") from None

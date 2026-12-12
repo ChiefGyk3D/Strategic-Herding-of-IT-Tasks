@@ -47,6 +47,7 @@ scan = true
 # 65536 (64K, a documented opt-in for capable hardware) is accepted. Any other value is refused.
 # Default: 32768. The window must match the window the local server actually loaded.
 context_tokens = 32768
+# Optional local model: off; set enabled, endpoint, model (docs/config.md)
 
 # Optional task-to-model routing (docs/routing.md). Routing is off when this table is absent: known task
 # classes resolve to "any-model". Names are operator-defined identifiers, not built-in providers or models.

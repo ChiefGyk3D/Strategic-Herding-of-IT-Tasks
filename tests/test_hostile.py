@@ -1254,12 +1254,41 @@ class NetworkDenial(unittest.TestCase):
             "multiprocessing",
             "ctypes",
         }
+        # The one exception is the local model client (issue #25), which may import `http` and nothing else
+        # on this list; a module added here needs a person to add it with a reason, and a registry row.
+        allowed = {"local_model.py": {"http"}}
         files = sorted((ROOT / "shit").glob("*.py"))
         self.assertGreaterEqual(len(files), 10)
+        self.assertIn("local_model.py", [path.name for path in files])
         for path in files:
             self.assertEqual(
-                imported_roots(path.read_text()) & banned, set(), path.name
+                imported_roots(path.read_text())
+                & banned - allowed.get(path.name, set()),
+                set(),
+                path.name,
             )
+        self.assertEqual(
+            imported_roots((ROOT / "shit" / "local_model.py").read_text()) & banned,
+            {"http"},
+        )
+
+    def test_network_allowance_is_one_module_and_one_import(self):
+        """H-29h the exception for the local model client does not cover any other module or import."""
+        banned = {"socket", "ssl", "urllib", "http"}
+        allowed = {"local_model.py": {"http"}}
+        for src in (
+            "import urllib.request",
+            "import socket",
+            "from ssl import SSLContext",
+        ):
+            self.assertTrue(
+                imported_roots(src) & banned - allowed["local_model.py"], src
+            )
+        self.assertEqual(
+            imported_roots("import http.client") & banned - allowed["local_model.py"],
+            set(),
+        )
+        self.assertEqual(set(allowed), {"local_model.py"})
 
     def test_import_scan_bites(self):
         """H-29e the import scan reports a banned import in every spelling."""
