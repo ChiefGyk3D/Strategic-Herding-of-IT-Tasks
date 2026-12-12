@@ -10,7 +10,8 @@ Rules this module enforces, each with a test:
 - nothing is sent unless the text passed in is within `max_prompt_bytes` and the privacy scan (secret
   patterns and the owner's deny terms) finds nothing in it or in the raw text it was made from;
 - the endpoint is a plain http(s) URL set in configuration, which may come from a repository, so it must be
-  this machine unless the user lists the host in SHIT_LOCAL_MODEL_HOSTS; plain
+  this machine unless the user lists its IP address in SHIT_LOCAL_MODEL_HOSTS; names are never looked up
+  (`localhost` is the literal 127.0.0.1) and any other name is refused; plain
   http to a host that is not this machine needs `allow_cleartext = true`;
 - the standard library only (http.client), no proxy, no redirect followed, no credential sent, one
   wall-clock deadline for the whole exchange, and a cap on the bytes read;
@@ -96,22 +97,22 @@ def _is_loopback(host):
 
 
 def _listed(host, env):
-    """Whether the user listed this host in SHIT_LOCAL_MODEL_HOSTS (exact; addresses compare normalised)."""
-    entries = []
-    for item in (env.get(ENV_HOSTS) or "").split(","):
-        item = item.strip().strip("[]").lower()
-        if item:
-            try:
-                item = str(ipaddress.ip_address(item))
-            except ValueError:
-                pass
-            entries.append(item)
-    name = host.lower()
+    """Whether the user listed this IP address in SHIT_LOCAL_MODEL_HOSTS (exact, normalised).
+
+    Names are never listable: a name has to be looked up, and the lookup can change between the check and
+    the connection, or hang. Entries that are not IP literals are ignored.
+    """
     try:
-        name = str(ipaddress.ip_address(name))
+        wanted = ipaddress.ip_address(host)
     except ValueError:
-        pass
-    return name in entries
+        return False
+    for item in (env.get(ENV_HOSTS) or "").split(","):
+        try:
+            if ipaddress.ip_address(item.strip().strip("[]")) == wanted:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _trusted(host, env):
@@ -119,8 +120,9 @@ def _trusted(host, env):
 
     Configuration can live in the repository, and a repository is not trusted: a malicious one could
     name a host that collects what is sent. So only this machine (`localhost`, 127.0.0.0/8, `::1`) is
-    trusted by default. Every other host, a private-range address included, must be listed by the user,
-    outside the repository, in the environment variable `SHIT_LOCAL_MODEL_HOSTS` (comma-separated, exact).
+    trusted by default. Any other host must be an IP literal that the user listed, outside the
+    repository, in the environment variable `SHIT_LOCAL_MODEL_HOSTS` (comma-separated, exact).
+    The one name accepted is `localhost`, and it is never looked up (see `_parts`).
     """
     return _is_loopback(host) or _listed(host, env)
 
@@ -134,7 +136,10 @@ def _parts(cfg, env):
         raise LocalModelError("endpoint-not-trusted")
     if scheme == "http" and not _is_loopback(host) and not cfg.get("allow_cleartext"):
         raise LocalModelError("cleartext-remote")
-    return scheme, host, port, path + PATH
+    if host.lower() == "localhost":
+        # Never look a name up: connect to the literal loopback address and say which host was meant.
+        return scheme, "127.0.0.1", port, path + PATH, f"localhost:{port}"
+    return scheme, host, port, path + PATH, None
 
 
 def _expire(conn, expired):
@@ -154,14 +159,17 @@ def _post(parts, body, timeout, limit):
     """POST `body`; return at most `limit` reply bytes. The only function here that touches the network.
 
     One wall-clock deadline covers the whole exchange: connecting, sending, the status line and headers
-    and the body, however slowly the server sends them. Name resolution is not covered (a literal
-    address avoids it). There is no proxy, no redirect and no credential by construction.
+    and the body, however slowly the server sends them. No name is ever looked up (the host is an IP
+    literal; see `_parts`), so nothing blocks outside it. There is no proxy, no redirect and no credential by construction.
     """
-    scheme, host, port, path = parts
+    scheme, host, port, path, host_header = parts
     if scheme == "https":
         conn = http.client.HTTPSConnection(host, port, timeout=timeout)
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    if host_header:
+        headers["Host"] = host_header
     expired = threading.Event()
     deadline = time.monotonic() + timeout
     timer = threading.Timer(timeout, _expire, (conn, expired))
@@ -175,7 +183,7 @@ def _post(parts, body, timeout, limit):
             "POST",
             path,
             body=body,
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            headers=headers,
         )
         response = conn.getresponse()
         if 300 <= response.status < 400:

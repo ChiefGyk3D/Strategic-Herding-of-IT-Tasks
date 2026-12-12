@@ -290,15 +290,19 @@ Confidentiality
   redirect followed, no credential attached, so text cannot be bounced to a third party by a server or an
   environment variable.
 - R1, repository-controlled settings: `config.toml` can sit in a repository, so a hostile repository could name
-  an endpoint that collects captured output. Only this machine is trusted by default: the name `localhost`, an
-  IPv4 address in 127.0.0.0/8, or exactly `::1`. Every other host is refused (`endpoint-not-trusted`) unless the
-  user lists it in `SHIT_LOCAL_MODEL_HOSTS`, an environment variable outside the repository (the same trust
-  model as `SHIT_DENY_FILE`; SHIT has no user-level config file yet, so the environment is the user-scoped
-  place). That includes private-range addresses and every other name. IPv6 forms that carry an IPv4 address
+  an endpoint that collects captured output. Only this machine is trusted by default: `localhost`, an IPv4
+  address in 127.0.0.0/8, or exactly `::1`. Every other host is refused (`endpoint-not-trusted`) unless it is
+  an IP address the user lists in `SHIT_LOCAL_MODEL_HOSTS`, an environment variable outside the repository (the
+  same trust model as `SHIT_DENY_FILE`; SHIT has no user-level config file yet, so the environment is the
+  user-scoped place). That includes private-range addresses. IPv6 forms that carry an IPv4 address
   (IPv4-mapped, 6to4, Teredo, NAT64) are never loopback, and IPv4 spellings the standard library does not
-  accept (decimal, octal, hex, short forms) are treated as names, so none of them passes as this machine. The
-  list matches exactly (addresses compare in normalised form) and a listing never covers another spelling of
-  the same address. Residual: a host the user listed is trusted for every repository they work in.
+  accept (decimal, octal, hex, short forms) are treated as names. The list matches exactly (addresses compare
+  in normalised form). Residual: an address the user listed is trusted for every repository they work in.
+- R1, names and lookups: a trusted name could resolve to another address by the time of the connection, and a
+  lookup cannot be interrupted by the deadline. So no name is ever looked up: `localhost` is mapped to the
+  literal 127.0.0.1 (with `Host: localhost:PORT`), and every other name is refused, even if listed. This
+  closes rebinding and slow-lookup stalls by removing the lookup. Cost: a self-hosted server must be reached by
+  IP address (for TLS, a certificate that names the address).
 - R1, scan coverage: the scan runs on the raw input and on the prompt, not only on the cleaned and truncated
   text, so a secret in a cut or rewritten part stops the send. Parity with `shit privacy-scan`: the deny file
   terms are applied, and an unusable deny file refuses.
@@ -319,8 +323,8 @@ Availability
   scheduling delay (R1; tests: stall after the headers, drip a body, drip the headers, never answer, each
   within the limit plus 1.5 s); reads are 8 KiB; byte caps on prompt and reply; one call per run, no retry loop; every
   failure maps to a reason and the plain digest, never an exception to the user, never a false success.
-- Name resolution is not covered by the deadline (the standard library cannot bound it); a literal address
-  avoids it. The test margin is not a measured guarantee on slow hosts.
+- No name is looked up, so nothing is outside the deadline. The test margin is not a measured guarantee on
+  slow hosts.
 
 ### Out of scope for Stage 1
 

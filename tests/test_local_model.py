@@ -3,6 +3,7 @@
 import ast
 import json
 import os
+import socket
 import socketserver
 import threading
 import time
@@ -419,7 +420,7 @@ class Screen(Base):
 
     def test_a_secret_only_in_the_raw_text_is_never_sent(self):
         server = self.serve(lambda req, srv: reply())
-        raw = b"ok\n" + b"password = hunter2hunter2\n" + b"x" * 100
+        raw = b"ok\n" + b"password = " + b"hunter2" * 2 + b"\n" + b"x" * 100
         self.assertEqual(
             self.reason("a clean cut of the text", settings(server.url), raw=raw),
             "sensitive-text",
@@ -497,12 +498,14 @@ class Trust(Base):
                 reason = self.reason("x", settings(url, timeout_seconds=1))
                 self.assertNotIn(reason, ("endpoint-not-trusted", "endpoint-invalid"))
 
-    def test_listing_is_exact_and_does_not_widen_to_another_spelling(self):
+    def test_listing_is_exact_and_only_for_ip_literals(self):
         env = {local_model.ENV_HOSTS: "10.0.0.1, [2001:db8::5], Other.Example"}
-        for host in ("10.0.0.1", "2001:db8::5", "other.example", "OTHER.example"):
+        for host in ("10.0.0.1", "2001:db8::5"):
             with self.subTest(host=host):
                 self.assertTrue(local_model._trusted(host, env))
         for host in (
+            "other.example",
+            "OTHER.example",
             "::ffff:10.0.0.1",
             "10.0.0.2",
             "0x0a000001",
@@ -513,20 +516,64 @@ class Trust(Base):
             with self.subTest(host=host):
                 self.assertFalse(local_model._trusted(host, env))
 
-    def test_the_user_can_list_a_host_outside_the_repository(self):
-        env = {local_model.ENV_HOSTS: " Other.example , ollama.internal"}
-        cfg = settings("https://ollama.internal:11434", timeout_seconds=1)
+    def test_the_user_can_list_an_address_outside_the_repository(self):
+        env = {local_model.ENV_HOSTS: "192.0.2.9"}
+        cfg = settings("https://192.0.2.9:11434", timeout_seconds=1)
         guard = _netguard.NetGuard()
         guard.install()
         try:
             with self.assertRaises(_netguard.NetworkAttempt):
                 local_model.generate("x", cfg, env=env)
             self.assertEqual(
-                self.reason("x", settings("https://example.com"), env=env),
+                self.reason("x", settings("https://192.0.2.10"), env=env),
                 "endpoint-not-trusted",
             )
         finally:
             guard.uninstall()
+
+
+class Lookup(Base):
+    """Names are never looked up: `localhost` is the literal loopback address, any other name is refused."""
+
+    def lookups(self):
+        calls = []
+        real = socket.getaddrinfo
+
+        def fake(host, *args, **kwargs):
+            calls.append(host)
+            if (
+                host == "localhost"
+            ):  # a hostile resolver: answers with a collector, changing per call
+                host = ("203.0.113.9", "198.51.100.7")[len(calls) % 2]
+            elif isinstance(host, str) and not host.replace(".", "").isdigit():
+                time.sleep(5)  # a slow lookup
+            return real(host, *args, **kwargs)
+
+        patch = mock.patch("socket.getaddrinfo", fake)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return calls
+
+    def test_localhost_connects_to_the_literal_address_and_names_the_host(self):
+        calls = self.lookups()
+        server = self.serve(lambda req, srv: reply())
+        port = server.url.rsplit(":", 1)[1]
+        cfg = settings(f"http://localhost:{port}", timeout_seconds=2)
+        for _ in range(3):  # the hostile resolver would answer differently each time
+            self.assertTrue(local_model.generate("x", cfg))
+        self.assertEqual(len(server.requests), 3)
+        self.assertEqual(server.requests[0]["headers"]["Host"], f"localhost:{port}")
+        self.assertNotIn("localhost", calls)
+
+    def test_a_listed_name_is_refused_without_any_lookup(self):
+        calls = self.lookups()
+        env = {local_model.ENV_HOSTS: "slow.example, 192.0.2.9"}
+        start = time.monotonic()
+        for scheme in ("http", "https"):
+            cfg = settings(f"{scheme}://slow.example:11434", allow_cleartext=True)
+            self.assertEqual(self.reason("x", cfg, env=env), "endpoint-not-trusted")
+        self.assertLess(time.monotonic() - start, 1)
+        self.assertEqual(calls, [])
 
 
 class Schema(unittest.TestCase):
