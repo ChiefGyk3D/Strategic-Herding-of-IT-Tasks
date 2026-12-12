@@ -302,9 +302,8 @@ def _local_summary(summarize, lines, cap, fall_back):
     except local_model.LocalModelError as err:
         fall_back(err.reason)
         return []
-    except (
-        _CLIENT_FAILURES
-    ):  # a broken client is a failed local tier, never a failed digest
+    except _CLIENT_FAILURES:
+        # A broken client is a failed local tier, never a failed digest.
         fall_back("bad-output")
         return []
     summary = (

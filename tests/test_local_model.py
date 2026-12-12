@@ -40,10 +40,12 @@ class FakeServer:
                 )
                 reply = script(owner.requests[-1], owner)
                 status, headers, payload = reply
+                headers = dict(headers)
+                omit = headers.pop("Omit-Length", None)
                 self.send_response(status)
                 for key, value in headers.items():
                     self.send_header(key, value)
-                if "Content-Length" not in headers:
+                if omit is None and "Content-Length" not in headers:
                     self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 try:
@@ -169,7 +171,7 @@ class Calls(Base):
         self.assertEqual(self.reason("x", cfg), "response-too-large")
 
         # A server that lies about the length is still bounded by what is read.
-        lying = self.serve(lambda req, srv: (200, {}, b"y" * 5000))
+        lying = self.serve(lambda req, srv: (200, {"Omit-Length": "1"}, b"y" * 5000))
         self.assertEqual(
             self.reason("x", settings(lying.url, max_response_bytes=1024)),
             "response-too-large",
