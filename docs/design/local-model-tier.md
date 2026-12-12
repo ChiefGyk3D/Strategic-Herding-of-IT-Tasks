@@ -1,7 +1,7 @@
 # Design: local model tier
 
 Issue: ChiefGyk3D/Strategic-Herding-of-IT-Tasks#25 (epic #1)
-Status: DRAFT for owner review. No measurements have been run for this document.
+Status: DRAFT for owner review. No measurements have been run for this document. Section 12 is the Stage 1 decision (the client, built under #25); sections 1 to 11 are the measurement and routing plan.
 
 ## 1. Purpose and scope
 
@@ -222,3 +222,119 @@ Acceptance (INFERRED, owner to confirm the numbers):
   (section 7).
 - Check cost equals draft cost for short tasks. Mitigation: the routing table names
   the check per task, and exclusions follow from it (section 3).
+
+## 12. Stage 1 decision: the client and its CIA record
+
+Status: DECIDED for Stage 1 of the MVP (#288). Code: `shit/local_model.py`, the `[local_model]` table in
+`shit/config.py`, and the wiring in `shit/digest.py`. Evidence labels as in section 1.
+
+### Decision
+
+- The local tier is optional. With no `[local_model]` settings, or `enabled = false` (the default), the product
+  makes no connection and behaves exactly as without this section.
+- Runtime: any Ollama-compatible endpoint. Ollama is one example, not a requirement. The client posts to
+  `/api/generate` with `stream` false and the options `num_ctx` and `num_predict` (SOURCE: Ollama API
+  documentation, read 2026-12-11; `stream` defaults to true there, so the client sets it). A different server
+  that speaks the same request and reply shape works; nothing else is assumed.
+- Everything that varies is a setting: `endpoint`, `model`, `context_tokens` (32768 or 65536, section 6),
+  `timeout_seconds`, `max_prompt_bytes`, `max_response_bytes`, `max_output_tokens`, `allow_cleartext`
+  (keys and bounds in [config](../config.md)). No host, port, account, vendor or hardware is built in.
+- Standard library only (`http.client`); no new dependency. It is the only module allowed to import it (a named,
+  tested exception to the no-network-import rule, plus its row in the model-path registry).
+- The first and only caller is `shit digest` with `mode = "local"`; each future caller opts in separately and
+  needs its own registry row. Using a model is never implied by turning the tier on for another command.
+
+### What may be sent (data class)
+
+- Nothing by default. A call needs the tier enabled, a caller that asked, and text that passes the checks below.
+- Only the text the caller built for that task. For the digest that is the already cleaned, capped digest lines
+  (not the saved file, not the repository, not configuration). Data class: project command output, treated as
+  internal. It can still hold sensitive text, which is why the checks below exist.
+- Secrets never: the prompt, and the raw input it was cut from (before any cleaning or truncation), go through
+  the same secret patterns as `shit privacy-scan` (`scan_text`), plus the owner's deny terms when
+  `SHIT_DENY_FILE` is set; any hit means nothing is sent (`fallback=sensitive-text`). A deny file that is set but
+  cannot be read or loaded refuses the send too (fail closed). This is pattern matching, not proof; output that holds a
+  secret in a form no pattern knows would be sent to your own server. The endpoint is therefore yours to choose
+  and to keep private, and a person decides to enable the tier knowing that (INFERRED residual risk).
+- No credential is sent to the endpoint and none is read from the environment. A server that needs
+  authentication is out of scope for Stage 1.
+- The prompt is capped at `max_prompt_bytes`, which must fit the window with the reply (one byte is at least one
+  token, so the cap is a sound bound without a tokenizer). Over the cap is a refusal, never a cut.
+
+### Failure behavior
+
+A down, slow, refusing or confused endpoint is not an error of the product. The call raises one of a closed set of
+reasons (`disabled`, `prompt-too-large`, `sensitive-text`, `endpoint-invalid`, `endpoint-not-trusted`, `cleartext-remote`, `unreachable`,
+`timeout`, `redirect`, `http-error`, `response-too-large`, `bad-response`, `truncated`, `bad-output`), the caller
+uses its plain code path, and the output says so (`requested=local fallback=REASON` in the digest header). The
+exit status of the command is not changed by the model. The reason never carries server text, so a hostile
+server cannot write into logs or headers. A broken client is treated like a failed one.
+
+### Untrusted-output rule
+
+- The reply is data, never executed, never an instruction, never trusted. The envelope is parsed with the shared
+  validator (`parse_json_reply`, closed schema, byte and depth limits, duplicate keys refused); the text with
+  `bounded_text` (control and bidirectional characters, backticks and shell constructs are refused).
+- A reply cut at the output limit, or from a prompt that filled the window (the server may then have kept only
+  the tail, section 5), is refused.
+- The text is printed only inside the digest frame: its own labelled section, at most 8 lines, each cleaned and
+  cut at 200 characters, every line prefixed `| `, within a quarter of the output cap. It cannot end or forge the
+  frame. It gets no tool, no file and no secret access: the model is only ever a text-in, text-out call.
+
+### CIA record
+
+Confidentiality
+- Risk: command output leaves the machine. Controls (review round 1 added the four marked R1): off by default; explicit per-command use; secret patterns
+  block the send; only the capped digest text is sent; the destination is a configured endpoint; plain `http`
+  to any host except this machine is refused unless `allow_cleartext = true`; no proxy from the environment, no
+  redirect followed, no credential attached, so text cannot be bounced to a third party by a server or an
+  environment variable.
+- R1, repository-controlled settings: `config.toml` can sit in a repository, so a hostile repository could name
+  an endpoint that collects captured output. Only this machine is trusted by default: `localhost`, an IPv4
+  address in 127.0.0.0/8, or exactly `::1`. Every other host is refused (`endpoint-not-trusted`) unless it is
+  an IP address the user lists in `SHIT_LOCAL_MODEL_HOSTS`, an environment variable outside the repository (the
+  same trust model as `SHIT_DENY_FILE`; SHIT has no user-level config file yet, so the environment is the
+  user-scoped place). That includes private-range addresses. IPv6 forms that carry an IPv4 address
+  (IPv4-mapped, 6to4, Teredo, NAT64) are never loopback, and IPv4 spellings the standard library does not
+  accept (decimal, octal, hex, short forms) are treated as names. The list matches exactly (addresses compare
+  in normalised form). Residual: an address the user listed is trusted for every repository they work in.
+- R1, names and lookups: a trusted name could resolve to another address by the time of the connection, and a
+  lookup cannot be interrupted by the deadline. So no name is ever looked up: `localhost` is mapped to the
+  literal 127.0.0.1 (the name stays in the Host header and in TLS certificate verification, which is never disabled), and every other name is refused, even if listed. This
+  closes rebinding and slow-lookup stalls by removing the lookup. Cost: a self-hosted server must be reached by
+  IP address (for TLS, a certificate that names the address).
+- R1, scan coverage: the scan runs on the raw input and on the prompt, not only on the cleaned and truncated
+  text, so a secret in a cut or rewritten part stops the send. Parity with `shit privacy-scan`: the deny file
+  terms are applied, and an unusable deny file refuses.
+- Residual: secrets no pattern recognizes; a configured endpoint that is not private; cleartext on an opted-in
+  LAN. These are the operator's settings and are documented as such.
+
+Integrity
+- Risk: a hostile or buggy server changes what a person reads or acts on. Controls: reply validated, capped and
+  framed as untrusted; deterministic digest always printed beside the summary, so the facts are not replaced;
+  the summary is labelled model output; truncated or unusable replies are refused; the exit status never comes
+  from the model.
+- Residual: a plausible but wrong summary. Same rule as everywhere: verify against the digest and the saved file.
+
+Availability
+- Risk: a slow or dead endpoint stalls or breaks the command. Controls: one wall-clock deadline for the whole
+  exchange (`timeout_seconds`, at most 300): a timer wakes whatever the call is blocked on (connect, send,
+  status line, headers, body), so a server that sends nothing, or one byte at a time, ends at the deadline plus
+  scheduling delay (R1; tests: stall after the headers, drip a body, drip the headers, never answer, each
+  within the limit plus 1.5 s); reads are 8 KiB; byte caps on prompt and reply; one call per run, no retry loop; every
+  failure maps to a reason and the plain digest, never an exception to the user, never a false success.
+- No name is looked up, so nothing is outside the deadline. The test margin is not a measured guarantee on
+  slow hosts.
+
+### Out of scope for Stage 1
+
+- Routing tasks to the local tier, the local-share metric and the measurement matrix (sections 3, 4, 8, 9).
+- Running, installing or pulling models, or managing a server: the product only calls one you run.
+- Authentication to the server, TLS client certificates, streaming replies, chat or tool-calling APIs.
+- Any model decision about security, approval or merge: a model never makes one.
+- Other runtimes' native APIs (an OpenAI-style `/v1` endpoint is not called; it may be a later adapter).
+- Measured recall, speed and memory at 32K and 64K (section 4 still stands as the plan).
+
+### Port and sibling note
+
+SAFO has its own, owner-specific local tier. Nothing here copies its hosts, accounts or hardware.

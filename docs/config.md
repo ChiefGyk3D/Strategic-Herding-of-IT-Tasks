@@ -84,7 +84,19 @@ The proposed reviewer-provider registry is separate pending a design decision on
 
 | Key | Default | Effect |
 |---|---|---|
-| `context_tokens` | none, required | `32768` or `65536`. Must match the window the local server actually loaded. Validated only. See [local-models.md](local-models.md). |
+| `context_tokens` | none, required | `32768` or `65536`. Must match the window the local server actually loaded. Sent as `num_ctx` on each call. See [local-models.md](local-models.md). |
+| `enabled` | `false` | `true` turns the optional local model tier on. Off means nothing is ever sent and no connection is made. `true` needs `endpoint` and `model`. |
+| `endpoint` | `""` | Base URL of an Ollama-compatible server, for example `http://localhost:11434`. Plain `http` or `https`; no user name, password, query or fragment. This file may sit in a repository, which is not trusted, so only this machine (`localhost`, `127.0.0.0/8`, `::1`) is accepted by default. Any other host, private-range addresses included, is refused (`endpoint-not-trusted`) unless it is an IP address you list in the environment variable `SHIT_LOCAL_MODEL_HOSTS` (comma-separated, exact addresses; set outside the repository). Names are never looked up: `localhost` is dialed as `127.0.0.1` but keeps its name for the Host header and for certificate verification (a certificate for `localhost` verifies; verification is never turned off), and any other name is refused, listed or not. For TLS to a listed address, the certificate must name that IP address. |
+| `model` | `""` | Model name as the server knows it (letters, digits, `.`, `_`, `:`, `/`, `-`; up to 100 characters). |
+| `allow_cleartext` | `false` | Plain `http` to a host other than this machine is refused unless this is `true`. Text then crosses the network unencrypted. |
+| `timeout_seconds` | `30` | Integer from 1 to 300. Wall-clock limit for the whole call (connect, headers and body, however slowly the server sends them; no name lookup happens); a slower server is treated as down. |
+| `max_prompt_bytes` | `16384` | Integer from 1 to 1048576. Larger text is never sent. Must not exceed `context_tokens` minus `max_output_tokens`. |
+| `max_response_bytes` | `65536` | Integer from 1024 to 1048576. The most reply bytes read; more is refused. |
+| `max_output_tokens` | `512` | Integer from 16 to 4096. Sent as `num_predict`; a reply cut at this limit is refused. |
+
+Before anything is sent, the text and the raw input it was made from are scanned for secret patterns and, when `SHIT_DENY_FILE` is set, for your deny-file terms; a hit, or a deny file that cannot be read, sends nothing (`sensitive-text`).
+
+The tier is used only by commands that say so (today `shit digest` with `mode = "local"`), and any refusal or failure leaves that command's plain result. See [the design](design/local-model-tier.md).
 
 ## `[limits]`
 
@@ -172,7 +184,7 @@ Optional task-to-model routing; routing is off when the table is absent. Names a
 
 | Variable | Effect |
 |---|---|
-| `SHIT_DENY_FILE` | Path of the private deny list for `shit privacy-scan`, used when `--deny-file` is not given. See [privacy-scan.md](privacy-scan.md). No other setting is read from the environment. |
+| `SHIT_DENY_FILE` | Path of the private deny list for `shit privacy-scan`, used when `--deny-file` is not given. See [privacy-scan.md](privacy-scan.md). `SHIT_LOCAL_MODEL_HOSTS` lists the non-local IP addresses you trust for the local model tier (see `[local_model]`). No other setting is read from the environment. |
 
 ## `[pace_guard]`
 
@@ -235,7 +247,7 @@ Optional settings for `shit digest`; see [digest](digest.md). The defaults apply
 |---|---|---|
 | `threshold_bytes` | `2000` | Integer from 1 to 10000000. Input at or under this size is printed whole (framed, not saved) when the frame fits the cap. |
 | `max_output_bytes` | `4000` | Integer from 1024 to 65536. The most bytes the digest may print. |
-| `mode` | `"deterministic"` | `deterministic` or `local`. `local` asks for a local-model digest; no local client exists yet, so it falls back to the deterministic digest and the header says `requested=local`. |
+| `mode` | `"deterministic"` | `deterministic` or `local`. `local` asks the optional local model (see `[local_model]`) for a short summary printed above the deterministic digest. When the tier is off or fails, the deterministic digest is printed and the header says `requested=local fallback=REASON`. |
 
 ## `[merge_watch]`
 

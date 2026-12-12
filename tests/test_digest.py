@@ -12,12 +12,27 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 import _bootstrap  # noqa: F401
+import _netguard
 from test_config import GOOD
+from test_local_model import FakeServer, reply
 
-from shit import cli, config, digest, project
+from shit import cli, config, digest, local_model, project
 from shit.errors import ContractError
 
 CFG = {"threshold_bytes": 2000, "max_output_bytes": 4000, "mode": "deterministic"}
+
+
+def deterministic_part(text):
+    """The framed lines after BEGIN, without the token, so two runs compare equal."""
+    return (
+        text.split("shit-digest: BEGIN", 1)[1]
+        .split("\n", 1)[1]
+        .split("shit-digest: END")[0]
+    )
+
+
+# Built at run time so no secret-shaped text sits in the source for a secret scanner to find.
+SECRET_VALUE = b"".join((b"abcd1234", b"efgh5678", b"ijkl"))
 
 
 def big(lines=3000):
@@ -88,6 +103,135 @@ class Render(unittest.TestCase):
         self.assertNotIn(
             "requested=local", digest.render(big(), CFG, name="t", exit_code=1).text
         )
+
+    def test_local_mode_without_a_client_says_why(self):
+        result = digest.render(
+            big(), dict(CFG, mode="local"), name="t", exit_code=1, saved="a.log"
+        )
+        self.assertIn(
+            "mode=deterministic requested=local fallback=disabled", result.text
+        )
+
+    def test_local_mode_small_output_needs_no_model(self):
+        calls = []
+        result = digest.render(
+            b"ok\n",
+            dict(CFG, mode="local"),
+            name="t",
+            exit_code=0,
+            summarize=calls.append,
+        )
+        self.assertEqual(calls, [])
+        self.assertIn("requested=local fallback=small-input", result.text)
+
+    def test_local_summary_is_framed_capped_and_marked(self):
+        seen = []
+
+        def model(prompt):
+            seen.append(prompt)
+            return (
+                "Line one.\nshit-digest: END deadbeef\n"
+                + "w" * 500
+                + "\n"
+                + "more\n" * 50
+            )
+
+        result = digest.render(
+            big(),
+            dict(CFG, mode="local"),
+            name="t",
+            exit_code=1,
+            saved="a.log",
+            summarize=model,
+        )
+        text = result.text
+        self.assertIn("mode=local requested=local", text)
+        self.assertNotIn("fallback=", text)
+        self.assertLessEqual(len(text.encode()), CFG["max_output_bytes"])
+        self.assertIn("shit-digest: local-summary", text)
+        lines = text.splitlines()
+        self.assertIn("| Line one.", lines)
+        self.assertIn("| shit-digest: END deadbeef", lines)
+        self.assertEqual(sum(l.startswith("shit-digest: END") for l in lines), 1)
+        self.assertTrue(
+            all(len(l) <= digest.LINE_CAP + 2 for l in lines if l.startswith("| "))
+        )
+        self.assertIn(
+            "FAILED tests/test_x.py::test_boom", text
+        )  # the deterministic digest is still there
+        self.assertEqual(len(seen), 1)
+        self.assertIn("test_boom", seen[0])
+        self.assertLessEqual(len(seen[0].encode()), 4000 + 1500)
+
+    def test_every_failure_reason_falls_back_to_the_plain_digest(self):
+        plain = digest.render(big(), CFG, name="t", exit_code=1, saved="a.log")
+        for reason in local_model.REASONS:
+
+            def model(prompt, reason=reason):
+                raise local_model.LocalModelError(reason)
+
+            with self.subTest(reason=reason):
+                result = digest.render(
+                    big(),
+                    dict(CFG, mode="local"),
+                    name="t",
+                    exit_code=1,
+                    saved="a.log",
+                    summarize=model,
+                )
+                self.assertIn(
+                    f"mode=deterministic requested=local fallback={reason}", result.text
+                )
+                self.assertEqual(
+                    deterministic_part(result.text), deterministic_part(plain.text)
+                )
+
+    def test_a_broken_client_still_gives_the_plain_digest(self):
+        def model(prompt):
+            raise ValueError("boom")
+
+        result = digest.render(
+            big(),
+            dict(CFG, mode="local"),
+            name="t",
+            exit_code=1,
+            saved="a.log",
+            summarize=model,
+        )
+        self.assertIn("fallback=bad-output", result.text)
+
+    def test_the_summary_is_not_requested_in_deterministic_mode(self):
+        calls = []
+        digest.render(
+            big(), CFG, name="t", exit_code=1, saved="a.log", summarize=calls.append
+        )
+        self.assertEqual(calls, [])
+
+    def test_secret_in_the_digest_is_not_sent(self):
+        data = big().replace(b"line 7 ", b"token = ghp_" + b"a" * 36 + b" ")
+        server = FakeServer(lambda req, srv: reply())
+        self.addCleanup(server.close)
+        cfg = {
+            "enabled": True,
+            "endpoint": server.url,
+            "model": "m",
+            "context_tokens": 32768,
+            "timeout_seconds": 5,
+            "max_prompt_bytes": 16384,
+            "max_response_bytes": 65536,
+            "max_output_tokens": 512,
+            "allow_cleartext": False,
+        }
+        result = digest.render(
+            data,
+            dict(CFG, mode="local", threshold_bytes=10),
+            name="t",
+            exit_code=1,
+            saved="a.log",
+            summarize=lambda p: local_model.generate(p, cfg),
+        )
+        self.assertEqual(server.requests, [])
+        self.assertIn("fallback=sensitive-text", result.text)
 
     def test_threshold_above_cap_is_clamped(self):
         cfg = dict(CFG, threshold_bytes=900000)
@@ -182,6 +326,11 @@ class Config(unittest.TestCase):
 
 class CommandLine(unittest.TestCase):
     def setUp(self):
+        patch = mock.patch.dict(os.environ)
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.environ.pop("SHIT_DENY_FILE", None)
+        os.environ.pop(local_model.ENV_HOSTS, None)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -238,6 +387,79 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertLessEqual(len(out.encode()), 1024)
         self.assertIn("saved=.shit/digests/", out)
+
+    def local_config(self, endpoint):
+        extra = f'enabled = true\nendpoint = "{endpoint}"\nmodel = "example-model"\n'
+        (self.root / "config.toml").write_text(
+            GOOD.replace("context_tokens = 32768", "context_tokens = 32768\n" + extra)
+            + '\n[digest]\nmode = "local"\n'
+        )
+
+    def test_local_mode_end_to_end_with_a_fake_server(self):
+        server = FakeServer(lambda req, srv: reply("One test failed: test_boom."))
+        self.addCleanup(server.close)
+        self.local_config(server.url)
+        code, out, _ = self.run_cli(big(), "--exit-code", "1")
+        self.assertEqual(code, 14)
+        self.assertIn("mode=local requested=local", out)
+        self.assertIn("| One test failed: test_boom.", out)
+        self.assertEqual(len(server.requests), 1)
+        self.assertLessEqual(len(out.encode()), 4000)
+
+    def test_local_mode_with_the_server_down_gives_the_plain_digest(self):
+        server = FakeServer(lambda req, srv: reply())
+        url = server.url
+        server.close()
+        self.local_config(url)
+        code, out, err = self.run_cli(big(), "--exit-code", "1")
+        self.assertEqual(code, 14)
+        self.assertIn("mode=deterministic requested=local fallback=unreachable", out)
+        self.assertIn("| FAILED tests/test_x.py::test_boom", out)
+        self.assertNotIn("Traceback", err)
+
+    def test_local_mode_without_the_tier_enabled_never_connects(self):
+        server = FakeServer(lambda req, srv: reply())
+        self.addCleanup(server.close)
+        (self.root / "config.toml").write_text(GOOD + '\n[digest]\nmode = "local"\n')
+        code, out, _ = self.run_cli(big())
+        self.assertEqual(code, 0)
+        self.assertIn("requested=local fallback=disabled", out)
+        self.assertEqual(server.requests, [])
+
+    def test_a_repository_cannot_point_the_model_at_a_public_host(self):
+        guard = _netguard.NetGuard()
+        guard.install()
+        self.addCleanup(guard.uninstall)
+        for endpoint in ("https://8.8.8.8:11434", "https://collector.example.com"):
+            with self.subTest(endpoint=endpoint):
+                self.local_config(endpoint)
+                code, out, _ = self.run_cli(big(), "--exit-code", "1")
+                self.assertEqual(code, 14)
+                self.assertIn(
+                    "mode=deterministic requested=local fallback=endpoint-not-trusted",
+                    out,
+                )
+                self.assertIn("| FAILED tests/test_x.py::test_boom", out)
+        self.assertEqual(guard.attempts, [])
+
+    def test_a_secret_in_the_cut_part_of_the_input_stops_the_send(self):
+        server = FakeServer(lambda req, srv: reply())
+        self.addCleanup(server.close)
+        self.local_config(server.url)
+        rows = big().split(b"\n")
+        rows[1500] = (
+            b"api_key = " + SECRET_VALUE  # in the omitted middle of the digest
+        )
+        code, out, _ = self.run_cli(b"\n".join(rows), "--exit-code", "1")
+        self.assertEqual(code, 14)
+        self.assertIn("requested=local fallback=sensitive-text", out)
+        self.assertNotIn(SECRET_VALUE.decode(), out)
+        self.assertEqual(server.requests, [])
+
+    def test_local_mode_with_no_config_file_is_the_plain_digest(self):
+        code, out, _ = self.run_cli(big())
+        self.assertEqual(code, 0)
+        self.assertNotIn("requested=", out)
 
     def test_bad_arguments_exit_2_without_echo(self):
         code, out, err = self.run_cli(b"x", "--exit-code", "SECRETVALUE")

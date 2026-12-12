@@ -114,6 +114,13 @@ _IDLE_SOURCES = ("queue", "file")
 _MODEL_REJECT_MODES = ("block", "flag")
 _DIGEST_MODES = ("deterministic", "local")
 _BACKENDS = (backend_name.SQLITE,)
+# Endpoint of an Ollama-compatible local model: scheme, host (name, IPv4 or [IPv6]), optional port and path.
+# No user information, query or fragment: a credential in a URL would reach logs and process listings.
+_ENDPOINT = re.compile(
+    r"(?P<scheme>https?)://(?:\[(?P<ip6>[0-9A-Fa-f:.]{2,45})\]|(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?))"
+    r"(?::(?P<port>[0-9]{1,5}))?(?P<path>(?:/[A-Za-z0-9._~-]{1,100}){0,8})/?"
+)
+_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}")
 # Data only: the package never invokes these backends.
 SECRET_BACKENDS = frozenset(
     {
@@ -159,7 +166,17 @@ SCHEMA = {
     "storage": {"root": "root"},
     "log": {"file": "log"},
     "privacy": {"scan": "bool"},
-    "local_model": {"context_tokens": "window"},
+    "local_model": {
+        "context_tokens": "window",
+        "enabled": "bool",
+        "endpoint": "endpoint",
+        "model": "model_name",
+        "allow_cleartext": "bool",
+        "timeout_seconds": "local_timeout",
+        "max_prompt_bytes": "local_prompt",
+        "max_response_bytes": "local_response",
+        "max_output_tokens": "local_output",
+    },
     "limits": {
         "instruction_max_bytes": "limit",
         "listed_roles_max": "limit",
@@ -250,6 +267,17 @@ REQUIRED = {
 # Defaults applied when an optional key is absent. Privacy scanning fails closed: absent means on.
 DEFAULTS = {
     "approval": {"no_key_ack_days": 90},
+    # The local model tier is off until a person turns it on and names an endpoint and a model.
+    "local_model": {
+        "enabled": False,
+        "endpoint": "",
+        "model": "",
+        "allow_cleartext": False,
+        "timeout_seconds": 30,
+        "max_prompt_bytes": 16384,
+        "max_response_bytes": 65536,
+        "max_output_tokens": 512,
+    },
     "run": {"timeout": 600},
     "dispatch": {
         "on_report": False,
@@ -328,6 +356,25 @@ DEFAULTS = {
         "on_reject": "block",
     },
 }
+
+
+def parse_endpoint(value):
+    """Split an endpoint into (scheme, host, port, path), or None when it is not a plain http(s) URL."""
+    if type(value) is not str or len(value) > 300:
+        return None
+    found = _ENDPOINT.fullmatch(value)
+    if found is None:
+        return None
+    port = found["port"]
+    port = (80 if found["scheme"] == "http" else 443) if port is None else int(port)
+    if not 1 <= port <= 65535:
+        return None
+    return (
+        found["scheme"],
+        found["ip6"] or found["host"],
+        port,
+        found["path"],
+    )
 
 
 def _check_str(value):
@@ -561,6 +608,26 @@ def _check_value(kind, value):
         if type(value) is not int or not 0 <= value <= 1000:
             raise rejected(
                 "idle: max_blocks_per_hour must be an integer from 0 to 1000"
+            )
+        return value
+    if kind == "endpoint":
+        if value != "" and parse_endpoint(value) is None:
+            raise rejected("local_model: endpoint must be a plain http or https URL")
+        return value
+    if kind == "model_name":
+        if type(value) is not str or not _MODEL_NAME.fullmatch(value):
+            raise rejected("local_model: model must be a model name")
+        return value
+    if kind in ("local_timeout", "local_prompt", "local_response", "local_output"):
+        low, high, key = {
+            "local_timeout": (1, 300, "timeout_seconds"),
+            "local_prompt": (1, 1048576, "max_prompt_bytes"),
+            "local_response": (1024, 1048576, "max_response_bytes"),
+            "local_output": (16, 4096, "max_output_tokens"),
+        }[kind]
+        if type(value) is not int or not low <= value <= high:
+            raise rejected(
+                f"local_model: {key} must be an integer from {low} to {high}"
             )
         return value
     if kind == "digest_threshold":
@@ -979,6 +1046,12 @@ def parse(text, *, dispatch_defaults=True):
                 watch.setdefault(key, default)
         if watch["gate"] not in watch["required_checks"]:
             raise rejected("merge_watch: gate must be required")
+    local = out["local_model"]
+    if local["enabled"] and not (local["endpoint"] and local["model"]):
+        raise rejected("local_model: enabled needs an endpoint and a model")
+    # One byte is at least one token, so a byte cap under the window minus the reply can never overflow it.
+    if local["max_prompt_bytes"] > local["context_tokens"] - local["max_output_tokens"]:
+        raise rejected("local_model: max_prompt_bytes does not fit the context window")
     if out["idle"]["source"] == "file" and "ready_file" not in out["idle"]:
         raise rejected("idle: ready_file is required when source is file")
     if out["idle"]["source"] == "file" and out["idle"]["dispatch"]:
