@@ -7,7 +7,7 @@ another person can write, and a previous model's output.
 The registry is `MODEL_PATHS` in `shit/model_paths.py`. It has one row: the optional local model client
 (`shit/local_model.py`, [design](design/local-model-tier.md)). This edition has adapters that validate text and
 prepare command plans, but code under `shit/` does not start those commands. Preparing an argument array is not
-a model call. The local client is the only module allowed to import `urllib`, and it is off by default.
+a model call. The local client is the only module allowed to import `http.client`, and it is off by default.
 
 ## Register a path
 

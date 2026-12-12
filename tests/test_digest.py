@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 from unittest import mock
 
 import _bootstrap  # noqa: F401
+import _netguard
 from test_config import GOOD
 from test_local_model import FakeServer, reply
 
@@ -321,6 +322,11 @@ class Config(unittest.TestCase):
 
 class CommandLine(unittest.TestCase):
     def setUp(self):
+        patch = mock.patch.dict(os.environ)
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.environ.pop("SHIT_DENY_FILE", None)
+        os.environ.pop(local_model.ENV_HOSTS, None)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -414,6 +420,36 @@ class CommandLine(unittest.TestCase):
         code, out, _ = self.run_cli(big())
         self.assertEqual(code, 0)
         self.assertIn("requested=local fallback=disabled", out)
+        self.assertEqual(server.requests, [])
+
+    def test_a_repository_cannot_point_the_model_at_a_public_host(self):
+        guard = _netguard.NetGuard()
+        guard.install()
+        self.addCleanup(guard.uninstall)
+        for endpoint in ("https://8.8.8.8:11434", "https://collector.example.com"):
+            with self.subTest(endpoint=endpoint):
+                self.local_config(endpoint)
+                code, out, _ = self.run_cli(big(), "--exit-code", "1")
+                self.assertEqual(code, 14)
+                self.assertIn(
+                    "mode=deterministic requested=local fallback=endpoint-not-trusted",
+                    out,
+                )
+                self.assertIn("| FAILED tests/test_x.py::test_boom", out)
+        self.assertEqual(guard.attempts, [])
+
+    def test_a_secret_in_the_cut_part_of_the_input_stops_the_send(self):
+        server = FakeServer(lambda req, srv: reply())
+        self.addCleanup(server.close)
+        self.local_config(server.url)
+        rows = big().split(b"\n")
+        rows[1500] = (
+            b"api_key = abcd1234efgh5678ijkl"  # in the omitted middle of the digest
+        )
+        code, out, _ = self.run_cli(b"\n".join(rows), "--exit-code", "1")
+        self.assertEqual(code, 14)
+        self.assertIn("requested=local fallback=sensitive-text", out)
+        self.assertNotIn("abcd1234efgh5678ijkl", out)
         self.assertEqual(server.requests, [])
 
     def test_local_mode_with_no_config_file_is_the_plain_digest(self):

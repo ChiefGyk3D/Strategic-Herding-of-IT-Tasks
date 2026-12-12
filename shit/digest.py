@@ -316,7 +316,7 @@ def _local_summary(summarize, lines, cap, fall_back):
     return summary
 
 
-def _settings(proj):
+def _settings(proj, data=None, root=None):
     """The digest settings and the local-model call (None unless the tier is enabled in configuration)."""
     found = config.read_in(proj)
     if not found:
@@ -324,7 +324,10 @@ def _settings(proj):
     local = found["local_model"]
     if not local["enabled"]:
         return found["digest"], None
-    return found["digest"], lambda prompt: local_model.generate(prompt, local)
+    # The raw input and the project root go along so the model call scans what the digest was made from.
+    return found["digest"], lambda prompt: local_model.generate(
+        prompt, local, raw=data, repo=root
+    )
 
 
 def _check_private(proj, parts, forbidden):
@@ -348,7 +351,7 @@ def _run(args):
     root, identity = project.discover_root_identity(".")
     proj = project.Project.open(root, identity)
     try:
-        cfg, summarize = _settings(proj)
+        cfg, summarize = _settings(proj, data, root)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         for _ in range(3):
             rel = f"digests/{stamp}-{secrets.token_hex(4)}-{args.name}.log"

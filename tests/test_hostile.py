@@ -1254,9 +1254,9 @@ class NetworkDenial(unittest.TestCase):
             "multiprocessing",
             "ctypes",
         }
-        # The one exception is the local model client (issue #25), which may import `urllib` and nothing else
+        # The one exception is the local model client (issue #25), which may import `http` and nothing else
         # on this list; a module added here needs a person to add it with a reason, and a registry row.
-        allowed = {"local_model.py": {"urllib"}}
+        allowed = {"local_model.py": {"http"}}
         files = sorted((ROOT / "shit").glob("*.py"))
         self.assertGreaterEqual(len(files), 10)
         self.assertIn("local_model.py", [path.name for path in files])
@@ -1269,15 +1269,15 @@ class NetworkDenial(unittest.TestCase):
             )
         self.assertEqual(
             imported_roots((ROOT / "shit" / "local_model.py").read_text()) & banned,
-            {"urllib"},
+            {"http"},
         )
 
     def test_network_allowance_is_one_module_and_one_import(self):
         """H-29h the exception for the local model client does not cover any other module or import."""
         banned = {"socket", "ssl", "urllib", "http"}
-        allowed = {"local_model.py": {"urllib"}}
+        allowed = {"local_model.py": {"http"}}
         for src in (
-            "import http.client",
+            "import urllib.request",
             "import socket",
             "from ssl import SSLContext",
         ):
@@ -1285,8 +1285,7 @@ class NetworkDenial(unittest.TestCase):
                 imported_roots(src) & banned - allowed["local_model.py"], src
             )
         self.assertEqual(
-            imported_roots("import urllib.request")
-            & banned - allowed["local_model.py"],
+            imported_roots("import http.client") & banned - allowed["local_model.py"],
             set(),
         )
         self.assertEqual(set(allowed), {"local_model.py"})

@@ -5,9 +5,11 @@ import json
 import os
 import socketserver
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import mock
 
 import _bootstrap  # noqa: F401
@@ -49,7 +51,11 @@ class FakeServer:
                     self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 try:
-                    self.wfile.write(payload)
+                    if callable(payload):
+                        self.wfile.flush()
+                        payload(self.wfile, owner)
+                    else:
+                        self.wfile.write(payload)
                 except OSError:
                     pass
 
@@ -91,14 +97,22 @@ def settings(url, **over):
 
 
 class Base(unittest.TestCase):
+    def setUp(self):
+        # A deny file set in the host environment must not change what these tests mean.
+        patch = mock.patch.dict(os.environ)
+        patch.start()
+        self.addCleanup(patch.stop)
+        os.environ.pop("SHIT_DENY_FILE", None)
+        os.environ.pop(local_model.ENV_HOSTS, None)
+
     def serve(self, script):
         server = FakeServer(script)
         self.addCleanup(server.close)
         return server
 
-    def reason(self, prompt, cfg):
+    def reason(self, prompt, cfg, **kw):
         with self.assertRaises(local_model.LocalModelError) as caught:
-            local_model.generate(prompt, cfg)
+            local_model.generate(prompt, cfg, **kw)
         self.assertIn(caught.exception.reason, local_model.REASONS)
         return caught.exception.reason
 
@@ -285,6 +299,179 @@ class Calls(Base):
             guard.uninstall()
 
 
+def drip_server(chunks_after, pause=0.2, count=200):
+    """A raw server that answers with one byte at a time. `chunks_after` is sent first, at once."""
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.recv(65536)
+            try:
+                self.request.sendall(chunks_after)
+                for _ in range(count):
+                    time.sleep(pause)
+                    self.request.sendall(b" ")
+            except OSError:
+                pass
+
+    server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+
+    def close():
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+    return f"http://127.0.0.1:{server.server_address[1]}", close
+
+
+class Deadline(Base):
+    LIMIT = 1
+    MARGIN = 1.5
+
+    def timed(self, url):
+        start = time.monotonic()
+        reason = self.reason("x", settings(url, timeout_seconds=self.LIMIT))
+        return reason, time.monotonic() - start
+
+    def test_a_server_that_stalls_after_the_headers_times_out_in_time(self):
+        def stall(sock, srv):
+            srv.release.wait(15)
+
+        server = self.serve(lambda req, srv: (200, {"Content-Length": "100"}, stall))
+        reason, took = self.timed(server.url)
+        self.assertEqual(reason, "timeout")
+        self.assertLess(took, self.LIMIT + self.MARGIN)
+
+    def test_a_server_that_drips_the_body_a_byte_at_a_time_times_out_in_time(self):
+        def drip(wfile, srv):
+            for _ in range(200):
+                if srv.release.wait(0.2):
+                    return
+                wfile.write(b" ")
+                wfile.flush()
+
+        server = self.serve(lambda req, srv: (200, {"Content-Length": "60000"}, drip))
+        reason, took = self.timed(server.url)
+        self.assertEqual(reason, "timeout")
+        self.assertLess(took, self.LIMIT + self.MARGIN)
+
+    def test_a_server_that_drips_the_headers_times_out_in_time(self):
+        url, close = drip_server(b"HTTP/1.1 200 OK\r\n")
+        self.addCleanup(close)
+        reason, took = self.timed(url)
+        self.assertEqual(reason, "timeout")
+        self.assertLess(took, self.LIMIT + self.MARGIN)
+
+    def test_a_server_that_never_answers_times_out_in_time(self):
+        url, close = drip_server(b"", pause=30, count=1)
+        self.addCleanup(close)
+        reason, took = self.timed(url)
+        self.assertEqual(reason, "timeout")
+        self.assertLess(took, self.LIMIT + self.MARGIN)
+
+
+class Screen(Base):
+    def deny_file(self, text="topsecretproject\n", mode=0o600):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "deny.txt"
+        path.write_text(text)
+        path.chmod(mode)
+        return path
+
+    def repo(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return tmp.name
+
+    def test_a_deny_term_in_the_prompt_is_never_sent(self):
+        server = self.serve(lambda req, srv: reply())
+        os.environ["SHIT_DENY_FILE"] = str(self.deny_file())
+        cfg = settings(server.url)
+        self.assertEqual(
+            self.reason("see TopSecretProject notes", cfg, repo=self.repo()),
+            "sensitive-text",
+        )
+        self.assertEqual(server.requests, [])
+        self.assertTrue(local_model.generate("fine", cfg, repo=self.repo()))
+
+    def test_a_deny_file_that_cannot_be_used_refuses_the_send(self):
+        server = self.serve(lambda req, srv: reply())
+        cfg = settings(server.url)
+        os.environ["SHIT_DENY_FILE"] = str(self.deny_file(mode=0o644))
+        self.assertEqual(self.reason("fine", cfg, repo=self.repo()), "sensitive-text")
+        os.environ["SHIT_DENY_FILE"] = "/nonexistent/deny-file"
+        self.assertEqual(self.reason("fine", cfg, repo=self.repo()), "sensitive-text")
+        os.environ["SHIT_DENY_FILE"] = str(self.deny_file())
+        self.assertEqual(
+            self.reason("fine", cfg), "sensitive-text"
+        )  # no repo to check against
+        self.assertEqual(server.requests, [])
+
+    def test_a_secret_only_in_the_raw_text_is_never_sent(self):
+        server = self.serve(lambda req, srv: reply())
+        raw = b"ok\n" + b"password = hunter2hunter2\n" + b"x" * 100
+        self.assertEqual(
+            self.reason("a clean cut of the text", settings(server.url), raw=raw),
+            "sensitive-text",
+        )
+        self.assertEqual(server.requests, [])
+        self.assertTrue(
+            local_model.generate("a clean cut", settings(server.url), raw=b"fine\n")
+        )
+
+
+class Trust(Base):
+    def test_a_public_or_named_endpoint_from_the_repo_is_not_trusted(self):
+        guard = _netguard.NetGuard()
+        guard.install()
+        try:
+            for url in (
+                "http://8.8.8.8:11434",
+                "https://8.8.8.8",
+                "https://example.com",
+                "http://ollama.internal:11434",
+            ):
+                with self.subTest(url=url):
+                    cfg = settings(url, allow_cleartext=True)
+                    self.assertEqual(self.reason("x", cfg), "endpoint-not-trusted")
+            self.assertEqual(guard.attempts, [])
+        finally:
+            guard.uninstall()
+
+    def test_this_machine_and_private_addresses_are_trusted(self):
+        for url in (
+            "http://localhost:1",
+            "http://127.0.0.1:1",
+            "http://[::1]:1",
+            "http://10.1.2.3:1",
+            "http://192.168.1.5:1",
+            "http://172.16.0.9:1",
+        ):
+            with self.subTest(url=url):
+                reason = self.reason("x", settings(url, timeout_seconds=1))
+                self.assertNotEqual(reason, "endpoint-not-trusted")
+
+    def test_the_user_can_list_a_host_outside_the_repository(self):
+        env = {local_model.ENV_HOSTS: " Other.example , ollama.internal"}
+        cfg = settings("https://ollama.internal:11434", timeout_seconds=1)
+        guard = _netguard.NetGuard()
+        guard.install()
+        try:
+            with self.assertRaises(_netguard.NetworkAttempt):
+                local_model.generate("x", cfg, env=env)
+            self.assertEqual(
+                self.reason("x", settings("https://example.com"), env=env),
+                "endpoint-not-trusted",
+            )
+        finally:
+            guard.uninstall()
+
+
 class Schema(unittest.TestCase):
     def parse(self, extra=""):
         return config.parse(
@@ -376,11 +563,11 @@ class Boundaries(unittest.TestCase):
         }
         self.assertEqual(names, {"local_model.py"})
 
-    def test_the_client_uses_urllib_only(self):
+    def test_the_client_uses_http_client_only(self):
         imports = self.roots(ROOT / "shit" / "local_model.py")
         self.assertTrue(imports)
         banned = {
-            "http",
+            "urllib",
             "socket",
             "ssl",
             "subprocess",
@@ -390,7 +577,7 @@ class Boundaries(unittest.TestCase):
             "openai",
         }
         self.assertEqual({i.split(".")[0] for i in imports} & banned, set())
-        self.assertIn("urllib.request", imports)
+        self.assertIn("http.client", imports)
 
 
 if __name__ == "__main__":

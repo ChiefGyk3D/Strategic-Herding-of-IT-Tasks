@@ -239,7 +239,7 @@ Status: DECIDED for Stage 1 of the MVP (#288). Code: `shit/local_model.py`, the 
 - Everything that varies is a setting: `endpoint`, `model`, `context_tokens` (32768 or 65536, section 6),
   `timeout_seconds`, `max_prompt_bytes`, `max_response_bytes`, `max_output_tokens`, `allow_cleartext`
   (keys and bounds in [config](../config.md)). No host, port, account, vendor or hardware is built in.
-- Standard library only (`urllib`); no new dependency. It is the only module allowed to import it (a named,
+- Standard library only (`http.client`); no new dependency. It is the only module allowed to import it (a named,
   tested exception to the no-network-import rule, plus its row in the model-path registry).
 - The first and only caller is `shit digest` with `mode = "local"`; each future caller opts in separately and
   needs its own registry row. Using a model is never implied by turning the tier on for another command.
@@ -250,8 +250,10 @@ Status: DECIDED for Stage 1 of the MVP (#288). Code: `shit/local_model.py`, the 
 - Only the text the caller built for that task. For the digest that is the already cleaned, capped digest lines
   (not the saved file, not the repository, not configuration). Data class: project command output, treated as
   internal. It can still hold sensitive text, which is why the checks below exist.
-- Secrets never: the prompt goes through the same secret patterns as `shit privacy-scan` (`scan_text`); any hit
-  means nothing is sent (`fallback=sensitive-text`). This is pattern matching, not proof; output that holds a
+- Secrets never: the prompt, and the raw input it was cut from (before any cleaning or truncation), go through
+  the same secret patterns as `shit privacy-scan` (`scan_text`), plus the owner's deny terms when
+  `SHIT_DENY_FILE` is set; any hit means nothing is sent (`fallback=sensitive-text`). A deny file that is set but
+  cannot be read or loaded refuses the send too (fail closed). This is pattern matching, not proof; output that holds a
   secret in a form no pattern knows would be sent to your own server. The endpoint is therefore yours to choose
   and to keep private, and a person decides to enable the tier knowing that (INFERRED residual risk).
 - No credential is sent to the endpoint and none is read from the environment. A server that needs
@@ -262,7 +264,7 @@ Status: DECIDED for Stage 1 of the MVP (#288). Code: `shit/local_model.py`, the 
 ### Failure behavior
 
 A down, slow, refusing or confused endpoint is not an error of the product. The call raises one of a closed set of
-reasons (`disabled`, `prompt-too-large`, `sensitive-text`, `endpoint-invalid`, `cleartext-remote`, `unreachable`,
+reasons (`disabled`, `prompt-too-large`, `sensitive-text`, `endpoint-invalid`, `endpoint-not-trusted`, `cleartext-remote`, `unreachable`,
 `timeout`, `redirect`, `http-error`, `response-too-large`, `bad-response`, `truncated`, `bad-output`), the caller
 uses its plain code path, and the output says so (`requested=local fallback=REASON` in the digest header). The
 exit status of the command is not changed by the model. The reason never carries server text, so a hostile
@@ -282,11 +284,21 @@ server cannot write into logs or headers. A broken client is treated like a fail
 ### CIA record
 
 Confidentiality
-- Risk: command output leaves the machine. Controls: off by default; explicit per-command use; secret patterns
+- Risk: command output leaves the machine. Controls (review round 1 added the four marked R1): off by default; explicit per-command use; secret patterns
   block the send; only the capped digest text is sent; the destination is a configured endpoint; plain `http`
   to any host except this machine is refused unless `allow_cleartext = true`; no proxy from the environment, no
   redirect followed, no credential attached, so text cannot be bounced to a third party by a server or an
   environment variable.
+- R1, repository-controlled settings: `config.toml` can sit in a repository, so a hostile repository could name
+  an endpoint that collects captured output. The endpoint host must be this machine or a literal private-range
+  address; any other host (every name, every public address) is refused (`endpoint-not-trusted`) unless the user
+  lists it in `SHIT_LOCAL_MODEL_HOSTS`, an environment variable outside the repository (the same trust model as
+  `SHIT_DENY_FILE`; SHIT has no user-level config file yet, so the environment is the user-scoped place).
+  Residual: a private-range address is trusted, so a hostile repository can still aim at a host on the user's own
+  network; the user who wants only this machine sets the endpoint to it and leaves the tier off elsewhere.
+- R1, scan coverage: the scan runs on the raw input and on the prompt, not only on the cleaned and truncated
+  text, so a secret in a cut or rewritten part stops the send. Parity with `shit privacy-scan`: the deny file
+  terms are applied, and an unusable deny file refuses.
 - Residual: secrets no pattern recognizes; a configured endpoint that is not private; cleartext on an opted-in
   LAN. These are the operator's settings and are documented as such.
 
@@ -298,11 +310,14 @@ Integrity
 - Residual: a plausible but wrong summary. Same rule as everywhere: verify against the digest and the saved file.
 
 Availability
-- Risk: a slow or dead endpoint stalls or breaks the command. Controls: total deadline and per-call socket
-  timeout (`timeout_seconds`, at most 300); byte caps on prompt and reply; one call per run, no retry loop; every
+- Risk: a slow or dead endpoint stalls or breaks the command. Controls: one wall-clock deadline for the whole
+  exchange (`timeout_seconds`, at most 300): a timer wakes whatever the call is blocked on (connect, send,
+  status line, headers, body), so a server that sends nothing, or one byte at a time, ends at the deadline plus
+  scheduling delay (R1; tests: stall after the headers, drip a body, drip the headers, never answer, each
+  within the limit plus 1.5 s); reads are 8 KiB; byte caps on prompt and reply; one call per run, no retry loop; every
   failure maps to a reason and the plain digest, never an exception to the user, never a false success.
-- A reply that trickles in is cut at the deadline between reads; a single read can wait up to the socket
-  timeout, so the worst case is about twice the setting (INFERRED from the implementation; not measured).
+- Name resolution is not covered by the deadline (the standard library cannot bound it); a literal address
+  avoids it. The test margin is not a measured guarantee on slow hosts.
 
 ### Out of scope for Stage 1
 
