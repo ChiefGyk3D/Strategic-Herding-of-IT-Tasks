@@ -195,6 +195,13 @@ class Calls(Base):
         short = self.serve(lambda req, srv: (200, {"Content-Length": "100"}, b"{}"))
         self.assertEqual(self.reason("x", settings(short.url)), "bad-response")
 
+    def test_a_socket_timeout_racing_the_deadline_is_a_timeout(self):
+        server = self.serve(lambda req, srv: reply())
+        with mock.patch(
+            "http.client.HTTPConnection.getresponse", side_effect=TimeoutError("t")
+        ):
+            self.assertEqual(self.reason("x", settings(server.url)), "timeout")
+
     def test_a_garbled_status_line_is_unreachable(self):
         class Garbage(socketserver.BaseRequestHandler):
             def handle(self):
@@ -282,18 +289,16 @@ class Calls(Base):
                 self.assertEqual(self.reason("x", settings(bad)), "endpoint-invalid")
 
     def test_cleartext_to_another_host_needs_an_explicit_opt_in(self):
+        env = {local_model.ENV_HOSTS: "192.0.2.7"}  # the user trusts this host
         guard = _netguard.NetGuard()
         guard.install()
         try:
-            self.assertEqual(
-                self.reason("x", settings("http://192.0.2.7:11434")), "cleartext-remote"
-            )
+            cfg = settings("http://192.0.2.7:11434")
+            self.assertEqual(self.reason("x", cfg, env=env), "cleartext-remote")
             self.assertEqual(guard.attempts, [])
             # The opt-in allows the attempt, which the guard records and refuses.
             with self.assertRaises(_netguard.NetworkAttempt):
-                local_model.generate(
-                    "x", settings("http://192.0.2.7:11434", allow_cleartext=True)
-                )
+                local_model.generate("x", dict(cfg, allow_cleartext=True), env=env)
             self.assertTrue(guard.attempts)
         finally:
             guard.uninstall()
@@ -426,35 +431,87 @@ class Screen(Base):
 
 
 class Trust(Base):
-    def test_a_public_or_named_endpoint_from_the_repo_is_not_trusted(self):
+    UNTRUSTED = (
+        "8.8.8.8",
+        "10.0.0.1",
+        "192.168.1.5",
+        "172.16.0.9",
+        "169.254.1.1",
+        "0.0.0.0",
+        "fe80::1",
+        "fc00::1",
+        "::",
+        "::ffff:10.0.0.1",
+        "::ffff:127.0.0.1",
+        "::ffff:7f00:1",
+        "::127.0.0.1",
+        "2002:7f00:1::1",
+        "2002::1",
+        "2001::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "64:ff9b::7f00:1",
+        "64:ff9b::a00:1",
+        "2130706433",
+        "0177.0.0.1",
+        "0x7f.0.0.1",
+        "0x7f000001",
+        "127.1",
+        "127.0.1",
+        "127.0.0.1.example.com",
+        "localhost.example.com",
+        "example.com",
+        "ollama.internal",
+    )
+
+    def test_only_this_machine_is_trusted_by_default(self):
+        for host in ("localhost", "LOCALHOST", "127.0.0.1", "127.5.5.5", "::1"):
+            with self.subTest(host=host):
+                self.assertTrue(local_model._trusted(host, {}))
+        for host in self.UNTRUSTED:
+            with self.subTest(host=host):
+                self.assertFalse(local_model._trusted(host, {}))
+                self.assertFalse(local_model._is_loopback(host))
+
+    def test_an_untrusted_endpoint_from_the_repo_is_refused_before_any_connection(self):
         guard = _netguard.NetGuard()
         guard.install()
         try:
-            for url in (
-                "http://8.8.8.8:11434",
-                "https://8.8.8.8",
-                "https://example.com",
-                "http://ollama.internal:11434",
-            ):
-                with self.subTest(url=url):
-                    cfg = settings(url, allow_cleartext=True)
-                    self.assertEqual(self.reason("x", cfg), "endpoint-not-trusted")
+            for host in self.UNTRUSTED:
+                shown = f"[{host}]" if ":" in host else host
+                for scheme in ("http", "https"):
+                    with self.subTest(host=host, scheme=scheme):
+                        cfg = settings(
+                            f"{scheme}://{shown}:11434", allow_cleartext=True
+                        )
+                        self.assertIn(
+                            self.reason("x", cfg),
+                            ("endpoint-not-trusted", "endpoint-invalid"),
+                        )
             self.assertEqual(guard.attempts, [])
         finally:
             guard.uninstall()
 
-    def test_this_machine_and_private_addresses_are_trusted(self):
-        for url in (
-            "http://localhost:1",
-            "http://127.0.0.1:1",
-            "http://[::1]:1",
-            "http://10.1.2.3:1",
-            "http://192.168.1.5:1",
-            "http://172.16.0.9:1",
-        ):
+    def test_this_machine_is_trusted_in_an_endpoint(self):
+        for url in ("http://localhost:1", "http://127.0.0.1:1", "http://[::1]:1"):
             with self.subTest(url=url):
                 reason = self.reason("x", settings(url, timeout_seconds=1))
-                self.assertNotEqual(reason, "endpoint-not-trusted")
+                self.assertNotIn(reason, ("endpoint-not-trusted", "endpoint-invalid"))
+
+    def test_listing_is_exact_and_does_not_widen_to_another_spelling(self):
+        env = {local_model.ENV_HOSTS: "10.0.0.1, [2001:db8::5], Other.Example"}
+        for host in ("10.0.0.1", "2001:db8::5", "other.example", "OTHER.example"):
+            with self.subTest(host=host):
+                self.assertTrue(local_model._trusted(host, env))
+        for host in (
+            "::ffff:10.0.0.1",
+            "10.0.0.2",
+            "0x0a000001",
+            "167772161",
+            "sub.other.example",
+            "2001:db8::6",
+        ):
+            with self.subTest(host=host):
+                self.assertFalse(local_model._trusted(host, env))
 
     def test_the_user_can_list_a_host_outside_the_repository(self):
         env = {local_model.ENV_HOSTS: " Other.example , ollama.internal"}

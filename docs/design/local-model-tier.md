@@ -290,12 +290,15 @@ Confidentiality
   redirect followed, no credential attached, so text cannot be bounced to a third party by a server or an
   environment variable.
 - R1, repository-controlled settings: `config.toml` can sit in a repository, so a hostile repository could name
-  an endpoint that collects captured output. The endpoint host must be this machine or a literal private-range
-  address; any other host (every name, every public address) is refused (`endpoint-not-trusted`) unless the user
-  lists it in `SHIT_LOCAL_MODEL_HOSTS`, an environment variable outside the repository (the same trust model as
-  `SHIT_DENY_FILE`; SHIT has no user-level config file yet, so the environment is the user-scoped place).
-  Residual: a private-range address is trusted, so a hostile repository can still aim at a host on the user's own
-  network; the user who wants only this machine sets the endpoint to it and leaves the tier off elsewhere.
+  an endpoint that collects captured output. Only this machine is trusted by default: the name `localhost`, an
+  IPv4 address in 127.0.0.0/8, or exactly `::1`. Every other host is refused (`endpoint-not-trusted`) unless the
+  user lists it in `SHIT_LOCAL_MODEL_HOSTS`, an environment variable outside the repository (the same trust
+  model as `SHIT_DENY_FILE`; SHIT has no user-level config file yet, so the environment is the user-scoped
+  place). That includes private-range addresses and every other name. IPv6 forms that carry an IPv4 address
+  (IPv4-mapped, 6to4, Teredo, NAT64) are never loopback, and IPv4 spellings the standard library does not
+  accept (decimal, octal, hex, short forms) are treated as names, so none of them passes as this machine. The
+  list matches exactly (addresses compare in normalised form) and a listing never covers another spelling of
+  the same address. Residual: a host the user listed is trusted for every repository they work in.
 - R1, scan coverage: the scan runs on the raw input and on the prompt, not only on the cleaned and truncated
   text, so a secret in a cut or rewritten part stops the send. Parity with `shit privacy-scan`: the deny file
   terms are applied, and an unusable deny file refuses.

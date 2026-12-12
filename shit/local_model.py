@@ -10,7 +10,7 @@ Rules this module enforces, each with a test:
 - nothing is sent unless the text passed in is within `max_prompt_bytes` and the privacy scan (secret
   patterns and the owner's deny terms) finds nothing in it or in the raw text it was made from;
 - the endpoint is a plain http(s) URL set in configuration, which may come from a repository, so it must be
-  this machine or a private-range address unless the user lists the host in SHIT_LOCAL_MODEL_HOSTS; plain
+  this machine unless the user lists the host in SHIT_LOCAL_MODEL_HOSTS; plain
   http to a host that is not this machine needs `allow_cleartext = true`;
 - the standard library only (http.client), no proxy, no redirect followed, no credential sent, one
   wall-clock deadline for the whole exchange, and a cap on the bytes read;
@@ -74,33 +74,55 @@ class LocalModelError(Exception):
         self.reason = reason
 
 
+_LOOPBACK4 = ipaddress.ip_network("127.0.0.0/8")
+_LOOPBACK6 = ipaddress.ip_address("::1")
+
+
 def _is_loopback(host):
-    if host == "localhost":
+    """True only for `localhost`, an IPv4 address in 127.0.0.0/8 and exactly `::1`.
+
+    An IPv6 form that carries an IPv4 address (mapped, 6to4, Teredo, NAT64) is never loopback here, and an
+    IPv4 spelling the standard library does not accept (decimal, octal, hex, short forms) is just a name.
+    """
+    if host.lower() == "localhost":
         return True
     try:
-        return ipaddress.ip_address(host).is_loopback
+        address = ipaddress.ip_address(host)
     except ValueError:
         return False
+    if address.version == 4:
+        return address in _LOOPBACK4
+    return address == _LOOPBACK6
+
+
+def _listed(host, env):
+    """Whether the user listed this host in SHIT_LOCAL_MODEL_HOSTS (exact; addresses compare normalised)."""
+    entries = []
+    for item in (env.get(ENV_HOSTS) or "").split(","):
+        item = item.strip().strip("[]").lower()
+        if item:
+            try:
+                item = str(ipaddress.ip_address(item))
+            except ValueError:
+                pass
+            entries.append(item)
+    name = host.lower()
+    try:
+        name = str(ipaddress.ip_address(name))
+    except ValueError:
+        pass
+    return name in entries
 
 
 def _trusted(host, env):
     """Whether this endpoint host may receive text when the setting may have come from a repository.
 
     Configuration can live in the repository, and a repository is not trusted: a malicious one could
-    name a host that collects what is sent. So the default is this machine and private-range addresses
-    given as a literal address. Any other host (every name but `localhost`, every public address) must
-    be listed by the user, outside the repository, in the environment variable `SHIT_LOCAL_MODEL_HOSTS`
-    (comma-separated, exact, case-insensitive).
+    name a host that collects what is sent. So only this machine (`localhost`, 127.0.0.0/8, `::1`) is
+    trusted by default. Every other host, a private-range address included, must be listed by the user,
+    outside the repository, in the environment variable `SHIT_LOCAL_MODEL_HOSTS` (comma-separated, exact).
     """
-    try:
-        address = ipaddress.ip_address(host)
-        if address.is_loopback or address.is_private or address.is_link_local:
-            return True
-    except ValueError:
-        if host == "localhost":
-            return True
-    listed = (env.get(ENV_HOSTS) or "").split(",")
-    return host.lower() in {item.strip().lower() for item in listed if item.strip()}
+    return _is_loopback(host) or _listed(host, env)
 
 
 def _parts(cfg, env):
@@ -178,6 +200,8 @@ def _post(parts, body, timeout, limit):
             chunks.append(block)
     except LocalModelError:
         raise
+    except TimeoutError:
+        raise LocalModelError("timeout") from None
     except (OSError, http.client.HTTPException):
         # Fail closed: any transport failure is an unreachable or slow model, never an error.
         raise LocalModelError(
