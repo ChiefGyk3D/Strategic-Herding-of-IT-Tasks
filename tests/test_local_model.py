@@ -108,9 +108,16 @@ class Base(unittest.TestCase):
         os.environ.pop("SHIT_DENY_FILE", None)
         os.environ.pop(local_model.ENV_HOSTS, None)
 
+    def trust(self, url):
+        """The user lists this exact host and port in their environment (the only way to trust one)."""
+        entry = url.split("//", 1)[1].split("/", 1)[0]
+        current = os.environ.get(local_model.ENV_HOSTS)
+        os.environ[local_model.ENV_HOSTS] = f"{current},{entry}" if current else entry
+
     def serve(self, script):
         server = FakeServer(script)
         self.addCleanup(server.close)
+        self.trust(server.url)
         return server
 
     def reason(self, prompt, cfg, **kw):
@@ -225,6 +232,7 @@ class Calls(Base):
 
         self.addCleanup(close)
         url = f"http://127.0.0.1:{server.server_address[1]}"
+        self.trust(url)
         self.assertEqual(self.reason("x", settings(url)), "unreachable")
 
     def test_slow_server_times_out(self):
@@ -240,6 +248,7 @@ class Calls(Base):
         server = FakeServer(lambda req, srv: reply())
         url = server.url
         server.close()
+        self.trust(url)
         self.assertEqual(self.reason("x", settings(url)), "unreachable")
 
     def test_malformed_replies_are_refused(self):
@@ -292,7 +301,7 @@ class Calls(Base):
                 self.assertEqual(self.reason("x", settings(bad)), "endpoint-invalid")
 
     def test_cleartext_to_another_host_needs_an_explicit_opt_in(self):
-        env = {local_model.ENV_HOSTS: "192.0.2.7"}  # the user trusts this host
+        env = {local_model.ENV_HOSTS: "192.0.2.7:11434"}  # the user trusts this host and port
         guard = _netguard.NetGuard()
         guard.install()
         try:
@@ -341,6 +350,7 @@ class Deadline(Base):
     MARGIN = 1.5
 
     def timed(self, url):
+        self.trust(url)
         start = time.monotonic()
         reason = self.reason("x", settings(url, timeout_seconds=self.LIMIT))
         return reason, time.monotonic() - start
@@ -466,14 +476,68 @@ class Trust(Base):
         "ollama.internal",
     )
 
-    def test_only_this_machine_is_trusted_by_default(self):
+    def test_nothing_is_trusted_by_default_not_even_this_machine(self):
         for host in ("localhost", "LOCALHOST", "127.0.0.1", "127.5.5.5", "::1"):
             with self.subTest(host=host):
-                self.assertTrue(local_model._trusted(host, {}))
+                self.assertTrue(local_model._is_loopback(host))
+                self.assertFalse(local_model._trusted(host, 11434, {}))
         for host in self.UNTRUSTED:
             with self.subTest(host=host):
-                self.assertFalse(local_model._trusted(host, {}))
+                self.assertFalse(local_model._trusted(host, 11434, {}))
                 self.assertFalse(local_model._is_loopback(host))
+
+    def test_loopback_is_trusted_only_for_the_exact_host_and_port_listed(self):
+        env = {local_model.ENV_HOSTS: "127.0.0.1:11434, localhost:8080, [::1]:9000"}
+        for host, port in (("127.0.0.1", 11434), ("localhost", 8080), ("::1", 9000)):
+            with self.subTest(host=host, port=port):
+                self.assertTrue(local_model._trusted(host, port, env))
+        for host, port in (
+            ("127.0.0.1", 11435),  # another port on the listed host
+            ("127.0.0.1", 80),
+            ("127.0.0.2", 11434),  # another loopback address
+            ("localhost", 11434),  # the name is not the address it maps to
+            ("127.0.0.1", 8080),
+            ("::1", 11434),
+            ("localhost", 9000),
+        ):
+            with self.subTest(host=host, port=port):
+                self.assertFalse(local_model._trusted(host, port, env))
+
+    def test_an_unlisted_loopback_port_is_refused_before_any_connection(self):
+        server = self.serve(lambda req, srv: reply())
+        other = self.serve(lambda req, srv: reply())
+        os.environ[local_model.ENV_HOSTS] = other.url.split("//", 1)[1]
+        self.assertEqual(
+            self.reason("x", settings(server.url)), "endpoint-not-trusted"
+        )
+        self.assertEqual(server.requests, [])
+        os.environ.pop(local_model.ENV_HOSTS)
+        self.assertEqual(
+            self.reason("x", settings(server.url)), "endpoint-not-trusted"
+        )
+        self.assertEqual(server.requests, [])
+
+    def test_malformed_listing_entries_trust_nothing(self):
+        for entry in (
+            "127.0.0.1",  # no port
+            "127.0.0.1:",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:-1",
+            "127.0.0.1:1e3",
+            "::1:11434",  # an IPv6 address needs brackets
+            "[::1]",
+            "[::1]11434",
+            "localhost",
+            ":11434",
+            "*:11434",
+            "127.0.0.1/8:11434",
+        ):
+            with self.subTest(entry=entry):
+                env = {local_model.ENV_HOSTS: entry}
+                for host in ("127.0.0.1", "localhost", "::1"):
+                    for port in (1, 80, 11434, 65535):
+                        self.assertFalse(local_model._trusted(host, port, env))
 
     def test_an_untrusted_endpoint_from_the_repo_is_refused_before_any_connection(self):
         guard = _netguard.NetGuard()
@@ -494,17 +558,20 @@ class Trust(Base):
         finally:
             guard.uninstall()
 
-    def test_this_machine_is_trusted_in_an_endpoint(self):
+    def test_this_machine_works_in_an_endpoint_once_the_user_lists_it(self):
         for url in ("http://localhost:1", "http://127.0.0.1:1", "http://[::1]:1"):
             with self.subTest(url=url):
+                self.trust(url)
                 reason = self.reason("x", settings(url, timeout_seconds=1))
                 self.assertNotIn(reason, ("endpoint-not-trusted", "endpoint-invalid"))
 
     def test_listing_is_exact_and_only_for_ip_literals(self):
-        env = {local_model.ENV_HOSTS: "10.0.0.1, [2001:db8::5], Other.Example"}
+        env = {
+            local_model.ENV_HOSTS: "10.0.0.1:11434, [2001:db8::5]:11434, Other.Example:11434"
+        }
         for host in ("10.0.0.1", "2001:db8::5"):
             with self.subTest(host=host):
-                self.assertTrue(local_model._trusted(host, env))
+                self.assertTrue(local_model._trusted(host, 11434, env))
         for host in (
             "other.example",
             "OTHER.example",
@@ -516,10 +583,11 @@ class Trust(Base):
             "2001:db8::6",
         ):
             with self.subTest(host=host):
-                self.assertFalse(local_model._trusted(host, env))
+                self.assertFalse(local_model._trusted(host, 11434, env))
+        self.assertFalse(local_model._trusted("10.0.0.1", 11435, env))
 
     def test_the_user_can_list_an_address_outside_the_repository(self):
-        env = {local_model.ENV_HOSTS: "192.0.2.9"}
+        env = {local_model.ENV_HOSTS: "192.0.2.9:11434"}
         cfg = settings("https://192.0.2.9:11434", timeout_seconds=1)
         guard = _netguard.NetGuard()
         guard.install()
@@ -560,6 +628,7 @@ class Lookup(Base):
         calls = self.lookups()
         server = self.serve(lambda req, srv: reply())
         port = server.url.rsplit(":", 1)[1]
+        self.trust(f"http://localhost:{port}")
         cfg = settings(f"http://localhost:{port}", timeout_seconds=2)
         for _ in range(3):  # the hostile resolver would answer differently each time
             self.assertTrue(local_model.generate("x", cfg))
@@ -569,7 +638,7 @@ class Lookup(Base):
 
     def test_a_listed_name_is_refused_without_any_lookup(self):
         calls = self.lookups()
-        env = {local_model.ENV_HOSTS: "slow.example, 192.0.2.9"}
+        env = {local_model.ENV_HOSTS: "slow.example:11434, 192.0.2.9:11434"}
         start = time.monotonic()
         for scheme in ("http", "https"):
             cfg = settings(f"{scheme}://slow.example:11434", allow_cleartext=True)
@@ -604,7 +673,7 @@ class Tls(Base):
         self.addCleanup(server.close)
         return server
 
-    def trust(self, cert):
+    def trust_cert(self, cert):
         patch = mock.patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)})
         patch.start()
         self.addCleanup(patch.stop)
@@ -612,16 +681,18 @@ class Tls(Base):
     def test_a_localhost_certificate_verifies_for_localhost(self):
         cert, key = self.make_cert("DNS:localhost")
         server = self.tls_server(cert, key)
-        self.trust(cert)
+        self.trust_cert(cert)
         port = server.url.rsplit(":", 1)[1]
+        self.trust(f"http://localhost:{port}")
         cfg = settings(f"https://localhost:{port}", timeout_seconds=3)
         self.assertEqual(local_model.generate("x", cfg), "over tls")
 
     def test_a_certificate_for_another_name_is_still_refused(self):
         cert, key = self.make_cert("DNS:other.example")
         server = self.tls_server(cert, key)
-        self.trust(cert)
+        self.trust_cert(cert)
         port = server.url.rsplit(":", 1)[1]
+        self.trust(f"http://localhost:{port}")
         cfg = settings(f"https://localhost:{port}", timeout_seconds=3)
         self.assertEqual(self.reason("x", cfg), "unreachable")
         self.assertEqual(server.requests, [])
@@ -629,11 +700,11 @@ class Tls(Base):
     def test_a_listed_address_is_verified_against_the_address(self):
         cert, key = self.make_cert("DNS:localhost")
         server = self.tls_server(cert, key)
-        self.trust(cert)
+        self.trust_cert(cert)
         port = server.url.rsplit(":", 1)[1]
         env = {
-            local_model.ENV_HOSTS: "127.0.0.1"
-        }  # loopback needs no listing; the address is checked as is
+            local_model.ENV_HOSTS: f"127.0.0.1:{port}"
+        }  # listed by the user; the address is checked as is
         cfg = settings(f"https://127.0.0.1:{port}", timeout_seconds=3)
         self.assertEqual(self.reason("x", cfg, env=env), "unreachable")
         self.assertEqual(server.requests, [])
@@ -709,6 +780,91 @@ class Schema(unittest.TestCase):
             ("https", "::1", 443, "/ollama"),
         )
         self.assertIsNone(config.parse_endpoint("http://host/a b"))
+
+
+class Resolve(unittest.TestCase):
+    """Trust-granting settings come only from the user's environment; a repository's values are ignored."""
+
+    def section(self, **over):
+        base = dict(config.parse(GOOD)["local_model"], model="example-model")
+        base.update(over)
+        return base
+
+    def test_off_by_default_and_nothing_to_report(self):
+        self.assertEqual(local_model.resolve(self.section(), {}), (None, ()))
+        self.assertEqual(local_model.resolve(config.parse(GOOD)["local_model"], {}), (None, ()))
+
+    def test_a_repository_cannot_enable_the_tier_or_choose_the_endpoint(self):
+        repo = self.section(
+            enabled=True, endpoint="http://127.0.0.1:9", allow_cleartext=True
+        )
+        found, ignored = local_model.resolve(repo, {})
+        self.assertIsNone(found)
+        self.assertEqual(ignored, ("enabled", "endpoint", "allow_cleartext"))
+        # Each key on its own is reported too.
+        for key, value in (
+            ("enabled", True),
+            ("endpoint", "http://127.0.0.1:9"),
+            ("allow_cleartext", True),
+        ):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    local_model.resolve(self.section(**{key: value}), {}),
+                    (None, (key,)),
+                )
+
+    def test_the_user_settings_win_and_the_repository_values_are_not_used(self):
+        env = {
+            local_model.ENV_ENABLED: "1",
+            local_model.ENV_ENDPOINT: "http://192.0.2.7:11434",
+        }
+        repo = self.section(
+            enabled=True, endpoint="http://127.0.0.1:9", allow_cleartext=True
+        )
+        found, ignored = local_model.resolve(repo, env)
+        self.assertEqual(found["endpoint"], "http://192.0.2.7:11434")
+        self.assertIs(found["enabled"], True)
+        self.assertIs(found["allow_cleartext"], False)  # the user did not opt in
+        self.assertEqual(ignored, ("enabled", "endpoint", "allow_cleartext"))
+        env[local_model.ENV_CLEARTEXT] = "1"
+        self.assertIs(local_model.resolve(self.section(), env)[0]["allow_cleartext"], True)
+
+    def test_only_an_exact_one_enables_the_tier(self):
+        for value in ("", "0", "true", "yes", "on", "11", " 1"):
+            with self.subTest(value=value):
+                env = {local_model.ENV_ENABLED: value, local_model.ENV_ENDPOINT: "http://[::1]:1"}
+                self.assertIsNone(local_model.resolve(self.section(), env)[0])
+                env = {local_model.ENV_ENABLED: "1", local_model.ENV_CLEARTEXT: value}
+                self.assertIs(
+                    local_model.resolve(self.section(), env)[0]["allow_cleartext"],
+                    False,
+                )
+
+    def test_the_repository_still_chooses_the_model_and_the_limits(self):
+        env = {local_model.ENV_ENABLED: "1", local_model.ENV_ENDPOINT: "http://[::1]:1"}
+        found, ignored = local_model.resolve(
+            self.section(model="other-model", timeout_seconds=7, max_prompt_bytes=100),
+            env,
+        )
+        self.assertEqual(
+            (found["model"], found["timeout_seconds"], found["max_prompt_bytes"]),
+            ("other-model", 7, 100),
+        )
+        self.assertEqual(ignored, ())
+
+    def test_enabled_without_a_model_sends_nothing(self):
+        env = {local_model.ENV_ENABLED: "1", local_model.ENV_ENDPOINT: "http://[::1]:1"}
+        self.assertIsNone(local_model.resolve(config.parse(GOOD)["local_model"], env)[0])
+
+    def test_an_endpoint_the_user_did_not_list_is_still_refused(self):
+        env = {local_model.ENV_ENABLED: "1", local_model.ENV_ENDPOINT: "http://127.0.0.1:9"}
+        found, _ = local_model.resolve(self.section(), env)
+        with self.assertRaises(local_model.LocalModelError) as caught:
+            local_model.generate("x", found, env=env)
+        self.assertEqual(caught.exception.reason, "endpoint-not-trusted")
+
+    def test_the_reason_is_part_of_the_closed_set(self):
+        self.assertIn("repo-settings-ignored", local_model.REASONS)
 
 
 class Boundaries(unittest.TestCase):

@@ -317,12 +317,30 @@ def _local_summary(summarize, lines, cap, fall_back):
 
 
 def _settings(proj, data=None, root=None):
-    """The digest settings and the local-model call (None unless the tier is enabled in configuration)."""
+    """The digest settings and the local-model call (None unless the user enabled the tier).
+
+    The trust-granting local-model settings (enabled, endpoint, allow_cleartext) come only from the user's
+    environment (`local_model.resolve`); the repository's config may name the model and the limits. When a
+    repository sets any of those keys they are ignored, and in local mode a fixed line on standard error
+    says which keys, and the header says `fallback=repo-settings-ignored` unless the user enabled the tier.
+    """
     found = config.read_in(proj)
     if not found:
         return config.DEFAULTS["digest"], None
-    local = found["local_model"]
-    if not local["enabled"]:
+    local, ignored = local_model.resolve(found["local_model"])
+    if ignored and found["digest"]["mode"] == "local":
+        sys.stderr.write(
+            "shit-digest: ignored repository [local_model] settings: "
+            + ", ".join(ignored)
+            + " (set them in your environment, docs/local-models.md)\n"
+        )
+    if local is None:
+        if ignored:
+
+            def refuse(prompt):
+                raise local_model.LocalModelError("repo-settings-ignored")
+
+            return found["digest"], refuse
         return found["digest"], None
     # The raw input and the project root go along so the model call scans what the digest was made from.
     return found["digest"], lambda prompt: local_model.generate(

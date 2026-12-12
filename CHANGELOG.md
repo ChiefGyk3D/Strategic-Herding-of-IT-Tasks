@@ -1,6 +1,7 @@
 # Changelog
 
 - Add the optional local model tier: a bounded, fail-closed standard-library client for an Ollama-compatible endpoint (`[local_model]`, off by default), used by `shit digest` mode `local`; any refusal or failure gives the deterministic digest with `requested=local fallback=REASON` in the header.
+- Local model tier: the settings that grant trust now come only from the user's environment, not from a repository's `config.toml`: `SHIT_LOCAL_MODEL_ENABLED=1`, `SHIT_LOCAL_MODEL_ENDPOINT`, `SHIT_LOCAL_MODEL_HOSTS` (exact `host:port` entries, loopback no longer trusted by default) and `SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT=1`. A repository that sets `enabled`, `endpoint` or `allow_cleartext` is ignored with a note on standard error and `fallback=repo-settings-ignored`; its model name and limits still apply.
 - Stop transient confinement refusals when two connections open the store at once (a sidecar unlinked mid-stat, a reused descriptor number).
 - Add the optional text guard hook: long issue and pull request text needs a local-model run earlier in the turn or an allowed opt-out line, with the limit, command names and allowlist as settings.
 - Add `shit digest`: reads captured output on standard input, saves the full text privately and prints a capped, framed deterministic digest (digest_mode local falls back until the local client exists).

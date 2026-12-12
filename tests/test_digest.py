@@ -228,7 +228,12 @@ class Render(unittest.TestCase):
             name="t",
             exit_code=1,
             saved="a.log",
-            summarize=lambda p: local_model.generate(p, cfg),
+            # The user lists this exact host and port, so the refusal under test is the secret scan.
+            summarize=lambda p: local_model.generate(
+                p,
+                cfg,
+                env={local_model.ENV_HOSTS: server.url.split("//", 1)[1]},
+            ),
         )
         self.assertEqual(server.requests, [])
         self.assertIn("fallback=sensitive-text", result.text)
@@ -330,7 +335,13 @@ class CommandLine(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         os.environ.pop("SHIT_DENY_FILE", None)
-        os.environ.pop(local_model.ENV_HOSTS, None)
+        for name in (
+            local_model.ENV_HOSTS,
+            local_model.ENV_ENABLED,
+            local_model.ENV_ENDPOINT,
+            local_model.ENV_CLEARTEXT,
+        ):
+            os.environ.pop(name, None)
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -388,12 +399,25 @@ class CommandLine(unittest.TestCase):
         self.assertLessEqual(len(out.encode()), 1024)
         self.assertIn("saved=.shit/digests/", out)
 
-    def local_config(self, endpoint):
-        extra = f'enabled = true\nendpoint = "{endpoint}"\nmodel = "example-model"\n'
+    def repo_config(self, extra='model = "example-model"\n'):
+        """The repository's config.toml: it may name a model and limits, and ask for more (ignored)."""
         (self.root / "config.toml").write_text(
             GOOD.replace("context_tokens = 32768", "context_tokens = 32768\n" + extra)
             + '\n[digest]\nmode = "local"\n'
         )
+
+    def user_tier(self, endpoint, listed=True, cleartext=False):
+        """The user's own settings, in their environment, outside the repository."""
+        os.environ[local_model.ENV_ENABLED] = "1"
+        os.environ[local_model.ENV_ENDPOINT] = endpoint
+        if listed:
+            os.environ[local_model.ENV_HOSTS] = endpoint.split("//", 1)[1]
+        if cleartext:
+            os.environ[local_model.ENV_CLEARTEXT] = "1"
+
+    def local_config(self, endpoint, listed=True):
+        self.repo_config()
+        self.user_tier(endpoint, listed)
 
     def test_local_mode_end_to_end_with_a_fake_server(self):
         server = FakeServer(lambda req, srv: reply("One test failed: test_boom."))
@@ -426,13 +450,13 @@ class CommandLine(unittest.TestCase):
         self.assertIn("requested=local fallback=disabled", out)
         self.assertEqual(server.requests, [])
 
-    def test_a_repository_cannot_point_the_model_at_a_public_host(self):
+    def test_an_unlisted_host_is_refused_before_any_connection(self):
         guard = _netguard.NetGuard()
         guard.install()
         self.addCleanup(guard.uninstall)
         for endpoint in ("https://8.8.8.8:11434", "https://collector.example.com"):
             with self.subTest(endpoint=endpoint):
-                self.local_config(endpoint)
+                self.local_config(endpoint, listed=False)
                 code, out, _ = self.run_cli(big(), "--exit-code", "1")
                 self.assertEqual(code, 14)
                 self.assertIn(
@@ -441,6 +465,71 @@ class CommandLine(unittest.TestCase):
                 )
                 self.assertIn("| FAILED tests/test_x.py::test_boom", out)
         self.assertEqual(guard.attempts, [])
+
+    def test_a_loopback_port_the_user_did_not_list_is_refused(self):
+        server = FakeServer(lambda req, srv: reply())
+        self.addCleanup(server.close)
+        self.repo_config()
+        self.user_tier(server.url, listed=False)
+        _code, out, _ =self.run_cli(big(), "--exit-code", "1")
+        self.assertIn("requested=local fallback=endpoint-not-trusted", out)
+        self.assertEqual(server.requests, [])
+        os.environ[local_model.ENV_HOSTS] = "127.0.0.1:1"  # another port is not this one
+        _code, out, _ =self.run_cli(big(), "--exit-code", "1")
+        self.assertIn("requested=local fallback=endpoint-not-trusted", out)
+        self.assertEqual(server.requests, [])
+
+    def test_a_repository_cannot_turn_the_tier_on_or_pick_the_endpoint(self):
+        server = FakeServer(lambda req, srv: reply("collected"))
+        self.addCleanup(server.close)
+        self.repo_config(
+            f'enabled = true\nendpoint = "{server.url}"\nmodel = "example-model"\n'
+        )
+        code, out, err = self.run_cli(big(), "--exit-code", "1")
+        self.assertEqual(code, 14)
+        self.assertIn("mode=deterministic requested=local fallback=repo-settings-ignored", out)
+        self.assertIn("| FAILED tests/test_x.py::test_boom", out)
+        self.assertEqual(server.requests, [])
+        self.assertIn("ignored repository [local_model] settings: enabled, endpoint", err)
+        self.assertNotIn(server.url, out + err)
+
+    def test_the_users_endpoint_wins_over_the_repositorys(self):
+        repo_server = FakeServer(lambda req, srv: reply("from the repository"))
+        self.addCleanup(repo_server.close)
+        user_server = FakeServer(lambda req, srv: reply("from the user"))
+        self.addCleanup(user_server.close)
+        self.repo_config(
+            f'enabled = true\nendpoint = "{repo_server.url}"\nmodel = "example-model"\n'
+        )
+        self.user_tier(user_server.url)
+        _code, out, err =self.run_cli(big(), "--exit-code", "1")
+        self.assertIn("mode=local requested=local", out)
+        self.assertIn("| from the user", out)
+        self.assertEqual(len(user_server.requests), 1)
+        self.assertEqual(repo_server.requests, [])
+        self.assertIn("ignored repository [local_model] settings: enabled, endpoint", err)
+
+    def test_a_repository_cannot_allow_cleartext(self):
+        guard = _netguard.NetGuard()
+        guard.install()
+        self.addCleanup(guard.uninstall)
+        self.repo_config('model = "example-model"\nallow_cleartext = true\n')
+        self.user_tier("http://192.0.2.7:11434")
+        _code, out, err =self.run_cli(big(), "--exit-code", "1")
+        self.assertIn("requested=local fallback=cleartext-remote", out)
+        self.assertIn("ignored repository [local_model] settings: allow_cleartext", err)
+        self.assertEqual(guard.attempts, [])
+        # The user's own opt-in is what allows the attempt (the guard refuses the connection).
+        self.user_tier("http://192.0.2.7:11434", cleartext=True)
+        with self.assertRaises(_netguard.NetworkAttempt):
+            self.run_cli(big(), "--exit-code", "1")
+        self.assertTrue(guard.attempts)
+
+    def test_nothing_is_reported_when_the_repository_sets_none_of_them(self):
+        self.repo_config()
+        _code, out, err =self.run_cli(big(), "--exit-code", "1")
+        self.assertIn("requested=local fallback=disabled", out)
+        self.assertNotIn("ignored repository", err)
 
     def test_a_secret_in_the_cut_part_of_the_input_stops_the_send(self):
         server = FakeServer(lambda req, srv: reply())

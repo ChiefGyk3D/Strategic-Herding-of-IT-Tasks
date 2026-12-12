@@ -9,10 +9,12 @@ Rules this module enforces, each with a test:
 
 - nothing is sent unless the text passed in is within `max_prompt_bytes` and the privacy scan (secret
   patterns and the owner's deny terms) finds nothing in it or in the raw text it was made from;
-- the endpoint is a plain http(s) URL set in configuration, which may come from a repository, so it must be
-  this machine unless the user lists its IP address in SHIT_LOCAL_MODEL_HOSTS; names are never looked up
-  (`localhost` is the literal 127.0.0.1) and any other name is refused; plain
-  http to a host that is not this machine needs `allow_cleartext = true`;
+- the settings that grant trust (turning the tier on, the endpoint, the list of trusted host:port pairs and
+  the cleartext opt-in) come only from the user's environment (`resolve`); the same keys in a repository's
+  config.toml are ignored and reported. The endpoint must be a plain http(s) URL whose exact host and port
+  the user listed in SHIT_LOCAL_MODEL_HOSTS (this machine is not trusted by default, not even loopback);
+  names are never looked up (`localhost` is the literal 127.0.0.1) and any other name is refused; plain
+  http to a host that is not this machine needs the user's cleartext opt-in;
 - the standard library only (http.client), no proxy, no redirect followed, no credential sent, one
   wall-clock deadline for the whole exchange, and a cap on the bytes read;
 - the reply is parsed with the shared model-output validator and the text with its dangerous-text rules,
@@ -33,6 +35,7 @@ from .errors import ShitError
 
 REASONS = (
     "disabled",
+    "repo-settings-ignored",
     "prompt-too-large",
     "sensitive-text",
     "endpoint-invalid",
@@ -49,6 +52,11 @@ REASONS = (
 )
 PATH = "/api/generate"
 ENV_HOSTS = "SHIT_LOCAL_MODEL_HOSTS"
+ENV_ENABLED = "SHIT_LOCAL_MODEL_ENABLED"
+ENV_ENDPOINT = "SHIT_LOCAL_MODEL_ENDPOINT"
+ENV_CLEARTEXT = "SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT"
+# [local_model] keys that grant trust: read only from the user's environment, ignored in a repository.
+TRUST_KEYS = ("enabled", "endpoint", "allow_cleartext")
 READ_SIZE = 8192
 _CHARS_PER_TOKEN = (
     8  # generous: a longer reply than this many characters per allowed token is refused
@@ -96,35 +104,82 @@ def _is_loopback(host):
     return address == _LOOPBACK6
 
 
-def _listed(host, env):
-    """Whether the user listed this IP address in SHIT_LOCAL_MODEL_HOSTS (exact, normalised).
+def _entry(item):
+    """One SHIT_LOCAL_MODEL_HOSTS entry as (host, port), or None.
 
-    Names are never listable: a name has to be looked up, and the lookup can change between the check and
-    the connection, or hang. Entries that are not IP literals are ignored.
+    The form is `host:port` or `[ipv6]:port`; the host is an IP literal or exactly `localhost`, and the port
+    is explicit. Anything else (a name, no port, a bad port) is ignored.
     """
+    item = item.strip()
+    if item.startswith("["):
+        host, bracket, rest = item[1:].partition("]")
+        port = rest[1:] if bracket and rest.startswith(":") else ""
+    else:
+        host, _, port = item.rpartition(":")
+        if ":" in host:  # an IPv6 address must be in brackets
+            return None
+    if not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+        return None
+    if host.lower() == "localhost":
+        return "localhost", int(port)
     try:
-        wanted = ipaddress.ip_address(host)
+        return str(ipaddress.ip_address(host)), int(port)
     except ValueError:
-        return False
-    for item in (env.get(ENV_HOSTS) or "").split(","):
-        try:
-            if ipaddress.ip_address(item.strip().strip("[]")) == wanted:
-                return True
-        except ValueError:
-            continue
-    return False
+        return None
 
 
-def _trusted(host, env):
-    """Whether this endpoint host may receive text when the setting may have come from a repository.
+def _listed(host, port, env):
+    """Whether the user listed exactly this host and port in SHIT_LOCAL_MODEL_HOSTS (normalised).
 
-    Configuration can live in the repository, and a repository is not trusted: a malicious one could
-    name a host that collects what is sent. So only this machine (`localhost`, 127.0.0.0/8, `::1`) is
-    trusted by default. Any other host must be an IP literal that the user listed, outside the
-    repository, in the environment variable `SHIT_LOCAL_MODEL_HOSTS` (comma-separated, exact).
-    The one name accepted is `localhost`, and it is never looked up (see `_parts`).
+    Names are never listable except `localhost`: any other name has to be looked up, and the lookup can
+    change between the check and the connection, or hang.
     """
-    return _is_loopback(host) or _listed(host, env)
+    if host.lower() == "localhost":
+        wanted = "localhost"
+    else:
+        try:
+            wanted = str(ipaddress.ip_address(host))
+        except ValueError:
+            return False
+    return any(
+        _entry(item) == (wanted, port)
+        for item in (env.get(ENV_HOSTS) or "").split(",")
+    )
+
+
+def _trusted(host, port, env):
+    """Whether this endpoint may receive text: only the exact host and port the user listed.
+
+    Trust is granted by the user's environment variable `SHIT_LOCAL_MODEL_HOSTS` (comma-separated
+    `host:port` entries, exact), never by a repository and never by default: not even this machine, since
+    any loopback port may be some other service. The one name accepted is `localhost`, and it is never
+    looked up (see `_parts`).
+    """
+    return _listed(host, port, env)
+
+
+def resolve(section, env=None):
+    """The effective local-model settings, with the trust-granting keys taken only from the environment.
+
+    `section` is the validated `[local_model]` table, which may come from a repository. Its model name and
+    limits are used; `enabled`, `endpoint` and `allow_cleartext` are not. They come from the user's
+    environment (SHIT_LOCAL_MODEL_ENABLED=1, SHIT_LOCAL_MODEL_ENDPOINT, SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT=1),
+    and the trusted host list from SHIT_LOCAL_MODEL_HOSTS (see `_trusted`).
+
+    Returns (settings, ignored): `settings` is None unless the user enabled the tier and the table names a
+    model; `ignored` lists the trust keys the repository set to something other than the default (their
+    values are never used or echoed).
+    """
+    env = os.environ if env is None else env
+    defaults = config.DEFAULTS["local_model"]
+    ignored = tuple(key for key in TRUST_KEYS if section.get(key) != defaults[key])
+    if env.get(ENV_ENABLED) != "1" or not section.get("model"):
+        return None, ignored
+    effective = dict(section)
+    effective["enabled"] = True
+    effective["endpoint"] = env.get(ENV_ENDPOINT, "")
+    effective["allow_cleartext"] = env.get(ENV_CLEARTEXT) == "1"
+    return effective, ignored
 
 
 def _parts(cfg, env):
@@ -132,7 +187,7 @@ def _parts(cfg, env):
     if parts is None:
         raise LocalModelError("endpoint-invalid")
     scheme, host, port, path = parts
-    if not _trusted(host, env):
+    if not _trusted(host, port, env):
         raise LocalModelError("endpoint-not-trusted")
     if scheme == "http" and not _is_loopback(host) and not cfg.get("allow_cleartext"):
         raise LocalModelError("cleartext-remote")

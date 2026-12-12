@@ -267,7 +267,9 @@ REQUIRED = {
 # Defaults applied when an optional key is absent. Privacy scanning fails closed: absent means on.
 DEFAULTS = {
     "approval": {"no_key_ack_days": 90},
-    # The local model tier is off until a person turns it on and names an endpoint and a model.
+    # The local model tier is off until the user turns it on in their environment. `enabled`, `endpoint` and
+    # `allow_cleartext` are validated here but never used from a repository: shit/local_model.py `resolve`
+    # takes them from the environment only (docs/config.md).
     "local_model": {
         "enabled": False,
         "endpoint": "",

@@ -79,16 +79,31 @@ context_tokens = 32768
 The accepted values are `32768` for the default 32K profile and `65536` for the
 64K opt-in profile. Whether this value must match a per-request Ollama `num_ctx`
 was NOT verified; use `ollama ps` to check the effective context after loading.
-To let this edition call the server, name the endpoint and model and turn the
-tier on (everything is off until you do):
+To let this edition call the server, turn the tier on in your own environment,
+outside any repository (everything is off until you do), and name the model in
+`config.toml`:
+
+```console
+export SHIT_LOCAL_MODEL_ENABLED=1
+export SHIT_LOCAL_MODEL_ENDPOINT=http://127.0.0.1:11434
+export SHIT_LOCAL_MODEL_HOSTS=127.0.0.1:11434
+```
 
 ```toml
 [local_model]
 context_tokens = 32768
-enabled = true
-endpoint = "http://localhost:11434"
 model = "example-model"
 ```
+
+Why the environment: `config.toml` can sit in a repository you did not write,
+and a repository must not decide where your command output is sent. So whether
+the tier is on, the endpoint, the trusted host and port, and the cleartext
+opt-in are read only from your environment. Nothing is trusted by default, not
+even this machine: a loopback port may be some other service, so the endpoint
+must match a `host:port` you listed in `SHIT_LOCAL_MODEL_HOSTS`. If a repository
+sets `enabled`, `endpoint` or `allow_cleartext`, the value is ignored and
+`shit digest` says so on standard error (key names only) and, unless you enabled
+the tier yourself, reports `requested=local fallback=repo-settings-ignored`.
 
 The client posts to `/api/generate` with `stream` false and the options
 `num_ctx` and `num_predict` (Ollama API documentation, read 2026-12-11).
@@ -96,7 +111,8 @@ Used today only by `shit digest` with `mode = "local"`. A down, slow or
 refusing server is not an error: you get the plain digest and the header says
 why. The full key list is in [config](config.md), the rules in the
 [design](design/local-model-tier.md). Plain `http` to a host other than this
-machine needs `allow_cleartext = true`; prefer a TLS front end.
+machine needs `SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT=1` in your environment; prefer a
+TLS front end.
 
 ## macOS with Ollama
 

@@ -230,15 +230,18 @@ Status: DECIDED for Stage 1 of the MVP (#288). Code: `shit/local_model.py`, the 
 
 ### Decision
 
-- The local tier is optional. With no `[local_model]` settings, or `enabled = false` (the default), the product
-  makes no connection and behaves exactly as without this section.
+- The local tier is optional. Unless the user turns it on in their own environment (`SHIT_LOCAL_MODEL_ENABLED=1`),
+  the product makes no connection and behaves exactly as without this section. The settings that grant trust
+  (on or off, the endpoint, the trusted host and port list, the cleartext opt-in) are read only from the user's
+  environment, never from a repository's `config.toml` (R2 below).
 - Runtime: any Ollama-compatible endpoint. Ollama is one example, not a requirement. The client posts to
   `/api/generate` with `stream` false and the options `num_ctx` and `num_predict` (SOURCE: Ollama API
   documentation, read 2026-12-11; `stream` defaults to true there, so the client sets it). A different server
   that speaks the same request and reply shape works; nothing else is assumed.
-- Everything that varies is a setting: `endpoint`, `model`, `context_tokens` (32768 or 65536, section 6),
-  `timeout_seconds`, `max_prompt_bytes`, `max_response_bytes`, `max_output_tokens`, `allow_cleartext`
-  (keys and bounds in [config](../config.md)). No host, port, account, vendor or hardware is built in.
+- Everything that varies is a setting: `model`, `context_tokens` (32768 or 65536, section 6),
+  `timeout_seconds`, `max_prompt_bytes`, `max_response_bytes`, `max_output_tokens` in `config.toml`; the endpoint,
+  the on switch, the trusted `host:port` list and the cleartext opt-in in the user's environment
+  (keys, variables and bounds in [config](../config.md)). No host, port, account, vendor or hardware is built in.
 - Standard library only (`http.client`); no new dependency. It is the only module allowed to import it (a named,
   tested exception to the no-network-import rule, plus its row in the model-path registry).
 - The first and only caller is `shit digest` with `mode = "local"`; each future caller opts in separately and
@@ -264,7 +267,7 @@ Status: DECIDED for Stage 1 of the MVP (#288). Code: `shit/local_model.py`, the 
 ### Failure behavior
 
 A down, slow, refusing or confused endpoint is not an error of the product. The call raises one of a closed set of
-reasons (`disabled`, `prompt-too-large`, `sensitive-text`, `endpoint-invalid`, `endpoint-not-trusted`, `cleartext-remote`, `unreachable`,
+reasons (`disabled`, `repo-settings-ignored`, `prompt-too-large`, `sensitive-text`, `endpoint-invalid`, `endpoint-not-trusted`, `cleartext-remote`, `unreachable`,
 `timeout`, `redirect`, `http-error`, `response-too-large`, `bad-response`, `truncated`, `bad-output`), the caller
 uses its plain code path, and the output says so (`requested=local fallback=REASON` in the digest header). The
 exit status of the command is not changed by the model. The reason never carries server text, so a hostile
@@ -286,15 +289,30 @@ server cannot write into logs or headers. A broken client is treated like a fail
 Confidentiality
 - Risk: command output leaves the machine. Controls (review round 1 added the four marked R1): off by default; explicit per-command use; secret patterns
   block the send; only the capped digest text is sent; the destination is a configured endpoint; plain `http`
-  to any host except this machine is refused unless `allow_cleartext = true`; no proxy from the environment, no
+  to any host except this machine is refused unless the user sets `SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT=1`; no proxy from the environment, no
   redirect followed, no credential attached, so text cannot be bounced to a third party by a server or an
   environment variable.
+- R2, trust comes only from the user (automated review of PR 318, two Medium findings): R1 trusted every
+  loopback port by default and let a repository's `config.toml` turn the tier on, pick the endpoint and set
+  `allow_cleartext`. A checkout could so aim command output at any loopback service, or downgrade the
+  transport. Now the on switch (`SHIT_LOCAL_MODEL_ENABLED=1`), the endpoint (`SHIT_LOCAL_MODEL_ENDPOINT`), the
+  trusted list (`SHIT_LOCAL_MODEL_HOSTS`) and the cleartext opt-in (`SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT=1`) are read only
+  from the user's environment (`local_model.resolve`; SHIT has no user-level config file yet, so the environment
+  is the user-scoped place, as for `SHIT_DENY_FILE`). A repository may still name the model and the limits. If it
+  sets `enabled`, `endpoint` or `allow_cleartext` to anything but the default, the value is not used: `shit
+  digest` writes one fixed line on standard error with the key names (never the values), and unless the user
+  enabled the tier the header says `requested=local fallback=repo-settings-ignored` and nothing is sent. Loopback
+  is no longer trusted by default: the endpoint must match, on host and port, an entry the user listed, and an
+  entry needs an explicit port (`127.0.0.1:11434`, `[::1]:11434`, `localhost:11434`; the name `localhost` and the
+  address `127.0.0.1` are separate entries). Tests: `Resolve`, `Trust` and the `CommandLine` cases in
+  `tests/test_local_model.py` and `tests/test_digest.py`. Residual: an address and port the user listed is
+  trusted for every repository they work in, and a user who exports the variables in a shell profile enables
+  the tier everywhere; both are the user's own choice.
 - R1, repository-controlled settings: `config.toml` can sit in a repository, so a hostile repository could name
-  an endpoint that collects captured output. Only this machine is trusted by default: `localhost`, an IPv4
-  address in 127.0.0.0/8, or exactly `::1`. Every other host is refused (`endpoint-not-trusted`) unless it is
+  an endpoint that collects captured output. (Superseded by R2 for what is trusted by default: nothing is.)
+  Every host is refused (`endpoint-not-trusted`) unless it is
   an IP address the user lists in `SHIT_LOCAL_MODEL_HOSTS`, an environment variable outside the repository (the
-  same trust model as `SHIT_DENY_FILE`; SHIT has no user-level config file yet, so the environment is the
-  user-scoped place). That includes private-range addresses. IPv6 forms that carry an IPv4 address
+  same trust model as `SHIT_DENY_FILE`). That includes private-range addresses. IPv6 forms that carry an IPv4 address
   (IPv4-mapped, 6to4, Teredo, NAT64) are never loopback, and IPv4 spellings the standard library does not
   accept (decimal, octal, hex, short forms) are treated as names. The list matches exactly (addresses compare
   in normalised form). Residual: an address the user listed is trusted for every repository they work in.
