@@ -1,5 +1,6 @@
 # Changelog
 
+- Add the optional local model tier: a bounded, fail-closed standard-library client for an Ollama-compatible endpoint (`[local_model]`, off by default), used by `shit digest` mode `local`; any refusal or failure gives the deterministic digest with `requested=local fallback=REASON` in the header.
 - Stop transient confinement refusals when two connections open the store at once (a sidecar unlinked mid-stat, a reused descriptor number).
 - Add the optional text guard hook: long issue and pull request text needs a local-model run earlier in the turn or an allowed opt-out line, with the limit, command names and allowlist as settings.
 - Add `shit digest`: reads captured output on standard input, saves the full text privately and prints a capped, framed deterministic digest (digest_mode local falls back until the local client exists).

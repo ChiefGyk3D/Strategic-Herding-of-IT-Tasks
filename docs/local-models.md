@@ -79,10 +79,24 @@ context_tokens = 32768
 The accepted values are `32768` for the default 32K profile and `65536` for the
 64K opt-in profile. Whether this value must match a per-request Ollama `num_ctx`
 was NOT verified; use `ollama ps` to check the effective context after loading.
-The project does not yet have configuration keys or a runtime module for an
-endpoint or model name. That work is planned in issue 25 and the
-[local-model design](design/local-model-tier.md). Until it lands, this setting
-is validated configuration, not a connection from this edition to Ollama.
+To let this edition call the server, name the endpoint and model and turn the
+tier on (everything is off until you do):
+
+```toml
+[local_model]
+context_tokens = 32768
+enabled = true
+endpoint = "http://localhost:11434"
+model = "example-model"
+```
+
+The client posts to `/api/generate` with `stream` false and the options
+`num_ctx` and `num_predict` (Ollama API documentation, read 2026-12-11).
+Used today only by `shit digest` with `mode = "local"`. A down, slow or
+refusing server is not an error: you get the plain digest and the header says
+why. The full key list is in [config](config.md), the rules in the
+[design](design/local-model-tier.md). Plain `http` to a host other than this
+machine needs `allow_cleartext = true`; prefer a TLS front end.
 
 ## macOS with Ollama
 

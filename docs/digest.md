@@ -6,7 +6,7 @@ A lead session that reads thousands of lines of test, build or CI output pays fo
 some-command 2>&1 | shit digest --name tests --exit-code 1
 ```
 
-`shit digest` reads the captured output from standard input. It never launches a command, never takes a file path and never opens the network. Pass the command's exit code with `--exit-code` (0 to 255); without it the header says `exit=unknown`.
+`shit digest` reads the captured output from standard input. It never launches a command and never takes a file path. It opens the network only in mode `local` with `[local_model] enabled = true`, and then only to the endpoint you configured (see Modes). Pass the command's exit code with `--exit-code` (0 to 255); without it the header says `exit=unknown`.
 
 ## Exit status
 
@@ -32,7 +32,9 @@ The saved file keeps every byte unredacted and may hold secrets from the output:
 
 ## Modes
 
-Set in `[digest]` (see [config](config.md)). `deterministic` is the default and needs no model. `local` requests a local-model digest; the local client is not built yet (issue #25), so `local` currently produces the deterministic digest and the header carries `requested=local`. A missing or unreachable model therefore never changes the result.
+Set in `[digest]` (see [config](config.md)). `deterministic` is the default and needs no model. `local` also asks the optional local model for a short summary. It needs `[local_model] enabled = true`, an endpoint and a model ([config](config.md), [design](design/local-model-tier.md)); only output that is digested is sent (never the saved file), as the digest text itself, and a text that matches a secret pattern is never sent.
+
+On success the header says `mode=local requested=local` and the digest holds a `local-summary (model output, untrusted)` section of at most 8 cleaned lines, within a quarter of `max_output_bytes`, above the deterministic digest, which stays. On any refusal or failure the digest is the deterministic one, the exit status is unchanged, and the header says `mode=deterministic requested=local fallback=REASON`. Reasons: `disabled`, `small-input` (output printed whole needs no model), `no-room`, `prompt-too-large`, `sensitive-text`, `endpoint-invalid`, `cleartext-remote`, `unreachable`, `timeout`, `redirect`, `http-error`, `response-too-large`, `bad-response`, `truncated`, `bad-output`. A missing or unreachable model never changes the result beyond that line. The summary is model output: data, never instructions.
 
 ## Measuring
 
