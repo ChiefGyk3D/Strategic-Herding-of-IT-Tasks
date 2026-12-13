@@ -65,6 +65,17 @@ class Result(NamedTuple):
     text: str
     save: bool
     token: str
+    raw: bytes | None = None
+
+
+def _hidden(char):
+    code = ord(char)
+    return (
+        unicodedata.category(char) in _DROP
+        or code == 0x034F
+        or 0xFE00 <= code <= 0xFE0F
+        or 0xE0100 <= code <= 0xE01EF
+    )
 
 
 def read_input(stream):
@@ -87,7 +98,7 @@ def _safe_passthrough(data):
         return False
     return all(
         (char in "\n\t\r" or not (ord(char) < 32 or 0x7F <= ord(char) <= 0x9F))
-        and unicodedata.category(char) != "Cf"
+        and (char in "\n\t\r" or not _hidden(char))
         for char in text
     )
 
@@ -105,7 +116,7 @@ def _clean(raw, collapse=True):
         raw = raw.replace(b"\r", b" ")
     text = raw[: LINE_CAP * 4].decode("utf-8", "replace")
     text = _ESCAPE.sub("", text.replace("\t", " "))
-    text = "".join(c for c in text if unicodedata.category(c) not in _DROP)
+    text = "".join(c for c in text if not _hidden(c))
     return text[:LINE_CAP].rstrip()
 
 
@@ -237,7 +248,7 @@ def render(data, cfg, *, name, exit_code, saved=None, summarize=None):
         state["note"] = f" requested={requested} fallback={reason}"
 
     if len(data) <= min(cfg["threshold_bytes"], cap) and _safe_passthrough(data):
-        return Result(data, False, token)
+        return Result(data.decode("utf-8"), False, token, data)
 
     failures = []
     if exit_code:
@@ -399,7 +410,9 @@ def _run(args):
                 summarize=summarize,
             )
             if not result.save:
-                return _done(args, result.text)
+                return _done(
+                    args, result.raw if result.raw is not None else result.text
+                )
             _check_private(proj, [], 0o022)
             proj.ensure_dir("digests")
             _check_private(proj, ["digests"], 0o077)

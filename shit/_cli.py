@@ -58,7 +58,7 @@ def error_code(exc):
 
 
 def run(build, argv=None, out=None, err=None):
-    """Parse `argv` with the parser from `build()`, run the handler, print, and return the exit code."""
+    """Run the handler, writing byte lines unchanged and text lines with a newline."""
     out = out if out is not None else sys.stdout
     err = err if err is not None else sys.stderr
     try:

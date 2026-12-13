@@ -1,5 +1,7 @@
 # Changelog
 
+- Keep digest result text as text while preserving exact passthrough bytes; digest and sanitize additional invisible and separator Unicode characters.
+
 - Reject Unicode format characters from digest passthrough and whitespace-only highlight terms; clarify input memory use.
 
 - Pass safe small digest inputs through unchanged within the output cap; reject thresholds above the cap; configure bounded literal highlight terms for larger inputs.

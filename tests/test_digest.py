@@ -46,7 +46,8 @@ class Render(unittest.TestCase):
     def test_small_output_passes_whole_and_is_not_saved(self):
         result = digest.render(b"ok\n", CFG, name="t", exit_code=0)
         self.assertFalse(result.save)
-        self.assertEqual(result.text, b"ok\n")
+        self.assertEqual(result.text.rstrip("\n"), "ok")
+        self.assertEqual(result.raw, b"ok\n")
 
     def test_big_output_is_capped_and_saved(self):
         data = big()
@@ -124,7 +125,8 @@ class Render(unittest.TestCase):
             summarize=calls.append,
         )
         self.assertEqual(calls, [])
-        self.assertEqual(result.text, b"ok\n")
+        self.assertEqual(result.text, "ok\n")
+        self.assertEqual(result.raw, b"ok\n")
 
     def test_local_summary_is_framed_capped_and_marked(self):
         seen = []

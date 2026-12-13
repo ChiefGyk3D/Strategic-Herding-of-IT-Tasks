@@ -104,7 +104,39 @@ class DigestRoundThree(unittest.TestCase):
         data = "café 漢字 😀\n".encode()
         result = digest.render(data, config.DEFAULTS["digest"], name="t", exit_code=0)
         self.assertFalse(result.save)
-        self.assertEqual(result.text, data)
+        self.assertEqual(result.text, data.decode())
+        self.assertEqual(result.raw, data)
+
+    def test_unsafe_unicode_is_digested_and_stripped(self):
+        for char in (
+            "\u2028",
+            "\u2029",
+            "\u0378",
+            "\ue000",
+            "\ufe00",
+            "\ufe0f",
+            "\U000e0100",
+            "\U000e01ef",
+            "\u034f",
+        ):
+            with self.subTest(char=repr(char)):
+                result = digest.render(
+                    ("before" + char + "after").encode(),
+                    config.DEFAULTS["digest"],
+                    name="t",
+                    exit_code=0,
+                )
+                self.assertTrue(result.save)
+                self.assertIsNone(result.raw)
+                self.assertNotIn(char, result.text)
+                self.assertIn("beforeafter", result.text)
+
+    def test_surrogate_utf8_is_digested_and_replaced(self):
+        result = digest.render(
+            b"before\xed\xa0\x80after", config.DEFAULTS["digest"], name="t", exit_code=0
+        )
+        self.assertTrue(result.save)
+        self.assertIn("\ufffd", result.text)
 
     def test_whitespace_only_highlight_term_is_rejected(self):
         with self.assertRaisesRegex(
