@@ -49,6 +49,7 @@ _IGNORABLE_RANGES = (
     (0x200B, 0x200F),
     (0x202A, 0x202E),
     (0x2060, 0x206F),
+    (0x2800, 0x2800),
     (0x3164, 0x3164),
     (0xFE00, 0xFE0F),
     (0xFEFF, 0xFEFF),
@@ -86,14 +87,27 @@ class Result(NamedTuple):
     raw: bytes | None = None
 
 
-def _hidden(char):
-    """Characters excluded from both byte-identical output and digest text."""
-    if char in "\n\t\r":
-        return False
-    code = ord(char)
-    return not (char == " " or unicodedata.category(char)[0] in "LMNPS") or any(
-        start <= code <= end for start, end in _IGNORABLE_RANGES
-    )
+def _allowed(text):
+    """Yield each character and whether it is safe in its original context."""
+    base = False
+    marks = 0
+    for char in text:
+        category = unicodedata.category(char)
+        if category.startswith("M"):
+            marks += 1
+            allowed = base and marks <= 3
+        else:
+            marks = 0
+            allowed = True
+        code = ord(char)
+        allowed = (
+            allowed
+            and (char in "\n\t\r " or category[0] in "LMNPS")
+            and not any(start <= code <= end for start, end in _IGNORABLE_RANGES)
+        )
+        if not category.startswith("M"):
+            base = allowed and char not in "\n\t\r "
+        yield char, allowed
 
 
 def read_input(stream):
@@ -114,7 +128,7 @@ def _safe_passthrough(data):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return False
-    return all(not _hidden(char) for char in text)
+    return all(allowed for _, allowed in _allowed(text))
 
 
 def _clean(raw, collapse=True):
@@ -130,7 +144,7 @@ def _clean(raw, collapse=True):
         raw = raw.replace(b"\r", b" ")
     text = raw[: LINE_CAP * 4].decode("utf-8", "replace")
     text = _ESCAPE.sub("", text.replace("\t", " "))
-    text = "".join(c for c in text if not _hidden(c))
+    text = "".join(c for c, allowed in _allowed(text) if allowed)
     return text[:LINE_CAP].rstrip()
 
 

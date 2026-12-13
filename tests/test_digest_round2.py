@@ -143,6 +143,13 @@ class DigestRoundThree(unittest.TestCase):
             0x200B,
             0x202A,
             0x2060,
+            0x2800,
+            0x1680,
+            0x180E,
+            *range(0x2000, 0x200B),
+            0x202F,
+            0x205F,
+            0x3000,
             0x3164,
             0xFE00,
             0xFEFF,
@@ -178,6 +185,50 @@ class DigestRoundThree(unittest.TestCase):
                 )
                 self.assertFalse(result.save)
                 self.assertEqual(result.raw, data)
+
+    def test_braille_blank_is_refused_and_stripped(self):
+        data = "a\u2800b".encode()
+        self.assertFalse(digest._safe_passthrough(data))
+        result = digest.render(data, config.DEFAULTS["digest"], name="t", exit_code=0)
+        self.assertTrue(result.save)
+        self.assertIn("ab", result.text)
+        self.assertNotIn("\u2800", result.text)
+
+    def test_mark_context_and_limit(self):
+        mark = "\u0301"
+        for prefix in ("", "\n", "\t", "\r", " "):
+            with self.subTest(prefix=repr(prefix)):
+                data = (prefix + mark + "a").encode()
+                self.assertFalse(digest._safe_passthrough(data))
+                self.assertNotIn(mark, digest._clean(data, collapse=False))
+        data = ("a" + mark * 20).encode()
+        self.assertFalse(digest._safe_passthrough(data))
+        self.assertEqual(digest._clean(data), "a" + mark * 3)
+        self.assertTrue(digest._safe_passthrough(("a" + mark * 3).encode()))
+        for sample in ("e\u0301", "a\u0301\u0308", "กิ่", "कि", "हिन्दी"):
+            result = digest.render(
+                sample.encode(), config.DEFAULTS["digest"], name="t", exit_code=0
+            )
+            self.assertFalse(result.save)
+            self.assertEqual(result.raw, sample.encode())
+
+    def test_short_mark_strings_agree_with_sanitizer(self):
+        from itertools import product
+
+        for length in range(1, 6):
+            for chars in product(
+                ("a", " ", "\u0301", "\u093e", "\u20dd"), repeat=length
+            ):
+                sample = "".join(chars)
+                # Trailing spaces are intentionally trimmed by the line sanitizer.
+                if sample.endswith(" "):
+                    continue
+                cleaned = digest._clean(sample.encode())
+                self.assertEqual(
+                    digest._safe_passthrough(sample.encode()),
+                    cleaned == sample,
+                    repr(sample),
+                )
 
     def test_sanitizer_removes_every_refused_scalar(self):
         for point in range(0x110000):

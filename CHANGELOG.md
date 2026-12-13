@@ -1,5 +1,7 @@
 # Changelog
 
+- Refuse and strip the invisible braille blank and combining marks without a base or beyond three consecutive marks.
+
 - Allow only visible Unicode categories for digest passthrough, excluding default-ignorable characters; apply the same policy to sanitized output.
 
 - Keep digest result text as text while preserving exact passthrough bytes; digest and sanitize additional invisible and separator Unicode characters.
