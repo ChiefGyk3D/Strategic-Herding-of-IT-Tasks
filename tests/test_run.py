@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import hashlib
 import io
@@ -104,6 +105,17 @@ class RunTests(unittest.TestCase):
         self.assertEqual(invoke("t1"), 0)
         self.assertNotEqual(invoke("t1"), 0)
 
+    def test_result_id_contains_full_sha256(self):
+        expected = (
+            base64.b32encode(hashlib.sha256(("t1:" + "a" * 64).encode()).digest())
+            .decode()
+            .lower()
+            .rstrip("=")
+        )
+        self.assertEqual(
+            run.evidence_id("result", "t1", "a" * 64), "run-result-" + expected
+        )
+
     def test_evidence_id_includes_nonce(self):
         self.assertNotEqual(
             run.evidence_id("export", "t1", "a" * 64, "1" * 32),
@@ -148,16 +160,85 @@ class RunTests(unittest.TestCase):
             "stderr_truncated": False,
         }
         (self.repo / "result.json").write_text(json.dumps(result))
-        for expected in (0, 0, 3):
+
+        def invoke():
             err = io.StringIO()
             with (
                 contextlib.redirect_stdout(io.StringIO()),
                 contextlib.redirect_stderr(err),
             ):
                 code = cli.main(["run", "record", "result.json", "--task", "t1"])
-            self.assertEqual(code, expected)
-            if expected:
-                self.assertIn("export already used", err.getvalue())
+            return code, err.getvalue()
+
+        self.assertEqual(invoke()[0], 0)
+        code, err = invoke()
+        self.assertEqual(code, 3)
+        self.assertIn("this result was already recorded", err)
+        result["duration_seconds"] = 2
+        (self.repo / "result.json").write_text(json.dumps(result))
+        self.assertEqual(invoke()[0], 0)
+        result["duration_seconds"] = 3
+        (self.repo / "result.json").write_text(json.dumps(result))
+        code, err = invoke()
+        self.assertEqual(code, 3)
+        self.assertIn("no unused export", err)
+
+    def test_reserved_evidence_prefixes(self):
+        (self.repo / "proof").write_text("proof")
+        self._cli("--adapter", "codex", "--json")
+        for prefix in ("run-export-", "run-result-"):
+            err = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
+                code = cli.main(
+                    [
+                        "evidence",
+                        "add",
+                        "t1",
+                        prefix + "fake",
+                        "--path",
+                        "proof",
+                        "--description",
+                        "d",
+                        "--actor",
+                        "human",
+                    ]
+                )
+            self.assertNotEqual(code, 0)
+            self.assertIn("reserved", err.getvalue())
+
+    def test_forged_export_id_ignored(self):
+        digest, nonce = "a" * 64, "b" * 32
+        run.add_run_evidence(
+            self.proj,
+            "t1",
+            "run-export-forged",
+            {
+                "plan_digest": digest,
+                "task_id": "t1",
+                "adapter": "codex",
+                "nonce": nonce,
+            },
+            "export",
+        )
+        with self.assertRaises(run.ExportMismatch):
+            run.require_export(self.proj, "t1", digest, "codex")
+
+    def test_malformed_export_skipped(self):
+        digest = "a" * 64
+        name = run.write_evidence_file(self.proj, b"not json sentinel")
+        store_tasks.add_run_evidence(
+            self.proj,
+            task_id="t1",
+            evidence_id="run-export-bad",
+            path=name,
+            description="bad",
+            actor="human",
+        )
+        run.record_export(self.proj, "t1", digest, "codex")
+        run.require_export(self.proj, "t1", digest, "codex")
 
     def test_export_adapter_binding(self):
         code, exported, _ = self._cli("--adapter", "codex", "--json")
@@ -229,7 +310,7 @@ class RunTests(unittest.TestCase):
             lambda: run.record_export(self.proj, "t1", "a" * 64, "codex"),
         ):
             with (
-                patch("shit.store_tasks.add_evidence", side_effect=ShitError(3)),
+                patch("shit.store_tasks.add_run_evidence", side_effect=ShitError(3)),
                 self.assertRaises(ShitError),
             ):
                 call()
@@ -256,7 +337,7 @@ class RunTests(unittest.TestCase):
         (self.repo / "result.json").write_text(json.dumps(result))
         before = set(self.repo.glob("run-evidence-*"))
         with (
-            patch("shit.store_tasks.add_evidence", side_effect=ShitError(3)),
+            patch("shit.store_tasks.add_run_evidence", side_effect=ShitError(3)),
             contextlib.redirect_stderr(io.StringIO()),
         ):
             code = cli.main(["run", "record", "result.json", "--task", "t1"])

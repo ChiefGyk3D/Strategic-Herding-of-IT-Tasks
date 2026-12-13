@@ -3,6 +3,7 @@
 The prompt adapter has no command. Text and JSON exports expose argument prompts.
 """
 
+import base64
 import hashlib
 import json
 import math
@@ -161,16 +162,24 @@ def write_evidence_file(proj, data):
     return name
 
 
-def evidence_id(kind, task_id, digest, nonce):
-    token = hashlib.sha256((task_id + ":" + digest + ":" + nonce).encode()).hexdigest()
-    return "run-" + kind + "-" + token[:48]
+def evidence_id(kind, task_id, digest, nonce=None):
+    value = task_id + ":" + digest
+    if nonce is not None:
+        value += ":" + nonce
+    digest_bytes = hashlib.sha256(value.encode()).digest()
+    token = (
+        base64.b32encode(digest_bytes).decode("ascii").lower().rstrip("=")
+        if kind == "result"
+        else digest_bytes.hex()[:48]
+    )
+    return "run-" + kind + "-" + token
 
 
 def add_run_evidence(proj, task_id, identifier, data, description):
     selected = backend.resolve(proj)
     path = write_evidence_file(proj, json.dumps(data).encode())
     try:
-        selected.records.add_evidence(
+        selected.records.add_run_evidence(
             proj,
             task_id=task_id,
             evidence_id=identifier,
@@ -210,35 +219,58 @@ class ExportMismatch(ShitError):
 
 def require_export(proj, task_id, digest, adapter):
     selected = backend.resolve(proj)
-    matches = []
+    matches = 0
     mismatch = False
     for record in selected.records.list_task_evidence(
-        proj, task_id, busy_timeout_ms=selected.busy_timeout_ms
+        proj, task_id, "run-export-", busy_timeout_ms=selected.busy_timeout_ms
     ):
-        raw = proj.root_read(record["path"], RESULT_CAP)
-        export = records.parse_value(raw, RESULT_CAP, 4)
-        if (
-            not isinstance(export, dict)
-            or set(export) != {"plan_digest", "task_id", "adapter", "nonce"}
-            or not isinstance(export["nonce"], str)
-            or not re.fullmatch(r"[0-9a-f]{32}", export["nonce"])
-            or record["task_id"] != task_id
-            or hashlib.sha256(raw).hexdigest() != record["sha256"]
-            or len(raw) != record["size"]
-            or export["plan_digest"] != digest
-            or export["task_id"] != task_id
-        ):
+        try:
+            raw = proj.root_read(record["path"], RESULT_CAP)
+            export = records.parse_value(raw, RESULT_CAP, 4)
+            if (
+                not isinstance(export, dict)
+                or set(export) != {"plan_digest", "task_id", "adapter", "nonce"}
+                or not isinstance(export["nonce"], str)
+                or not re.fullmatch(r"[0-9a-f]{32}", export["nonce"])
+                or record["id"]
+                != evidence_id("export", task_id, digest, export["nonce"])
+                or record["task_id"] != task_id
+                or hashlib.sha256(raw).hexdigest() != record["sha256"]
+                or len(raw) != record["size"]
+                or export["plan_digest"] != digest
+                or export["task_id"] != task_id
+            ):
+                continue
+            if export["adapter"] != adapter:
+                mismatch = True
+                continue
+            matches += 1
+        except (ShitError, ContractError, OSError, KeyError, TypeError, ValueError):
             continue
-        if export["adapter"] != adapter:
-            mismatch = True
-            continue
-        matches.append(export["nonce"])
     if not matches:
         message = (
-            "adapter mismatch" if mismatch else "no export for this task and digest"
+            "no unused export (adapter mismatch)" if mismatch else "no unused export"
         )
         raise ExportMismatch(REJECTED, "run record: " + message)
-    return matches
+    used = 0
+    for record in selected.records.list_task_evidence(
+        proj, task_id, "run-result-", busy_timeout_ms=selected.busy_timeout_ms
+    ):
+        try:
+            raw = proj.root_read(record["path"], RESULT_CAP)
+            data = records.parse_value(raw, RESULT_CAP, 4)
+            if (
+                hashlib.sha256(raw).hexdigest() != record["sha256"]
+                or len(raw) != record["size"]
+            ):
+                raise ValueError()
+            result = data["result"]
+            if result["plan_digest"] == digest and result["adapter"] == adapter:
+                used += 1
+        except (ShitError, ContractError, OSError, KeyError, TypeError, ValueError):
+            raise ExportMismatch(REJECTED, "run record: no unused export") from None
+    if used >= matches:
+        raise ExportMismatch(REJECTED, "run record: no unused export")
 
 
 def record_result(ns):
@@ -248,31 +280,30 @@ def record_result(ns):
         raw = read_bounded(ns.result_file, RESULT_CAP, root)
         result = validate_result(raw)
         digest = result["plan_digest"]
+        result_hash = hashlib.sha256(raw).hexdigest()
+        identifier = evidence_id("result", ns.task, result_hash)
+        selected = backend.resolve(proj)
+        existing = selected.records.list_task_evidence(
+            proj, ns.task, "run-result-", busy_timeout_ms=selected.busy_timeout_ms
+        )
+        if any(record["id"] == identifier for record in existing):
+            print("run record: this result was already recorded", file=sys.stderr)
+            return REJECTED, []
         try:
-            nonces = require_export(proj, ns.task, digest, result["adapter"])
+            require_export(proj, ns.task, digest, result["adapter"])
         except ExportMismatch as exc:
             print(exc.message, file=sys.stderr)
             return REJECTED, []
         evidence = {
             "result": result,
-            "sha256": hashlib.sha256(raw).hexdigest(),
+            "sha256": result_hash,
             "size": len(raw),
             "task_id": ns.task,
         }
-        for nonce in nonces:
-            try:
-                add_run_evidence(
-                    proj,
-                    ns.task,
-                    evidence_id("result", ns.task, digest, nonce),
-                    evidence,
-                    "Launcher result",
-                )
-            except store_tasks.DuplicateRecord:
-                continue
-            break
-        else:
-            print("run record: export already used", file=sys.stderr)
+        try:
+            add_run_evidence(proj, ns.task, identifier, evidence, "Launcher result")
+        except store_tasks.DuplicateRecord:
+            print("run record: this result was already recorded", file=sys.stderr)
             return REJECTED, []
         return OK, ["Launcher result recorded"]
     finally:

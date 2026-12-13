@@ -1,5 +1,7 @@
 # Changelog
 
+- Reject repeated launcher result files, reserve run evidence IDs, and count matching exports before recording results.
+
 - Give each export evidence record a nonce so identical plans can be exported repeatedly; each recorded result consumes exactly one matching export.
 
 - Bind recorded launcher results to the exported adapter and ignore root run evidence files.

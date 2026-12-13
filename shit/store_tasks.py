@@ -364,7 +364,7 @@ class DuplicateRecord(ShitError):
     """A record with this kind and ID already exists."""
 
 
-def list_task_evidence(project, task_id, *, busy_timeout_ms=None):
+def list_task_evidence(project, task_id, id_prefix, *, busy_timeout_ms=None):
     def run():
         conn = _connect(project, False, busy_timeout_ms)
         try:
@@ -374,7 +374,7 @@ def list_task_evidence(project, task_id, *, busy_timeout_ms=None):
                     for row in store.list_records(conn)
                     if row["kind"] == "evidence"
                     and row["task_id"] == task_id
-                    and row["record_id"].startswith("run-export-")
+                    and row["record_id"].startswith(id_prefix)
                 ]
         finally:
             conn.close()
@@ -463,6 +463,31 @@ def _hash_in_root(project, rel):
 
 
 def add_evidence(
+    project,
+    *,
+    task_id,
+    evidence_id,
+    path,
+    description,
+    actor,
+    now=None,
+    busy_timeout_ms=None,
+):
+    if evidence_id.startswith(("run-export-", "run-result-")):
+        raise ShitError(USAGE, "reserved evidence id prefix")
+    return add_run_evidence(
+        project,
+        task_id=task_id,
+        evidence_id=evidence_id,
+        path=path,
+        description=description,
+        actor=actor,
+        now=now,
+        busy_timeout_ms=busy_timeout_ms,
+    )
+
+
+def add_run_evidence(
     project,
     *,
     task_id,
