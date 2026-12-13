@@ -1,6 +1,6 @@
 # Changelog
 
-- Reject repeated launcher result files, reserve run evidence IDs, and count matching exports before recording results.
+- Reject repeated launcher result files, reserve run evidence IDs, and consume matching exports atomically when recording results.
 
 - Give each export evidence record a nonce so identical plans can be exported repeatedly; each recorded result consumes exactly one matching export.
 

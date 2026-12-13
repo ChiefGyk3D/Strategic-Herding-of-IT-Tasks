@@ -4,10 +4,13 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import _bootstrap
@@ -182,6 +185,134 @@ class RunTests(unittest.TestCase):
         code, err = invoke()
         self.assertEqual(code, 3)
         self.assertIn("no unused export", err)
+
+    def test_concurrent_export_consumption_is_atomic(self):
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+        for iteration in range(20):
+            digest = hashlib.sha256(str(iteration).encode()).hexdigest()
+            run.record_export(self.proj, "t1", digest, "codex")
+            barrier = threading.Barrier(2)
+            outcomes = []
+            error = io.StringIO()
+            for n in range(2):
+                result = {
+                    "plan_digest": digest,
+                    "adapter": "codex",
+                    "exit_status": 0,
+                    "signal": None,
+                    "timed_out": False,
+                    "group_signaled": False,
+                    "streams_abandoned": False,
+                    "duration_seconds": n + 1,
+                    "stdout_bytes": 0,
+                    "stderr_bytes": 0,
+                    "stdout_truncated": False,
+                    "stderr_truncated": False,
+                }
+                (self.repo / f"result-{n}.json").write_text(json.dumps(result))
+
+            def invoke(number, barrier=barrier, outcomes=outcomes):
+                barrier.wait(timeout=10)
+                outcomes.append(
+                    run.record_result(
+                        SimpleNamespace(result_file=f"result-{number}.json", task="t1")
+                    )[0]
+                )
+
+            threads = [threading.Thread(target=invoke, args=(n,)) for n in range(2)]
+            with contextlib.redirect_stderr(error):
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(30)
+                    self.assertFalse(thread.is_alive())
+            self.assertCountEqual(outcomes, [0, 3])
+            self.assertEqual(error.getvalue(), "run record: no unused export\n")
+            records = store_tasks.list_task_evidence(self.proj, "t1", "run-result-")
+            matches = [
+                r
+                for r in records
+                if json.loads(self.proj.root_read(r["path"], run.RESULT_CAP))["result"][
+                    "plan_digest"
+                ]
+                == digest
+            ]
+            self.assertEqual(len(matches), 1)
+
+    def test_count_check_runs_in_write_transaction(self):
+        digest = "a" * 64
+        run.record_export(self.proj, "t1", digest, "codex")
+        seen = []
+
+        def check(conn, task, rec):
+            seen.append(conn.in_transaction)
+            run.require_export(self.proj, "t1", digest, "codex", conn, "b" * 64)
+
+        run.add_run_evidence(
+            self.proj,
+            "t1",
+            "run-result-test",
+            {"result": {"plan_digest": digest, "adapter": "codex"}, "sha256": "b" * 64},
+            "result",
+            check=check,
+        )
+        self.assertEqual(seen, [True])
+
+    def test_duplicate_hash_rejected_with_different_record_id(self):
+        digest, result_hash = "a" * 64, "b" * 64
+        run.record_export(self.proj, "t1", digest, "codex")
+        run.record_export(self.proj, "t1", digest, "codex")
+        evidence = {
+            "result": {"plan_digest": digest, "adapter": "codex"},
+            "sha256": result_hash,
+        }
+
+        def check(conn, task, rec):
+            run.require_export(self.proj, "t1", digest, "codex", conn, result_hash)
+
+        run.add_run_evidence(
+            self.proj, "t1", "run-result-first", evidence, "result", check=check
+        )
+        with self.assertRaises(store_tasks.DuplicateRecord):
+            run.add_run_evidence(
+                self.proj, "t1", "run-result-second", evidence, "result", check=check
+            )
+
+    def test_filtered_record_listing_bounds_rows_returned(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute(
+            "CREATE TABLE records (kind TEXT, record_id TEXT, task_id TEXT, sha256 TEXT, size INTEGER)"
+        )
+        conn.executemany(
+            "INSERT INTO records VALUES (?, ?, ?, ?, ?)",
+            [("evidence", f"run-result-{n:05}", "other", "a", 1) for n in range(3000)]
+            + [("evidence", "run-result-target", "t1", "b", 1)],
+        )
+
+        class CountingConnection:
+            def __init__(self):
+                self.examined = 0
+
+            def execute(self, sql, parameters):
+                rows = conn.execute(sql, parameters).fetchall()
+                self.examined += len(rows)
+                return rows
+
+        counted = CountingConnection()
+        rows = store.list_task_records(counted, "evidence", "t1", "run-result-", 10001)
+        self.assertEqual([r["record_id"] for r in rows], ["run-result-target"])
+        self.assertEqual(counted.examined, 1)
+
+    def test_scan_cap_refuses(self):
+        run.record_export(self.proj, "t1", "a" * 64, "codex")
+        with (
+            patch.object(store_tasks, "EVIDENCE_SCAN_CAP", 0),
+            self.assertRaisesRegex(ShitError, "evidence scan limit exceeded"),
+        ):
+            run.require_export(self.proj, "t1", "a" * 64, "codex")
 
     def test_reserved_evidence_prefixes(self):
         (self.repo / "proof").write_text("proof")

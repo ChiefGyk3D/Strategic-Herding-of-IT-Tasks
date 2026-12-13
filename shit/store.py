@@ -2088,6 +2088,21 @@ def list_records(conn):
     ]
 
 
+def list_task_records(conn, kind, task_id, prefix, limit):
+    """Return at most limit indexed rows for one task and ID prefix."""
+    _kind_or_reject(kind, RECORD_KINDS)
+    rows = conn.execute(
+        "SELECT kind, record_id, task_id, sha256, size FROM records "
+        "WHERE kind = ? AND task_id = ? AND record_id >= ? AND record_id < ? "
+        "ORDER BY record_id LIMIT ?",
+        (kind, task_id, prefix, prefix + "\U0010ffff", limit),
+    )
+    return [
+        dict(zip(("kind", "record_id", "task_id", "sha256", "size"), row))
+        for row in rows
+    ]
+
+
 def _event_dict(row):
     """An event as the record the file protocol dumped (same keys, same order), from the columns of one row."""
     event = {

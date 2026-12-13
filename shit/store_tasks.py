@@ -364,18 +364,26 @@ class DuplicateRecord(ShitError):
     """A record with this kind and ID already exists."""
 
 
+EVIDENCE_SCAN_CAP = 10000
+
+
+def list_task_evidence_in_transaction(project, conn, task_id, id_prefix):
+    rows = store.list_task_records(
+        conn, "evidence", task_id, id_prefix, EVIDENCE_SCAN_CAP + 1
+    )
+    if len(rows) > EVIDENCE_SCAN_CAP:
+        raise ShitError(REJECTED, "run record: evidence scan limit exceeded")
+    return [_load(project, conn, "evidence", row["record_id"], task_id) for row in rows]
+
+
 def list_task_evidence(project, task_id, id_prefix, *, busy_timeout_ms=None):
     def run():
         conn = _connect(project, False, busy_timeout_ms)
         try:
             with store.read_snapshot(conn):
-                return [
-                    _load(project, conn, "evidence", row["record_id"], task_id)
-                    for row in store.list_records(conn)
-                    if row["kind"] == "evidence"
-                    and row["task_id"] == task_id
-                    and row["record_id"].startswith(id_prefix)
-                ]
+                return list_task_evidence_in_transaction(
+                    project, conn, task_id, id_prefix
+                )
         finally:
             conn.close()
 
@@ -497,6 +505,7 @@ def add_run_evidence(
     actor,
     now=None,
     busy_timeout_ms=None,
+    check=None,
 ):
     commands._rel_parts(path)
     commands._text(description)
@@ -513,7 +522,11 @@ def add_run_evidence(
         size=size,
     )
     return _add(
-        project, "evidence", record, lambda conn, task, rec: None, busy_timeout_ms
+        project,
+        "evidence",
+        record,
+        check or (lambda conn, task, rec: None),
+        busy_timeout_ms,
     )
 
 
