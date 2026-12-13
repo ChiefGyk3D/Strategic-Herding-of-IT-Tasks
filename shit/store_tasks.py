@@ -431,6 +431,7 @@ def _add(project, kind, record, check, busy_timeout_ms):
                     raise DuplicateRecord(USAGE)
                 image = {**record, "created_at": stamp}
                 data = artifacts.dump(kind, image)
+                check(conn, task, artifacts.load(kind, data))
                 existing = _publish(project, kind, record_id, data)
                 if _digest(existing) != _digest(data):
                     raise ShitError(REJECTED)
@@ -445,7 +446,6 @@ def _add(project, kind, record, check, busy_timeout_ms):
                 prepare,
                 None,
                 None,
-                check=lambda row: check(conn, row, current),
                 clock=_now
                 if record["created_at"] is None
                 else lambda: record["created_at"],

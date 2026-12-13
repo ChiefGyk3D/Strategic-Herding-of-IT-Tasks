@@ -292,7 +292,10 @@ def record_result(ns):
         result = validate_result(raw)
         digest = result["plan_digest"]
         result_hash = hashlib.sha256(raw).hexdigest()
-        identifier = evidence_id("result", result_hash)
+        canonical = json.dumps(
+            result, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+        identifier = evidence_id("result", hashlib.sha256(canonical).hexdigest())
         evidence = {
             "result": result,
             "sha256": result_hash,

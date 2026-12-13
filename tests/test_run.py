@@ -163,6 +163,7 @@ class RunTests(unittest.TestCase):
             return code, err.getvalue()
 
         self.assertEqual(invoke("t1")[0], 0)
+        path.write_text(json.dumps(result, indent=2))
         self.assertEqual(
             invoke("t2"),
             (
@@ -173,6 +174,55 @@ class RunTests(unittest.TestCase):
         result["duration_seconds"] = 2
         path.write_text(json.dumps(result))
         self.assertEqual(invoke("t2")[0], 0)
+
+    def test_refused_task_does_not_block_matching_task(self):
+        store_tasks.create_task(
+            self.proj,
+            task_id="t2",
+            title="T",
+            summary="S",
+            owner="human",
+            actor="human",
+        )
+        self.proj.create_exclusive("briefs/t2.md", BRIEF.encode())
+        code, exported, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual(code, 0)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["run", "t2", "--adapter", "codex", "--json"]), 0)
+        self.assertEqual(out.getvalue(), exported)
+        result = {
+            "plan_digest": hashlib.sha256(exported.encode()).hexdigest(),
+            "adapter": "codex",
+            "exit_status": 0,
+            "signal": None,
+            "timed_out": False,
+            "group_signaled": False,
+            "streams_abandoned": False,
+            "duration_seconds": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+        (self.repo / "result.json").write_text(json.dumps(result))
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(
+                cli.main(["run", "record", "result.json", "--task", "t1"]), 0
+            )
+            before = set(self.repo.glob("run-evidence-*"))
+            result["duration_seconds"] = 2
+            (self.repo / "result.json").write_text(json.dumps(result))
+            self.assertNotEqual(
+                cli.main(["run", "record", "result.json", "--task", "t1"]), 0
+            )
+            self.assertEqual(set(self.repo.glob("run-evidence-*")), before)
+            self.assertEqual(
+                cli.main(["run", "record", "result.json", "--task", "t2"]), 0
+            )
 
     def test_evidence_id_includes_nonce(self):
         self.assertNotEqual(
