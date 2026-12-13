@@ -1,5 +1,8 @@
 # Changelog
 
+
+- Bind launcher results to a recorded task export, reject duplicate results, and harden evidence durability and numeric validation.
+
 - Record per-run adapter overrides and validated standalone launcher results as evidence; `shit run` remains export-only.
 
 - Print the exact argument array in text plan exports, including brief arguments.

@@ -55,6 +55,115 @@ class RunTests(unittest.TestCase):
         record.assert_called_once()
         self.assertTrue(out)
 
+    def test_binding_and_duplicate(self):
+        result = {
+            "plan_digest": "a" * 64,
+            "adapter": "codex",
+            "exit_status": 0,
+            "signal": None,
+            "timed_out": False,
+            "group_signaled": False,
+            "streams_abandoned": False,
+            "duration_seconds": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+        store_tasks.create_task(
+            self.proj,
+            task_id="t2",
+            title="T",
+            summary="S",
+            owner="human",
+            actor="human",
+        )
+        code, exported, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual(code, 0)
+        path = self.repo / "result.json"
+
+        def invoke(task):
+            path.write_text(json.dumps(result))
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                return cli.main(["run", "record", "result.json", "--task", task])
+
+        self.assertNotEqual(invoke("t1"), 0)
+        result["plan_digest"] = hashlib.sha256(exported.encode()).hexdigest()
+        self.assertNotEqual(invoke("t2"), 0)
+        self.assertEqual(invoke("t1"), 0)
+        self.assertNotEqual(invoke("t1"), 0)
+
+    def test_export_record_failure_blocks_output(self):
+        with patch("shit.run.record_export", side_effect=ShitError(3)):
+            code, out, err = self._cli("--adapter", "codex", "--json")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertTrue(err)
+
+    def test_insert_failure_removes_published_file(self):
+        for call in (
+            lambda: run.record_override(self.proj, "t1", ["x"]),
+            lambda: run.record_export(self.proj, "t1", "a" * 64),
+        ):
+            with (
+                patch("shit.store_tasks.add_evidence", side_effect=ShitError(3)),
+                self.assertRaises(ShitError),
+            ):
+                call()
+            self.assertEqual(list(self.repo.glob("run-evidence-*")), [])
+
+    def test_result_insert_failure_removes_published_file(self):
+        code, exported, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual(code, 0)
+        digest = hashlib.sha256(exported.encode()).hexdigest()
+        result = {
+            "plan_digest": digest,
+            "adapter": "codex",
+            "exit_status": 0,
+            "signal": None,
+            "timed_out": False,
+            "group_signaled": False,
+            "streams_abandoned": False,
+            "duration_seconds": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+        (self.repo / "result.json").write_text(json.dumps(result))
+        before = set(self.repo.glob("run-evidence-*"))
+        with (
+            patch("shit.store_tasks.add_evidence", side_effect=ShitError(3)),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            code = cli.main(["run", "record", "result.json", "--task", "t1"])
+        self.assertNotEqual(code, 0)
+        self.assertEqual(set(self.repo.glob("run-evidence-*")), before)
+
+    def test_directory_sync_and_failure(self):
+        real = os.fsync
+        calls = []
+
+        def sync(fd):
+            calls.append(os.fstat(fd).st_mode)
+            return real(fd)
+
+        with patch("shit.run.os.fsync", side_effect=sync):
+            name = run.write_evidence_file(self.proj, b"data")
+        import stat
+
+        self.assertTrue(stat.S_ISDIR(calls[-1]))
+        (self.repo / name).unlink()
+        with (
+            patch("shit.run.os.fsync", side_effect=[None, OSError("failure")]),
+            self.assertRaises(OSError),
+        ):
+            run.write_evidence_file(self.proj, b"data")
+        self.assertEqual(list(self.repo.glob("run-evidence-*")), [])
+
     def test_result_validation(self):
         result = {
             "plan_digest": "a" * 64,
@@ -76,6 +185,13 @@ class RunTests(unittest.TestCase):
             {"environment": ["SECRET=value"]},
             {"exit_status": True},
             {"duration_seconds": "1"},
+            {"duration_seconds": 10**400},
+            {"duration_seconds": True},
+            {"duration_seconds": -1},
+            {"stdout_bytes": 1.5},
+            {"stderr_bytes": True},
+            {"stderr_bytes": -1},
+            {"signal": 1.5, "exit_status": None},
             {"plan_digest": "x" * 64},
         ):
             with self.subTest(change=change), self.assertRaises(ShitError):
@@ -98,6 +214,9 @@ class RunTests(unittest.TestCase):
             "stdout_truncated": False,
             "stderr_truncated": False,
         }
+        code, exported, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual(code, 0)
+        result["plan_digest"] = hashlib.sha256(exported.encode()).hexdigest()
         (self.repo / "result.json").write_text(json.dumps(result))
         old = os.getcwd()
         os.chdir(self.repo)
@@ -107,14 +226,18 @@ class RunTests(unittest.TestCase):
             code = cli.main(["run", "record", "result.json", "--task", "t1"])
         self.assertEqual(code, 0, err.getvalue())
         copies = list(self.repo.glob("run-evidence-*.json"))
-        self.assertEqual(len(copies), 1)
-        evidence = json.loads(copies[0].read_text())
+        self.assertEqual(len(copies), 2)
+        evidence = next(
+            json.loads(p.read_text())
+            for p in copies
+            if "result" in json.loads(p.read_text())
+        )
         raw = (self.repo / "result.json").read_bytes()
         self.assertEqual(evidence["result"], result)
         self.assertEqual(evidence["sha256"], hashlib.sha256(raw).hexdigest())
         self.assertEqual(evidence["size"], len(raw))
         self.assertEqual(evidence["task_id"], "t1")
-        self.assertNotIn("environment", copies[0].read_text())
+        self.assertNotIn("environment", json.dumps(evidence))
 
     def test_evidence_failure_removes_temporary_file(self):
         with (
@@ -128,7 +251,8 @@ class RunTests(unittest.TestCase):
         self.addCleanup(os.chdir, old)
         (self.repo / "result.json").write_text("{}")
         with (
-            patch("shit.run.validate_result", return_value={}),
+            patch("shit.run.validate_result", return_value={"plan_digest": "a" * 64}),
+            patch("shit.run.require_export"),
             patch("os.fsync", side_effect=OSError("failure")),
             contextlib.redirect_stderr(io.StringIO()) as err,
         ):
@@ -230,7 +354,7 @@ class RunTests(unittest.TestCase):
                 "--show-brief", "--override=--skip-git-repo-check"
             )
         self.assertEqual((code, alias_code, plain_code), (0, 0, 0))
-        self.assertEqual(encoded, alias)
+        self.assertEqual(json.loads(encoded), json.loads(alias))
         data = json.loads(encoded)
         self.assertEqual(data["argv"], ["tool", nasty, "--skip-git-repo-check"])
         self.assertEqual(

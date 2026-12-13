@@ -28,3 +28,5 @@ shit run record result.json --task TASK_ID
 ```
 
 The launcher writes result JSON to standard output. Record only a successful launcher invocation; refusal output is not a result. The result contains a plan digest and stream counts, not an output digest or environment names. SHIT validates the result schema and rejects extra fields, including environment values. The private evidence file contains the validated result, the task ID, and the SHA-256 and size of the original result bytes. Accepted per-run adapter overrides are recorded as evidence before export. These evidence files are created in the project root with owner-only permissions and must be retained with the project.
+
+Each JSON export records the digest of its exact output bytes against the task before printing the plan. Preserve those bytes when passing the file to the launcher. A result is accepted only for that task and digest, once; export a new plan for each rerun. Text exports are for inspection and cannot be passed to the launcher. Evidence insertion or directory synchronization failure stops the command.

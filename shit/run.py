@@ -102,6 +102,7 @@ def validate_result(raw):
     duration = result["duration_seconds"]
     if (
         type(duration) not in (int, float)
+        or duration > 2**63 - 1
         or not math.isfinite(duration)
         or duration < 0
     ):
@@ -126,6 +127,7 @@ def write_evidence_file(proj, data):
     temporary = name + ".tmp"
     root_fd = proj.dup_root()
     created = False
+    published = False
     try:
         fd = os.open(
             temporary,
@@ -140,13 +142,78 @@ def write_evidence_file(proj, data):
             os.fsync(stream.fileno())
         os.rename(temporary, name, src_dir_fd=root_fd, dst_dir_fd=root_fd)
         created = False
+        published = True
+        directory = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root_fd)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        published = False
     finally:
         try:
+            if published:
+                os.unlink(name, dir_fd=root_fd)
             if created:
                 os.unlink(temporary, dir_fd=root_fd)
         finally:
             os.close(root_fd)
     return name
+
+
+def evidence_id(kind, task_id, digest):
+    token = hashlib.sha256((task_id + ":" + digest).encode()).hexdigest()
+    return "run-" + kind + "-" + token[:48]
+
+
+def add_run_evidence(proj, task_id, identifier, data, description):
+    selected = backend.resolve(proj)
+    path = write_evidence_file(proj, json.dumps(data).encode())
+    try:
+        selected.records.add_evidence(
+            proj,
+            task_id=task_id,
+            evidence_id=identifier,
+            path=path,
+            description=description,
+            actor="human",
+            busy_timeout_ms=selected.busy_timeout_ms,
+        )
+    except Exception:
+        fd = proj.dup_root()
+        try:
+            os.unlink(path, dir_fd=fd)
+        finally:
+            os.close(fd)
+        raise
+
+
+def record_export(proj, task_id, digest):
+    add_run_evidence(
+        proj,
+        task_id,
+        evidence_id("export", task_id, digest),
+        {"plan_digest": digest, "task_id": task_id},
+        "Run plan export",
+    )
+
+
+def require_export(proj, task_id, digest):
+    selected = backend.resolve(proj)
+    record = selected.records.show(
+        proj,
+        "evidence",
+        evidence_id("export", task_id, digest),
+        busy_timeout_ms=selected.busy_timeout_ms,
+    )
+    raw = proj.root_read(record["path"], RESULT_CAP)
+    if (
+        record["task_id"] != task_id
+        or hashlib.sha256(raw).hexdigest() != record["sha256"]
+        or len(raw) != record["size"]
+        or records.parse_value(raw, RESULT_CAP, 4)
+        != {"plan_digest": digest, "task_id": task_id}
+    ):
+        raise ShitError(REJECTED)
 
 
 def record_result(ns):
@@ -155,21 +222,20 @@ def record_result(ns):
     try:
         raw = read_bounded(ns.result_file, RESULT_CAP, root)
         result = validate_result(raw)
+        digest = result["plan_digest"]
+        require_export(proj, ns.task, digest)
         evidence = {
             "result": result,
             "sha256": hashlib.sha256(raw).hexdigest(),
             "size": len(raw),
             "task_id": ns.task,
         }
-        selected = backend.resolve(proj)
-        selected.records.add_evidence(
+        add_run_evidence(
             proj,
-            task_id=ns.task,
-            evidence_id="run-" + secrets.token_hex(12),
-            path=write_evidence_file(proj, json.dumps(evidence).encode()),
-            description="Launcher result",
-            actor="human",
-            busy_timeout_ms=selected.busy_timeout_ms,
+            ns.task,
+            evidence_id("result", ns.task, digest),
+            evidence,
+            "Launcher result",
         )
         return OK, ["Launcher result recorded"]
     finally:
@@ -177,17 +243,12 @@ def record_result(ns):
 
 
 def record_override(proj, task_id, overrides):
-    selected = backend.resolve(proj)
-    selected.records.add_evidence(
+    add_run_evidence(
         proj,
-        task_id=task_id,
-        evidence_id="run-" + secrets.token_hex(12),
-        path=write_evidence_file(
-            proj, json.dumps({"overrides": list(overrides)}).encode()
-        ),
-        description="Run override: " + ", ".join(overrides),
-        actor="human",
-        busy_timeout_ms=selected.busy_timeout_ms,
+        task_id,
+        "run-" + secrets.token_hex(12),
+        {"overrides": list(overrides)},
+        "Run override: " + ", ".join(overrides),
     )
 
 
@@ -216,7 +277,21 @@ def _handle(ns):
         plan = resolve_plan(proj, ns.task_id, ns.adapter, ns.override, ns.task_class)
         if ns.override:
             record_override(proj, ns.task_id, ns.override)
-        show_plan(plan, root, ns.json, ns.show_brief)
+        data = plan_data(plan, root)
+        # JSON whitespace carries a fresh export nonce without changing the launcher schema.
+        nonce = "".join(
+            " " if int(bit) else "\t"
+            for byte in secrets.token_bytes(16)
+            for bit in f"{byte:08b}"
+        )
+        encoded = json.dumps(data, ensure_ascii=True) + nonce + "\n"
+        record_export(
+            proj, ns.task_id, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+        )
+        if ns.json:
+            print(encoded, end="")
+        else:
+            show_plan(plan, root, False, ns.show_brief)
         return OK, []
     finally:
         proj.close()
