@@ -137,10 +137,7 @@ class RunTests(unittest.TestCase):
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     run.show_plan(plan, self.repo, False)
-                args = [
-                    f"<brief: {len(arg.encode())} bytes>" if arg == plan.prompt else arg
-                    for arg in plan.argv or ()
-                ]
+                args = [arg for arg in plan.argv or ()]
                 expected = "argv:\n" + "".join(
                     json.dumps(arg, ensure_ascii=False) + "\n" for arg in args
                 )
@@ -169,7 +166,7 @@ class RunTests(unittest.TestCase):
         )
         self.assertIn("Do the thing.", plan.stdin)
 
-    def test_copilot_brief_redaction_and_exact_export(self):
+    def test_copilot_brief_exact_export(self):
         plan = run.resolve_plan(self.proj, "t1", "copilot", [])
 
         def output(as_json=False, show_brief=False):
@@ -179,8 +176,8 @@ class RunTests(unittest.TestCase):
             return out.getvalue()
 
         default = output()
-        self.assertNotIn("Do the thing.", default)
-        self.assertIn(f"<brief: {len(plan.prompt.encode())} bytes>", default)
+        self.assertIn("Do the thing.", default)
+        self.assertEqual(json.loads(default.splitlines()[3]), plan.prompt)
         self.assertIn("Do the thing.", output(show_brief=True))
         self.assertEqual(json.loads(output(as_json=True))["argv"], list(plan.argv))
         self.assertEqual(plan.stdin, "")

@@ -1,6 +1,6 @@
 """Export plans without launching: Codex and Claude use stdin, Copilot an argument.
 
-The prompt adapter has no command. JSON and --show-brief expose argument prompts.
+The prompt adapter has no command. Text and JSON exports expose argument prompts.
 """
 
 import json
@@ -66,8 +66,6 @@ def show_plan(plan, root, as_json, show_brief=False):
     else:
         print("argv:")
         for arg in plan.argv or ():
-            if not show_brief and arg == plan.prompt:
-                arg = f"<brief: {len(arg.encode('utf-8'))} bytes>"
             print(json.dumps(arg, ensure_ascii=False))
         print("environment names: " + ", ".join(data["environment"]))
         print("working directory: " + json.dumps(data["cwd"], ensure_ascii=False))
@@ -96,7 +94,7 @@ def _parser():
         description=(
             "Export a task plan without launching. Codex and Claude use stdin; "
             "Copilot uses one argument; prompt has no command. "
-            "JSON and --show-brief expose brief arguments."
+            "Text and JSON expose brief arguments."
         ),
     )
     parser.add_argument("task_id")
@@ -112,7 +110,9 @@ def _parser():
         help="export exact argv, including any brief argument",
     )
     parser.add_argument(
-        "--show-brief", action="store_true", help="show brief arguments in text output"
+        "--show-brief",
+        action="store_true",
+        help="compatibility no-op; text output already shows brief arguments",
     )
     parser.add_argument(
         "--class", dest="task_class", help="task class for model routing"
