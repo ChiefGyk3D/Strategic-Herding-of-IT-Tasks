@@ -360,6 +360,36 @@ def _review_result(project, conn, review):
     return {**review, "review_note": note}
 
 
+class DuplicateRecord(ShitError):
+    """A record with this kind and ID already exists."""
+
+
+EVIDENCE_SCAN_CAP = 10000
+
+
+def list_task_evidence_in_transaction(project, conn, task_id, id_prefix):
+    rows = store.list_task_records(
+        conn, "evidence", task_id, id_prefix, EVIDENCE_SCAN_CAP + 1
+    )
+    if len(rows) > EVIDENCE_SCAN_CAP:
+        raise ShitError(REJECTED, "run record: evidence scan limit exceeded")
+    return [_load(project, conn, "evidence", row["record_id"], task_id) for row in rows]
+
+
+def list_task_evidence(project, task_id, id_prefix, *, busy_timeout_ms=None):
+    def run():
+        conn = _connect(project, False, busy_timeout_ms)
+        try:
+            with store.read_snapshot(conn):
+                return list_task_evidence_in_transaction(
+                    project, conn, task_id, id_prefix
+                )
+        finally:
+            conn.close()
+
+    return task_mod._guarded(run)
+
+
 def show(project, kind, record_id, *, busy_timeout_ms=None):
     if kind not in commands.DIRS:
         raise ShitError(USAGE)
@@ -381,6 +411,15 @@ def show(project, kind, record_id, *, busy_timeout_ms=None):
     return task_mod._guarded(run)
 
 
+def get_record_index(project, kind, record_id, *, busy_timeout_ms=None):
+    """Read one record index row without loading its body."""
+    conn = _connect(project, False, busy_timeout_ms)
+    try:
+        return store.get_record(conn, kind, record_id)
+    finally:
+        conn.close()
+
+
 def _add(project, kind, record, check, busy_timeout_ms):
     record_id = record["id"]
     _body_path(kind, record_id)
@@ -398,9 +437,10 @@ def _add(project, kind, record, check, busy_timeout_ms):
                 if task["state"] == "closed":
                     raise ShitError(ILLEGAL_TRANSITION)
                 if store.get_record(conn, kind, record_id) is not None:
-                    raise ShitError(USAGE)
+                    raise DuplicateRecord(USAGE)
                 image = {**record, "created_at": stamp}
                 data = artifacts.dump(kind, image)
+                check(conn, task, artifacts.load(kind, data))
                 existing = _publish(project, kind, record_id, data)
                 if _digest(existing) != _digest(data):
                     raise ShitError(REJECTED)
@@ -415,7 +455,6 @@ def _add(project, kind, record, check, busy_timeout_ms):
                 prepare,
                 None,
                 None,
-                check=lambda row: check(conn, row, current),
                 clock=_now
                 if record["created_at"] is None
                 else lambda: record["created_at"],
@@ -451,6 +490,32 @@ def add_evidence(
     now=None,
     busy_timeout_ms=None,
 ):
+    if evidence_id.startswith(("run-export-", "run-result-")):
+        raise ShitError(USAGE, "reserved evidence id prefix")
+    return add_run_evidence(
+        project,
+        task_id=task_id,
+        evidence_id=evidence_id,
+        path=path,
+        description=description,
+        actor=actor,
+        now=now,
+        busy_timeout_ms=busy_timeout_ms,
+    )
+
+
+def add_run_evidence(
+    project,
+    *,
+    task_id,
+    evidence_id,
+    path,
+    description,
+    actor,
+    now=None,
+    busy_timeout_ms=None,
+    check=None,
+):
     commands._rel_parts(path)
     commands._text(description)
     digest, size = _hash_in_root(project, path)
@@ -466,7 +531,11 @@ def add_evidence(
         size=size,
     )
     return _add(
-        project, "evidence", record, lambda conn, task, rec: None, busy_timeout_ms
+        project,
+        "evidence",
+        record,
+        check or (lambda conn, task, rec: None),
+        busy_timeout_ms,
     )
 
 

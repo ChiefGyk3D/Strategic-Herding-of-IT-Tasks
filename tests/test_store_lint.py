@@ -163,6 +163,7 @@ ALLOWED_METHODS = {
     "get_record": {"execute"},
     "record_event": {"execute"},
     "list_records": {"execute"},
+    "list_task_records": {"execute"},
     "record_ids": {"execute"},
     "list_events": {"execute"},
     "_tip": {"execute"},
@@ -1172,6 +1173,7 @@ class TaskHelperLintTests(unittest.TestCase):
             "list_events",
             "_tip",
             "list_records",
+            "list_task_records",
             "_verify_tasks_unmapped",
         ):
             for call in ast.walk(top[name]):

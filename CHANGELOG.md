@@ -1,5 +1,17 @@
 # Changelog
 
+- Record each validated launcher result only once per store, regardless of JSON formatting, reserve run evidence IDs, and consume matching exports atomically when recording results.
+
+- Give each export evidence record a nonce so identical plans can be exported repeatedly; each recorded result consumes exactly one matching export.
+
+- Bind recorded launcher results to the exported adapter and ignore root run evidence files.
+
+- Bind launcher results to a recorded task export, reject duplicate results, and harden evidence durability and numeric validation.
+
+- Record per-run adapter overrides and validated standalone launcher results as evidence; `shit run` remains export-only.
+
+- Print the exact argument array in text plan exports, including brief arguments.
+
 - Refuse and strip the invisible braille blank and combining marks without a base or beyond three consecutive marks.
 
 - Allow only visible Unicode categories for digest passthrough, excluding default-ignorable characters; apply the same policy to sanitized output.
