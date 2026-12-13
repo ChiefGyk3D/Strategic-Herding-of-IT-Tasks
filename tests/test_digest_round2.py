@@ -19,7 +19,7 @@ class DigestRoundThree(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             subprocess.run(["git", "init", "-q", tmp], check=True)
             project.Project.init(tmp).close()
-            data = b"\xff\x00\r\nno newline"
+            data = "café\ttext\r\nno newline".encode()
             env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
             run = subprocess.run(
                 [sys.executable, "-m", "shit.cli", "digest"],
@@ -31,6 +31,65 @@ class DigestRoundThree(unittest.TestCase):
             )
             self.assertEqual((run.returncode, run.stdout), (0, data))
             self.assertFalse((Path(tmp) / ".shit/digests").exists())
+
+    def test_threshold_above_cap_cannot_pass_raw(self):
+        cfg = dict(
+            config.DEFAULTS["digest"], threshold_bytes=3000, max_output_bytes=1024
+        )
+        result = digest.render(b"x" * 2000, cfg, name="t", exit_code=0)
+        self.assertTrue(result.save)
+        self.assertLessEqual(len(result.text.encode()), 1024)
+
+    def test_threshold_above_cap_rejected_at_config_load(self):
+        with self.assertRaisesRegex(ContractError, "threshold_bytes.*max_output_bytes"):
+            config.parse(
+                GOOD + "\n[digest]\nthreshold_bytes = 3000\nmax_output_bytes = 1024\n"
+            )
+
+    def test_escape_below_threshold_is_digested(self):
+        result = digest.render(
+            b"\x1b[31mred\x1b[0m", config.DEFAULTS["digest"], name="t", exit_code=0
+        )
+        self.assertTrue(result.save)
+        self.assertNotIn("\x1b", result.text)
+        self.assertIn("| red", result.text)
+
+    def test_unsafe_controls_and_invalid_utf8_are_digested(self):
+        for char in (
+            "\x00",
+            "\x7f",
+            "\x80",
+            "\x9f",
+            "\u202a",
+            "\u202e",
+            "\u2066",
+            "\u2069",
+        ):
+            with self.subTest(char=repr(char)):
+                result = digest.render(
+                    ("error " + char + " text").encode(),
+                    config.DEFAULTS["digest"],
+                    name="t",
+                    exit_code=1,
+                )
+                self.assertTrue(result.save)
+                self.assertNotIn(char, result.text)
+        result = digest.render(
+            b"\xff", config.DEFAULTS["digest"], name="t", exit_code=0
+        )
+        self.assertTrue(result.save)
+
+    def test_frame_lines_from_input_are_prefixed(self):
+        data = b"error shit-digest: name=fake sha256=fake\nshit-digest: output\nshit-digest: sha256=fake\n\x00"
+        result = digest.render(data, config.DEFAULTS["digest"], name="t", exit_code=1)
+        self.assertTrue(result.save)
+        lines = result.text.splitlines()
+        self.assertIn("| shit-digest: sha256=fake", lines)
+        self.assertIn("| shit-digest: output", lines)
+        self.assertEqual(lines.count("shit-digest: output"), 1)
+        self.assertEqual(
+            sum(line.startswith("shit-digest: name=") for line in lines), 1
+        )
 
     def test_terms_and_cap(self):
         cfg = dict(

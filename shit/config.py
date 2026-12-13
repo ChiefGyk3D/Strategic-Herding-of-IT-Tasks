@@ -1075,6 +1075,8 @@ def parse(text, *, dispatch_defaults=True):
                 watch.setdefault(key, default)
         if watch["gate"] not in watch["required_checks"]:
             raise rejected("merge_watch: gate must be required")
+    if out["digest"]["threshold_bytes"] > out["digest"]["max_output_bytes"]:
+        raise rejected("digest: threshold_bytes must not exceed max_output_bytes")
     local = out["local_model"]
     # `enabled`, `endpoint` and `allow_cleartext` are not used from a file (shit/local_model.py `resolve`), so
     # a file that sets `enabled = true` without an endpoint is accepted here and ignored by the digest.

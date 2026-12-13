@@ -240,11 +240,11 @@ class Render(unittest.TestCase):
         self.assertEqual(server.requests, [])
         self.assertIn("fallback=sensitive-text", result.text)
 
-    def test_threshold_above_cap_passes_through(self):
+    def test_threshold_above_cap_is_digested(self):
         cfg = dict(CFG, threshold_bytes=900000)
         result = digest.render(big(), cfg, name="t", exit_code=1, saved="a.log")
-        self.assertFalse(result.save)
-        self.assertEqual(result.text, big())
+        self.assertTrue(result.save)
+        self.assertLessEqual(len(result.text.encode()), cfg["max_output_bytes"])
 
     def test_name_and_exit_code_are_validated(self):
         for name in ("", "A", "a b", "a/b", "x" * 40, "-a"):

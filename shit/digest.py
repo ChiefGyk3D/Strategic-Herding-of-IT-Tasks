@@ -2,8 +2,8 @@
 
 `some-command 2>&1 | shit digest --name NAME --exit-code N` reads the captured output from standard
 input. It never launches a command and never reads a file by path. It opens no network connection except,
-in mode `local`, to the one endpoint the user lists in their environment. Output at
-or under the threshold passes through byte for byte and is not saved. Larger output is saved byte for byte to
+in mode `local`, to the one endpoint the user lists in their environment. Safe UTF-8 output at
+or under the threshold and output cap passes through byte for byte and is not saved. Larger output is saved byte for byte to
 `.shit/digests/` (mode 0600) and only a digest within `max_output_bytes` is printed.
 
 The digest is deterministic: the first failure lines (only when the exit code is not 0), then the head
@@ -78,6 +78,18 @@ def read_input(stream):
         if size > MAX_INPUT:
             raise ShitError(INPUT_LIMIT)
         chunks.append(block)
+
+
+def _safe_passthrough(data):
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return all(
+        (char in "\n\t\r" or not (ord(char) < 32 or 0x7F <= ord(char) <= 0x9F))
+        and not (0x202A <= ord(char) <= 0x202E or 0x2066 <= ord(char) <= 0x2069)
+        for char in text
+    )
 
 
 def _clean(raw, collapse=True):
@@ -224,7 +236,7 @@ def render(data, cfg, *, name, exit_code, saved=None, summarize=None):
         state["mode"] = "deterministic"
         state["note"] = f" requested={requested} fallback={reason}"
 
-    if len(data) <= cfg["threshold_bytes"]:
+    if len(data) <= min(cfg["threshold_bytes"], cap) and _safe_passthrough(data):
         return Result(data, False, token)
 
     failures = []

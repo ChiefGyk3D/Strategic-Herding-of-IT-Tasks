@@ -253,7 +253,7 @@ Optional settings for `shit digest`; see [digest](digest.md). The defaults apply
 
 | Key | Default | Effect |
 |---|---|---|
-| `threshold_bytes` | `2000` | Integer from 1 to 10000000. Input at or under this size is printed whole (framed, not saved) when the frame fits the cap. |
+| `threshold_bytes` | `2000` | Integer from 1 to 10000000. Safe UTF-8 input at or under this size passes through unchanged; must not exceed `max_output_bytes`. See [digest](digest.md). |
 | `digest_highlight_terms` | `["error", "warning", "fail", "fatal", "traceback", "exception", "panic", "assert"]` | Up to 64 literal case-insensitive substrings, each 1–128 characters with no control characters. |
 | `max_output_bytes` | `4000` | Integer from 1024 to 65536. The most bytes the digest may print. |
 | `mode` | `"deterministic"` | `deterministic` or `local`. `local` asks the optional local model (see `[local_model]`) for a short summary printed above the deterministic digest. When the tier is off or fails, the deterministic digest is printed and the header says `requested=local fallback=REASON`. |

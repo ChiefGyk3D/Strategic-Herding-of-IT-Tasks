@@ -14,8 +14,8 @@ The wrapper's status reflects the reported command: `0` when the reported exit c
 
 ## What happens
 
-- Input at or under `threshold_bytes` passes through byte for byte, without a frame or header, and is not saved. The digest output cap does not apply to this passthrough.
-- Larger input is saved byte for byte to `.shit/digests/UTC-RANDOM-NAME.log` (directory 0700, file 0600, created exclusively, never overwritten) and a digest of at most `max_output_bytes` is printed, including the SHA-256 of the saved bytes. The save happens first; if it fails, nothing is printed and the exit code is non-zero.
+- Input at or under both `threshold_bytes` and `max_output_bytes` passes through byte for byte, without a frame or header, and is not saved only if it is valid UTF-8 without C0 or C1 controls (except newline, tab and carriage return), DEL, or bidirectional override and isolate characters U+202A–U+202E and U+2066–U+2069. Other input is saved and digested even below the threshold. Configuration with `threshold_bytes` above `max_output_bytes` is rejected before input is read.
+- Digested input is saved byte for byte to `.shit/digests/UTC-RANDOM-NAME.log` (directory 0700, file 0600, created exclusively, never overwritten) and a digest of at most `max_output_bytes` is printed, including the SHA-256 of the saved bytes. The save happens first; if it fails, nothing is printed and the exit code is non-zero.
 - The directories `.shit` and `.shit/digests` must belong to you; `.shit/digests` must have no group or other access and `.shit` must not be group or world writable, or the run is refused with exit 5 before anything is saved or printed.
 - The printed digest never exceeds `max_output_bytes`: if the line selection ever overran it, the body is dropped and the frame says it was cut at the byte cap.
 - Memory follows the output cap, not the input size: lines are read from both ends only as far as the digest needs.
