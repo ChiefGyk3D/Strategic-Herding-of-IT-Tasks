@@ -1,7 +1,8 @@
 """Digest wrapper for big inputs: a capped digest on standard output, the full text saved privately.
 
 `some-command 2>&1 | shit digest --name NAME --exit-code N` reads the captured output from standard
-input. It never launches a command, never reads a file by path and never opens the network. Output at
+input. It never launches a command and never reads a file by path. It opens no network connection except,
+in mode `local`, to the one endpoint the user lists in their environment. Output at
 or under the threshold is printed whole (framed, not saved). Larger output is saved byte for byte to
 `.shit/digests/` (mode 0600) and only a digest within `max_output_bytes` is printed.
 

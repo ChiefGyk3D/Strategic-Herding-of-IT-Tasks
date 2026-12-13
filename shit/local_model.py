@@ -283,7 +283,7 @@ def _post(parts, body, timeout, limit):
 def _screen(prompt, raw, cfg, repo, env):
     """Refuse text that looks like it holds a secret or a deny-listed term; fail closed on a bad deny file."""
     terms = ()
-    deny = privacy.resolve_deny_path(None)
+    deny = privacy.resolve_deny_path(None, env)
     if deny:
         if repo is None:
             raise LocalModelError("sensitive-text")
@@ -343,9 +343,14 @@ def generate(prompt, cfg, *, raw=None, repo=None, env=None):
         raise LocalModelError("bad-response")
     # A reply cut at the output limit, or a prompt that filled the window (the server may then have kept
     # only the tail of it), is not a usable answer.
-    if reply.get("done_reason") == "length" or (
-        reply.get("prompt_eval_count", 0) >= cfg["context_tokens"]
-    ):
+    if reply.get("done_reason") == "length":
+        raise LocalModelError("truncated")
+    # The count is optional in the envelope schema but required here: without it the window guard cannot
+    # work, so a missing, null, non-integer (a bool is not one) or negative count is an unusable reply.
+    count = reply.get("prompt_eval_count")
+    if type(count) is not int or count < 0:
+        raise LocalModelError("bad-response")
+    if count >= cfg["context_tokens"]:
         raise LocalModelError("truncated")
     text = reply["response"].strip()
     if not text:

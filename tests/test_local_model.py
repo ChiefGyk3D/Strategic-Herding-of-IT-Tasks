@@ -78,7 +78,13 @@ class FakeServer:
 
 
 def reply(text="All tests passed except one.", **extra):
-    body = {"model": "m", "response": text, "done": True, "done_reason": "stop"}
+    body = {
+        "model": "m",
+        "response": text,
+        "done": True,
+        "done_reason": "stop",
+        "prompt_eval_count": 10,  # required by the client's window guard
+    }
     body.update(extra)
     return 200, {"Content-Type": "application/json"}, json.dumps(body).encode()
 
@@ -272,6 +278,23 @@ class Calls(Base):
         fine = self.serve(lambda req, srv: reply(prompt_eval_count=300))
         self.assertTrue(local_model.generate("x", settings(fine.url)))
 
+    def test_a_missing_or_invalid_prompt_count_defeats_nothing(self):
+        missing = json.dumps({"response": "ok", "done": True}).encode()
+        server = self.serve(lambda req, srv: (200, {}, missing))
+        self.assertEqual(self.reason("x", settings(server.url)), "bad-response")
+        for label, value in {
+            "null": None,
+            "string": "5",
+            "negative": -1,
+            "bool": True,
+            "float": 5.5,
+        }.items():
+            server = self.serve(lambda req, srv, v=value: reply(prompt_eval_count=v))
+            with self.subTest(label):
+                self.assertEqual(self.reason("x", settings(server.url)), "bad-response")
+        valid = self.serve(lambda req, srv: reply(prompt_eval_count=0))
+        self.assertTrue(local_model.generate("x", settings(valid.url)))
+
     def test_dangerous_model_output_is_refused(self):
         for label, text in {
             "escape": "ok \x1b[31mred",
@@ -429,6 +452,24 @@ class Screen(Base):
             self.reason("fine", cfg), "sensitive-text"
         )  # no repo to check against
         self.assertEqual(server.requests, [])
+
+    def test_the_deny_file_comes_from_the_env_passed_in(self):
+        server = self.serve(lambda req, srv: reply())
+        cfg = settings(server.url)
+        hosts = os.environ[local_model.ENV_HOSTS]
+        mine = {local_model.ENV_HOSTS: hosts, "SHIT_DENY_FILE": str(self.deny_file())}
+        # The custom environment's deny file is honoured, though the process has none.
+        self.assertEqual(
+            self.reason("see TopSecretProject", cfg, repo=self.repo(), env=mine),
+            "sensitive-text",
+        )
+        self.assertEqual(server.requests, [])
+        # The process environment's deny file is not used when an environment is passed.
+        os.environ["SHIT_DENY_FILE"] = str(self.deny_file("othertermxyz\n"))
+        plain = {local_model.ENV_HOSTS: hosts}
+        self.assertTrue(
+            local_model.generate("see othertermxyz", cfg, repo=self.repo(), env=plain)
+        )
 
     def test_a_secret_only_in_the_raw_text_is_never_sent(self):
         server = self.serve(lambda req, srv: reply())
@@ -727,14 +768,17 @@ class Schema(unittest.TestCase):
         self.assertEqual(section["max_response_bytes"], 65536)
         self.assertEqual(section["max_output_tokens"], 512)
 
-    def test_enabled_needs_an_endpoint_and_a_model(self):
+    def test_enabled_in_a_file_needs_no_endpoint_or_model(self):
+        # The file cannot turn the tier on (the user's environment does), so parse no longer demands them.
         for extra in (
             "enabled = true\n",
             'enabled = true\nendpoint = "http://localhost:11434"\n',
             'enabled = true\nmodel = "example-model"\n',
         ):
-            with self.subTest(extra=extra), self.assertRaises(ContractError):
-                self.parse(extra)
+            with self.subTest(extra=extra):
+                self.assertIs(self.parse(extra)["local_model"]["enabled"], True)
+        with self.assertRaises(ContractError):  # a wrong type still raises
+            self.parse("enabled = 1\n")
         ok = self.parse(
             'enabled = true\nendpoint = "http://localhost:11434"\nmodel = "example-model"\n'
         )["local_model"]

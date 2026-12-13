@@ -226,9 +226,13 @@ def load_deny(path, repo):
     return terms
 
 
-def resolve_deny_path(option):
-    """The configured deny-file path: the option, else the environment, else None (off)."""
-    return option or os.environ.get(ENV_DENY) or None
+def resolve_deny_path(option, env=None):
+    """The configured deny-file path: the option, else the environment, else None (off).
+
+    `env` is a mapping to read instead of the process environment (default: the process environment).
+    """
+    env = os.environ if env is None else env
+    return option or env.get(ENV_DENY) or None
 
 
 def _deny_entry(folded, terms):

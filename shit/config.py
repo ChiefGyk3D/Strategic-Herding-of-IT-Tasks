@@ -1049,8 +1049,8 @@ def parse(text, *, dispatch_defaults=True):
         if watch["gate"] not in watch["required_checks"]:
             raise rejected("merge_watch: gate must be required")
     local = out["local_model"]
-    if local["enabled"] and not (local["endpoint"] and local["model"]):
-        raise rejected("local_model: enabled needs an endpoint and a model")
+    # `enabled`, `endpoint` and `allow_cleartext` are not used from a file (shit/local_model.py `resolve`), so
+    # a file that sets `enabled = true` without an endpoint is accepted here and ignored by the digest.
     # One byte is at least one token, so a byte cap under the window minus the reply can never overflow it.
     if local["max_prompt_bytes"] > local["context_tokens"] - local["max_output_tokens"]:
         raise rejected("local_model: max_prompt_bytes does not fit the context window")

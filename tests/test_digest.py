@@ -493,6 +493,16 @@ class CommandLine(unittest.TestCase):
         self.assertIn("ignored repository [local_model] settings: enabled, endpoint", err)
         self.assertNotIn(server.url, out + err)
 
+    def test_enabled_without_an_endpoint_in_the_repository_falls_back(self):
+        self.repo_config("enabled = true\n")
+        code, out, err = self.run_cli(big(), "--exit-code", "1")
+        self.assertEqual(code, 14)  # the same as for the default: the reported command failed
+        self.assertIn("mode=deterministic requested=local fallback=repo-settings-ignored", out)
+        self.assertIn("ignored repository [local_model] settings: enabled", err)
+        code, out, _ = self.run_cli(big())
+        self.assertEqual(code, 0)
+        self.assertIn("fallback=repo-settings-ignored", out)
+
     def test_the_users_endpoint_wins_over_the_repositorys(self):
         repo_server = FakeServer(lambda req, srv: reply("from the repository"))
         self.addCleanup(repo_server.close)
