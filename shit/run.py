@@ -9,6 +9,7 @@ import math
 import os
 import re
 import secrets
+import sys
 
 from . import _cli, adapters, backend, brief, config, project, records
 from ._text import decode, read_bounded
@@ -187,17 +188,21 @@ def add_run_evidence(proj, task_id, identifier, data, description):
         raise
 
 
-def record_export(proj, task_id, digest):
+def record_export(proj, task_id, digest, adapter):
     add_run_evidence(
         proj,
         task_id,
         evidence_id("export", task_id, digest),
-        {"plan_digest": digest, "task_id": task_id},
+        {"plan_digest": digest, "task_id": task_id, "adapter": adapter},
         "Run plan export",
     )
 
 
-def require_export(proj, task_id, digest):
+class ExportMismatch(ShitError):
+    pass
+
+
+def require_export(proj, task_id, digest, adapter):
     selected = backend.resolve(proj)
     record = selected.records.show(
         proj,
@@ -211,9 +216,9 @@ def require_export(proj, task_id, digest):
         or hashlib.sha256(raw).hexdigest() != record["sha256"]
         or len(raw) != record["size"]
         or records.parse_value(raw, RESULT_CAP, 4)
-        != {"plan_digest": digest, "task_id": task_id}
+        != {"plan_digest": digest, "task_id": task_id, "adapter": adapter}
     ):
-        raise ShitError(REJECTED)
+        raise ExportMismatch(REJECTED)
 
 
 def record_result(ns):
@@ -223,7 +228,11 @@ def record_result(ns):
         raw = read_bounded(ns.result_file, RESULT_CAP, root)
         result = validate_result(raw)
         digest = result["plan_digest"]
-        require_export(proj, ns.task, digest)
+        try:
+            require_export(proj, ns.task, digest, result["adapter"])
+        except ExportMismatch:
+            print("run record: export evidence or adapter mismatch", file=sys.stderr)
+            return REJECTED, []
         evidence = {
             "result": result,
             "sha256": hashlib.sha256(raw).hexdigest(),
@@ -286,7 +295,10 @@ def _handle(ns):
         )
         encoded = json.dumps(data, ensure_ascii=True) + nonce + "\n"
         record_export(
-            proj, ns.task_id, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            proj,
+            ns.task_id,
+            hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+            plan.adapter,
         )
         if ns.json:
             print(encoded, end="")

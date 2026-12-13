@@ -10,6 +10,7 @@
 transcripts/
 *.vtt
 .pe/
+/run-evidence-*.json*
 
 # Python and tooling
 __pycache__/

@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -96,6 +97,62 @@ class RunTests(unittest.TestCase):
         self.assertEqual(invoke("t1"), 0)
         self.assertNotEqual(invoke("t1"), 0)
 
+    def test_export_adapter_binding(self):
+        code, exported, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual(code, 0)
+        digest = hashlib.sha256(exported.encode()).hexdigest()
+        evidence = json.loads(next(self.repo.glob("run-evidence-*.json")).read_text())
+        self.assertEqual(
+            evidence, {"task_id": "t1", "plan_digest": digest, "adapter": "codex"}
+        )
+        result = {
+            "plan_digest": digest,
+            "adapter": "claude",
+            "exit_status": 0,
+            "signal": None,
+            "timed_out": False,
+            "group_signaled": False,
+            "streams_abandoned": False,
+            "duration_seconds": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+        (self.repo / "result.json").write_text(json.dumps(result))
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["run", "record", "result.json", "--task", "t1"])
+        self.assertNotEqual(code, 0)
+        self.assertIn("adapter", err.getvalue().lower())
+        self.assertNotIn(json.dumps(result), out.getvalue() + err.getvalue())
+        result["adapter"] = "codex"
+        (self.repo / "result.json").write_text(json.dumps(result))
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(
+                cli.main(["run", "record", "result.json", "--task", "t1"]), 0
+            )
+
+    def test_generated_evidence_name_is_gitignored(self):
+        name = run.write_evidence_file(self.proj, b"data")
+        ignore = Path(__file__).resolve().parents[1] / ".gitignore"
+        (self.repo / ".gitignore").write_text(ignore.read_text())
+        subprocess.run(
+            ["git", "init", "-q", str(self.repo)], check=True, capture_output=True
+        )
+        result = subprocess.run(
+            ["git", "check-ignore", name],
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), name)
+
     def test_export_record_failure_blocks_output(self):
         with patch("shit.run.record_export", side_effect=ShitError(3)):
             code, out, err = self._cli("--adapter", "codex", "--json")
@@ -106,7 +163,7 @@ class RunTests(unittest.TestCase):
     def test_insert_failure_removes_published_file(self):
         for call in (
             lambda: run.record_override(self.proj, "t1", ["x"]),
-            lambda: run.record_export(self.proj, "t1", "a" * 64),
+            lambda: run.record_export(self.proj, "t1", "a" * 64, "codex"),
         ):
             with (
                 patch("shit.store_tasks.add_evidence", side_effect=ShitError(3)),
@@ -251,7 +308,10 @@ class RunTests(unittest.TestCase):
         self.addCleanup(os.chdir, old)
         (self.repo / "result.json").write_text("{}")
         with (
-            patch("shit.run.validate_result", return_value={"plan_digest": "a" * 64}),
+            patch(
+                "shit.run.validate_result",
+                return_value={"plan_digest": "a" * 64, "adapter": "codex"},
+            ),
             patch("shit.run.require_export"),
             patch("os.fsync", side_effect=OSError("failure")),
             contextlib.redirect_stderr(io.StringIO()) as err,
