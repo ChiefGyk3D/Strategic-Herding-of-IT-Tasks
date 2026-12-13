@@ -190,11 +190,18 @@ def add_run_evidence(proj, task_id, identifier, data, description, check=None):
             check=check,
         )
     except Exception:
-        fd = proj.dup_root()
         try:
-            os.unlink(path, dir_fd=fd)
-        finally:
-            os.close(fd)
+            committed = selected.records.get_record_index(
+                proj, "evidence", identifier, busy_timeout_ms=selected.busy_timeout_ms
+            )
+        except Exception:  # noqa: BLE001 - preserve the original error and file on lookup failure.
+            committed = True  # A failed lookup must not delete a referenced file.
+        if committed is None:
+            fd = proj.dup_root()
+            try:
+                os.unlink(path, dir_fd=fd)
+            finally:
+                os.close(fd)
         raise
 
 

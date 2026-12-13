@@ -540,6 +540,70 @@ class RunTests(unittest.TestCase):
         self.assertEqual(out, "")
         self.assertTrue(err)
 
+    def test_post_commit_failure_preserves_export_evidence(self):
+        def fault(stage):
+            if stage == "committed":
+                raise RuntimeError("post commit")
+
+        with (
+            patch("shit.store_tasks._fault", side_effect=fault),
+            self.assertRaisesRegex(RuntimeError, "post commit"),
+        ):
+            run.record_export(self.proj, "t1", "a" * 64, "codex")
+        files = list(self.repo.glob("run-evidence-*.json"))
+        self.assertEqual(len(files), 1)
+        run.require_export(self.proj, "t1", "a" * 64, "codex")
+
+    def test_pre_commit_check_refusal_removes_evidence(self):
+        def refuse(conn, task, record):
+            raise ShitError(3)
+
+        with self.assertRaises(ShitError):
+            run.add_run_evidence(
+                self.proj, "t1", "run-export-test", {}, "export", check=refuse
+            )
+        self.assertEqual(list(self.repo.glob("run-evidence-*")), [])
+
+    def test_failed_commit_lookup_preserves_file_and_original_error(self):
+        with (
+            patch(
+                "shit.store_tasks.add_run_evidence",
+                side_effect=RuntimeError("original"),
+            ),
+            patch(
+                "shit.store_tasks.get_record_index", side_effect=RuntimeError("lookup")
+            ),
+            self.assertRaisesRegex(RuntimeError, "original"),
+        ):
+            run.record_export(self.proj, "t1", "a" * 64, "codex")
+        self.assertEqual(len(list(self.repo.glob("run-evidence-*"))), 1)
+
+    def test_missing_export_file_rejects_result(self):
+        code, exported, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual(code, 0)
+        next(self.repo.glob("run-evidence-*.json")).unlink()
+        result = {
+            "plan_digest": hashlib.sha256(exported.encode()).hexdigest(),
+            "adapter": "codex",
+            "exit_status": 0,
+            "signal": None,
+            "timed_out": False,
+            "group_signaled": False,
+            "streams_abandoned": False,
+            "duration_seconds": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+        (self.repo / "result.json").write_text(json.dumps(result))
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = cli.main(["run", "record", "result.json", "--task", "t1"])
+        self.assertEqual(code, run.REJECTED)
+        self.assertIn("no unused export", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
     def test_insert_failure_removes_published_file(self):
         for call in (
             lambda: run.record_override(self.proj, "t1", ["x"]),

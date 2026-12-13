@@ -411,6 +411,15 @@ def show(project, kind, record_id, *, busy_timeout_ms=None):
     return task_mod._guarded(run)
 
 
+def get_record_index(project, kind, record_id, *, busy_timeout_ms=None):
+    """Read one record index row without loading its body."""
+    conn = _connect(project, False, busy_timeout_ms)
+    try:
+        return store.get_record(conn, kind, record_id)
+    finally:
+        conn.close()
+
+
 def _add(project, kind, record, check, busy_timeout_ms):
     record_id = record["id"]
     _body_path(kind, record_id)
