@@ -2,8 +2,8 @@
 
 `some-command 2>&1 | shit digest --name NAME --exit-code N` reads the captured output from standard
 input. It never launches a command and never reads a file by path. It opens no network connection except,
-in mode `local`, to the one endpoint the user lists in their environment. Output at
-or under the threshold is printed whole (framed, not saved). Larger output is saved byte for byte to
+in mode `local`, to the one endpoint the user lists in their environment. Safe UTF-8 output at
+or under the threshold and output cap passes through byte for byte and is not saved. Larger output is saved byte for byte to
 `.shit/digests/` (mode 0600) and only a digest within `max_output_bytes` is printed.
 
 The digest is deterministic: the first failure lines (only when the exit code is not 0), then the head
@@ -16,7 +16,7 @@ line carries a per-run token, so output cannot forge the frame. A frame marks da
 data harmless.
 """
 
-import itertools
+import hashlib
 import os
 import re
 import secrets
@@ -33,19 +33,32 @@ MAX_INPUT = 16 * 1024 * 1024
 LINE_CAP = 200
 MAX_FAILURES = 5
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_FAILURE_LINE = re.compile(
-    rb"^[^\n]*(?:fail|error|traceback|panic|fatal|exception|assert)[^\n]*",
-    re.IGNORECASE | re.MULTILINE,
-)
-_KEYWORD = re.compile(
-    rb"fail|error|traceback|panic|fatal|exception|assert", re.IGNORECASE
-)
+MATCH_BYTES = 8192  # Maximum input bytes decoded and examined per line.
 LEAD = 60
 _MARK = "[...] "
 _ESCAPE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^\[\]]?"
 )
-_DROP = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
+_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x2800, 0x2800),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
 SUMMARY_LINES = 8
 _CLIENT_FAILURES = (
     ArithmeticError,
@@ -71,6 +84,30 @@ class Result(NamedTuple):
     text: str
     save: bool
     token: str
+    raw: bytes | None = None
+
+
+def _allowed(text):
+    """Yield each character and whether it is safe in its original context."""
+    base = False
+    marks = 0
+    for char in text:
+        category = unicodedata.category(char)
+        if category.startswith("M"):
+            marks += 1
+            allowed = base and marks <= 3
+        else:
+            marks = 0
+            allowed = True
+        code = ord(char)
+        allowed = (
+            allowed
+            and (char in "\n\t\r " or category[0] in "LMNPS")
+            and not any(start <= code <= end for start, end in _IGNORABLE_RANGES)
+        )
+        if not category.startswith("M"):
+            base = allowed and char not in "\n\t\r "
+        yield char, allowed
 
 
 def read_input(stream):
@@ -86,6 +123,14 @@ def read_input(stream):
         chunks.append(block)
 
 
+def _safe_passthrough(data):
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return all(allowed for _, allowed in _allowed(text))
+
+
 def _clean(raw, collapse=True):
     """One output line as safe text: no escapes, no hidden or control characters, bounded.
 
@@ -99,20 +144,15 @@ def _clean(raw, collapse=True):
         raw = raw.replace(b"\r", b" ")
     text = raw[: LINE_CAP * 4].decode("utf-8", "replace")
     text = _ESCAPE.sub("", text.replace("\t", " "))
-    text = "".join(c for c in text if unicodedata.category(c) not in _DROP)
+    text = "".join(c for c, allowed in _allowed(text) if allowed)
     return text[:LINE_CAP].rstrip()
 
 
-def _failure_text(line):
-    """A failure line for display, always containing the matched keyword.
-
-    A line whose keyword lies beyond LEAD bytes is shown as a window that starts LEAD bytes before it,
-    behind a visible marker, so the cut never removes the text that matched.
-    """
-    found = _KEYWORD.search(line)
-    if found is None or found.start() <= LEAD:
-        return _clean(line, collapse=False)
-    shown = _clean(line[found.start() - LEAD :], collapse=False)
+def _failure_text(line, offset):
+    """Display a bounded window around a matched term."""
+    if offset <= LEAD:
+        return _clean(line.encode("utf-8"), collapse=False)
+    shown = _clean(line[offset - LEAD :].encode("utf-8"), collapse=False)
     return f"{_MARK}{shown}"[:LINE_CAP]
 
 
@@ -227,26 +267,41 @@ def render(data, cfg, *, name, exit_code, saved=None, summarize=None):
         code = "unknown" if exit_code is None else exit_code
         return (
             f"shit-digest: name={name} exit={code} lines={total} bytes={len(data)} "
-            f"mode={state['mode']}{state['note']} saved={path}"
+            f"mode={state['mode']}{state['note']} saved={path} "
+            f"sha256={hashlib.sha256(data).hexdigest()}"
         )
 
     def fall_back(reason):
         state["mode"] = "deterministic"
         state["note"] = f" requested={requested} fallback={reason}"
 
-    if len(data) <= min(cfg["threshold_bytes"], cap):
-        if requested == "local":
-            fall_back("small-input")
-        shown = [f"| {_clean(raw)}" for raw in _front(data)] if total else []
-        text = _frame(token, header("none"), [("output", shown)])
-        if len(text.encode("utf-8")) <= cap:
-            return Result(text, False, token)
+    if len(data) <= min(cfg["threshold_bytes"], cap) and _safe_passthrough(data):
+        return Result(data.decode("utf-8"), False, token, data)
 
     failures = []
     if exit_code:
-        # Matched on the whole raw line, before any carriage-return collapsing, so no failure is hidden.
-        for found in itertools.islice(_FAILURE_LINE.finditer(data), MAX_FAILURES):
-            failures.append(f"| {_failure_text(found.group())}")
+        terms = [
+            term.casefold()
+            for term in cfg.get(
+                "digest_highlight_terms",
+                config.DEFAULTS["digest"]["digest_highlight_terms"],
+            )
+        ]
+        for raw in _front(data):
+            line = raw[:MATCH_BYTES].decode("utf-8", "replace")
+            folded = line.casefold()
+            offsets = [folded.find(term) for term in terms]
+            offsets = [offset for offset in offsets if offset >= 0]
+            if offsets:
+                # casefold can expand characters; locate the display window conservatively.
+                offset = min(offsets)
+                prefix = folded_size = 0
+                while prefix < len(line) and folded_size < offset:
+                    folded_size += len(line[prefix].casefold())
+                    prefix += 1
+                failures.append(f"| {_failure_text(line, prefix)}")
+                if len(failures) == MAX_FAILURES:
+                    break
 
     def layout(room):
         base = _frame(
@@ -317,7 +372,7 @@ def _local_summary(summarize, lines, cap, fall_back):
     return summary
 
 
-def _settings(proj, data=None, root=None):
+def _settings(found, data=None, root=None):
     """The digest settings and the local-model call (None unless the user enabled the tier).
 
     The trust-granting local-model settings (enabled, endpoint, allow_cleartext) come only from the user's
@@ -325,7 +380,6 @@ def _settings(proj, data=None, root=None):
     repository sets any of those keys they are ignored, and in local mode a fixed line on standard error
     says which keys, and the header says `fallback=repo-settings-ignored` unless the user enabled the tier.
     """
-    found = config.read_in(proj)
     if not found:
         return config.DEFAULTS["digest"], None
     local, ignored = local_model.resolve(found["local_model"])
@@ -362,15 +416,16 @@ def _check_private(proj, parts, forbidden):
 
 def _done(args, text):
     code = COMMAND_FAILED if args.exit_code else OK
-    return code, [text.rstrip("\n")]
+    return code, [text if isinstance(text, bytes) else text.rstrip("\n")]
 
 
 def _run(args):
-    data = read_input(sys.stdin.buffer)
     root, identity = project.discover_root_identity(".")
     proj = project.Project.open(root, identity)
     try:
-        cfg, summarize = _settings(proj, data, root)
+        found = config.read_in(proj)  # Validate before consuming any captured output.
+        data = read_input(sys.stdin.buffer)
+        cfg, summarize = _settings(found, data, root)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         for _ in range(3):
             rel = f"digests/{stamp}-{secrets.token_hex(4)}-{args.name}.log"
@@ -383,7 +438,9 @@ def _run(args):
                 summarize=summarize,
             )
             if not result.save:
-                return _done(args, result.text)
+                return _done(
+                    args, result.raw if result.raw is not None else result.text
+                )
             _check_private(proj, [], 0o022)
             proj.ensure_dir("digests")
             _check_private(proj, ["digests"], 0o077)
