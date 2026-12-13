@@ -162,8 +162,8 @@ def write_evidence_file(proj, data):
     return name
 
 
-def evidence_id(kind, task_id, digest, nonce=None):
-    value = task_id + ":" + digest
+def evidence_id(kind, task_id, digest=None, nonce=None):
+    value = task_id if kind == "result" else task_id + ":" + digest
     if nonce is not None:
         value += ":" + nonce
     digest_bytes = hashlib.sha256(value.encode()).digest()
@@ -292,7 +292,7 @@ def record_result(ns):
         result = validate_result(raw)
         digest = result["plan_digest"]
         result_hash = hashlib.sha256(raw).hexdigest()
-        identifier = evidence_id("result", ns.task, result_hash)
+        identifier = evidence_id("result", result_hash)
         evidence = {
             "result": result,
             "sha256": result_hash,

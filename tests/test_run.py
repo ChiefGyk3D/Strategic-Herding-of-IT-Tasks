@@ -104,20 +104,75 @@ class RunTests(unittest.TestCase):
 
         self.assertNotEqual(invoke("t1"), 0)
         result["plan_digest"] = hashlib.sha256(exported.encode()).hexdigest()
+        result["duration_seconds"] = 2
         self.assertNotEqual(invoke("t2"), 0)
+        result["duration_seconds"] = 1
         self.assertEqual(invoke("t1"), 0)
         self.assertNotEqual(invoke("t1"), 0)
 
     def test_result_id_contains_full_sha256(self):
         expected = (
-            base64.b32encode(hashlib.sha256(("t1:" + "a" * 64).encode()).digest())
+            base64.b32encode(hashlib.sha256(("a" * 64).encode()).digest())
             .decode()
             .lower()
             .rstrip("=")
         )
-        self.assertEqual(
-            run.evidence_id("result", "t1", "a" * 64), "run-result-" + expected
+        self.assertEqual(run.evidence_id("result", "a" * 64), "run-result-" + expected)
+
+    def test_result_file_recorded_once_across_tasks(self):
+        store_tasks.create_task(
+            self.proj,
+            task_id="t2",
+            title="T",
+            summary="S",
+            owner="human",
+            actor="human",
         )
+        code, exported, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual(code, 0)
+        digest = hashlib.sha256(exported.encode()).hexdigest()
+        self.proj.create_exclusive("briefs/t2.md", BRIEF.encode())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = cli.main(["run", "t2", "--adapter", "codex", "--json"])
+        self.assertEqual((code, out.getvalue()), (0, exported))
+        result = {
+            "plan_digest": digest,
+            "adapter": "codex",
+            "exit_status": 0,
+            "signal": None,
+            "timed_out": False,
+            "group_signaled": False,
+            "streams_abandoned": False,
+            "duration_seconds": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+        path = self.repo / "result.json"
+        path.write_text(json.dumps(result))
+
+        def invoke(task):
+            err = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
+                code = cli.main(["run", "record", "result.json", "--task", task])
+            return code, err.getvalue()
+
+        self.assertEqual(invoke("t1")[0], 0)
+        self.assertEqual(
+            invoke("t2"),
+            (
+                3,
+                "run record: this result was already recorded\nshit: record rejected (exit 3)\n",
+            ),
+        )
+        result["duration_seconds"] = 2
+        path.write_text(json.dumps(result))
+        self.assertEqual(invoke("t2")[0], 0)
 
     def test_evidence_id_includes_nonce(self):
         self.assertNotEqual(
