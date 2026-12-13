@@ -11,7 +11,7 @@ import re
 import secrets
 import sys
 
-from . import _cli, adapters, backend, brief, config, project, records
+from . import _cli, adapters, backend, brief, config, project, records, store_tasks
 from ._text import decode, read_bounded
 from .errors import OK, REJECTED, USAGE, ContractError, ShitError
 
@@ -161,8 +161,8 @@ def write_evidence_file(proj, data):
     return name
 
 
-def evidence_id(kind, task_id, digest):
-    token = hashlib.sha256((task_id + ":" + digest).encode()).hexdigest()
+def evidence_id(kind, task_id, digest, nonce):
+    token = hashlib.sha256((task_id + ":" + digest + ":" + nonce).encode()).hexdigest()
     return "run-" + kind + "-" + token[:48]
 
 
@@ -189,11 +189,17 @@ def add_run_evidence(proj, task_id, identifier, data, description):
 
 
 def record_export(proj, task_id, digest, adapter):
+    nonce = secrets.token_hex(16)
     add_run_evidence(
         proj,
         task_id,
-        evidence_id("export", task_id, digest),
-        {"plan_digest": digest, "task_id": task_id, "adapter": adapter},
+        evidence_id("export", task_id, digest, nonce),
+        {
+            "plan_digest": digest,
+            "task_id": task_id,
+            "adapter": adapter,
+            "nonce": nonce,
+        },
         "Run plan export",
     )
 
@@ -204,21 +210,35 @@ class ExportMismatch(ShitError):
 
 def require_export(proj, task_id, digest, adapter):
     selected = backend.resolve(proj)
-    record = selected.records.show(
-        proj,
-        "evidence",
-        evidence_id("export", task_id, digest),
-        busy_timeout_ms=selected.busy_timeout_ms,
-    )
-    raw = proj.root_read(record["path"], RESULT_CAP)
-    if (
-        record["task_id"] != task_id
-        or hashlib.sha256(raw).hexdigest() != record["sha256"]
-        or len(raw) != record["size"]
-        or records.parse_value(raw, RESULT_CAP, 4)
-        != {"plan_digest": digest, "task_id": task_id, "adapter": adapter}
+    matches = []
+    mismatch = False
+    for record in selected.records.list_task_evidence(
+        proj, task_id, busy_timeout_ms=selected.busy_timeout_ms
     ):
-        raise ExportMismatch(REJECTED)
+        raw = proj.root_read(record["path"], RESULT_CAP)
+        export = records.parse_value(raw, RESULT_CAP, 4)
+        if (
+            not isinstance(export, dict)
+            or set(export) != {"plan_digest", "task_id", "adapter", "nonce"}
+            or not isinstance(export["nonce"], str)
+            or not re.fullmatch(r"[0-9a-f]{32}", export["nonce"])
+            or record["task_id"] != task_id
+            or hashlib.sha256(raw).hexdigest() != record["sha256"]
+            or len(raw) != record["size"]
+            or export["plan_digest"] != digest
+            or export["task_id"] != task_id
+        ):
+            continue
+        if export["adapter"] != adapter:
+            mismatch = True
+            continue
+        matches.append(export["nonce"])
+    if not matches:
+        message = (
+            "adapter mismatch" if mismatch else "no export for this task and digest"
+        )
+        raise ExportMismatch(REJECTED, "run record: " + message)
+    return matches
 
 
 def record_result(ns):
@@ -229,9 +249,9 @@ def record_result(ns):
         result = validate_result(raw)
         digest = result["plan_digest"]
         try:
-            require_export(proj, ns.task, digest, result["adapter"])
-        except ExportMismatch:
-            print("run record: export evidence or adapter mismatch", file=sys.stderr)
+            nonces = require_export(proj, ns.task, digest, result["adapter"])
+        except ExportMismatch as exc:
+            print(exc.message, file=sys.stderr)
             return REJECTED, []
         evidence = {
             "result": result,
@@ -239,13 +259,21 @@ def record_result(ns):
             "size": len(raw),
             "task_id": ns.task,
         }
-        add_run_evidence(
-            proj,
-            ns.task,
-            evidence_id("result", ns.task, digest),
-            evidence,
-            "Launcher result",
-        )
+        for nonce in nonces:
+            try:
+                add_run_evidence(
+                    proj,
+                    ns.task,
+                    evidence_id("result", ns.task, digest, nonce),
+                    evidence,
+                    "Launcher result",
+                )
+            except store_tasks.DuplicateRecord:
+                continue
+            break
+        else:
+            print("run record: export already used", file=sys.stderr)
+            return REJECTED, []
         return OK, ["Launcher result recorded"]
     finally:
         proj.close()
@@ -287,13 +315,7 @@ def _handle(ns):
         if ns.override:
             record_override(proj, ns.task_id, ns.override)
         data = plan_data(plan, root)
-        # JSON whitespace carries a fresh export nonce without changing the launcher schema.
-        nonce = "".join(
-            " " if int(bit) else "\t"
-            for byte in secrets.token_bytes(16)
-            for bit in f"{byte:08b}"
-        )
-        encoded = json.dumps(data, ensure_ascii=True) + nonce + "\n"
+        encoded = json.dumps(data, ensure_ascii=False) + "\n"
         record_export(
             proj,
             ns.task_id,

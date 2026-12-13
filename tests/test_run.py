@@ -40,6 +40,13 @@ class RunTests(unittest.TestCase):
         (self.repo / ".shit" / "briefs").chmod(0o755)
         self.proj.create_exclusive("briefs/t1.md", BRIEF.encode())
 
+    def test_json_export_matches_original_serialization(self):
+        code, exported, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            exported, json.dumps(json.loads(exported), ensure_ascii=False) + "\n"
+        )
+
     def test_override_recorded_before_export_and_failure_blocks(self):
         with patch("shit.run.record_override", side_effect=ShitError(3)):
             code, out, err = self._cli(
@@ -97,14 +104,70 @@ class RunTests(unittest.TestCase):
         self.assertEqual(invoke("t1"), 0)
         self.assertNotEqual(invoke("t1"), 0)
 
+    def test_evidence_id_includes_nonce(self):
+        self.assertNotEqual(
+            run.evidence_id("export", "t1", "a" * 64, "1" * 32),
+            run.evidence_id("export", "t1", "a" * 64, "2" * 32),
+        )
+
+    def test_export_record_task_check(self):
+        digest = "a" * 64
+        nonce = "b" * 32
+        run.add_run_evidence(
+            self.proj,
+            "t1",
+            run.evidence_id("export", "t1", digest, nonce),
+            {
+                "plan_digest": digest,
+                "task_id": "t2",
+                "adapter": "codex",
+                "nonce": nonce,
+            },
+            "Run plan export",
+        )
+        with self.assertRaises(run.ExportMismatch):
+            run.require_export(self.proj, "t1", digest, "codex")
+
+    def test_two_exports_allow_two_results(self):
+        code, exported, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual(code, 0)
+        code, second, _ = self._cli("--adapter", "codex", "--json")
+        self.assertEqual((code, second), (0, exported))
+        result = {
+            "plan_digest": hashlib.sha256(exported.encode()).hexdigest(),
+            "adapter": "codex",
+            "exit_status": 0,
+            "signal": None,
+            "timed_out": False,
+            "group_signaled": False,
+            "streams_abandoned": False,
+            "duration_seconds": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+        (self.repo / "result.json").write_text(json.dumps(result))
+        for expected in (0, 0, 3):
+            err = io.StringIO()
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
+                code = cli.main(["run", "record", "result.json", "--task", "t1"])
+            self.assertEqual(code, expected)
+            if expected:
+                self.assertIn("export already used", err.getvalue())
+
     def test_export_adapter_binding(self):
         code, exported, _ = self._cli("--adapter", "codex", "--json")
         self.assertEqual(code, 0)
         digest = hashlib.sha256(exported.encode()).hexdigest()
         evidence = json.loads(next(self.repo.glob("run-evidence-*.json")).read_text())
-        self.assertEqual(
-            evidence, {"task_id": "t1", "plan_digest": digest, "adapter": "codex"}
-        )
+        self.assertEqual(evidence["task_id"], "t1")
+        self.assertEqual(evidence["plan_digest"], digest)
+        self.assertEqual(evidence["adapter"], "codex")
+        self.assertRegex(evidence["nonce"], r"^[0-9a-f]{32}$")
         result = {
             "plan_digest": digest,
             "adapter": "claude",
@@ -312,7 +375,7 @@ class RunTests(unittest.TestCase):
                 "shit.run.validate_result",
                 return_value={"plan_digest": "a" * 64, "adapter": "codex"},
             ),
-            patch("shit.run.require_export"),
+            patch("shit.run.require_export", return_value=["a" * 32]),
             patch("os.fsync", side_effect=OSError("failure")),
             contextlib.redirect_stderr(io.StringIO()) as err,
         ):

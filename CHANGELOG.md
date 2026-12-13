@@ -1,5 +1,7 @@
 # Changelog
 
+- Give each export evidence record a nonce so identical plans can be exported repeatedly; each recorded result consumes exactly one matching export.
+
 - Bind recorded launcher results to the exported adapter and ignore root run evidence files.
 
 - Bind launcher results to a recorded task export, reject duplicate results, and harden evidence durability and numeric validation.

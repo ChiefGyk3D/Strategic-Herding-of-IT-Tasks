@@ -360,6 +360,28 @@ def _review_result(project, conn, review):
     return {**review, "review_note": note}
 
 
+class DuplicateRecord(ShitError):
+    """A record with this kind and ID already exists."""
+
+
+def list_task_evidence(project, task_id, *, busy_timeout_ms=None):
+    def run():
+        conn = _connect(project, False, busy_timeout_ms)
+        try:
+            with store.read_snapshot(conn):
+                return [
+                    _load(project, conn, "evidence", row["record_id"], task_id)
+                    for row in store.list_records(conn)
+                    if row["kind"] == "evidence"
+                    and row["task_id"] == task_id
+                    and row["record_id"].startswith("run-export-")
+                ]
+        finally:
+            conn.close()
+
+    return task_mod._guarded(run)
+
+
 def show(project, kind, record_id, *, busy_timeout_ms=None):
     if kind not in commands.DIRS:
         raise ShitError(USAGE)
@@ -398,7 +420,7 @@ def _add(project, kind, record, check, busy_timeout_ms):
                 if task["state"] == "closed":
                     raise ShitError(ILLEGAL_TRANSITION)
                 if store.get_record(conn, kind, record_id) is not None:
-                    raise ShitError(USAGE)
+                    raise DuplicateRecord(USAGE)
                 image = {**record, "created_at": stamp}
                 data = artifacts.dump(kind, image)
                 existing = _publish(project, kind, record_id, data)
