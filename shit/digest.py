@@ -87,7 +87,7 @@ def _safe_passthrough(data):
         return False
     return all(
         (char in "\n\t\r" or not (ord(char) < 32 or 0x7F <= ord(char) <= 0x9F))
-        and not (0x202A <= ord(char) <= 0x202E or 0x2066 <= ord(char) <= 0x2069)
+        and unicodedata.category(char) != "Cf"
         for char in text
     )
 

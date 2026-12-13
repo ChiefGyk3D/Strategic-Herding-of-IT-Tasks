@@ -663,12 +663,13 @@ def _check_value(kind, value):
             or any(
                 not isinstance(term, str)
                 or not 1 <= len(term) <= 128
+                or not term.strip()
                 or any(unicodedata.category(c) == "Cc" for c in term)
                 for term in value
             )
         ):
             raise rejected(
-                "digest: digest_highlight_terms must be a list of up to 64 valid terms"
+                "digest: digest_highlight_terms must be a list of up to 64 valid terms containing non-whitespace"
             )
         return value
     if kind == "digest_mode":

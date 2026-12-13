@@ -1,5 +1,7 @@
 # Changelog
 
+- Reject Unicode format characters from digest passthrough and whitespace-only highlight terms; clarify input memory use.
+
 - Pass safe small digest inputs through unchanged within the output cap; reject thresholds above the cap; configure bounded literal highlight terms for larger inputs.
 
 - Add the optional local model tier: a bounded, fail-closed standard-library client for an Ollama-compatible endpoint (`[local_model]`, off by default), used by `shit digest` mode `local`; any refusal or failure gives the deterministic digest with `requested=local fallback=REASON` in the header.

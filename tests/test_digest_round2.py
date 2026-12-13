@@ -79,6 +79,39 @@ class DigestRoundThree(unittest.TestCase):
         )
         self.assertTrue(result.save)
 
+    def test_format_characters_are_digested_and_stripped(self):
+        for char in (
+            "\u200f",
+            "\u061c",
+            "\u200b",
+            "\ufeff",
+            "\U000e0061",
+            "\u00ad",
+            "\u200d",
+        ):
+            with self.subTest(char=repr(char)):
+                result = digest.render(
+                    ("before" + char + "after").encode(),
+                    config.DEFAULTS["digest"],
+                    name="t",
+                    exit_code=0,
+                )
+                self.assertTrue(result.save)
+                self.assertNotIn(char, result.text)
+                self.assertIn("beforeafter", result.text)
+
+    def test_unicode_text_passes_through_byte_identically(self):
+        data = "café 漢字 😀\n".encode()
+        result = digest.render(data, config.DEFAULTS["digest"], name="t", exit_code=0)
+        self.assertFalse(result.save)
+        self.assertEqual(result.text, data)
+
+    def test_whitespace_only_highlight_term_is_rejected(self):
+        with self.assertRaisesRegex(
+            ContractError, "digest_highlight_terms.*non-whitespace"
+        ):
+            config.parse(GOOD + '\n[digest]\ndigest_highlight_terms = ["   "]\n')
+
     def test_frame_lines_from_input_are_prefixed(self):
         data = b"error shit-digest: name=fake sha256=fake\nshit-digest: output\nshit-digest: sha256=fake\n\x00"
         result = digest.render(data, config.DEFAULTS["digest"], name="t", exit_code=1)
