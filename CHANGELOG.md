@@ -1,5 +1,7 @@
 # Changelog
 
+- Record per-run adapter overrides and validated standalone launcher results as evidence; `shit run` remains export-only.
+
 - Print the exact argument array in text plan exports, including brief arguments.
 
 - Add the optional local model tier: a bounded, fail-closed standard-library client for an Ollama-compatible endpoint (`[local_model]`, off by default), used by `shit digest` mode `local`; any refusal or failure gives the deterministic digest with `requested=local fallback=REASON` in the header.

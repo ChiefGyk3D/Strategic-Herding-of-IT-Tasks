@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -37,6 +38,145 @@ class RunTests(unittest.TestCase):
         (self.repo / ".shit" / "briefs").mkdir()
         (self.repo / ".shit" / "briefs").chmod(0o755)
         self.proj.create_exclusive("briefs/t1.md", BRIEF.encode())
+
+    def test_override_recorded_before_export_and_failure_blocks(self):
+        with patch("shit.run.record_override", side_effect=ShitError(3)):
+            code, out, err = self._cli(
+                "--adapter", "codex", "--override=--skip-git-repo-check"
+            )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertTrue(err)
+        with patch("shit.run.record_override") as record:
+            code, out, _ = self._cli(
+                "--adapter", "codex", "--override=--skip-git-repo-check"
+            )
+        self.assertEqual(code, 0)
+        record.assert_called_once()
+        self.assertTrue(out)
+
+    def test_result_validation(self):
+        result = {
+            "plan_digest": "a" * 64,
+            "adapter": "codex",
+            "exit_status": 0,
+            "signal": None,
+            "timed_out": False,
+            "group_signaled": False,
+            "streams_abandoned": False,
+            "duration_seconds": 1.2,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+        raw = json.dumps(result).encode()
+        self.assertEqual(run.validate_result(raw), result)
+        for change in (
+            {"environment": ["SECRET=value"]},
+            {"exit_status": True},
+            {"duration_seconds": "1"},
+            {"plan_digest": "x" * 64},
+        ):
+            with self.subTest(change=change), self.assertRaises(ShitError):
+                run.validate_result(json.dumps({**result, **change}).encode())
+        with self.assertRaises(ShitError):
+            run.validate_result(raw + b" " * run.RESULT_CAP)
+
+    def test_record_launcher_result_as_evidence(self):
+        result = {
+            "plan_digest": "a" * 64,
+            "adapter": "codex",
+            "exit_status": 0,
+            "signal": None,
+            "timed_out": False,
+            "group_signaled": False,
+            "streams_abandoned": False,
+            "duration_seconds": 0.1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_truncated": False,
+            "stderr_truncated": False,
+        }
+        (self.repo / "result.json").write_text(json.dumps(result))
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(["run", "record", "result.json", "--task", "t1"])
+        self.assertEqual(code, 0, err.getvalue())
+        copies = list(self.repo.glob("run-evidence-*.json"))
+        self.assertEqual(len(copies), 1)
+        evidence = json.loads(copies[0].read_text())
+        raw = (self.repo / "result.json").read_bytes()
+        self.assertEqual(evidence["result"], result)
+        self.assertEqual(evidence["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(evidence["size"], len(raw))
+        self.assertEqual(evidence["task_id"], "t1")
+        self.assertNotIn("environment", copies[0].read_text())
+
+    def test_evidence_failure_removes_temporary_file(self):
+        with (
+            patch("os.fsync", side_effect=OSError("failure")),
+            self.assertRaises(OSError),
+        ):
+            run.write_evidence_file(self.proj, b"data")
+        self.assertEqual(list(self.repo.glob("run-evidence-*")), [])
+        old = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, old)
+        (self.repo / "result.json").write_text("{}")
+        with (
+            patch("shit.run.validate_result", return_value={}),
+            patch("os.fsync", side_effect=OSError("failure")),
+            contextlib.redirect_stderr(io.StringIO()) as err,
+        ):
+            code = cli.main(["run", "record", "result.json", "--task", "t1"])
+        self.assertNotEqual(code, 0)
+        self.assertTrue(err.getvalue())
+        self.assertEqual(list(self.repo.glob("run-evidence-*")), [])
+
+    def test_result_read_rejects_unsafe_files_and_growth(self):
+        path = self.repo / "input.json"
+        path.write_bytes(b"x" * (run.RESULT_CAP + 1))
+        with self.assertRaises(ShitError):
+            run.validate_result(run.read_bounded(path, run.RESULT_CAP, self.repo))
+        path.unlink()
+        target = self.repo / "target.json"
+        target.write_bytes(b"{}")
+        path.symlink_to(target)
+        with self.assertRaises(ContractError):
+            run.read_bounded(path, run.RESULT_CAP, self.repo)
+        path.unlink()
+        os.mkfifo(path)
+        with self.assertRaises(ContractError):
+            run.read_bounded(path, run.RESULT_CAP, self.repo)
+        path.unlink()
+        path.write_bytes(b"{}")
+        real_read = os.fdopen
+
+        class Growing:
+            def __enter__(self):
+                with path.open("ab") as stream:
+                    stream.write(b"x" * run.RESULT_CAP)
+                self.stream = real_read(fd, "rb")
+                return self.stream
+
+            def __exit__(self, *args):
+                self.stream.close()
+
+        def growing(fd_arg, mode):
+            nonlocal fd
+            fd = fd_arg
+            return Growing()
+
+        fd = None
+        with patch("shit._text.os.fdopen", side_effect=growing):
+            raw = run.read_bounded(path, run.RESULT_CAP, self.repo)
+        self.assertEqual(len(raw), run.RESULT_CAP + 1)
+        with self.assertRaises(ShitError):
+            run.validate_result(raw)
 
     def test_validated_brief_and_refusals(self):
         plan = run.resolve_plan(self.proj, "t1", "codex", ["--skip-git-repo-check"])
