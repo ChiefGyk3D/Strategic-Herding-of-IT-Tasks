@@ -39,7 +39,25 @@ _MARK = "[...] "
 _ESCAPE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^\[\]]?"
 )
-_DROP = {"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"}
+_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
 SUMMARY_LINES = 8
 _CLIENT_FAILURES = (
     ArithmeticError,
@@ -69,12 +87,12 @@ class Result(NamedTuple):
 
 
 def _hidden(char):
+    """Characters excluded from both byte-identical output and digest text."""
+    if char in "\n\t\r":
+        return False
     code = ord(char)
-    return (
-        unicodedata.category(char) in _DROP
-        or code == 0x034F
-        or 0xFE00 <= code <= 0xFE0F
-        or 0xE0100 <= code <= 0xE01EF
+    return not (char == " " or unicodedata.category(char)[0] in "LMNPS") or any(
+        start <= code <= end for start, end in _IGNORABLE_RANGES
     )
 
 
@@ -96,11 +114,7 @@ def _safe_passthrough(data):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return False
-    return all(
-        (char in "\n\t\r" or not (ord(char) < 32 or 0x7F <= ord(char) <= 0x9F))
-        and (char in "\n\t\r" or not _hidden(char))
-        for char in text
-    )
+    return all(not _hidden(char) for char in text)
 
 
 def _clean(raw, collapse=True):

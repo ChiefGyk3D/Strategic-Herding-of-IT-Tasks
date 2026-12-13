@@ -1,5 +1,7 @@
 # Changelog
 
+- Allow only visible Unicode categories for digest passthrough, excluding default-ignorable characters; apply the same policy to sanitized output.
+
 - Keep digest result text as text while preserving exact passthrough bytes; digest and sanitize additional invisible and separator Unicode characters.
 
 - Reject Unicode format characters from digest passthrough and whitespace-only highlight terms; clarify input memory use.

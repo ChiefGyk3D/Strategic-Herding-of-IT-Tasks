@@ -131,6 +131,63 @@ class DigestRoundThree(unittest.TestCase):
                 self.assertNotIn(char, result.text)
                 self.assertIn("beforeafter", result.text)
 
+    def test_allowlist_rejects_ignorables_and_other_categories(self):
+        points = (
+            0x00AD,
+            0x034F,
+            0x061C,
+            0x115F,
+            0x1160,
+            0x17B4,
+            0x180B,
+            0x200B,
+            0x202A,
+            0x2060,
+            0x3164,
+            0xFE00,
+            0xFEFF,
+            0xFFA0,
+            0xFFF0,
+            0x1BCA0,
+            0x1D173,
+            0xE0001,
+            0x00A0,
+            0x2028,
+            0xE000,
+            0x0378,
+        )
+        for point in points:
+            with self.subTest(point=hex(point)):
+                char = chr(point)
+                result = digest.render(
+                    ("before" + char + "after").encode(),
+                    config.DEFAULTS["digest"],
+                    name="t",
+                    exit_code=0,
+                )
+                self.assertTrue(result.save)
+                self.assertNotIn(char, result.text)
+                self.assertIn("beforeafter", result.text)
+
+    def test_combining_scripts_and_emoji_pass_unchanged(self):
+        for sample in ("e\u0301", "ภาษาไทย", "हिन्दी", "漢字", "😀"):
+            with self.subTest(sample=sample):
+                data = sample.encode()
+                result = digest.render(
+                    data, config.DEFAULTS["digest"], name="t", exit_code=0
+                )
+                self.assertFalse(result.save)
+                self.assertEqual(result.raw, data)
+
+    def test_sanitizer_removes_every_refused_scalar(self):
+        for point in range(0x110000):
+            if 0xD800 <= point <= 0xDFFF:
+                continue
+            char = chr(point)
+            data = char.encode()
+            if not digest._safe_passthrough(data):
+                self.assertNotIn(char, digest._clean(data), f"U+{point:04X}")
+
     def test_surrogate_utf8_is_digested_and_replaced(self):
         result = digest.render(
             b"before\xed\xa0\x80after", config.DEFAULTS["digest"], name="t", exit_code=0
