@@ -19,6 +19,7 @@ import os
 import re
 import sys
 import tomllib
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -208,6 +209,7 @@ SCHEMA = {
         "threshold_bytes": "digest_threshold",
         "max_output_bytes": "digest_max",
         "mode": "digest_mode",
+        "digest_highlight_terms": "digest_terms",
     },
     "pace_guard": {
         "enabled": "bool",
@@ -307,6 +309,16 @@ DEFAULTS = {
     },
     "quota": {"max_age_seconds": 1800},
     "digest": {
+        "digest_highlight_terms": [
+            "error",
+            "warning",
+            "fail",
+            "fatal",
+            "traceback",
+            "exception",
+            "panic",
+            "assert",
+        ],
         "threshold_bytes": 2000,
         "max_output_bytes": 4000,
         "mode": "deterministic",
@@ -642,6 +654,21 @@ def _check_value(kind, value):
         if type(value) is not int or not 1024 <= value <= 65536:
             raise rejected(
                 "digest: max_output_bytes must be an integer from 1024 to 65536"
+            )
+        return value
+    if kind == "digest_terms":
+        if (
+            not isinstance(value, list)
+            or len(value) > 64
+            or any(
+                not isinstance(term, str)
+                or not 1 <= len(term) <= 128
+                or any(unicodedata.category(c) == "Cc" for c in term)
+                for term in value
+            )
+        ):
+            raise rejected(
+                "digest: digest_highlight_terms must be a list of up to 64 valid terms"
             )
         return value
     if kind == "digest_mode":

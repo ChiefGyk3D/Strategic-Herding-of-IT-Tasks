@@ -32,7 +32,16 @@ class CodedError(Exception):
         self.code = code
 
 
-EXPECTED = (ShitError, CodedError, ValueError, OSError, LookupError, TypeError, RecursionError, MemoryError)
+EXPECTED = (
+    ShitError,
+    CodedError,
+    ValueError,
+    OSError,
+    LookupError,
+    TypeError,
+    RecursionError,
+    MemoryError,
+)
 
 
 class SafeParser(argparse.ArgumentParser):
@@ -60,7 +69,16 @@ def run(build, argv=None, out=None, err=None):
     except EXPECTED as exc:
         code, lines = error_code(exc), []
     for line in lines:
-        print(line, file=out)
+        if isinstance(line, bytes):
+            if hasattr(out, "buffer"):
+                out.buffer.write(line)
+            else:
+                out.write(line.decode("utf-8"))
+        else:
+            print(line, file=out)
     if code != OK:
-        print(f"shit: {ALL_MESSAGES.get(code, ALL_MESSAGES[INTERNAL])} (exit {code})", file=err)
+        print(
+            f"shit: {ALL_MESSAGES.get(code, ALL_MESSAGES[INTERNAL])} (exit {code})",
+            file=err,
+        )
     return code

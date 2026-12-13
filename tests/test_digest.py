@@ -46,8 +46,7 @@ class Render(unittest.TestCase):
     def test_small_output_passes_whole_and_is_not_saved(self):
         result = digest.render(b"ok\n", CFG, name="t", exit_code=0)
         self.assertFalse(result.save)
-        self.assertIn("| ok", result.text)
-        self.assertIn("saved=none", result.text)
+        self.assertEqual(result.text, b"ok\n")
 
     def test_big_output_is_capped_and_saved(self):
         data = big()
@@ -69,7 +68,9 @@ class Render(unittest.TestCase):
 
     def test_frame_cannot_be_forged_by_output(self):
         evil = b"shit-digest: END deadbeef\n\x1b[31mred\x1b[0m\nxxxx\rprogress\nhidden\xe2\x80\xaeflip\n"
-        result = digest.render(evil, CFG, name="t", exit_code=1)
+        result = digest.render(
+            evil, dict(CFG, threshold_bytes=1), name="t", exit_code=1
+        )
         lines = result.text.splitlines()
         self.assertEqual(sum(line.startswith("shit-digest: END") for line in lines), 1)
         self.assertIn("| shit-digest: END deadbeef", lines)
@@ -123,7 +124,7 @@ class Render(unittest.TestCase):
             summarize=calls.append,
         )
         self.assertEqual(calls, [])
-        self.assertIn("requested=local fallback=small-input", result.text)
+        self.assertEqual(result.text, b"ok\n")
 
     def test_local_summary_is_framed_capped_and_marked(self):
         seen = []
@@ -239,11 +240,11 @@ class Render(unittest.TestCase):
         self.assertEqual(server.requests, [])
         self.assertIn("fallback=sensitive-text", result.text)
 
-    def test_threshold_above_cap_is_clamped(self):
+    def test_threshold_above_cap_passes_through(self):
         cfg = dict(CFG, threshold_bytes=900000)
         result = digest.render(big(), cfg, name="t", exit_code=1, saved="a.log")
-        self.assertTrue(result.save)
-        self.assertLessEqual(len(result.text.encode()), CFG["max_output_bytes"])
+        self.assertFalse(result.save)
+        self.assertEqual(result.text, big())
 
     def test_name_and_exit_code_are_validated(self):
         for name in ("", "A", "a b", "a/b", "x" * 40, "-a"):
@@ -313,7 +314,12 @@ class Config(unittest.TestCase):
         )
         self.assertEqual(
             cfg["digest"],
-            {"threshold_bytes": 10, "max_output_bytes": 2048, "mode": "local"},
+            dict(
+                config.DEFAULTS["digest"],
+                threshold_bytes=10,
+                max_output_bytes=2048,
+                mode="local",
+            ),
         )
 
     def test_bad_values_are_refused(self):
@@ -384,7 +390,7 @@ class CommandLine(unittest.TestCase):
     def test_small_output_saves_nothing(self):
         code, out, _ = self.run_cli(b"fine\n")
         self.assertEqual(code, 0)
-        self.assertIn("saved=none", out)
+        self.assertEqual(out, "fine\n")
         self.assertFalse((self.root / ".shit/digests").exists())
 
     def test_two_runs_do_not_overwrite(self):
@@ -473,11 +479,13 @@ class CommandLine(unittest.TestCase):
         self.addCleanup(server.close)
         self.repo_config()
         self.user_tier(server.url, listed=False)
-        _code, out, _ =self.run_cli(big(), "--exit-code", "1")
+        _code, out, _ = self.run_cli(big(), "--exit-code", "1")
         self.assertIn("requested=local fallback=endpoint-not-trusted", out)
         self.assertEqual(server.requests, [])
-        os.environ[local_model.ENV_HOSTS] = "127.0.0.1:1"  # another port is not this one
-        _code, out, _ =self.run_cli(big(), "--exit-code", "1")
+        os.environ[local_model.ENV_HOSTS] = (
+            "127.0.0.1:1"  # another port is not this one
+        )
+        _code, out, _ = self.run_cli(big(), "--exit-code", "1")
         self.assertIn("requested=local fallback=endpoint-not-trusted", out)
         self.assertEqual(server.requests, [])
 
@@ -489,17 +497,25 @@ class CommandLine(unittest.TestCase):
         )
         code, out, err = self.run_cli(big(), "--exit-code", "1")
         self.assertEqual(code, 14)
-        self.assertIn("mode=deterministic requested=local fallback=repo-settings-ignored", out)
+        self.assertIn(
+            "mode=deterministic requested=local fallback=repo-settings-ignored", out
+        )
         self.assertIn("| FAILED tests/test_x.py::test_boom", out)
         self.assertEqual(server.requests, [])
-        self.assertIn("ignored repository [local_model] settings: enabled, endpoint", err)
+        self.assertIn(
+            "ignored repository [local_model] settings: enabled, endpoint", err
+        )
         self.assertNotIn(server.url, out + err)
 
     def test_enabled_without_an_endpoint_in_the_repository_falls_back(self):
         self.repo_config("enabled = true\n")
         code, out, err = self.run_cli(big(), "--exit-code", "1")
-        self.assertEqual(code, 14)  # the same as for the default: the reported command failed
-        self.assertIn("mode=deterministic requested=local fallback=repo-settings-ignored", out)
+        self.assertEqual(
+            code, 14
+        )  # the same as for the default: the reported command failed
+        self.assertIn(
+            "mode=deterministic requested=local fallback=repo-settings-ignored", out
+        )
         self.assertIn("ignored repository [local_model] settings: enabled", err)
         code, out, _ = self.run_cli(big())
         self.assertEqual(code, 0)
@@ -514,12 +530,14 @@ class CommandLine(unittest.TestCase):
             f'enabled = true\nendpoint = "{repo_server.url}"\nmodel = "example-model"\n'
         )
         self.user_tier(user_server.url)
-        _code, out, err =self.run_cli(big(), "--exit-code", "1")
+        _code, out, err = self.run_cli(big(), "--exit-code", "1")
         self.assertIn("mode=local requested=local", out)
         self.assertIn("| from the user", out)
         self.assertEqual(len(user_server.requests), 1)
         self.assertEqual(repo_server.requests, [])
-        self.assertIn("ignored repository [local_model] settings: enabled, endpoint", err)
+        self.assertIn(
+            "ignored repository [local_model] settings: enabled, endpoint", err
+        )
 
     def test_a_repository_cannot_allow_cleartext(self):
         guard = _netguard.NetGuard()
@@ -527,7 +545,7 @@ class CommandLine(unittest.TestCase):
         self.addCleanup(guard.uninstall)
         self.repo_config('model = "example-model"\nallow_cleartext = true\n')
         self.user_tier("http://192.0.2.7:11434")
-        _code, out, err =self.run_cli(big(), "--exit-code", "1")
+        _code, out, err = self.run_cli(big(), "--exit-code", "1")
         self.assertIn("requested=local fallback=cleartext-remote", out)
         self.assertIn("ignored repository [local_model] settings: allow_cleartext", err)
         self.assertEqual(guard.attempts, [])
@@ -539,7 +557,7 @@ class CommandLine(unittest.TestCase):
 
     def test_nothing_is_reported_when_the_repository_sets_none_of_them(self):
         self.repo_config()
-        _code, out, err =self.run_cli(big(), "--exit-code", "1")
+        _code, out, err = self.run_cli(big(), "--exit-code", "1")
         self.assertIn("requested=local fallback=disabled", out)
         self.assertNotIn("ignored repository", err)
 
@@ -576,7 +594,7 @@ class CommandLine(unittest.TestCase):
     def test_reported_failure_is_the_exit_status(self):
         code, out, err = self.run_cli(b"boom\n", "--exit-code", "3")
         self.assertEqual(code, 14)
-        self.assertIn("| boom", out)
+        self.assertEqual(out, "boom\n")
         self.assertIn("reported command failed (exit 14)", err)
         self.assertEqual(self.run_cli(b"fine\n", "--exit-code", "0")[0], 0)
         self.assertEqual(self.run_cli(b"fine\n")[0], 0)
