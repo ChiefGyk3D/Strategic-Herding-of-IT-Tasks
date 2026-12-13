@@ -1,3 +1,4 @@
+import hashlib
 import io
 import os
 import re
@@ -372,6 +373,7 @@ class CommandLine(unittest.TestCase):
         saved = re.search(r"saved=(\.shit/digests/\S+)", out).group(1)
         path = self.root / saved
         self.assertEqual(path.read_bytes(), data)
+        self.assertIn("sha256=" + hashlib.sha256(path.read_bytes()).hexdigest(), out)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         self.assertEqual(
             stat.S_IMODE((self.root / ".shit/digests").stat().st_mode), 0o700

@@ -15,7 +15,7 @@ The wrapper's status reflects the reported command: `0` when the reported exit c
 ## What happens
 
 - Input at or under `threshold_bytes` is printed whole inside the frame and is not saved, when the frame fits `max_output_bytes`.
-- Larger input is saved byte for byte to `.shit/digests/UTC-RANDOM-NAME.log` (directory 0700, file 0600, created exclusively, never overwritten) and a digest of at most `max_output_bytes` is printed. The save happens first; if it fails, nothing is printed and the exit code is non-zero.
+- Larger input is saved byte for byte to `.shit/digests/UTC-RANDOM-NAME.log` (directory 0700, file 0600, created exclusively, never overwritten) and a digest of at most `max_output_bytes` is printed, including the SHA-256 of the saved bytes. The save happens first; if it fails, nothing is printed and the exit code is non-zero.
 - The directories `.shit` and `.shit/digests` must belong to you; `.shit/digests` must have no group or other access and `.shit` must not be group or world writable, or the run is refused with exit 5 before anything is saved or printed.
 - The printed digest never exceeds `max_output_bytes`: if the line selection ever overran it, the body is dropped and the frame says it was cut at the byte cap.
 - Memory follows the output cap, not the input size: lines are read from both ends only as far as the digest needs.

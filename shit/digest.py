@@ -16,6 +16,7 @@ line carries a per-run token, so output cannot forge the frame. A frame marks da
 data harmless.
 """
 
+import hashlib
 import itertools
 import os
 import re
@@ -227,7 +228,8 @@ def render(data, cfg, *, name, exit_code, saved=None, summarize=None):
         code = "unknown" if exit_code is None else exit_code
         return (
             f"shit-digest: name={name} exit={code} lines={total} bytes={len(data)} "
-            f"mode={state['mode']}{state['note']} saved={path}"
+            f"mode={state['mode']}{state['note']} saved={path} "
+            f"sha256={hashlib.sha256(data).hexdigest()}"
         )
 
     def fall_back(reason):
