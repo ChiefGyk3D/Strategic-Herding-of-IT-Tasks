@@ -12,6 +12,16 @@
 
 - Print the exact argument array in text plan exports, including brief arguments.
 
+- Refuse and strip the invisible braille blank and combining marks without a base or beyond three consecutive marks.
+
+- Allow only visible Unicode categories for digest passthrough, excluding default-ignorable characters; apply the same policy to sanitized output.
+
+- Keep digest result text as text while preserving exact passthrough bytes; digest and sanitize additional invisible and separator Unicode characters.
+
+- Reject Unicode format characters from digest passthrough and whitespace-only highlight terms; clarify input memory use.
+
+- Pass safe small digest inputs through unchanged within the output cap; reject thresholds above the cap; configure bounded literal highlight terms for larger inputs.
+
 - Add the optional local model tier: a bounded, fail-closed standard-library client for an Ollama-compatible endpoint (`[local_model]`, off by default), used by `shit digest` mode `local`; any refusal or failure gives the deterministic digest with `requested=local fallback=REASON` in the header.
 - Local model tier: the settings that grant trust now come only from the user's environment, not from a repository's `config.toml`: `SHIT_LOCAL_MODEL_ENABLED=1`, `SHIT_LOCAL_MODEL_ENDPOINT`, `SHIT_LOCAL_MODEL_HOSTS` (exact `host:port` entries, loopback no longer trusted by default) and `SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT=1`. A repository that sets `enabled`, `endpoint` or `allow_cleartext` is ignored with a note on standard error and `fallback=repo-settings-ignored`; its model name and limits still apply.
 - Stop transient confinement refusals when two connections open the store at once (a sidecar unlinked mid-stat, a reused descriptor number).
