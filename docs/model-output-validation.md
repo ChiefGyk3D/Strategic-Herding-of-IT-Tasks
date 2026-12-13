@@ -1,8 +1,8 @@
 # Model-output validation
 
 Model replies are untrusted input. `shit.modelout` provides the shared, standard-library-only boundary that a
-future adapter must use before it reads a reply. No adapter in this edition calls a model yet, so there is no
-current caller. Any future registered model path that parses output must pass through this validator.
+future adapter must use before it reads a reply. The only caller today is the optional local model client
+(`shit/local_model.py`), which validates the server's reply envelope and the reply text with it. Any future registered model path that parses output must pass through this validator.
 
 ## Rules
 
