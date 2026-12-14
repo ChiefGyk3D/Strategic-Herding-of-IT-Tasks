@@ -40,6 +40,18 @@ P256_G = (
 )
 
 
+def on_curve_point_with_small_x():
+    """A real P-256 point whose x is small enough that x + p still fits in 32 bytes (p = 3 mod 4)."""
+    b = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+    for x in range(1, 1000):
+        rhs = (x**3 - 3 * x + b) % P256_P
+        y = pow(rhs, (P256_P + 1) // 4, P256_P)
+        if y * y % P256_P == rhs:
+            assert x + P256_P < 2**256
+            return x, y
+    raise AssertionError("no point found")
+
+
 def ecdsa_line(point_bytes, key_type="sk-ecdsa-sha2-nistp256@openssh.com", curve=b"nistp256"):
     def string(value):
         return len(value).to_bytes(4, "big") + value
@@ -148,9 +160,12 @@ class EcdsaPointTests(Base):
     def test_a_real_point_is_accepted(self):
         key = key_roster.add(self.dir, "ec", ecdsa_line(uncompressed(*P256_G)), today=TODAY)
         self.assertTrue(key.fingerprint.startswith("SHA256:"))
+        small = key_roster.add(self.dir, "ec2", ecdsa_line(uncompressed(*on_curve_point_with_small_x())), today=TODAY)
+        self.assertNotEqual(small.fingerprint, key.fingerprint)
 
     def test_malformed_points_are_refused(self):
         x, y = P256_G
+        small_x, small_y = on_curve_point_with_small_x()
         cases = {
             "all zero": bytes(65),
             "off the curve": uncompressed(x, y + 1),
@@ -159,12 +174,10 @@ class EcdsaPointTests(Base):
             "wrong prefix": bytes([5]) + x.to_bytes(32, "big") + y.to_bytes(32, "big"),
             "x at the modulus": uncompressed(P256_P, y),
             "y at the modulus": uncompressed(x, P256_P),
-            "x above the modulus": uncompressed(x + P256_P, y) if x + P256_P < 2**256 else None,
+            "x above the modulus": uncompressed(small_x + P256_P, small_y),
             "short": bytes([4]) + bytes(63),
         }
         for name, point in cases.items():
-            if point is None:
-                continue
             with self.subTest(name), self.assertRaises(key_roster.RosterError):
                 key_roster.add(self.dir, "ec", ecdsa_line(point), today=TODAY)
         self.assertFalse(self.file.exists())

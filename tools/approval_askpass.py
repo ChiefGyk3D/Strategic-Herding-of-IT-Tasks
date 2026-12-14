@@ -197,7 +197,7 @@ def run_process(args, env, timeout):
         reader.join(2)
         if not reader.is_alive():  # a pipe held open by an escaped grandchild is left to the daemon thread
             proc.stdout.close()
-    if not ok or len(collected) > MAX_CHILD_OUTPUT:
+    if not ok:
         return None
     try:
         return proc.returncode, bytes(collected).decode("utf-8")
