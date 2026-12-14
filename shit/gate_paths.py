@@ -20,6 +20,13 @@ class PathError(Exception):
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
+_REOPEN_FLAGS = frozenset(
+    mode | extra
+    for mode in (os.O_RDONLY, os.O_WRONLY, os.O_RDWR)
+    for extra in (0, os.O_APPEND)
+)
+
+
 def _fold(name):
     return unicodedata.normalize("NFC", name).casefold()
 
@@ -75,19 +82,42 @@ class Walk:
         return self.ids == other.ids and self.tail == other.tail
 
     def reopen(self, flags):
-        """Open the existing target again with flags; refuse if it is no longer the pinned inode."""
-        if self.fd is None or self.dir_fd is None or flags & os.O_CREAT:
+        """Open the existing target again; refuse if it is no longer the pinned inode.
+
+        Only an access mode (O_RDONLY, O_WRONLY, O_RDWR), optionally with O_APPEND, is accepted.
+        Anything else (O_TRUNC, O_CREAT, O_EXCL, O_DIRECTORY, unknown bits) is refused before
+        opening, so the open has no side effect on a file swapped in after classification.
+        Truncate through `truncate`, which works on the verified descriptor.
+        """
+        if self.fd is None or self.dir_fd is None:
             raise PathError("no-target")
+        if type(flags) is not int or flags not in _REOPEN_FLAGS:
+            raise PathError("bad-flags")
         fd = os.open(
             self.name,
             flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
             dir_fd=self.dir_fd,
         )
+        try:
+            self._verify(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _verify(self, fd):
         info = os.fstat(fd)
         if (info.st_dev, info.st_ino) != self.ids[-1] or not _plain_mode(info.st_mode):
-            os.close(fd)
             raise PathError("changed")
-        return fd
+
+    def truncate(self, fd, length=0):
+        """Truncate the pinned regular file through a descriptor, after checking it is that inode."""
+        if type(length) is not int or length < 0:
+            raise PathError("bad-length")
+        self._verify(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PathError("not-a-file")
+        os.ftruncate(fd, length)
 
     def create(self, flags=os.O_WRONLY, mode=0o600):
         """Create the missing target exclusively in the pinned parent directory."""

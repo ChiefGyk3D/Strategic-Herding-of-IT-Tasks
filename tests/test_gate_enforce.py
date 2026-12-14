@@ -698,6 +698,103 @@ class GuardPathTests(GateBase):
         self.gate(adapters=adapters).run("guard-change", b'{"path": "docs/readme.md"}')
         self.assertEqual(seen, {"held": True, "now": True, "reopen": "PathError"})
 
+    def test_reopen_accepts_only_an_access_mode_and_append(self):
+        root, seen = self.root, {}
+
+        class Prober(Effects):
+            def apply(self, operation, target=None):
+                for name, flags in (
+                    ("trunc", os.O_WRONLY | os.O_TRUNC),
+                    ("creat", os.O_WRONLY | os.O_CREAT),
+                    ("excl", os.O_WRONLY | os.O_EXCL),
+                    ("dir", os.O_RDONLY | os.O_DIRECTORY),
+                    ("unknown", os.O_RDONLY | 0x40000000),
+                    ("nofollow", os.O_RDONLY | os.O_NOFOLLOW),
+                ):
+                    try:
+                        os.close(target.reopen(flags))
+                        seen[name] = "accepted"
+                    except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+                        seen[name] = type(exc).__name__
+                for name, flags in (
+                    ("ro", os.O_RDONLY),
+                    ("wo", os.O_WRONLY),
+                    ("rw", os.O_RDWR),
+                    ("append", os.O_WRONLY | os.O_APPEND),
+                ):
+                    os.close(target.reopen(flags))
+                    seen[name] = "ok"
+                return "done"
+
+        adapters = dict(self.adapters, **{"guard-change": Prober()})
+        self.gate(adapters=adapters).run("guard-change", b'{"path": "docs/readme.md"}')
+        self.assertEqual(
+            {k: v for k, v in seen.items() if v != "ok"},
+            dict.fromkeys(
+                ("trunc", "creat", "excl", "dir", "unknown", "nofollow"), "PathError"
+            ),
+        )
+        self.assertEqual(
+            sorted(k for k, v in seen.items() if v == "ok"),
+            ["append", "ro", "rw", "wo"],
+        )
+        self.assertEqual((root / "docs" / "readme.md").read_text(), "x")
+
+    def test_truncating_reopen_of_a_swapped_file_never_touches_the_swapped_bytes(self):
+        root, seen = self.root, {}
+
+        class Swapper(Effects):
+            def apply(self, operation, target=None):
+                (root / "docs" / "other").write_text("swapped bytes")
+                os.replace(root / "docs" / "other", root / "docs" / "readme.md")
+                for flags in (os.O_WRONLY | os.O_TRUNC, os.O_WRONLY):
+                    try:
+                        os.close(target.reopen(flags))
+                        seen[flags] = "accepted"
+                    except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+                        seen[flags] = type(exc).__name__
+                return "done"
+
+        adapters = dict(self.adapters, **{"guard-change": Swapper()})
+        self.gate(adapters=adapters).run("guard-change", b'{"path": "docs/readme.md"}')
+        self.assertEqual(set(seen.values()), {"PathError"})
+        self.assertEqual((root / "docs" / "readme.md").read_text(), "swapped bytes")
+
+    def test_verified_reopen_then_truncate_empties_the_original(self):
+        root = self.root
+
+        class Truncator(Effects):
+            def apply(self, operation, target=None):
+                fd = target.reopen(os.O_WRONLY)
+                try:
+                    target.truncate(fd)
+                finally:
+                    os.close(fd)
+                return "done"
+
+        adapters = dict(self.adapters, **{"guard-change": Truncator()})
+        self.gate(adapters=adapters).run("guard-change", b'{"path": "docs/readme.md"}')
+        self.assertEqual((root / "docs" / "readme.md").read_text(), "")
+
+    def test_truncate_refuses_a_descriptor_that_is_not_the_pinned_inode(self):
+        root, seen = self.root, {}
+
+        class Wrong(Effects):
+            def apply(self, operation, target=None):
+                fd = os.open(root / "guard.yaml", os.O_WRONLY)
+                try:
+                    target.truncate(fd)
+                except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+                    seen["err"] = type(exc).__name__
+                finally:
+                    os.close(fd)
+                return "done"
+
+        adapters = dict(self.adapters, **{"guard-change": Wrong()})
+        self.gate(adapters=adapters).run("guard-change", b'{"path": "docs/readme.md"}')
+        self.assertEqual(seen, {"err": "PathError"})
+        self.assertEqual((root / "guard.yaml").read_text(), "x")
+
     def test_new_file_is_created_exclusively_through_the_pinned_directory(self):
         root, seen = self.root, []
 
