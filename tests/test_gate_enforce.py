@@ -5,6 +5,7 @@ import hashlib
 import inspect
 import json
 import os
+import stat
 import struct
 import tempfile
 import unittest
@@ -398,12 +399,36 @@ class BindingTests(GateBase):
         params = list(inspect.signature(Effects.apply).parameters)
         self.assertEqual(params, ["self", "operation", "target"])
 
-    def test_duplicate_key_payload_cannot_be_classified_one_way_and_run_another(self):
-        # parse (last key wins) says amount 0; a first-key reader would charge 1000. The executor
-        # only ever gets the classified operation, so there is nothing else to read.
-        raw = b'{"amount": 1000, "amount": 0, "unit": "units"}'
-        self.gate().run("spend", raw)
-        self.assertEqual(self.effects.calls, [{"amount": 0, "unit": "units"}])
+    def test_json_looking_payload_with_duplicate_keys_is_refused_by_the_gate(self):
+        # Even a sloppy adapter (plain json.loads, last key wins) cannot be fed one.
+        for raw in (
+            b'{"amount": 1000, "amount": 0, "unit": "units"}',
+            b'[{"a": 1, "a": 2}]',
+            b' {"amount": NaN, "unit": "units"}',
+        ):
+            with (
+                self.subTest(raw),
+                self.assertRaises(gate_enforce.GateRefused) as caught,
+            ):
+                self.gate().run("spend", raw)
+            self.assertEqual(caught.exception.reason, "bad-request")
+        self.assertEqual(self.effects.parsed, [])
+        self.assertEqual(self.effects.calls, [])
+
+    def test_oversized_payload_is_refused_before_the_adapter_parses_it(self):
+        seen = []
+
+        class Spy(Effects):
+            def parse(self, payload):
+                seen.append(len(payload))
+                return {"amount": 1, "unit": "units"}
+
+        raw = b"x" * (gate_enforce.MAX_PAYLOAD + 1)
+        adapters = dict(self.adapters, spend=Spy())
+        with self.assertRaises(gate_enforce.GateRefused) as caught:
+            self.gate(adapters=adapters).run("spend", raw)
+        self.assertEqual(caught.exception.reason, "bad-request")
+        self.assertEqual(seen, [])
 
     def test_strict_json_helper_rejects_duplicates_and_constants(self):
         for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b"[1,", b'{"a":{"b":1,"b":2}}'):
@@ -772,6 +797,62 @@ class FileRecorderTests(unittest.TestCase):
         self.path.write_text(line[:-1] + ',"decision":"x"}' + chr(10))
         with self.assertRaises(OSError):
             rec({"decision": "allow"})
+
+    def _rotated(self):
+        rec = gate_enforce.FileRecorder(self.path, max_bytes=700)
+        for index in range(12):
+            rec({"decision": "allow", "n": index})
+        return rec, sorted(Path(self._tmp.name).glob("decisions.log.[0-9]*"))
+
+    def test_corrupt_newest_archive_is_refused_even_with_active_entries(self):
+        rec, archives = self._rotated()
+        self.assertTrue(self.path.read_text())
+        newest = archives[-1]
+        newest.write_text("not json" + chr(10))
+        with self.assertRaises(OSError):
+            rec({"decision": "allow"})
+
+    def test_active_file_must_continue_the_newest_archive(self):
+        rec, archives = self._rotated()
+        newest = archives[-1]
+        lines = newest.read_text().splitlines()
+        lines[-1] = lines[-1].replace("allow", "refus")  # valid inside, new last hash
+        newest.write_text(chr(10).join(lines) + chr(10))
+        with self.assertRaises(OSError):
+            rec({"decision": "allow"})
+
+    def test_directory_is_synced_after_the_new_active_file_is_created(self):
+        rec = gate_enforce.FileRecorder(self.path, max_bytes=700)
+        for index in range(5):
+            rec({"decision": "allow", "n": index})
+        events = []
+        real_rename, real_open, real_fsync = os.rename, os.open, os.fsync
+
+        def rename(src, dst, *a, **kw):
+            events.append("rename")
+            return real_rename(src, dst, *a, **kw)
+
+        def opener(name, *a, **kw):
+            if os.fspath(name) == str(self.path) and "rename" in events:
+                events.append("open-active")
+            return real_open(name, *a, **kw)
+
+        def fsync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                events.append("dir-fsync")
+            return real_fsync(fd)
+
+        with (
+            mock.patch("os.rename", rename),
+            mock.patch("os.open", opener),
+            mock.patch("os.fsync", fsync),
+        ):
+            for index in range(5, 12):
+                rec({"decision": "allow", "n": index})
+                if "open-active" in events:
+                    break
+        self.assertIn("open-active", events)
+        self.assertIn("dir-fsync", events[events.index("open-active") :])
 
     def test_entry_larger_than_the_limit_is_refused_clearly(self):
         rec = gate_enforce.FileRecorder(self.path, max_bytes=100)

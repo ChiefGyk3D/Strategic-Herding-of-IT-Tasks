@@ -212,8 +212,15 @@ class Gate:
         digest, tier, target = "-", None, None
         try:
             try:
-                if type(action_class) is not str or type(payload) is not bytes:
+                if (
+                    type(action_class) is not str
+                    or type(payload) is not bytes
+                    or len(payload) > MAX_PAYLOAD
+                ):
                     raise GateRefused("bad-request")
+                if payload.lstrip()[:1] in (b"{", b"["):
+                    # A JSON-looking payload must be strict JSON whatever the adapter does.
+                    parse_json_strict(payload)
                 adapter = self._adapters.get(action_class)
                 if adapter is None:
                     raise GateRefused("bad-request")
@@ -344,7 +351,7 @@ class FileRecorder:
     def _verify(self, raw):
         if raw and not raw.endswith(b"\n"):
             raise OSError("record chain broken")
-        prev = None
+        prev = first = None
         for line in raw.splitlines():
             try:
                 data = parse_json_strict(line)
@@ -357,8 +364,9 @@ class FileRecorder:
                 or (prev is not None and stored != prev)
             ):
                 raise OSError("record chain broken")
+            first = stored if first is None else first
             prev = hashlib.sha256(line).hexdigest()
-        return len(raw), prev
+        return len(raw), prev, first
 
     def _numbers(self):
         directory, name = os.path.split(self._path)
@@ -382,12 +390,21 @@ class FileRecorder:
             os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
         )
         try:
-            _, last = self._chain(fd)
+            _, last, _ = self._chain(fd)
         finally:
             os.close(fd)
         if last is None:
             raise OSError("record archive empty")
         return last
+
+    def _sync_directory(self):
+        dirfd = os.open(
+            os.path.dirname(self._path) or ".", os.O_RDONLY | os.O_DIRECTORY
+        )
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
 
     def _archive(self):
         number = max(self._numbers(), default=0) + 1
@@ -408,9 +425,13 @@ class FileRecorder:
             fcntl.flock(lock, fcntl.LOCK_EX)
             fd = self._open(self._path)
             try:
-                size, last = self._chain(fd)
+                size, last, first = self._chain(fd)
+                # Verify the newest archive on every append, and that the active file continues it.
+                anchor = self._anchor()
                 if last is None:
-                    last = self._anchor()
+                    last = anchor
+                elif anchor is not None and first != anchor:
+                    raise OSError("record chain broken")
                 out = (
                     json.dumps(
                         {**entry, "prev": last or GENESIS},
@@ -427,18 +448,16 @@ class FileRecorder:
                     os.close(fd)
                     fd = -1
                     os.rename(self._path, self._archive())
-                    dirfd = os.open(
-                        os.path.dirname(self._path) or ".", os.O_RDONLY | os.O_DIRECTORY
-                    )
-                    try:
-                        os.fsync(dirfd)
-                    finally:
-                        os.close(dirfd)
+                    self._sync_directory()
                     fd = self._open(self._path)
                     self._chain(fd)
+                    size = 0
                 if os.write(fd, out) != len(out):
                     raise OSError("short write")
                 os.fsync(fd)
+                if size == 0:
+                    # A new active file: make its directory entry durable before the caller acts.
+                    self._sync_directory()
             finally:
                 if fd >= 0:
                     os.close(fd)
