@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import _bootstrap
 
@@ -360,8 +361,26 @@ class ResolveProgramTests(unittest.TestCase):
         link = self.system / "kdialog"
         link.symlink_to(path)
         self.assertIsNone(self.resolve("kdialog"))
-        (self.system / "osascript").mkdir()
+        not_a_file = self.system / "osascript"
+        not_a_file.mkdir()
+        not_a_file.chmod(0o755)
         self.assertIsNone(self.resolve("osascript"))
+
+    def test_program_owned_by_someone_else_is_refused_even_in_a_trusted_directory(self):
+        path = self.make(self.system, "zenity")
+        self.assertEqual(self.resolve("zenity"), str(path))
+        real = os.lstat
+
+        def foreign_owner(target, *args, **kwargs):
+            info = real(target, *args, **kwargs)
+            if str(target) != str(path):
+                return info
+            fields = list(info)[:10]
+            fields[4] = info.st_uid + 1
+            return os.stat_result(fields)
+
+        with mock.patch.object(askpass.os, "lstat", foreign_owner):
+            self.assertIsNone(self.resolve("zenity"))
 
     def test_only_the_known_dialog_programs_resolve(self):
         for name in ("sh", "../zenity", "zenity/../zenity", "", "ZENITY", "powershell.exe"):
