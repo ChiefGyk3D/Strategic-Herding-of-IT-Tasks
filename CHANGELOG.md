@@ -1,5 +1,7 @@
 # Changelog
 
+- Approval keys: owner-only roster of enrolled security keys with list, add, revoke, remove, lockout guard, backup, read-back and rollback, a read-only doctor, and an OpenSSH askpass prompt helper that fails closed (tools/approval_keys.py, tools/approval_askpass.py, shit/key_roster.py); the package still launches no process.
+
 - Record each validated launcher result only once per store, regardless of JSON formatting, reserve run evidence IDs, and consume matching exports atomically when recording results.
 
 - Give each export evidence record a nonce so identical plans can be exported repeatedly; each recorded result consumes exactly one matching export.
