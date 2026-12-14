@@ -69,7 +69,7 @@ class Policy:
     def tier_for(self, action_class):
         return self.tiers.get(action_class)
 
-    def classify(self, action_class, fields, *, root, policy_path):
+    def classify(self, action_class, fields, *, root, policy_path, root_id=None):
         """Return (gated, tier, target). Raise PolicyError when the request is unknown, ambiguous or unconfigured.
 
         Fails closed: a class the policy does not configure is refused, never treated as free.
@@ -109,12 +109,12 @@ class Policy:
         ):
             raise PolicyError("bad-request")
         if action_class == "guard-change":
-            gated, target = _guard(rule["entries"], value, root, policy_path)
+            gated, target = _guard(rule["entries"], value, root, policy_path, root_id)
             return gated, tier, target
         return value in rule["entries"], tier, None
 
 
-def _guard(entries, value, root, policy_path):
+def _guard(entries, value, root, policy_path, root_id):
     """Match the request against protected paths by filesystem identity; pin the request's parent.
 
     Gated when the request is, lies inside, or is a parent of a protected path (the policy file
@@ -123,11 +123,13 @@ def _guard(entries, value, root, policy_path):
     target = None
     try:
         target = gate_paths.walk(
-            root, gate_paths.parts_of(normalize_path(value)), pin=True
+            root, gate_paths.parts_of(normalize_path(value)), pin=True, root_id=root_id
         )
         gated = False
         for entry in (*entries, normalize_path(policy_path)):
-            protected = gate_paths.walk(root, gate_paths.parts_of(entry), pin=False)
+            protected = gate_paths.walk(
+                root, gate_paths.parts_of(entry), pin=False, root_id=root_id
+            )
             gated = gated or gate_paths.matches(target, protected)
         return gated, target
     except (gate_paths.PathError, PolicyError, ValueError, TypeError):

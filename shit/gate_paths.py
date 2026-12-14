@@ -24,39 +24,112 @@ def _fold(name):
     return unicodedata.normalize("NFC", name).casefold()
 
 
+def root_identity(root):
+    """(st_dev, st_ino) of the root; a symlinked or missing root is refused."""
+    try:
+        fd = os.open(os.fspath(root), _DIR)
+    except (OSError, TypeError, ValueError):
+        raise PathError("bad-root") from None
+    try:
+        info = os.fstat(fd)
+        return (info.st_dev, info.st_ino)
+    finally:
+        os.close(fd)
+
+
+def open_directory(absolute):
+    """Open an absolute directory path component by component with no symlink anywhere on it."""
+    if type(absolute) is not str or not absolute.startswith("/"):
+        raise PathError("bad-directory")
+    names = [part for part in absolute.split("/") if part]
+    if any(part in (".", "..") for part in names):
+        raise PathError("bad-directory")
+    cur = os.open("/", _DIR & ~os.O_NOFOLLOW)
+    try:
+        for part in names:
+            nxt = os.open(part, _DIR, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+    except OSError:
+        os.close(cur)
+        raise PathError("bad-directory") from None
+    return cur
+
+
 class Walk:
-    """Identities of the existing components of a path, the missing tail and the pinned parent."""
+    """Identities of the existing components of a path, the missing tail and the pinned handles.
 
-    __slots__ = ("dir_fd", "ids", "name", "relative", "tail")
+    With pin: `dir_fd` is the parent directory and `name` the last component. When the last
+    component exists it is also held open in `fd` (a read-only identity handle). Act through
+    `fd`, `reopen` (checks the inode is still the pinned one) or `create` (O_EXCL, new file
+    only); never by path name.
+    """
 
-    def __init__(self, ids, tail, relative, dir_fd, name):
+    __slots__ = ("dir_fd", "fd", "ids", "name", "relative", "tail")
+
+    def __init__(self, ids, tail, relative, dir_fd, name, fd=None):
         self.ids, self.tail = tuple(ids), tuple(tail)
-        self.relative, self.dir_fd, self.name = relative, dir_fd, name
+        self.relative, self.dir_fd, self.name, self.fd = relative, dir_fd, name, fd
 
     def same_as(self, other):
         return self.ids == other.ids and self.tail == other.tail
 
-    def close(self):
-        fd, self.dir_fd = self.dir_fd, None
-        if fd is not None:
+    def reopen(self, flags):
+        """Open the existing target again with flags; refuse if it is no longer the pinned inode."""
+        if self.fd is None or self.dir_fd is None or flags & os.O_CREAT:
+            raise PathError("no-target")
+        fd = os.open(
+            self.name,
+            flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=self.dir_fd,
+        )
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) != self.ids[-1] or not _plain_mode(info.st_mode):
             os.close(fd)
+            raise PathError("changed")
+        return fd
+
+    def create(self, flags=os.O_WRONLY, mode=0o600):
+        """Create the missing target exclusively in the pinned parent directory."""
+        if self.fd is not None or self.dir_fd is None or not self.tail:
+            raise PathError("no-target")
+        return os.open(
+            self.name,
+            flags | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            mode,
+            dir_fd=self.dir_fd,
+        )
+
+    def close(self):
+        fd, dir_fd, self.fd, self.dir_fd = self.fd, self.dir_fd, None, None
+        for item in (fd, dir_fd):
+            if item is not None:
+                os.close(item)
 
 
-def walk(root, parts, *, pin):
+def _plain_mode(mode):
+    return stat.S_ISREG(mode) or stat.S_ISDIR(mode)
+
+
+def walk(root, parts, *, pin, root_id=None):
     """Walk parts (already normalized, non-empty) below root without following symlinks.
 
-    With pin, the parent directory of the last component stays open in `dir_fd` and a missing
-    parent is refused; without it nothing is kept open and any number of names may be missing.
+    The root itself is opened without following a symlink and, when root_id is given, must still
+    have that identity. With pin, the parent directory of the last component stays open in
+    `dir_fd`, an existing last component is opened into `fd` (only a regular file or directory is
+    allowed) and a missing parent is refused; without pin nothing is kept open and any number of
+    names may be missing.
     """
     try:
-        root_fd = os.open(os.fspath(root), _DIR & ~os.O_NOFOLLOW)
+        root_fd = os.open(os.fspath(root), _DIR)
     except (OSError, TypeError, ValueError):
         raise PathError("bad-root") from None
-    cur = root_fd
-    keep = False
+    cur, final_fd, keep = root_fd, None, False
     try:
         info = os.fstat(cur)
         ids = [(info.st_dev, info.st_ino)]
+        if root_id is not None and ids[0] != root_id:
+            raise PathError("root-changed")
         tail = ()
         for index, name in enumerate(parts):
             last = index == len(parts) - 1
@@ -69,6 +142,16 @@ def walk(root, parts, *, pin):
                 raise PathError("symlink")
             ids.append((st.st_dev, st.st_ino))
             if last:
+                if pin:
+                    if not _plain_mode(st.st_mode):
+                        raise PathError("special")
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+                    final_fd = os.open(name, flags, dir_fd=cur)
+                    held = os.fstat(final_fd)
+                    if (held.st_dev, held.st_ino) != ids[-1] or not _plain_mode(
+                        held.st_mode
+                    ):
+                        raise PathError("changed")
                 break
             nxt = os.open(name, _DIR, dir_fd=cur)
             if (os.fstat(nxt).st_dev, os.fstat(nxt).st_ino) != ids[-1]:
@@ -84,6 +167,7 @@ def walk(root, parts, *, pin):
             "/".join(parts),
             cur if pin else None,
             parts[-1],
+            final_fd,
         )
         keep = pin
         return result
@@ -92,6 +176,8 @@ def walk(root, parts, *, pin):
     finally:
         if not keep:
             os.close(cur)
+            if final_fd is not None:
+                os.close(final_fd)
 
 
 def matches(request, protected):

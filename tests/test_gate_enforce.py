@@ -1,13 +1,16 @@
 """Stage 3: per-class tiers enforced at the execution boundary, with no side effect after a refusal."""
 
 import base64
+import fcntl
 import hashlib
 import inspect
 import json
 import os
+import socket
 import stat
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -664,6 +667,88 @@ class GuardPathTests(GateBase):
         self.assertTrue((root / "docs.bak" / "new.txt").exists())
         self.assertFalse((root / "rules" / "new.txt").exists())
 
+    def test_special_files_are_refused_as_final_targets(self):
+        os.mkfifo(self.root / "docs" / "pipe")
+        sock = socket.socket(socket.AF_UNIX)
+        self.addCleanup(sock.close)
+        sock.bind(str(self.root / "docs" / "sock"))
+        for path in ("docs/pipe", "docs/sock"):
+            with self.subTest(path):
+                self.refused(path, "bad-request")
+        self.go("guard-change", {"path": "docs/readme.md"})
+        self.assertEqual(len(self.effects.calls), 1)
+
+    def test_existing_target_is_pinned_by_descriptor_and_reopen_checks_the_inode(self):
+        root, seen = self.root, {}
+
+        class Swapper(Effects):
+            def apply(self, operation, target=None):
+                original = os.fstat(target.fd).st_ino
+                (root / "docs" / "other").write_text("y")
+                os.replace(root / "docs" / "other", root / "docs" / "readme.md")
+                seen["held"] = os.fstat(target.fd).st_ino == original
+                seen["now"] = (root / "docs" / "readme.md").stat().st_ino != original
+                try:
+                    target.reopen(os.O_RDONLY)
+                except Exception as exc:  # noqa: BLE001 - recorded for the assertion
+                    seen["reopen"] = type(exc).__name__
+                return "done"
+
+        adapters = dict(self.adapters, **{"guard-change": Swapper()})
+        self.gate(adapters=adapters).run("guard-change", b'{"path": "docs/readme.md"}')
+        self.assertEqual(seen, {"held": True, "now": True, "reopen": "PathError"})
+
+    def test_new_file_is_created_exclusively_through_the_pinned_directory(self):
+        root, seen = self.root, []
+
+        class Maker(Effects):
+            def apply(self, operation, target=None):
+                os.close(target.create())
+                try:
+                    target.create()
+                except FileExistsError:
+                    seen.append("exists")
+                return "done"
+
+        adapters = dict(self.adapters, **{"guard-change": Maker()})
+        self.gate(adapters=adapters).run("guard-change", b'{"path": "docs/new.txt"}')
+        self.assertTrue((root / "docs" / "new.txt").exists())
+        self.assertEqual(seen, ["exists"])
+
+    def test_file_swapped_after_the_allow_entry_is_refused(self):
+        def swap(entry):
+            if entry["decision"] == "allow":
+                (self.root / "docs" / "other").write_text("y")
+                os.replace(
+                    self.root / "docs" / "other", self.root / "docs" / "readme.md"
+                )
+
+        self.records.hook = swap
+        with self.assertRaises(gate_enforce.GateRefused) as caught:
+            self.go("guard-change", {"path": "docs/readme.md"})
+        self.assertEqual(caught.exception.reason, "target-changed")
+        self.assertEqual(self.effects.calls, [])
+
+    def test_symlinked_root_is_refused_at_construction(self):
+        link = self.root.parent / "rootlink"
+        link.symlink_to(self.root)
+        with self.assertRaises(gate_enforce.GateError):
+            self.gate(root=link)
+        with self.assertRaises(gate_enforce.GateError):
+            self.gate(root=self.root / "guard.yaml")
+
+    def test_root_swapped_after_construction_is_refused_per_run(self):
+        gate = self.gate()
+        moved = self.root.parent / "root-moved"
+        os.rename(self.root, moved)
+        os.mkdir(self.root)
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "readme.md").write_text("x")
+        with self.assertRaises(gate_enforce.GateRefused) as caught:
+            gate.run("guard-change", b'{"path": "docs/readme.md"}')
+        self.assertEqual(caught.exception.reason, "bad-request")
+        self.assertEqual(self.effects.calls, [])
+
     def test_policy_path_is_required_and_always_protected(self):
         kw = {k: v for k, v in self.gate_args().items() if k != "policy_path"}
         with self.assertRaises(TypeError):
@@ -749,6 +834,18 @@ class FrozenAndOutcomeTests(GateBase):
             self.go("spend", {"amount": 101, "unit": "units"})
         self.assertEqual(policy.digest, digest)
 
+    def test_held_record_lock_refuses_with_record_failed_and_no_effect(self):
+        path = self.root.parent / "gate-decisions.log"
+        recorder = gate_enforce.FileRecorder(path, lock_timeout=0.1)
+        recorder({"decision": "seed"})
+        holder = os.open(str(path) + ".lock", os.O_RDWR)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with self.assertRaises(gate_enforce.GateRefused) as caught:
+            self.go("spend", CASES["spend"][1], recorder=recorder)
+        self.assertEqual(caught.exception.reason, "record-failed")
+        self.assertEqual(self.effects.calls, [])
+
     def test_unrecorded_outcome_is_surfaced_after_execution(self):
         records = Records(fail_on="executed")
         with self.assertRaises(gate_enforce.ExecutedUnrecorded) as caught:
@@ -771,7 +868,7 @@ class FileRecorderTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        self.path = Path(self._tmp.name) / "decisions.log"
+        self.path = Path(self._tmp.name).resolve() / "decisions.log"
         os.chmod(self._tmp.name, 0o700)
 
     def test_append_chain_and_refuse_symlink_and_tamper(self):
@@ -882,7 +979,7 @@ class FileRecorderTests(unittest.TestCase):
             return real_rename(src, dst, *a, **kw)
 
         def opener(name, *a, **kw):
-            if os.fspath(name) == str(self.path) and "rename" in events:
+            if os.fspath(name) == "decisions.log" and "rename" in events:
                 events.append("open-active")
             return real_open(name, *a, **kw)
 
@@ -902,6 +999,58 @@ class FileRecorderTests(unittest.TestCase):
                     break
         self.assertIn("open-active", events)
         self.assertIn("dir-fsync", events[events.index("open-active") :])
+
+    def test_symlinked_or_relative_record_directory_is_refused(self):
+        real = Path(self._tmp.name).resolve() / "real"
+        real.mkdir()
+        link = Path(self._tmp.name).resolve() / "link-dir"
+        link.symlink_to(real)
+        for bad in (
+            link / "decisions.log",
+            "decisions.log",
+            Path("x/../decisions.log"),
+        ):
+            with self.subTest(bad), self.assertRaises(gate_enforce.GateError):
+                gate_enforce.FileRecorder(bad)
+
+    def test_record_directory_swapped_for_a_symlink_or_another_directory_is_refused(
+        self,
+    ):
+        base = Path(self._tmp.name).resolve()
+        for index, swap in enumerate(("symlink", "directory")):
+            home = base / f"rec{index}"
+            elsewhere = base / f"elsewhere{index}"
+            home.mkdir()
+            elsewhere.mkdir()
+            rec = gate_enforce.FileRecorder(home / "decisions.log")
+            rec({"decision": "allow"})
+            os.rename(home, base / f"moved{index}")
+            if swap == "symlink":
+                home.symlink_to(elsewhere)
+            else:
+                home.mkdir()
+            with self.subTest(swap), self.assertRaises(OSError):
+                rec({"decision": "allow"})
+            self.assertEqual(list(elsewhere.iterdir()), [])
+            self.assertEqual(len(list(home.iterdir())) if swap == "directory" else 0, 0)
+
+    def test_held_lock_times_out_instead_of_blocking(self):
+        rec = gate_enforce.FileRecorder(self.path, lock_timeout=0.2)
+        rec({"decision": "allow"})
+        holder = os.open(str(self.path) + ".lock", os.O_RDWR)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        started = time.monotonic()
+        with self.assertRaises(OSError) as caught:
+            rec({"decision": "allow"})
+        self.assertIn("lock timeout", str(caught.exception))
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(len(self.path.read_text().splitlines()), 1)
+
+    def test_bad_lock_timeouts_are_refused(self):
+        for bad in (-1, 61, "5", None):
+            with self.subTest(bad), self.assertRaises(gate_enforce.GateError):
+                gate_enforce.FileRecorder(self.path, lock_timeout=bad)
 
     def test_entry_larger_than_the_limit_is_refused_clearly(self):
         rec = gate_enforce.FileRecorder(self.path, max_bytes=100)

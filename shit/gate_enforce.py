@@ -14,6 +14,7 @@ import json
 import os
 import re
 import stat
+import time
 from dataclasses import dataclass
 
 from . import gate_paths, gate_policy, gate_verify
@@ -180,20 +181,16 @@ class Gate:
                     for item in adapters.values()
                 )
             )
-            root_ok = stat.S_ISDIR(os.stat(os.fspath(root)).st_mode)
-        except (gate_policy.PolicyError, TypeError, OSError):
+            root_id = gate_paths.root_identity(root)
+        except (gate_policy.PolicyError, gate_paths.PathError, TypeError):
             raise GateError("bad-config") from None
-        if (
-            not adapters_ok
-            or not root_ok
-            or (
-                type(policy) is not gate_policy.Policy
-                or type(worker) is not str
-                or not gate_policy.IDENT.fullmatch(worker)
-                or not all(
-                    callable(item)
-                    for item in (clock, recorder, verify_signature, no_key_active)
-                )
+        if not adapters_ok or (
+            type(policy) is not gate_policy.Policy
+            or type(worker) is not str
+            or not gate_policy.IDENT.fullmatch(worker)
+            or not all(
+                callable(item)
+                for item in (clock, recorder, verify_signature, no_key_active)
             )
         ):
             raise GateError("bad-config")
@@ -201,6 +198,7 @@ class Gate:
         self._clock, self._record = clock, recorder
         self._verify, self._no_key = verify_signature, no_key_active
         self._policy_path, self._root = policy_path, os.fspath(root)
+        self._root_id = root_id  # pinned at construction; every run re-checks it
         self._adapters = dict(adapters)
 
     def _log(self, decision, action_class, tier, reason, digest):
@@ -253,6 +251,7 @@ class Gate:
                     operation,
                     root=self._root,
                     policy_path=self._policy_path,
+                    root_id=self._root_id,
                 )
                 relative = None if target is None else target.relative
                 body = request_bytes(action_class, operation, payload, relative)
@@ -287,7 +286,9 @@ class Gate:
         """Refuse when the path no longer has the identities pinned at classification."""
         try:
             parts = gate_paths.parts_of(target.relative)
-            current = gate_paths.walk(self._root, parts, pin=False)
+            current = gate_paths.walk(
+                self._root, parts, pin=False, root_id=self._root_id
+            )
         except Exception:  # noqa: BLE001
             self._refuse("target-changed", action_class, tier, digest)
         if not current.same_as(target):
@@ -343,18 +344,66 @@ def _code(exc):
 class FileRecorder:
     """Append decisions to a hash-chained file, rotating before it would exceed max_bytes.
 
-    Refuses a symlink, a non-regular file or a broken chain. When the pending entry would not fit,
-    the full file is renamed to `<path>.<n>` and a new file starts whose first entry carries the
-    previous file's last hash, so the chain continues across files. Archives are never deleted
-    here; the operator prunes them. The anchor of an active file is trusted, not proven.
+    The record directory is opened once, component by component with no symlink on the way (an
+    absolute path is required), and every open, rename, listing and fsync is relative to that
+    descriptor. Each call also re-walks the path and refuses if it no longer names the pinned
+    directory. Refuses a symlink, a non-regular file or a broken chain. When the pending entry
+    would not fit, the full file is renamed to `<name>.<n>` and a new file starts whose first
+    entry carries the previous file's last hash, so the chain continues across files. Archives
+    are never deleted here; the operator prunes them. The anchor of an active file is trusted,
+    not proven. Taking the lock is bounded by lock_timeout seconds; on timeout the write fails.
     """
 
-    def __init__(self, path, max_bytes=MAX_RECORD_BYTES):
-        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_RECORD_BYTES:
+    def __init__(self, path, max_bytes=MAX_RECORD_BYTES, lock_timeout=5.0):
+        if (
+            type(max_bytes) is not int
+            or not 1 <= max_bytes <= MAX_RECORD_BYTES
+            or type(lock_timeout) not in (int, float)
+            or not 0 <= lock_timeout <= 60
+        ):
             raise GateError("bad-config")
-        self._path, self._max = os.fspath(path), max_bytes
+        try:
+            full = os.fspath(path)
+        except TypeError:
+            raise GateError("bad-config") from None
+        self._directory, _, self._name = full.rpartition("/")
+        self._directory = self._directory or "/"
+        if not full.startswith("/") or not self._name or self._name in (".", ".."):
+            raise GateError("bad-config")
+        self._max, self._timeout = max_bytes, float(lock_timeout)
+        self._dir_fd = None
+        try:
+            self._dir_fd = gate_paths.open_directory(self._directory)
+            info = os.fstat(self._dir_fd)
+        except gate_paths.PathError:
+            raise GateError("bad-config") from None
+        self._dir_id = (info.st_dev, info.st_ino)
 
-    def _open(self, path):
+    def close(self):
+        fd, self._dir_fd = self._dir_fd, None
+        if fd is not None:
+            os.close(fd)
+
+    def __del__(self):
+        with contextlib.suppress(Exception):
+            self.close()
+
+    def _check_directory(self):
+        """Refuse unless the path still names the pinned directory (no symlink, no swap)."""
+        if self._dir_fd is None:
+            raise OSError("record directory closed")
+        try:
+            fd = gate_paths.open_directory(self._directory)
+        except gate_paths.PathError:
+            raise OSError("record directory changed") from None
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if (info.st_dev, info.st_ino) != self._dir_id:
+            raise OSError("record directory changed")
+
+    def _open(self, name):
         flags = (
             os.O_RDWR
             | os.O_CREAT
@@ -363,7 +412,28 @@ class FileRecorder:
             | os.O_CLOEXEC
             | os.O_NONBLOCK
         )
-        return os.open(path, flags, 0o600)
+        return os.open(name, flags, 0o600, dir_fd=self._dir_fd)
+
+    def _lock(self):
+        fd = os.open(
+            self._name + ".lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=self._dir_fd,
+        )
+        deadline = time.monotonic() + self._timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    raise OSError("record lock timeout") from None
+                time.sleep(0.01)
+            except BaseException:
+                os.close(fd)
+                raise
 
     def _chain(self, fd):
         info = os.fstat(fd)
@@ -392,11 +462,11 @@ class FileRecorder:
         return len(raw), prev, first
 
     def _numbers(self):
-        directory, name = os.path.split(self._path)
+        prefix = self._name + "."
         return [
-            int(entry[len(name) + 1 :])
-            for entry in os.listdir(directory or ".")
-            if entry.startswith(name + ".") and entry[len(name) + 1 :].isdecimal()
+            int(entry[len(prefix) :])
+            for entry in os.listdir(self._dir_fd)
+            if entry.startswith(prefix) and entry[len(prefix) :].isdecimal()
         ]
 
     def _anchor(self):
@@ -409,8 +479,9 @@ class FileRecorder:
         if not numbers:
             return None
         fd = os.open(
-            f"{self._path}.{max(numbers)}",
+            f"{self._name}.{max(numbers)}",
             os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=self._dir_fd,
         )
         try:
             _, last, _ = self._chain(fd)
@@ -420,33 +491,22 @@ class FileRecorder:
             raise OSError("record archive empty")
         return last
 
-    def _sync_directory(self):
-        dirfd = os.open(
-            os.path.dirname(self._path) or ".", os.O_RDONLY | os.O_DIRECTORY
-        )
-        try:
-            os.fsync(dirfd)
-        finally:
-            os.close(dirfd)
-
     def _archive(self):
         number = max(self._numbers(), default=0) + 1
         if number > 10**9:
             raise OSError("too many record archives")
-        target = f"{self._path}.{number}"
-        if os.path.lexists(target):
-            raise OSError("record archive exists")
-        return target
+        target = f"{self._name}.{number}"
+        try:
+            os.stat(target, dir_fd=self._dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return target
+        raise OSError("record archive exists")
 
     def __call__(self, entry):
-        lock = os.open(
-            self._path + ".lock",
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-        )
+        self._check_directory()
+        lock = self._lock()
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            fd = self._open(self._path)
+            fd = self._open(self._name)
             try:
                 size, last, first = self._chain(fd)
                 # Verify the newest archive on every append, and that the active file continues it.
@@ -470,9 +530,14 @@ class FileRecorder:
                 if size + len(out) > self._max:
                     os.close(fd)
                     fd = -1
-                    os.rename(self._path, self._archive())
-                    self._sync_directory()
-                    fd = self._open(self._path)
+                    os.rename(
+                        self._name,
+                        self._archive(),
+                        src_dir_fd=self._dir_fd,
+                        dst_dir_fd=self._dir_fd,
+                    )
+                    os.fsync(self._dir_fd)
+                    fd = self._open(self._name)
                     self._chain(fd)
                     size = 0
                 if os.write(fd, out) != len(out):
@@ -480,7 +545,7 @@ class FileRecorder:
                 os.fsync(fd)
                 if size == 0:
                     # A new active file: make its directory entry durable before the caller acts.
-                    self._sync_directory()
+                    os.fsync(self._dir_fd)
             finally:
                 if fd >= 0:
                     os.close(fd)
