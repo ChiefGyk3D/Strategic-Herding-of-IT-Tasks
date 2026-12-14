@@ -465,8 +465,8 @@ class CyberTierGateTests(unittest.TestCase):
         for name in SECURITY:
             with self.subTest(task_class=name):
                 for call in (
-                    lambda: routing.resolve(settings, name),
-                    lambda: routing.select_model(settings, name, "model-a"),
+                    lambda n=name: routing.resolve(settings, n),
+                    lambda n=name: routing.select_model(settings, n, "model-a"),
                 ):
                     with self.assertRaises(ContractError) as caught:
                         call()
