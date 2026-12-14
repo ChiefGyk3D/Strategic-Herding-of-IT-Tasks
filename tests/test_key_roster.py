@@ -65,7 +65,7 @@ class AddListTests(Base):
         self.enroll("desk", 1)
         before = self.file.read_bytes()
         for label, seed in (("desk", 2), ("DESK", 2), ("other", 1)):
-            with self.subTest(label=label, seed=seed), self.assertRaises(key_roster.RosterError):
+            with self.subTest(label=label, seed=seed), self.assertRaisesRegex(key_roster.RosterError, "already enrolled"):
                 self.enroll(label, seed)
         self.assertEqual(self.file.read_bytes(), before)
 
