@@ -1,5 +1,7 @@
 # Changelog
 
+- Approval gate stage 3: each gated action class is enforced at the execution boundary (`Gate.run`) with its configured tier; adapters receive only a frozen, strictly parsed operation; guard paths are matched by filesystem identity and pinned through execution; the decision record is a verified hash chain with rotation and crash recovery.
+
 - Record each validated launcher result only once per store, regardless of JSON formatting, reserve run evidence IDs, and consume matching exports atomically when recording results.
 
 - Give each export evidence record a nonce so identical plans can be exported repeatedly; each recorded result consumes exactly one matching export.
