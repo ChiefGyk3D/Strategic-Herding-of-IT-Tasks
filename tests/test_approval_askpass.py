@@ -298,6 +298,105 @@ class HostileDialogTextTests(unittest.TestCase):
         self.assertTrue(all("<b>" not in a and "\u202e" not in a for a in args))
 
 
+class ResolveProgramTests(unittest.TestCase):
+    """Dialog programs come from fixed system directories only: never PATH, never the cwd."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.system = self.root / "system"
+        self.planted = self.root / "planted"
+        for directory in (self.system, self.planted):
+            directory.mkdir()
+            directory.chmod(0o755)
+        self.uids = (os.getuid(),)  # stands in for root, whose uid a test cannot take
+
+    def make(self, directory, name, mode=0o755):
+        path = directory / name
+        path.write_text("#!/bin/sh\n")
+        path.chmod(mode)
+        return path
+
+    def resolve(self, name, **kwargs):
+        kwargs.setdefault("dirs", (str(self.system),))
+        kwargs.setdefault("uids", self.uids)
+        return askpass.resolve_program(name, "linux", kwargs.pop("environ", {}), **kwargs)
+
+    def test_finds_a_program_in_a_trusted_system_directory(self):
+        found = self.make(self.system, "zenity")
+        self.assertEqual(self.resolve("zenity"), str(found))
+
+    def test_planted_program_earlier_on_path_or_in_cwd_is_never_chosen(self):
+        self.make(self.planted, "zenity")
+        self.make(self.planted, "kdialog")
+        environ = {"PATH": str(self.planted) + os.pathsep + str(self.system)}
+        self.assertIsNone(self.resolve("zenity", environ=environ))
+        real = self.make(self.system, "kdialog")
+        self.assertEqual(self.resolve("kdialog", environ=environ), str(real))
+        old = os.getcwd()
+        os.chdir(self.planted)
+        try:
+            self.assertIsNone(self.resolve("zenity"))
+        finally:
+            os.chdir(old)
+
+    def test_untrusted_files_and_directories_are_refused(self):
+        path = self.make(self.system, "zenity")
+        self.assertEqual(self.resolve("zenity"), str(path))
+        path.chmod(0o775)
+        self.assertIsNone(self.resolve("zenity"))
+        path.chmod(0o757)
+        self.assertIsNone(self.resolve("zenity"))
+        path.chmod(0o644)  # not executable
+        self.assertIsNone(self.resolve("zenity"))
+        path.chmod(0o755)
+        self.assertIsNone(self.resolve("zenity", uids=(os.getuid() + 1,)))  # wrong owner
+        self.system.chmod(0o775)
+        self.assertIsNone(self.resolve("zenity"))
+        self.system.chmod(0o757)
+        self.assertIsNone(self.resolve("zenity"))
+        self.system.chmod(0o755)
+        link = self.system / "kdialog"
+        link.symlink_to(path)
+        self.assertIsNone(self.resolve("kdialog"))
+        (self.system / "osascript").mkdir()
+        self.assertIsNone(self.resolve("osascript"))
+
+    def test_only_the_known_dialog_programs_resolve(self):
+        for name in ("sh", "../zenity", "zenity/../zenity", "", "ZENITY", "powershell.exe"):
+            self.make(self.system, "sh")
+            with self.subTest(name=name):
+                self.assertIsNone(self.resolve(name))
+
+    def test_default_directories_are_the_fixed_system_list(self):
+        self.assertEqual(askpass.system_directories(), ("/usr/bin", "/bin", "/usr/local/bin"))
+
+    def test_windows_uses_the_fixed_powershell_path_and_requires_it_to_exist(self):
+        wanted = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        seen = []
+
+        def exists(path):
+            seen.append(path)
+            return path == wanted
+
+        found = askpass.resolve_program(
+            "powershell", "win32", {"SystemRoot": "C:\\Windows", "PATH": str(self.planted)}, exists=exists
+        )
+        self.assertEqual(found, wanted)
+        self.assertEqual(seen, [wanted])
+        self.assertIsNone(askpass.resolve_program("powershell", "win32", {"SystemRoot": "C:\\Windows"}, exists=lambda p: False))
+        for environ in ({}, {"SystemRoot": "relative\\dir"}, {"SystemRoot": ""}, {"SystemRoot": "C:\\a" + chr(0)}):
+            with self.subTest(environ=environ):
+                self.assertIsNone(askpass.resolve_program("powershell", "win32", environ, exists=lambda p: True))
+        self.assertIsNone(askpass.resolve_program("zenity", "win32", {"SystemRoot": "C:\\Windows"}, exists=lambda p: True))
+
+    def test_source_never_searches_path(self):
+        source = (_bootstrap.ROOT / "tools" / "approval_askpass.py").read_text()
+        self.assertNotIn("shutil", source)
+        self.assertNotIn(".which(", source)
+
+
 class SshEnvironmentTests(unittest.TestCase):
     def test_environment_for_ssh_names_the_helper_and_context_only(self):
         parent = {"DISPLAY": ":0", "AWS_SECRET": "s", "PATH": "/usr/bin"}

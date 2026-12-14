@@ -19,10 +19,10 @@ not read from its manual; check it with the hands-on script before relying on it
 """
 
 import contextlib
+import ntpath
 import os
 import re
 import select
-import shutil
 import stat
 import subprocess
 import sys
@@ -38,7 +38,7 @@ MIN_TIMEOUT, MAX_TIMEOUT = 5, 300
 MAX_ANSWER = 1024
 MAX_CHILD_OUTPUT = 4096
 FAILED = "shit-askpass: no answer; refusing\n"
-_POSIX_BIN = ("/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin")
+_POSIX_BIN = ("/usr/bin", "/bin", "/usr/local/bin")
 _DIALOG_ENV = (
     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
     "XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "HOME", "LANG", "LC_ALL",
@@ -307,11 +307,54 @@ def askpass_env(environ, helper, context, require="prefer"):
     return env
 
 
-def _which(name, platform=None):
-    platform = platform or sys.platform
-    if platform.startswith("win"):
-        return shutil.which(name)
-    return shutil.which(name, path=os.pathsep.join(_POSIX_BIN))
+_PROGRAMS = ("zenity", "kdialog", "osascript", "powershell")
+
+
+def system_directories():
+    """The only directories dialog programs are taken from on Linux and macOS."""
+    return _POSIX_BIN
+
+
+def _trusted_dir(path, uids):
+    info = os.stat(path)
+    return stat.S_ISDIR(info.st_mode) and info.st_uid in uids and not info.st_mode & 0o022
+
+
+def resolve_program(name, platform, environ, *, dirs=None, uids=(0,), exists=os.path.isfile):
+    """Absolute path of a dialog program from a fixed location, or None. PATH and the cwd are never used.
+
+    Linux and macOS: the first of the system directories (a directory and a program must be owned
+    by one of `uids`, root by default, and not group or other writable; the program must be a
+    regular executable file, not a link). Windows: the fixed PowerShell location under SystemRoot,
+    which must exist and be an absolute drive path.
+    """
+    if name not in _PROGRAMS or type(platform) is not str:
+        return None
+    if platform in ("win32", "cygwin"):
+        if name != "powershell":
+            return None
+        root = environ.get("SystemRoot")
+        if type(root) is not str or chr(0) in root or not ntpath.isabs(root) or not ntpath.splitdrive(root)[0]:
+            return None
+        path = ntpath.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        return path if exists(path) else None
+    if name == "powershell":
+        return None
+    for directory in system_directories() if dirs is None else dirs:
+        path = os.path.join(directory, name)
+        try:
+            info = os.lstat(path)
+            if (
+                _trusted_dir(directory, uids)
+                and stat.S_ISREG(info.st_mode)
+                and info.st_uid in uids
+                and not info.st_mode & 0o022
+                and os.access(path, os.X_OK)
+            ):
+                return path
+        except OSError:
+            continue
+    return None
 
 
 def _has_tty():
@@ -324,9 +367,10 @@ def _has_tty():
 
 def run():
     """Connect the helper to the real process environment."""
-    return main(
-        sys.argv, os.environ, sys.platform, _which, run_process, read_tty, _has_tty(), sys.stdout, sys.stderr
-    )
+    def which(name):
+        return resolve_program(name, sys.platform, os.environ)
+
+    return main(sys.argv, os.environ, sys.platform, which, run_process, read_tty, _has_tty(), sys.stdout, sys.stderr)
 
 
 if __name__ == "__main__":
