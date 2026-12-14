@@ -15,9 +15,9 @@ import os
 import re
 import stat
 from dataclasses import dataclass
-from types import MappingProxyType
 
 from . import gate_paths, gate_policy, gate_verify
+from .gate_policy import FrozenMap
 from .log import GENESIS
 
 MAX_PAYLOAD = 1024 * 1024
@@ -103,17 +103,17 @@ def _freeze(value, depth=0):
         return value
     if kind in (list, tuple):
         return tuple(_freeze(item, depth + 1) for item in value)
-    if kind in (dict, MappingProxyType):
+    if kind in (dict, FrozenMap):
         if any(type(key) is not str for key in value):
             raise GateError("bad-request")
-        return MappingProxyType(
+        return FrozenMap.of(
             {key: _freeze(item, depth + 1) for key, item in value.items()}
         )
     raise GateError("bad-request")
 
 
 def _plain(value):
-    if type(value) is MappingProxyType:
+    if type(value) is FrozenMap:
         return {key: _plain(item) for key, item in value.items()}
     if type(value) is tuple:
         return [_plain(item) for item in value]
@@ -134,7 +134,7 @@ def request_bytes(action_class, fields, payload, target=None):
     if (
         type(payload) is not bytes
         or len(payload) > MAX_PAYLOAD
-        or type(fields) not in (dict, MappingProxyType)
+        or type(fields) not in (dict, FrozenMap)
     ):
         raise GateError("bad-request")
     try:
@@ -180,8 +180,8 @@ class Gate:
                     for item in adapters.values()
                 )
             )
-            root_ok = os.path.isdir(os.fspath(root))
-        except (gate_policy.PolicyError, TypeError):
+            root_ok = stat.S_ISDIR(os.stat(os.fspath(root)).st_mode)
+        except (gate_policy.PolicyError, TypeError, OSError):
             raise GateError("bad-config") from None
         if (
             not adapters_ok

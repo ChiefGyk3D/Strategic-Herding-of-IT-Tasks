@@ -1,10 +1,10 @@
 """Per-class tier policy for the approval gate: parse, validate and classify. Grants nothing."""
 
+import collections.abc
+import dataclasses
 import hashlib
-import posixpath
 import re
 import tomllib
-from types import MappingProxyType
 
 from . import gate_paths
 
@@ -29,26 +29,42 @@ class PolicyError(Exception):
     """A content-free policy refusal."""
 
 
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
+class FrozenMap(collections.abc.Mapping):
+    """A read-only mapping over a tuple of pairs: no item assignment, no attribute assignment."""
+
+    _pairs: tuple
+
+    @classmethod
+    def of(cls, data):
+        return cls(tuple(dict(data).items()))
+
+    def __getitem__(self, key):
+        for name, value in self._pairs:
+            if name == key:
+                return value
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter([name for name, _ in self._pairs])
+
+    def __len__(self):
+        return len(self._pairs)
+
+
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
 class Policy:
-    """Validated, deeply immutable policy. Build it only with parse_policy."""
+    """Validated, deeply immutable policy. Build it only with parse_policy (Policy.build)."""
 
-    __slots__ = ("_rules", "digest", "policy_id", "tiers")
+    policy_id: str
+    digest: str
+    tiers: FrozenMap
+    _rules: FrozenMap
 
-    def __init__(self, policy_id, digest, tiers, rules):
-        frozen = {name: MappingProxyType(dict(rule)) for name, rule in rules.items()}
-        for name, value in (
-            ("policy_id", policy_id),
-            ("digest", digest),
-            ("tiers", MappingProxyType(dict(tiers))),
-            ("_rules", MappingProxyType(frozen)),
-        ):
-            object.__setattr__(self, name, value)
-
-    def __setattr__(self, name, value):
-        raise AttributeError("policy is immutable")
-
-    def __delattr__(self, name):
-        raise AttributeError("policy is immutable")
+    @classmethod
+    def build(cls, policy_id, digest, tiers, rules):
+        frozen = {name: FrozenMap.of(rule) for name, rule in rules.items()}
+        return cls(policy_id, digest, FrozenMap.of(tiers), FrozenMap.of(frozen))
 
     def tier_for(self, action_class):
         return self.tiers.get(action_class)
@@ -62,7 +78,7 @@ class Policy:
         """
         if type(action_class) is not str or action_class not in CLASSES:
             raise PolicyError("unknown-class")
-        if type(fields) not in (dict, MappingProxyType):
+        if type(fields) not in (dict, FrozenMap):
             raise PolicyError("bad-request")
         rule = self._rules.get(action_class)
         if rule is None:
@@ -125,9 +141,19 @@ def normalize_path(value):
     if type(value) is not str or not value or "\\" in value or value.startswith("/"):
         raise PolicyError("bad-path")
     trailing = value.endswith("/")
-    clean = posixpath.normpath(value)
-    if clean in (".", "") or clean == ".." or clean.startswith("../"):
+    stack = []
+    for part in value.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not stack:
+                raise PolicyError("bad-path")
+            stack.pop()
+        else:
+            stack.append(part)
+    if not stack:
         raise PolicyError("bad-path")
+    clean = "/".join(stack)
     return clean + "/" if trailing else clean
 
 
@@ -210,6 +236,6 @@ def parse_policy(text):
         if action_class == "guard-change":
             entries = [normalize_path(item) for item in entries]
         tiers[action_class], rules[action_class] = tier, {"entries": frozenset(entries)}
-    return Policy(
+    return Policy.build(
         policy_id, hashlib.sha256(text.encode("utf-8")).hexdigest(), tiers, rules
     )

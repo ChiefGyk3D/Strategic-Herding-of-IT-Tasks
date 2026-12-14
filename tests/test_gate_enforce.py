@@ -533,6 +533,14 @@ class GuardPathTests(GateBase):
             with self.subTest(path):
                 self.refused(path, "bad-request")
 
+    def test_normalize_path_collapses_dots_and_refuses_escapes(self):
+        norm = gate_policy.normalize_path
+        self.assertEqual(norm("x//y/./z"), "x/y/z")
+        self.assertEqual(norm("a/../b/"), "b/")
+        for bad in ("a/..", ".", "./", "..", "a/../..", "../x", "/x", "a\\b", ""):
+            with self.subTest(bad), self.assertRaises(gate_policy.PolicyError):
+                norm(bad)
+
     def test_protected_directory_itself_and_parents_are_gated(self):
         for path in ("rules", "rules/", "deep", "deep/dir"):
             with self.subTest(path):
