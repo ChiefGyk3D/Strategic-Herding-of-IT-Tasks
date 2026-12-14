@@ -5,7 +5,7 @@
 Implemented today:
 
 - Tier confinement and refusal in `shit/routing.py`. A security class (`security-review`, `adversarial-security-review`, `security-findings-report`, `security-handoff`, `security-remediation-advice`) is served only by the exact configured cyber model. With no cyber model, no matching route, or a local-only worker, the resolver refuses with exit 3. There is no fallback to another model or tier. Other classes exclude the cyber model.
-- The launch-boundary model check (`select_model`), which accepts only a model the resolver returned and refuses the provider default when a cyber model is configured.
+- The launch-boundary model check (`select_model`). For a security class it accepts only the configured cyber model. For other classes it accepts a model the resolver returned, or any caller-supplied model when the class resolves to the `any-model` sentinel, and it always refuses the cyber model there.
 - An optional local model, selected through the routing configuration for non-security classes.
 
 Not implemented (the design below):
@@ -15,7 +15,7 @@ Not implemented (the design below):
 - Reviewer independence rules (implementer versus reviewer provider).
 - The `[providers]` configuration and the merge-gate hook for adversarial review.
 
-Policy decision (2026-12-14): when the authorized review tier is unavailable, security review is refused with a visible outcome that names the reason. There is no default-tier fallback and no labeled downgrade. Sections below that once described a default-tier fallback now describe refusal.
+Policy decision (2026-12-14): when the authorized review tier is unavailable, security review is refused with a visible outcome. The resolver raises a refusal (exit 3) whose message names the class and the reason; the dispatch path holds the task with the fixed reason `routing-refused` and does not copy the detailed message into the queue. There is no default-tier fallback and no labeled downgrade. Sections below that once described a default-tier fallback now describe refusal.
 
 ## Contents
 

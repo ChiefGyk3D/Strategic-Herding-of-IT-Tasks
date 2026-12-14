@@ -464,11 +464,15 @@ class CyberTierGateTests(unittest.TestCase):
         self.assertIsNone(settings["routing"]["cyber_model"])
         for name in SECURITY:
             with self.subTest(task_class=name):
-                with self.assertRaises(ContractError) as caught:
-                    routing.resolve(settings, name)
-                self.assertEqual(caught.exception.code, 3)
-                with self.assertRaises(ContractError):
-                    routing.select_model(settings, name, "model-a")
+                for call in (
+                    lambda: routing.resolve(settings, name),
+                    lambda: routing.select_model(settings, name, "model-a"),
+                ):
+                    with self.assertRaises(ContractError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.code, 3)
+                    self.assertIn(name, str(caught.exception))
+                    self.assertIn("needs the exact cyber model", str(caught.exception))
 
     def test_one_provider_config_without_cyber_model_still_works(self):
         text = ROUTING_CONFIG.replace('cyber_model = "cyber-model-x"\n', "").replace(
