@@ -118,13 +118,15 @@ scopes = ["example-scope"]
 resources = ["example-asset"]
 ```
 
-`gate_enforce.Gate.run(action_class, fields, payload, execute, approval=...)` is the execution boundary. It classifies the request, requires the class tier, records the decision, and only then calls `execute(payload)`. Classes are `spend`, `model-tier`, `guard-change`, `secret-scope` and `live-asset-write`.
+`gate_enforce.Gate.run(action_class, payload, approval=...)` is the execution boundary. The caller supplies no classification fields: a registered adapter per class (`parse(payload) -> fields`, `apply(fields, payload, target)`) parses the payload once, and the same fields are classified, bound into the approval digest and handed to the executor. The gate classifies the request, requires the class tier, records the decision, and only then calls `apply`. Real tool adapters are separate work (SHIT#334). Classes are `spend`, `model-tier`, `guard-change`, `secret-scope` and `live-asset-write`.
 
 - A class the policy does not configure, an unknown class, an ambiguous or malformed request, or a spend in another unit is refused. A refusal raises before `execute` runs, so it has no side effect, and the refusal is recorded best effort.
 - Tier A runs `gate_verify.verify_approval` against a challenge whose digest covers the class, the classification fields and the exact payload bytes; the worker and policy id must match, and the nonce is consumed so a replay is refused.
 - Tier B requires an active no-key acknowledgement (probe supplied by the caller, for example `approval.current_tier`). Tier A never falls back to Tier B.
 - A decision record (`allow`, `refuse`, `executed`, `failed`) must be written before execution; if it cannot be written, nothing runs. `FileRecorder` appends a hash-chained file and refuses a symlink or a broken chain.
 - The worker identity is a constructor argument set by the launcher or configuration. No request field, payload text or tool hook payload can supply a role or an approval. A vendor hook only forwards to `Gate.run`.
-- The policy file path passed to the gate is always a guard path, so a change to the policy needs the guard class tier.
+- The policy file path is a required constructor argument and is always a guard path, so a change to the policy needs the guard class tier.
+- Guard paths are matched by components after resolving symlinks against the configured root: a request is gated when it equals, lies inside, or is a parent of a protected path. A target that cannot be resolved, or resolves outside the root, is refused. The approval digest binds the resolved target and `apply` receives it; the executor must write to that target, not to the original name.
+- `FileRecorder` counts the pending entry against its size limit. When the file would exceed it, the file is renamed to `<path>.<n>` and a new file starts whose first entry carries the previous file's last hash, so the chain continues. Archives are never deleted by the gate; the operator prunes them. An entry larger than the limit is refused with `record too large`.
 
 Unsupported direct paths: a process with the same user rights can still call a vendor API, write a file or run a command without going through `Gate.run`; the gate covers only actions routed through it. A hash-chained record in a same-user-writable location does not stop a rewrite. Per-tool adapters, a CLI entry point and Tier A verification through `tools/verify_ssh_approval.py` as the `verify_signature` backend are separate wiring.

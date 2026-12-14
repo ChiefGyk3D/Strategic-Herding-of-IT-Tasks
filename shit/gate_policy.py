@@ -1,6 +1,8 @@
 """Per-class tier policy for the approval gate: parse, validate and classify. Grants nothing."""
 
 import hashlib
+import os
+import pathlib
 import posixpath
 import re
 import tomllib
@@ -40,10 +42,11 @@ class Policy:
     def tier_for(self, action_class):
         return self.tiers.get(action_class)
 
-    def classify(self, action_class, fields, *, policy_path=None):
-        """Return (gated, tier). Raise PolicyError when the request is unknown, ambiguous or unconfigured.
+    def classify(self, action_class, fields, *, root, policy_path):
+        """Return (gated, tier, target). Raise PolicyError when the request is unknown, ambiguous or unconfigured.
 
         Fails closed: a class the policy does not configure is refused, never treated as free.
+        For guard-change, target is the symlink-resolved path relative to root; execution must use it.
         """
         if type(action_class) is not str or action_class not in CLASSES:
             raise PolicyError("unknown-class")
@@ -65,7 +68,7 @@ class Policy:
                 raise PolicyError("bad-request")
             if unit != rule["unit"]:
                 raise PolicyError("unit-mismatch")
-            return amount > rule["threshold"], tier
+            return amount > rule["threshold"], tier, None
         _, _, field = _LISTS[action_class]
         if set(fields) != {field}:
             raise PolicyError("bad-request")
@@ -78,14 +81,40 @@ class Policy:
         ):
             raise PolicyError("bad-request")
         if action_class == "guard-change":
-            value = normalize_path(value)
-            protected = rule["entries"]
-            if policy_path is not None:
-                protected = protected | {normalize_path(policy_path)}
-            return value in protected or any(
-                p.endswith("/") and value.startswith(p) for p in protected
-            ), tier
-        return value in rule["entries"], tier
+            gated, target = _guard(rule["entries"], value, root, policy_path)
+            return gated, tier, target
+        return value in rule["entries"], tier, None
+
+
+def _guard(entries, value, root, policy_path):
+    """Match the resolved request against resolved protected paths by components.
+
+    Gated when the request equals a protected path, lies inside it, or is a parent of it.
+    The policy file is always protected. Resolution failure refuses (fail closed).
+    """
+    try:
+        base = os.path.realpath(os.fspath(root), strict=True)
+        request = normalize_path(value).rstrip("/")
+        full = os.path.join(base, request)
+        if os.path.lexists(full):
+            resolved = os.path.realpath(full, strict=True)
+        else:
+            resolved = os.path.join(
+                os.path.realpath(os.path.dirname(full), strict=True),
+                os.path.basename(full),
+            )
+        relative = pathlib.PurePosixPath(resolved).relative_to(base)
+        protected = [
+            pathlib.PurePosixPath(
+                os.path.realpath(os.path.join(base, normalize_path(entry).rstrip("/")))
+            ).parts
+            for entry in (*entries, normalize_path(policy_path))
+        ]
+    except (OSError, ValueError, TypeError):
+        raise PolicyError("bad-request") from None
+    parts = pathlib.PurePosixPath(resolved).parts
+    gated = any(parts[: len(p)] == p or p[: len(parts)] == parts for p in protected)
+    return gated, relative.as_posix()
 
 
 def normalize_path(value):

@@ -2,6 +2,7 @@
 
 import base64
 import hashlib
+import inspect
 import json
 import os
 import struct
@@ -15,6 +16,7 @@ from test_store_queue import Base
 
 from shit import gate_challenge, gate_enforce, gate_policy, gate_signature, gate_store
 
+ROOT_FOR_POLICY = Path(tempfile.gettempdir())
 POLICY = """
 schema_version = 1
 policy_id = "pol1"
@@ -24,7 +26,7 @@ unit = "units"
 [models]
 expensive = ["big-model"]
 [guard]
-paths = ["guard.yaml", "rules/"]
+paths = ["guard.yaml", "rules/", "deep/dir/file.yaml"]
 [secrets]
 scopes = ["prod-db"]
 [live_assets]
@@ -40,11 +42,20 @@ CASES = {
 
 
 class Effects:
-    def __init__(self):
-        self.calls = []
+    """Test adapter for one class: parse reads JSON, apply is the only side effect."""
 
-    def __call__(self, payload):
+    def __init__(self):
+        self.calls, self.parsed, self.applied, self.targets = [], [], [], []
+
+    def parse(self, payload):
+        data = json.loads(payload)
+        self.parsed.append(data)
+        return data
+
+    def apply(self, fields, payload, target=None):
         self.calls.append(payload)
+        self.applied.append(fields)
+        self.targets.append(target)
         return "done"
 
 
@@ -72,6 +83,18 @@ class GateBase(Base):
             + base64.b64encode(hashlib.sha256(self.key).digest()).rstrip(b"=").decode()
         )
         self.effects, self.records, self.ack = Effects(), Records(), False
+        self.root = Path(self._tmp.name).resolve() / "root"
+        for name in ("rules", "docs", "outside-target"):
+            (self.root / name).mkdir(parents=True)
+        (self.root / "deep" / "dir").mkdir(parents=True)
+        for name in (
+            "guard.yaml",
+            "policy.toml",
+            "docs/readme.md",
+            "deep/dir/file.yaml",
+        ):
+            (self.root / name).write_text("x")
+        self.adapters = dict.fromkeys(gate_policy.CLASSES, self.effects)
         self.nonce, self.t, self.sigs = 0, 1000, set()
 
     @staticmethod
@@ -105,15 +128,27 @@ class GateBase(Base):
             "verify_signature": self.backend,
             "no_key_active": lambda: self.ack,
             "policy_path": "policy.toml",
+            "root": self.root,
+            "adapters": self.adapters,
         }
         args.update(kw)
         return gate_enforce.Gate(policy or self.policy, **args)
 
-    def approval(self, action_class, fields, payload=b"p", worker="worker"):
+    def go(self, action_class, fields, *, approval=None, raw=None, **kw):
+        payload = raw if raw is not None else json.dumps(fields).encode()
+        return self.gate(**kw).run(action_class, payload, approval=approval)
+
+    def approval(
+        self, action_class, fields, payload=None, worker="worker", target=None
+    ):
         self.nonce += 1
         self.t += 10
+        if payload is None:
+            payload = json.dumps(fields).encode()
+        if target is None and action_class == "guard-change":
+            target = fields["path"]
         digest = hashlib.sha256(
-            gate_enforce.request_bytes(action_class, fields, payload)
+            gate_enforce.request_bytes(action_class, fields, payload, target)
         ).hexdigest()
         blob = gate_challenge.challenge_from_digest(
             action_class,
@@ -189,7 +224,9 @@ class PolicyTests(unittest.TestCase):
                 self.subTest(action=action, fields=fields),
                 self.assertRaises(gate_policy.PolicyError),
             ):
-                policy.classify(action, fields)
+                policy.classify(
+                    action, fields, root=ROOT_FOR_POLICY, policy_path="policy.toml"
+                )
 
 
 class EnforceTests(GateBase):
@@ -199,7 +236,7 @@ class EnforceTests(GateBase):
                 self.subTest(action_class),
                 self.assertRaises(gate_enforce.GateRefused) as caught,
             ):
-                self.gate().run(action_class, gated, b"p", self.effects)
+                self.go(action_class, gated)
             self.assertEqual(caught.exception.reason, "approval-required")
         self.assertEqual(self.effects.calls, [])
         self.assertEqual(self.records.decisions(), ["refuse"] * 5)
@@ -208,12 +245,8 @@ class EnforceTests(GateBase):
         for action_class, (gated, _) in CASES.items():
             with self.subTest(action_class):
                 before = len(self.effects.calls)
-                result = self.gate().run(
-                    action_class,
-                    gated,
-                    b"p",
-                    self.effects,
-                    approval=self.approval(action_class, gated),
+                result = self.go(
+                    action_class, gated, approval=self.approval(action_class, gated)
                 )
                 self.assertEqual(result, "done")
                 self.assertEqual(len(self.effects.calls), before + 1)
@@ -222,7 +255,7 @@ class EnforceTests(GateBase):
 
     def test_ungated_requests_run_without_approval(self):
         for action_class, (_, free) in CASES.items():
-            self.gate().run(action_class, free, b"p", self.effects)
+            self.go(action_class, free)
         self.assertEqual(len(self.effects.calls), 5)
         self.assertEqual(
             {r["reason"] for r in self.records.items if r["decision"] == "allow"},
@@ -230,11 +263,9 @@ class EnforceTests(GateBase):
         )
 
     def test_spend_at_threshold_is_free_and_above_is_gated(self):
-        self.gate().run("spend", {"amount": 100, "unit": "units"}, b"p", self.effects)
+        self.go("spend", {"amount": 100, "unit": "units"})
         with self.assertRaises(gate_enforce.GateRefused):
-            self.gate().run(
-                "spend", {"amount": 101, "unit": "units"}, b"p", self.effects
-            )
+            self.go("spend", {"amount": 101, "unit": "units"})
         self.assertEqual(len(self.effects.calls), 1)
 
     def test_unknown_and_unconfigured_refuse_without_effect(self):
@@ -248,107 +279,87 @@ class EnforceTests(GateBase):
                 self.subTest(action_class),
                 self.assertRaises(gate_enforce.GateRefused),
             ):
-                self.gate(small).run(action_class, fields, b"p", self.effects)
+                self.gate(small).run(action_class, json.dumps(fields).encode())
         self.assertEqual(self.effects.calls, [])
         self.assertEqual(self.records.decisions(), ["refuse"] * 3)
 
     def test_swapped_request_refused_after_approval(self):
         gated = CASES["spend"][0]
-        approval = self.approval("spend", gated, b"original")
+        approval = self.approval("spend", gated, b'{"amount":500,"unit":"units"}')
         with self.assertRaises(gate_enforce.GateRefused):
-            self.gate().run("spend", gated, b"swapped", self.effects, approval=approval)
+            self.go("spend", gated, approval=approval)  # same fields, other bytes
         with self.assertRaises(gate_enforce.GateRefused):
-            self.gate().run(
-                "spend",
-                {"amount": 900, "unit": "units"},
-                b"original",
-                self.effects,
-                approval=approval,
-            )
+            self.go("spend", {"amount": 900, "unit": "units"}, approval=approval)
         self.assertEqual(self.effects.calls, [])
 
     def test_replayed_approval_refused_after_restart(self):
         gated = CASES["secret-scope"][0]
         approval = self.approval("secret-scope", gated)
-        self.gate().run("secret-scope", gated, b"p", self.effects, approval=approval)
+        self.go("secret-scope", gated, approval=approval)
         for conn in (self.conn, self.connect()):
             with self.assertRaises(gate_enforce.GateRefused):
-                self.gate(conn=conn).run(
-                    "secret-scope", gated, b"p", self.effects, approval=approval
-                )
+                self.go("secret-scope", gated, approval=approval, conn=conn)
         self.assertEqual(len(self.effects.calls), 1)
 
     def test_wrong_worker_and_bad_signature_refused(self):
         gated = CASES["model-tier"][0]
         approval = self.approval("model-tier", gated, worker="other")
         with self.assertRaises(gate_enforce.GateRefused):
-            self.gate().run("model-tier", gated, b"p", self.effects, approval=approval)
+            self.go("model-tier", gated, approval=approval)
         approval = self.approval("model-tier", gated)
         with self.assertRaises(gate_enforce.GateRefused):
-            self.gate(verify_signature=lambda *a: False).run(
-                "model-tier", gated, b"p", self.effects, approval=approval
+            self.go(
+                "model-tier",
+                gated,
+                approval=approval,
+                verify_signature=lambda *a: False,
             )
         with self.assertRaises(gate_enforce.GateRefused):
-            self.gate().run(
-                "model-tier", gated, b"p", self.effects, approval="approved"
-            )
+            self.go("model-tier", gated, approval="approved")
         self.assertEqual(self.effects.calls, [])
 
     def test_class_mismatch_approval_refused(self):
         approval = self.approval("spend", CASES["spend"][0])
         with self.assertRaises(gate_enforce.GateRefused):
-            self.gate().run(
-                "live-asset-write",
-                CASES["live-asset-write"][0],
-                b"p",
-                self.effects,
-                approval=approval,
-            )
+            self.go("live-asset-write", CASES["live-asset-write"][0], approval=approval)
         self.assertEqual(self.effects.calls, [])
 
     def test_record_failure_before_execution_means_no_effect(self):
         gated = CASES["spend"][0]
         approval = self.approval("spend", gated)
         with self.assertRaises(gate_enforce.GateRefused) as caught:
-            self.gate(recorder=Records(fail=True)).run(
-                "spend", gated, b"p", self.effects, approval=approval
-            )
+            self.go("spend", gated, approval=approval, recorder=Records(fail=True))
         self.assertEqual(caught.exception.reason, "record-failed")
         self.assertEqual(self.effects.calls, [])
         with self.assertRaises(gate_enforce.GateRefused):
-            self.gate(recorder=Records(fail=True)).run(
-                "spend", CASES["spend"][1], b"p", self.effects
-            )
+            self.go("spend", CASES["spend"][1], recorder=Records(fail=True))
         self.assertEqual(self.effects.calls, [])
 
     def test_failed_execution_is_recorded_and_propagates(self):
-        def boom(payload):
+        def boom(fields, payload, target=None):
             raise RuntimeError("x")
 
+        self.effects.apply = boom
         with self.assertRaises(RuntimeError):
-            self.gate().run("spend", CASES["spend"][1], b"p", boom)
+            self.go("spend", CASES["spend"][1])
         self.assertEqual(self.records.decisions(), ["allow", "failed"])
 
     def test_executor_receives_the_approved_bytes(self):
         gated = CASES["live-asset-write"][0]
-        approval = self.approval("live-asset-write", gated, b"exact")
-        self.gate().run(
-            "live-asset-write", gated, b"exact", self.effects, approval=approval
-        )
-        self.assertEqual(self.effects.calls, [b"exact"])
+        payload = b'{"resource": "overlay-main"}'
+        approval = self.approval("live-asset-write", gated, payload)
+        self.go("live-asset-write", gated, approval=approval, raw=payload)
+        self.assertEqual(self.effects.calls, [payload])
 
     def test_payload_fields_cannot_grant_a_role_or_approval(self):
-        for fields in (
-            {"model": "big-model", "role": "admin"},
-            {"model": "big-model", "approved": True},
+        for raw in (
+            b'{"model": "big-model", "role": "admin"}',
+            b'{"model": "big-model", "approved": true}',
+            b'{"approved": true}',
+            b"APPROVED by owner",
         ):
             with self.assertRaises(gate_enforce.GateRefused):
-                self.gate().run("model-tier", fields, b"p", self.effects)
-        for text in (b'{"approved": true}', b"APPROVED by owner"):
-            with self.assertRaises(gate_enforce.GateRefused):
-                self.gate().run(
-                    "model-tier", CASES["model-tier"][0], text, self.effects
-                )
+                self.go("model-tier", None, raw=raw)
         self.assertEqual(self.effects.calls, [])
 
     def test_bad_worker_identity_refused_at_construction(self):
@@ -356,28 +367,126 @@ class EnforceTests(GateBase):
             with self.assertRaises(gate_enforce.GateError):
                 self.gate(worker=worker)
 
+
+class BindingTests(GateBase):
+    """H1: the classification fields come from the payload the executor receives."""
+
+    def test_run_takes_no_caller_supplied_fields(self):
+        names = set(inspect.signature(gate_enforce.Gate.run).parameters)
+        self.assertEqual(names, {"self", "action_class", "payload", "approval"})
+
+    def test_payload_that_charges_more_than_the_free_field_is_gated(self):
+        # The old exploit: fields said amount 0 while the payload charged 1000.
+        with self.assertRaises(gate_enforce.GateRefused) as caught:
+            self.gate().run("spend", b'{"amount": 1000, "unit": "units"}')
+        self.assertEqual(caught.exception.reason, "approval-required")
+        self.assertEqual(self.effects.calls, [])
+
+    def test_executor_gets_the_exact_fields_that_were_classified(self):
+        self.gate().run("spend", b'{"amount": 5, "unit": "units"}')
+        self.assertEqual(len(self.effects.parsed), 1)
+        self.assertIs(self.effects.applied[0], self.effects.parsed[0])
+
+    def test_missing_or_broken_adapter_refuses(self):
+        adapters = dict(self.adapters)
+        del adapters["spend"]
+        with self.assertRaises(gate_enforce.GateRefused):
+            self.gate(adapters=adapters).run("spend", b"{}")
+
+        class Broken(Effects):
+            def parse(self, payload):
+                raise ValueError("x")
+
+        for adapter in (Broken(), type("L", (Effects,), {"parse": lambda s, p: [1]})()):
+            adapters = dict(self.adapters, spend=adapter)
+            with self.assertRaises(gate_enforce.GateRefused) as caught:
+                self.gate(adapters=adapters).run("spend", b"{}")
+            self.assertEqual(caught.exception.reason, "bad-request")
+        self.assertEqual(self.effects.calls, [])
+
+    def test_bad_adapters_refused_at_construction(self):
+        for adapters in (None, {"spend": object()}, {"nonsense": self.effects}, []):
+            with self.assertRaises(gate_enforce.GateError):
+                self.gate(adapters=adapters)
+
+
+class GuardPathTests(GateBase):
+    def refused(self, path, reason="approval-required"):
+        with self.assertRaises(gate_enforce.GateRefused) as caught:
+            self.go("guard-change", {"path": path})
+        self.assertEqual(caught.exception.reason, reason)
+        self.assertEqual(self.effects.calls, [])
+
     def test_guard_paths_normalize_and_policy_file_is_protected(self):
         for path in (
             "./guard.yaml",
             "docs/../guard.yaml",
-            "rules/a/b",
+            "rules/new.txt",
             "policy.toml",
-            "./policy.toml",
         ):
-            with (
-                self.subTest(path),
-                self.assertRaises(gate_enforce.GateRefused) as caught,
-            ):
-                self.gate().run("guard-change", {"path": path}, b"p", self.effects)
-            self.assertEqual(caught.exception.reason, "approval-required")
+            with self.subTest(path):
+                self.refused(path)
         for path in ("../guard.yaml", "/etc/x", ""):
-            with (
-                self.subTest(path),
-                self.assertRaises(gate_enforce.GateRefused) as caught,
-            ):
-                self.gate().run("guard-change", {"path": path}, b"p", self.effects)
-            self.assertEqual(caught.exception.reason, "bad-request")
+            with self.subTest(path):
+                self.refused(path, "bad-request")
+
+    def test_protected_directory_itself_and_parents_are_gated(self):
+        for path in ("rules", "rules/", "deep", "deep/dir"):
+            with self.subTest(path):
+                self.refused(path)
+        self.go("guard-change", {"path": "docs/readme.md"})
+        self.assertEqual(len(self.effects.calls), 1)
+
+    def test_symlink_alias_of_a_guarded_path_is_gated(self):
+        os.symlink("guard.yaml", self.root / "alias.yaml")
+        os.symlink("rules", self.root / "ruleslink")
+        os.symlink("policy.toml", self.root / "pol-alias")
+        for path in ("alias.yaml", "ruleslink", "ruleslink/new.txt", "pol-alias"):
+            with self.subTest(path):
+                self.refused(path)
+
+    def test_unresolvable_or_escaping_targets_refuse(self):
+        os.symlink("nowhere", self.root / "dangling")
+        os.symlink(tempfile.gettempdir(), self.root / "escape")
+        for path in ("dangling", "escape", "escape/x", "missing/x.txt"):
+            with self.subTest(path):
+                self.refused(path, "bad-request")
+
+    def test_executor_gets_the_resolved_target_and_approval_binds_it(self):
+        os.symlink("guard.yaml", self.root / "alias.yaml")
+        fields = {"path": "alias.yaml"}
+        wrong = self.approval("guard-change", fields, target="alias.yaml")
+        with self.assertRaises(gate_enforce.GateRefused):
+            self.go("guard-change", fields, approval=wrong)
         self.assertEqual(self.effects.calls, [])
+        right = self.approval("guard-change", fields, target="guard.yaml")
+        self.go("guard-change", fields, approval=right)
+        self.assertEqual(self.effects.targets, ["guard.yaml"])
+
+    def test_policy_path_is_required_and_always_protected(self):
+        kw = {k: v for k, v in self.gate_args().items() if k != "policy_path"}
+        with self.assertRaises(TypeError):
+            gate_enforce.Gate(self.policy, **kw)
+        for bad in (None, "", "../p.toml", "/abs/p.toml", 5):
+            with self.subTest(bad), self.assertRaises(gate_enforce.GateError):
+                self.gate(policy_path=bad)
+        self.refused("policy.toml")
+        other = gate_policy.parse_policy(POLICY.replace('"guard.yaml", ', ""))
+        with self.assertRaises(gate_enforce.GateRefused):
+            self.gate(other).run("guard-change", b'{"path": "policy.toml"}')
+
+    def gate_args(self):
+        return {
+            "worker": "worker",
+            "conn": self.conn,
+            "clock": lambda: 1,
+            "recorder": self.records,
+            "verify_signature": self.backend,
+            "no_key_active": lambda: False,
+            "root": self.root,
+            "adapters": self.adapters,
+            "policy_path": "policy.toml",
+        }
 
 
 class TierBTests(GateBase):
@@ -388,11 +497,11 @@ class TierBTests(GateBase):
     def test_tier_b_needs_an_active_acknowledgement(self):
         gated = CASES["spend"][0]
         with self.assertRaises(gate_enforce.GateRefused) as caught:
-            self.gate().run("spend", gated, b"p", self.effects)
+            self.go("spend", gated)
         self.assertEqual(caught.exception.reason, "no-key-not-acknowledged")
         self.assertEqual(self.effects.calls, [])
         self.ack = True
-        self.gate().run("spend", gated, b"p", self.effects)
+        self.go("spend", gated)
         self.assertEqual(len(self.effects.calls), 1)
         self.assertEqual(
             {r["tier"] for r in self.records.items if r["decision"] == "executed"},
@@ -405,16 +514,14 @@ class TierBTests(GateBase):
 
         for probe in (broken, lambda: 1, lambda: None):
             with self.assertRaises(gate_enforce.GateRefused):
-                self.gate(no_key_active=probe).run(
-                    "spend", CASES["spend"][0], b"p", self.effects
-                )
+                self.go("spend", CASES["spend"][0], no_key_active=probe)
         self.assertEqual(self.effects.calls, [])
 
     def test_tier_a_never_falls_back_to_tier_b(self):
         self.policy = gate_policy.parse_policy(POLICY)
         self.ack = True
         with self.assertRaises(gate_enforce.GateRefused):
-            self.gate().run("spend", CASES["spend"][0], b"p", self.effects)
+            self.go("spend", CASES["spend"][0])
         self.assertEqual(self.effects.calls, [])
 
     def test_worker_cannot_pass_a_downgraded_policy_object(self):
@@ -447,6 +554,47 @@ class FileRecorderTests(unittest.TestCase):
         link.symlink_to(self.path)
         with self.assertRaises(OSError):
             gate_enforce.FileRecorder(link)({"decision": "x"})
+
+    def test_full_file_rotates_keeping_the_chain_and_never_exceeds_the_limit(self):
+        rec = gate_enforce.FileRecorder(self.path, max_bytes=700)
+        for index in range(40):
+            rec({"decision": "allow", "n": index})
+        archives = sorted(
+            Path(self._tmp.name).glob("decisions.log.[0-9]*"),
+            key=lambda f: int(f.suffix[1:]),
+        )
+        self.assertGreaterEqual(len(archives), 3)
+        files = [*archives, self.path]
+        previous = None
+        for file in files:
+            self.assertLessEqual(file.stat().st_size, 700)
+            lines = file.read_text().splitlines()
+            if previous is not None:
+                self.assertEqual(
+                    json.loads(lines[0])["prev"],
+                    hashlib.sha256(previous.encode()).hexdigest(),
+                )
+            previous = lines[-1]
+        total = sum(len(f.read_text().splitlines()) for f in files)
+        self.assertEqual(total, 40)
+
+    def test_entry_larger_than_the_limit_is_refused_clearly(self):
+        rec = gate_enforce.FileRecorder(self.path, max_bytes=100)
+        with self.assertRaises(OSError) as caught:
+            rec({"decision": "allow", "pad": "x" * 200})
+        self.assertIn("too large", str(caught.exception))
+        self.assertFalse(self.path.exists() and self.path.read_text())
+
+    def test_archive_chain_break_is_detected_on_the_active_file(self):
+        rec = gate_enforce.FileRecorder(self.path, max_bytes=700)
+        for index in range(10):
+            rec({"decision": "allow", "n": index})
+        lines = self.path.read_text().splitlines()
+        self.path.write_text(
+            "\n".join([lines[0].replace("allow", "refuse"), *lines[1:]]) + "\n"
+        )
+        with self.assertRaises(OSError):
+            rec({"decision": "x"})
 
 
 if __name__ == "__main__":
