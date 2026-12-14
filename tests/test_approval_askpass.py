@@ -469,6 +469,15 @@ class SshEnvironmentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             askpass.askpass_env({}, str(self.helper), "c")
 
+    def test_a_relative_path_is_refused_even_when_it_exists_from_the_cwd(self):
+        old = os.getcwd()
+        os.chdir(self.dir)
+        try:
+            with self.assertRaises(ValueError):
+                askpass.askpass_env({}, "helper", "c")
+        finally:
+            os.chdir(old)
+
     def test_require_value_is_validated_and_context_sanitized(self):
         with self.assertRaises(ValueError):
             askpass.askpass_env({}, str(self.helper), "c", require="never")
