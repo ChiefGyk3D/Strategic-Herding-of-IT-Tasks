@@ -32,6 +32,26 @@ def sk_line(seed, comment="owner@example"):
     return "sk-ssh-ed25519@openssh.com " + base64.b64encode(blob).decode() + " " + comment
 
 
+P256_P = 2**256 - 2**224 + 2**192 + 2**96 - 1
+# The P-256 base point (SEC 2 section 2.4.2, FIPS 186-4 D.1.2.3): a real point on the curve.
+P256_G = (
+    0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+    0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5,
+)
+
+
+def ecdsa_line(point_bytes, key_type="sk-ecdsa-sha2-nistp256@openssh.com", curve=b"nistp256"):
+    def string(value):
+        return len(value).to_bytes(4, "big") + value
+
+    blob = string(key_type.encode()) + string(curve) + string(point_bytes) + string(b"ssh:")
+    return key_type + " " + base64.b64encode(blob).decode()
+
+
+def uncompressed(x, y):
+    return bytes([4]) + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+
+
 def fingerprint_of(line):
     blob = base64.b64decode(line.split()[1])
     digest = base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
@@ -122,6 +142,47 @@ class AddListTests(Base):
             key_roster.add(self.dir, "a", Evil(sk_line(1)), today=TODAY)
         with self.assertRaises(key_roster.RosterError):
             key_roster.add(self.dir, "a", sk_line(1), today="2026-12-14")
+
+
+class EcdsaPointTests(Base):
+    def test_a_real_point_is_accepted(self):
+        key = key_roster.add(self.dir, "ec", ecdsa_line(uncompressed(*P256_G)), today=TODAY)
+        self.assertTrue(key.fingerprint.startswith("SHA256:"))
+
+    def test_malformed_points_are_refused(self):
+        x, y = P256_G
+        cases = {
+            "all zero": bytes(65),
+            "off the curve": uncompressed(x, y + 1),
+            "x not on the curve": uncompressed(x + 1, y),
+            "compressed prefix": bytes([2]) + x.to_bytes(32, "big") + y.to_bytes(32, "big"),
+            "wrong prefix": bytes([5]) + x.to_bytes(32, "big") + y.to_bytes(32, "big"),
+            "x at the modulus": uncompressed(P256_P, y),
+            "y at the modulus": uncompressed(x, P256_P),
+            "x above the modulus": uncompressed(x + P256_P, y) if x + P256_P < 2**256 else None,
+            "short": bytes([4]) + bytes(63),
+        }
+        for name, point in cases.items():
+            if point is None:
+                continue
+            with self.subTest(name), self.assertRaises(key_roster.RosterError):
+                key_roster.add(self.dir, "ec", ecdsa_line(point), today=TODAY)
+        self.assertFalse(self.file.exists())
+
+    def test_a_stored_roster_with_a_bad_point_is_refused_by_the_loader(self):
+        key_roster.add(self.dir, "ec", ecdsa_line(uncompressed(*P256_G)), today=TODAY)
+        text = self.file.read_text()
+        good_line, bad_line = ecdsa_line(uncompressed(*P256_G)), ecdsa_line(bytes(65))
+        text = text.replace(good_line.split()[1], bad_line.split()[1])
+        text = text.replace(fingerprint_of(good_line), fingerprint_of(bad_line))  # a consistent, hostile roster
+        self.file.write_text(text)
+        os.chmod(self.file, 0o600)
+        with self.assertRaises(key_roster.RosterError):
+            key_roster.load(self.dir)
+
+    def test_ed25519_keys_are_unaffected(self):
+        self.enroll("ed", 1)
+        self.assertEqual(len(key_roster.load(self.dir).keys), 1)
 
 
 class RevokeRemoveTests(Base):

@@ -106,6 +106,23 @@ class _Reader:
             raise RosterError("invalid public key")
 
 
+# NIST P-256 (secp256r1) domain parameters: SEC 2 v2 section 2.4.2 and FIPS 186-4 D.1.2.3.
+# The curve is y^2 = x^3 - 3x + b over GF(p).
+_P256_P = 2**256 - 2**224 + 2**192 + 2**96 - 1
+_P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+
+
+def _p256_point_ok(point):
+    """True for a SEC1 uncompressed point (0x04, x, y) with x and y below p that lies on P-256."""
+    if len(point) != 65 or point[0] != 4:
+        return False
+    x = int.from_bytes(point[1:33], "big")
+    y = int.from_bytes(point[33:], "big")
+    if x >= _P256_P or y >= _P256_P:
+        return False
+    return (y * y - (x * x * x - 3 * x + _P256_B)) % _P256_P == 0
+
+
 def _blob_type(encoded):
     """Validate a base64 security-key public key blob and return its key type."""
     if type(encoded) is not str or not 0 < len(encoded) <= MAX_LINE_BYTES or not encoded.isascii():
@@ -125,7 +142,7 @@ def _blob_type(encoded):
         if len(reader.string()) != 32:
             raise RosterError("invalid public key")
     elif key_type == SK_TYPES[1]:
-        if reader.string() != b"nistp256" or len(reader.string()) != 65:
+        if reader.string() != b"nistp256" or not _p256_point_ok(reader.string()):
             raise RosterError("invalid public key")
     else:
         raise RosterError("only security-key types are accepted")
@@ -215,8 +232,9 @@ def _parse(raw):
     if type(raw) is not bytes or len(raw) > MAX_ROSTER_BYTES:
         raise RosterError("invalid roster")
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_reject_constant)
-    except (ValueError, RecursionError):
+        text = raw.decode("utf-8")
+        data = json.loads(text, object_pairs_hook=_pairs, parse_constant=_reject_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
         raise RosterError("invalid roster") from None
     if type(data) is not dict or set(data) != {"version", "keys"}:
         raise RosterError("invalid roster")

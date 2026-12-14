@@ -6,11 +6,20 @@ import hashlib
 import tempfile
 from pathlib import Path
 
-from test_gate_signature import fixture
-from test_key_roster import sk_line
+from test_gate_signature import armor, fixture, string
+from test_key_roster import P256_G, sk_line, uncompressed
 from test_store_queue import Base
 
 from shit import gate_challenge, gate_signature, gate_store, gate_verify, key_roster
+
+
+def ecdsa_signature(flags=5):
+    """Like the shared fixture, but with a real P-256 point, which the roster now insists on."""
+    key_type = b"sk-ecdsa-sha2-nistp256@openssh.com"
+    key = string(key_type) + string(b"nistp256") + string(uncompressed(*P256_G)) + string(b"ssh:")
+    sig = string(key_type) + string(b"s" * 64) + bytes([flags]) + (7).to_bytes(4, "big")
+    raw = b"SSHSIG" + (1).to_bytes(4, "big") + string(key) + string(b"shit-approval") + string(b"") + string(b"sha256") + string(sig)
+    return armor(raw)
 
 
 class RosterVerifierBindingTests(Base):
@@ -19,7 +28,7 @@ class RosterVerifierBindingTests(Base):
         for index, key_type in enumerate(key_types):
             start = 100 + index * 1000
             with self.subTest(key_type=key_type), tempfile.TemporaryDirectory() as tmp:
-                sig = fixture(flags=5, key_type=key_type)
+                sig = fixture(flags=5, key_type=key_type) if index == 0 else ecdsa_signature()
                 blob = gate_signature.parse_signature(sig).public_key
                 line = key_type.decode() + " " + base64.b64encode(blob).decode() + " owner@example"
                 directory = Path(tmp) / "keys"

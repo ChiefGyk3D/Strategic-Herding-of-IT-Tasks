@@ -158,6 +158,22 @@ class CommandTests(Base):
         self.assertNotIn("{", err)
 
 
+class InvalidEncodingTests(Base):
+    def test_invalid_utf8_roster_gives_the_fixed_refusal_and_no_traceback(self):
+        roster = self.dir / key_roster.ROSTER_NAME
+        for data in (bytes([0xFF]), bytes([0xFF, 0xFE, 0x7B]), b'{"version": 1, "keys": []}' + bytes([0xC3, 0x28])):
+            roster.write_bytes(data)
+            roster.chmod(0o600)
+            for command in ("doctor", "list", "revoke desk", "remove desk"):
+                with self.subTest(command=command, data=data[:3]):
+                    code, out, err, _ = self.run_tool(*command.split(), "--dir", str(self.dir))
+                    self.assertEqual(code, 8)
+                    self.assertIn("invalid roster", out + err)
+                    self.assertNotIn("Traceback", out + err)
+                    self.assertNotIn("codec", out + err)
+            self.assertEqual(roster.read_bytes(), data)
+
+
 class DoctorTests(Base):
     def test_healthy_warns_on_one_and_fails_on_broken(self):
         code, out, _err, _ = self.run_tool("doctor", "--dir", str(self.dir))

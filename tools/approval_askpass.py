@@ -26,6 +26,8 @@ import select
 import stat
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 try:
@@ -140,8 +142,9 @@ def _child_env(environ, names):
 def run_process(args, env, timeout):
     """Run one dialog child in its own process group; return (exit code, text) or None.
 
-    The whole group is killed on a timeout or an interrupt, the environment is exactly `env`,
-    standard input is closed and the output is capped. Output over the cap is refused.
+    Standard output is read in small pieces by a helper thread. The whole group is killed as soon
+    as the output passes the cap, on a timeout and on an interrupt; the environment is exactly
+    `env` and standard input is closed. Output over the cap is refused, not truncated.
     """
     posix = os.name == "posix"
     try:
@@ -151,6 +154,24 @@ def run_process(args, env, timeout):
         )
     except (OSError, ValueError):
         return None
+    collected = bytearray()
+    finished = threading.Event()
+    too_long = threading.Event()
+
+    def pump():
+        try:
+            while True:
+                piece = proc.stdout.read1(1024)
+                if not piece:
+                    return
+                collected.extend(piece)
+                if len(collected) > MAX_CHILD_OUTPUT:
+                    too_long.set()
+                    return
+        except (OSError, ValueError):
+            too_long.set()  # an unreadable pipe is a refusal
+        finally:
+            finished.set()
 
     def kill():
         with contextlib.suppress(OSError):
@@ -159,20 +180,27 @@ def run_process(args, env, timeout):
             else:
                 proc.kill()
 
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    ok = False
     try:
-        out, _ = proc.communicate(timeout=timeout)
+        deadline = time.monotonic() + timeout
+        if finished.wait(timeout) and not too_long.is_set():
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            ok = True
     except subprocess.TimeoutExpired:
-        kill()
-        proc.communicate()
-        return None
-    except BaseException:
-        kill()
-        proc.communicate()
-        raise
-    if len(out) > MAX_CHILD_OUTPUT:
+        pass
+    finally:
+        if not ok:
+            kill()
+        proc.wait()
+        reader.join(2)
+        if not reader.is_alive():  # a pipe held open by an escaped grandchild is left to the daemon thread
+            proc.stdout.close()
+    if not ok or len(collected) > MAX_CHILD_OUTPUT:
         return None
     try:
-        return proc.returncode, out.decode("utf-8")
+        return proc.returncode, bytes(collected).decode("utf-8")
     except UnicodeDecodeError:
         return None
 

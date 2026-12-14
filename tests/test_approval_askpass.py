@@ -500,6 +500,46 @@ class RealRunnerTests(unittest.TestCase):
         result = askpass.run_process([sys.executable, "-I", "-c", "print('x' * 100000)"], {}, 10)
         self.assertIsNone(result)
 
+    def test_output_is_cut_off_early_and_the_child_is_killed(self):
+        pid_file = self.dir / "pid"
+        code = (
+            "import os, sys, time\n"
+            f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+            "chunk = b'x' * 65536\n"
+            "while True:\n"
+            "    sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush(); time.sleep(0.01)\n"
+        )
+        started = time.monotonic()
+        result = askpass.run_process([sys.executable, "-I", "-c", code], {}, 20)
+        self.assertIsNone(result)
+        self.assertLess(time.monotonic() - started, 4)  # far under the 20 s timeout: killed at the cap
+        pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_a_child_that_stops_writing_after_the_cap_is_still_refused_at_once(self):
+        code = (
+            "import sys, time\n"
+            "sys.stdout.buffer.write(b'y' * 8192); sys.stdout.buffer.flush()\n"
+            "time.sleep(30)\n"
+        )
+        started = time.monotonic()
+        self.assertIsNone(askpass.run_process([sys.executable, "-I", "-c", code], {}, 8))
+        self.assertLess(time.monotonic() - started, 4)  # not the 8 s timeout
+
+    def test_output_exactly_at_the_cap_is_accepted_and_one_over_is_not(self):
+        at_cap = askpass.run_process([sys.executable, "-I", "-c", "print('z' * 4095)"], {}, 10)
+        self.assertEqual(at_cap[0], 0)
+        self.assertEqual(len(at_cap[1]), askpass.MAX_CHILD_OUTPUT)
+        self.assertIsNone(askpass.run_process([sys.executable, "-I", "-c", "print('z' * 4096)"], {}, 10))
+
     def test_missing_program_is_none(self):
         self.assertIsNone(askpass.run_process([str(self.dir / "nope")], {}, 5))
 
