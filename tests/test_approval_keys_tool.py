@@ -29,13 +29,21 @@ class Base(unittest.TestCase):
         self.dir.mkdir(mode=0o700)
         self.handles = self.root / "handles"
         self.handles.mkdir()
+        # A trusted copy of the real helper in a directory with safe modes (the checkout's own
+        # directory modes depend on the umask of whoever cloned it).
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        self.tools.chmod(0o755)
+        self.helper = self.tools / "approval_askpass.py"
+        self.helper.write_bytes((_bootstrap.ROOT / "tools" / "approval_askpass.py").read_bytes())
+        self.helper.chmod(0o755)
 
     def pub(self, seed, name=None):
         path = self.root / (name or f"k{seed}.pub")
         path.write_text(sk_line(seed) + "\n")
         return str(path)
 
-    def run_tool(self, *args, tty=True, typed="", environ=None, handle_exists=None):
+    def run_tool(self, *args, tty=True, typed="", environ=None, handle_exists=None, helper=None):
         out, err = io.StringIO(), io.StringIO()
         asked = []
 
@@ -46,6 +54,7 @@ class Base(unittest.TestCase):
         code = tool.main(
             list(args), environ if environ is not None else {}, tty, ask, TODAY, out, err,
             handle_exists or (lambda path: os.path.isfile(path)),
+            helper=helper or self.helper,
         )
         return code, out.getvalue(), err.getvalue(), asked
 
@@ -172,6 +181,66 @@ class InvalidEncodingTests(Base):
                     self.assertNotIn("Traceback", out + err)
                     self.assertNotIn("codec", out + err)
             self.assertEqual(roster.read_bytes(), data)
+
+
+class DoctorHelperTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.enroll("a", 1)
+        self.enroll("b", 2)
+
+    def doctor(self, helper):
+        return self.run_tool("doctor", "--dir", str(self.dir), helper=helper)
+
+    def test_trusted_helper_is_fine(self):
+        code, out, err, _ = self.doctor(self.helper)
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("helper", out)
+
+    def test_missing_malformed_and_unsafe_helpers_are_problems_without_a_traceback(self):
+        malformed = self.tools / "bad.py"
+        malformed.write_text("def (:\n")
+        malformed.chmod(0o755)
+        raising = self.tools / "raises.py"
+        raising.write_text("raise SystemExit(3)\n")
+        raising.chmod(0o755)
+        no_function = self.tools / "empty.py"
+        no_function.write_text("X = 1\n")
+        no_function.chmod(0o755)
+        group_writable = self.tools / "gw.py"
+        group_writable.write_bytes(self.helper.read_bytes())
+        group_writable.chmod(0o775)
+        link = self.tools / "link.py"
+        link.symlink_to(self.helper)
+        fifo = self.tools / "fifo.py"
+        os.mkfifo(fifo)
+        for helper in (self.tools / "missing.py", malformed, raising, no_function, group_writable, link, fifo, self.tools):
+            with self.subTest(helper=helper.name):
+                code, out, err, _ = self.doctor(helper)
+                self.assertEqual(code, 8)
+                self.assertIn("problem: the askpass helper is missing or not a trusted file", out)
+                self.assertIn("not ok", out)
+                self.assertNotIn("Traceback", out + err)
+
+    def test_an_untrusted_helper_is_never_imported(self):
+        marker = self.root / "ran"
+        planted = self.tools / "planted.py"
+        planted.write_text(f"open({str(marker)!r}, 'w').write('x')\n")
+        planted.chmod(0o775)  # group writable: refused before any import
+        code, _out, _, _ = self.doctor(planted)
+        self.assertEqual(code, 8)
+        self.assertFalse(marker.exists())
+        self.tools.chmod(0o777)  # a writable directory: also refused before the import
+        planted.chmod(0o755)
+        code, _out, _, _ = self.doctor(planted)
+        self.assertEqual(code, 8)
+        self.assertFalse(marker.exists())
+
+    def test_a_helper_that_loads_but_is_not_executable_is_a_problem(self):
+        self.helper.chmod(0o644)
+        code, out, _, _ = self.doctor(self.helper)
+        self.assertEqual(code, 8)
+        self.assertIn("problem:", out)
 
 
 class DoctorTests(Base):

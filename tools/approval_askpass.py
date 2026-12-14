@@ -326,8 +326,11 @@ def askpass_env(environ, helper, context, require="prefer"):
     """
     if require not in ("prefer", "force"):
         raise ValueError("require must be prefer or force")
-    if type(helper) is not str or not helper or any(c in helper for c in (chr(0), "\n")):
+    if type(helper) is not str or not os.path.isabs(helper) or any(c in helper for c in (chr(0), "\n")):
         raise ValueError("invalid helper path")
+    helper = trusted_helper(helper)
+    if helper is None:
+        raise ValueError("the helper is not a trusted executable")
     env = {n: environ[n] for n in _SSH_ENV if type(environ.get(n)) is str and chr(0) not in environ[n]}
     env["SSH_ASKPASS"] = helper
     env["SSH_ASKPASS_REQUIRE"] = require
@@ -348,20 +351,36 @@ def _trusted_dir(path, uids):
     return stat.S_ISDIR(info.st_mode) and info.st_uid in uids and not info.st_mode & 0o022
 
 
-def resolve_program(name, platform, environ, *, dirs=None, uids=(0,), exists=os.path.isfile):
+def _windows_system_directory():
+    """The Windows directory from the system API (GetSystemWindowsDirectoryW), not from the environment.
+
+    ctypes is imported only here, only on Windows, and only in this tool; the shit/ package does not use it.
+    """
+    import ctypes
+
+    buffer = ctypes.create_unicode_buffer(260)
+    length = ctypes.windll.kernel32.GetSystemWindowsDirectoryW(buffer, 260)
+    return buffer.value if 0 < length < 260 else None
+
+
+def resolve_program(name, platform, environ, *, dirs=None, uids=(0,), exists=os.path.isfile, system_directory=None):
     """Absolute path of a dialog program from a fixed location, or None. PATH and the cwd are never used.
 
     Linux and macOS: the first of the system directories (a directory and a program must be owned
     by one of `uids`, root by default, and not group or other writable; the program must be a
-    regular executable file, not a link). Windows: the fixed PowerShell location under SystemRoot,
-    which must exist and be an absolute drive path.
+    regular executable file, not a link). Windows: the fixed PowerShell location under the system
+    directory the Windows API reports; SystemRoot, windir and every other variable in `environ` are
+    ignored, since the caller controls them. The file must exist.
     """
     if name not in _PROGRAMS or type(platform) is not str:
         return None
     if platform in ("win32", "cygwin"):
         if name != "powershell":
             return None
-        root = environ.get("SystemRoot")
+        try:
+            root = (system_directory or _windows_system_directory)()
+        except Exception:  # noqa: BLE001 - no trustworthy answer means no program
+            return None
         if type(root) is not str or chr(0) in root or not ntpath.isabs(root) or not ntpath.splitdrive(root)[0]:
             return None
         path = ntpath.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")

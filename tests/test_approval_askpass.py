@@ -391,7 +391,7 @@ class ResolveProgramTests(unittest.TestCase):
     def test_default_directories_are_the_fixed_system_list(self):
         self.assertEqual(askpass.system_directories(), ("/usr/bin", "/bin", "/usr/local/bin"))
 
-    def test_windows_uses_the_fixed_powershell_path_and_requires_it_to_exist(self):
+    def test_windows_uses_the_system_directory_from_the_api_not_the_environment(self):
         wanted = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
         seen = []
 
@@ -399,16 +399,34 @@ class ResolveProgramTests(unittest.TestCase):
             seen.append(path)
             return path == wanted
 
+        planted = {"SystemRoot": "D:\\evil", "SYSTEMROOT": "D:\\evil", "windir": "D:\\evil", "PATH": str(self.planted)}
         found = askpass.resolve_program(
-            "powershell", "win32", {"SystemRoot": "C:\\Windows", "PATH": str(self.planted)}, exists=exists
+            "powershell", "win32", planted, exists=exists, system_directory=lambda: "C:\\Windows"
         )
         self.assertEqual(found, wanted)
         self.assertEqual(seen, [wanted])
-        self.assertIsNone(askpass.resolve_program("powershell", "win32", {"SystemRoot": "C:\\Windows"}, exists=lambda p: False))
-        for environ in ({}, {"SystemRoot": "relative\\dir"}, {"SystemRoot": ""}, {"SystemRoot": "C:\\a" + chr(0)}):
-            with self.subTest(environ=environ):
-                self.assertIsNone(askpass.resolve_program("powershell", "win32", environ, exists=lambda p: True))
-        self.assertIsNone(askpass.resolve_program("zenity", "win32", {"SystemRoot": "C:\\Windows"}, exists=lambda p: True))
+        self.assertIsNone(
+            askpass.resolve_program("powershell", "win32", {}, exists=lambda p: False, system_directory=lambda: "C:\\Windows")
+        )
+
+        def boom():
+            raise OSError("no api")
+
+        for api in (lambda: None, lambda: "", lambda: "relative\\dir", lambda: "C:\\a" + chr(0), lambda: 5, boom):
+            with self.subTest(api=api):
+                self.assertIsNone(
+                    askpass.resolve_program("powershell", "win32", {}, exists=lambda p: True, system_directory=api)
+                )
+        self.assertIsNone(
+            askpass.resolve_program("zenity", "win32", {}, exists=lambda p: True, system_directory=lambda: "C:\\Windows")
+        )
+
+    def test_a_windows_environment_that_disagrees_is_ignored_not_trusted(self):
+        found = askpass.resolve_program(
+            "powershell", "win32", {"SystemRoot": "E:\\Other"}, exists=lambda p: p.startswith("C:\\"),
+            system_directory=lambda: "C:\\Windows",
+        )
+        self.assertTrue(found.startswith("C:\\Windows"))
 
     def test_source_never_searches_path(self):
         source = (_bootstrap.ROOT / "tools" / "approval_askpass.py").read_text()
@@ -417,21 +435,46 @@ class ResolveProgramTests(unittest.TestCase):
 
 
 class SshEnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.dir.chmod(0o755)
+        self.helper = self.dir / "helper"
+        self.helper.write_text("#!/bin/sh\n")
+        self.helper.chmod(0o755)
+
     def test_environment_for_ssh_names_the_helper_and_context_only(self):
         parent = {"DISPLAY": ":0", "AWS_SECRET": "s", "PATH": "/usr/bin"}
-        env = askpass.askpass_env(parent, "/opt/tools/approval_askpass.py", "model m, digest abcd, expires 12:00")
-        self.assertEqual(env["SSH_ASKPASS"], "/opt/tools/approval_askpass.py")
+        env = askpass.askpass_env(parent, str(self.helper), "model m, digest abcd, expires 12:00")
+        self.assertEqual(env["SSH_ASKPASS"], str(self.helper))
         self.assertEqual(env["SSH_ASKPASS_REQUIRE"], "prefer")
         self.assertEqual(env["DISPLAY"], ":0")
         self.assertNotIn("AWS_SECRET", env)
         self.assertIn("digest abcd", env["SHIT_ASKPASS_CONTEXT"])
 
+    def test_an_untrusted_helper_is_refused(self):
+        group_writable = self.dir / "gw"
+        group_writable.write_text("#!/bin/sh\n")
+        group_writable.chmod(0o775)
+        not_executable = self.dir / "nx"
+        not_executable.write_text("x")
+        not_executable.chmod(0o644)
+        link = self.dir / "link"
+        link.symlink_to(self.helper)
+        for bad in (group_writable, not_executable, link, self.dir / "missing", self.dir, "/h", "relative/helper"):
+            with self.subTest(bad=str(bad)), self.assertRaises(ValueError):
+                askpass.askpass_env({}, str(bad), "c")
+        self.dir.chmod(0o777)
+        with self.assertRaises(ValueError):
+            askpass.askpass_env({}, str(self.helper), "c")
+
     def test_require_value_is_validated_and_context_sanitized(self):
         with self.assertRaises(ValueError):
-            askpass.askpass_env({}, "/h", "c", require="never")
+            askpass.askpass_env({}, str(self.helper), "c", require="never")
         with self.assertRaises(ValueError):
             askpass.askpass_env({}, "", "c")
-        env = askpass.askpass_env({}, "/h", "a\nb\u202e" + "z" * 1000, require="force")
+        env = askpass.askpass_env({}, str(self.helper), "a\nb\u202e" + "z" * 1000, require="force")
         self.assertEqual(env["SSH_ASKPASS_REQUIRE"], "force")
         self.assertTrue(env["SHIT_ASKPASS_CONTEXT"].isprintable())
         self.assertLessEqual(len(env["SHIT_ASKPASS_CONTEXT"]), 300)

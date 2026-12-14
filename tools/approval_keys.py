@@ -96,11 +96,41 @@ def _read_public_key(path):
     return lines[0]
 
 
-def _load_sibling(name):
-    spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / (name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+HELPER = Path(__file__).resolve().parent / "approval_askpass.py"
+HELPER_PROBLEM = "the askpass helper is missing or not a trusted file"
+
+
+def _safe_to_import(path):
+    """Check the file and its directory BEFORE any import: regular, owned by root or this user, not
+    group or other writable, executable. Importing runs the file's code, so this must come first."""
+    try:
+        path = Path(path).absolute()
+        uid = os.getuid()
+        info, parent = os.lstat(path), os.lstat(path.parent)
+        return (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid in (0, uid)
+            and not info.st_mode & 0o022
+            and stat.S_ISDIR(parent.st_mode)
+            and parent.st_uid in (0, uid)
+            and not parent.st_mode & 0o022
+            and os.access(path, os.X_OK)
+        )
+    except (OSError, AttributeError, ValueError, TypeError):
+        return False
+
+
+def _helper_is_trusted(path):
+    """True only if the helper passed the file checks, imported cleanly and its own check agrees."""
+    if not _safe_to_import(path):
+        return False
+    try:
+        spec = importlib.util.spec_from_file_location("approval_askpass", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.trusted_helper(path) is not None
+    except (Exception, SystemExit):  # noqa: BLE001 - a broken helper is a doctor problem, never a traceback
+        return False
 
 
 def _attempt(attempt, key):
@@ -141,7 +171,7 @@ def _confirm_lockout(label, tty, ask, err):
     return answer == CONFIRM_PHRASE
 
 
-def main(argv, environ, tty, ask, today, out, err, handle_exists):
+def main(argv, environ, tty, ask, today, out, err, handle_exists, helper=None):
     try:
         command, values, opts = _parse(list(argv))
     except ValueError:
@@ -175,18 +205,18 @@ def main(argv, environ, tty, ask, today, out, err, handle_exists):
             key_roster.remove(directory, values[0])
             out.write(f"removed {values[0]} (backup kept, read back and verified)\n")
         else:
-            helper = _load_sibling("approval_askpass").trusted_helper(Path(__file__).resolve().parent / "approval_askpass.py")
             report = key_roster.check(directory, handle_exists)
-            for text in report.problems:
+            problems = list(report.problems)
+            if not _helper_is_trusted(HELPER if helper is None else helper):
+                problems.append(HELPER_PROBLEM)
+            for text in problems:
                 out.write(f"problem: {text}\n")
             for text in report.warnings:
                 out.write(f"warning: {text}\n")
             for text in report.notes:
                 out.write(f"note: {text}\n")
-            if helper is None:
-                out.write("warning: the askpass helper is not a trusted executable; terminal prompts still work\n")
-            out.write("ok\n" if report.ok else "not ok\n")
-            return 0 if report.ok else FAILED_CLOSED
+            out.write("not ok\n" if problems else "ok\n")
+            return FAILED_CLOSED if problems else 0
     except key_roster.RosterError as exc:
         err.write(f"approval-keys: {exc}\n")
         return FAILED_CLOSED
