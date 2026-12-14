@@ -56,7 +56,7 @@ The [`run` command](docs/run.md) exports an adapter plan for a launcher you cont
 
 ## Reviewer providers and tiers
 
-The proposed provider-neutral reviewer policy, optional cyber-program tier, availability probes, adversarial quorum and fail-closed reporting are described in [docs/reviewer-tiers.md](docs/reviewer-tiers.md). This is a design note; it is not implemented.
+The proposed provider-neutral reviewer policy, required cyber-program tier for security review, availability probes, adversarial quorum and fail-closed reporting are described in [docs/reviewer-tiers.md](docs/reviewer-tiers.md). This is a design note. Tier confinement and refusal in the routing resolver exist today; the quorum, probes and report table are not implemented.
 
 ## Wiki
 
