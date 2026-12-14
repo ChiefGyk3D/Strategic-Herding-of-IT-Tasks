@@ -9,6 +9,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import _bootstrap  # noqa: F401
 from test_gate_signature import armor, string
@@ -42,31 +43,36 @@ CASES = {
 
 
 class Effects:
-    """Test adapter for one class: parse reads JSON, apply is the only side effect."""
+    """Test adapter. parse is deliberately sloppy (plain json.loads, last duplicate key wins)."""
 
     def __init__(self):
-        self.calls, self.parsed, self.applied, self.targets = [], [], [], []
+        self.calls, self.parsed, self.targets = [], [], []
 
     def parse(self, payload):
         data = json.loads(payload)
         self.parsed.append(data)
         return data
 
-    def apply(self, fields, payload, target=None):
-        self.calls.append(payload)
-        self.applied.append(fields)
-        self.targets.append(target)
+    def apply(self, operation, target=None):
+        self.calls.append(operation)
+        self.targets.append(
+            None
+            if target is None
+            else (target.relative, target.name, target.dir_fd is not None)
+        )
         return "done"
 
 
 class Records:
-    def __init__(self, fail=False):
-        self.items, self.fail = [], fail
+    def __init__(self, fail=False, fail_on=None):
+        self.items, self.fail, self.fail_on, self.hook = [], fail, fail_on, None
 
     def __call__(self, entry):
-        if self.fail:
+        if self.fail or entry["decision"] == self.fail_on:
             raise OSError("disk")
         self.items.append(entry)
+        if self.hook:
+            self.hook(entry)
 
     def decisions(self):
         return [item["decision"] for item in self.items]
@@ -336,7 +342,7 @@ class EnforceTests(GateBase):
         self.assertEqual(self.effects.calls, [])
 
     def test_failed_execution_is_recorded_and_propagates(self):
-        def boom(fields, payload, target=None):
+        def boom(operation, target=None):
             raise RuntimeError("x")
 
         self.effects.apply = boom
@@ -349,7 +355,7 @@ class EnforceTests(GateBase):
         payload = b'{"resource": "overlay-main"}'
         approval = self.approval("live-asset-write", gated, payload)
         self.go("live-asset-write", gated, approval=approval, raw=payload)
-        self.assertEqual(self.effects.calls, [payload])
+        self.assertEqual(self.effects.calls, [gated])
 
     def test_payload_fields_cannot_grant_a_role_or_approval(self):
         for raw in (
@@ -382,10 +388,41 @@ class BindingTests(GateBase):
         self.assertEqual(caught.exception.reason, "approval-required")
         self.assertEqual(self.effects.calls, [])
 
-    def test_executor_gets_the_exact_fields_that_were_classified(self):
+    def test_executor_gets_an_immutable_operation_and_never_the_raw_payload(self):
         self.gate().run("spend", b'{"amount": 5, "unit": "units"}')
         self.assertEqual(len(self.effects.parsed), 1)
-        self.assertIs(self.effects.applied[0], self.effects.parsed[0])
+        operation = self.effects.calls[0]
+        self.assertEqual(operation, self.effects.parsed[0])
+        with self.assertRaises(TypeError):
+            operation["amount"] = 1000
+        params = list(inspect.signature(Effects.apply).parameters)
+        self.assertEqual(params, ["self", "operation", "target"])
+
+    def test_duplicate_key_payload_cannot_be_classified_one_way_and_run_another(self):
+        # parse (last key wins) says amount 0; a first-key reader would charge 1000. The executor
+        # only ever gets the classified operation, so there is nothing else to read.
+        raw = b'{"amount": 1000, "amount": 0, "unit": "units"}'
+        self.gate().run("spend", raw)
+        self.assertEqual(self.effects.calls, [{"amount": 0, "unit": "units"}])
+
+    def test_strict_json_helper_rejects_duplicates_and_constants(self):
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', b"[1,", b'{"a":{"b":1,"b":2}}'):
+            with self.subTest(raw), self.assertRaises(gate_enforce.GateError):
+                gate_enforce.parse_json_strict(raw)
+        self.assertEqual(gate_enforce.parse_json_strict(b'{"a":[1,2]}'), {"a": [1, 2]})
+
+    def test_non_json_values_in_an_operation_are_refused(self):
+        for value in (
+            {1: 2},
+            object(),
+            {"a": b"x"},
+            {"a": {"b": {"c": [[[[[[[[[1]]]]]]]]]}}},
+        ):
+            adapter = type("A", (Effects,), {"parse": lambda s, p, v=value: v})()
+            with self.assertRaises(gate_enforce.GateRefused):
+                self.gate(adapters=dict(self.adapters, spend=adapter)).run(
+                    "spend", b"{}"
+                )
 
     def test_missing_or_broken_adapter_refuses(self):
         adapters = dict(self.adapters)
@@ -437,31 +474,121 @@ class GuardPathTests(GateBase):
         self.go("guard-change", {"path": "docs/readme.md"})
         self.assertEqual(len(self.effects.calls), 1)
 
-    def test_symlink_alias_of_a_guarded_path_is_gated(self):
+    def test_any_symlink_on_a_guard_path_is_refused(self):
         os.symlink("guard.yaml", self.root / "alias.yaml")
         os.symlink("rules", self.root / "ruleslink")
         os.symlink("policy.toml", self.root / "pol-alias")
-        for path in ("alias.yaml", "ruleslink", "ruleslink/new.txt", "pol-alias"):
-            with self.subTest(path):
-                self.refused(path)
-
-    def test_unresolvable_or_escaping_targets_refuse(self):
         os.symlink("nowhere", self.root / "dangling")
         os.symlink(tempfile.gettempdir(), self.root / "escape")
-        for path in ("dangling", "escape", "escape/x", "missing/x.txt"):
+        for path in (
+            "alias.yaml",
+            "ruleslink",
+            "ruleslink/new.txt",
+            "pol-alias",
+            "dangling",
+            "escape",
+            "escape/x",
+        ):
             with self.subTest(path):
                 self.refused(path, "bad-request")
 
-    def test_executor_gets_the_resolved_target_and_approval_binds_it(self):
-        os.symlink("guard.yaml", self.root / "alias.yaml")
-        fields = {"path": "alias.yaml"}
-        wrong = self.approval("guard-change", fields, target="alias.yaml")
+    def test_unresolvable_targets_refuse(self):
+        for path in ("missing/x.txt", "guard.yaml/x", "a/b/c"):
+            with self.subTest(path):
+                self.refused(path, "bad-request")
+
+    def test_hard_link_alias_of_a_protected_file_is_gated_by_identity(self):
+        os.link(self.root / "guard.yaml", self.root / "docs" / "alias.yaml")
+        os.link(self.root / "policy.toml", self.root / "docs" / "pol.toml")
+        for path in ("docs/alias.yaml", "docs/pol.toml"):
+            with self.subTest(path):
+                self.refused(path)
+
+    def test_names_not_yet_existing_match_case_and_unicode_folded(self):
+        policy = gate_policy.parse_policy(
+            POLICY.replace('"guard.yaml",', '"docs/Fresh.yaml", "docs/strasse.yaml",')
+        )
+        for path in (
+            "docs/Fresh.yaml",
+            "docs/FRESH.yaml",
+            "docs/fresh.yaml",
+            "docs/straße.yaml",
+        ):
+            with (
+                self.subTest(path),
+                self.assertRaises(gate_enforce.GateRefused) as caught,
+            ):
+                self.gate(policy).run(
+                    "guard-change", json.dumps({"path": path}).encode()
+                )
+            self.assertEqual(caught.exception.reason, "approval-required")
+        self.gate(policy).run("guard-change", b'{"path": "docs/other.yaml"}')
+        self.assertEqual(len(self.effects.calls), 1)
+
+    def test_existing_case_alias_is_matched_by_identity(self):
+        # Simulates a case-insensitive filesystem: an alias name that opens the same inode.
+        real_stat, real_open = os.stat, os.open
+
+        def stat_alias(name, *a, **kw):
+            return real_stat("rules" if name == "RULES" else name, *a, **kw)
+
+        def open_alias(name, *a, **kw):
+            return real_open("rules" if name == "RULES" else name, *a, **kw)
+
+        with (
+            mock.patch("os.stat", stat_alias),
+            mock.patch("os.open", open_alias),
+            self.assertRaises(gate_enforce.GateRefused) as caught,
+        ):
+            self.go("guard-change", {"path": "RULES/new.txt"})
+        self.assertEqual(caught.exception.reason, "approval-required")
+        self.assertEqual(self.effects.calls, [])
+
+    def test_executor_gets_a_pinned_handle_and_approval_binds_the_target(self):
+        fields = {"path": "rules/x.txt"}
+        wrong = self.approval("guard-change", fields, target="rules/other.txt")
         with self.assertRaises(gate_enforce.GateRefused):
             self.go("guard-change", fields, approval=wrong)
         self.assertEqual(self.effects.calls, [])
-        right = self.approval("guard-change", fields, target="guard.yaml")
-        self.go("guard-change", fields, approval=right)
-        self.assertEqual(self.effects.targets, ["guard.yaml"])
+        self.go("guard-change", fields, approval=self.approval("guard-change", fields))
+        self.assertEqual(self.effects.targets, [("rules/x.txt", "x.txt", True)])
+
+    def test_directory_swapped_for_a_symlink_after_the_allow_entry_is_refused(self):
+        def swap(entry):
+            if entry["decision"] == "allow":
+                os.rename(self.root / "docs", self.root / "docs.bak")
+                os.symlink("rules", self.root / "docs")
+
+        self.records.hook = swap
+        with self.assertRaises(gate_enforce.GateRefused) as caught:
+            self.go("guard-change", {"path": "docs/new.txt"})
+        self.assertEqual(caught.exception.reason, "target-changed")
+        self.assertEqual(self.effects.calls, [])
+        self.assertFalse((self.root / "rules" / "new.txt").exists())
+
+    def test_executor_acting_through_the_pinned_handle_stays_in_the_classified_directory(
+        self,
+    ):
+        # Even a swap after revalidation (inside apply) cannot redirect a write made via dir_fd.
+        root = self.root
+
+        class Writer(Effects):
+            def apply(self, operation, target=None):
+                os.rename(root / "docs", root / "docs.bak")
+                os.symlink("rules", root / "docs")
+                fd = os.open(
+                    target.name,
+                    os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=target.dir_fd,
+                )
+                os.close(fd)
+                return "done"
+
+        adapters = dict(self.adapters, **{"guard-change": Writer()})
+        self.gate(adapters=adapters).run("guard-change", b'{"path": "docs/new.txt"}')
+        self.assertTrue((root / "docs.bak" / "new.txt").exists())
+        self.assertFalse((root / "rules" / "new.txt").exists())
 
     def test_policy_path_is_required_and_always_protected(self):
         kw = {k: v for k, v in self.gate_args().items() if k != "policy_path"}
@@ -529,6 +656,43 @@ class TierBTests(GateBase):
             self.gate(policy={"spend": "B"})
 
 
+class FrozenAndOutcomeTests(GateBase):
+    def test_policy_cannot_be_mutated_after_construction(self):
+        policy = self.policy
+        digest = policy.digest
+        with self.assertRaises(TypeError):
+            policy._rules["spend"]["threshold"] = 10**12
+        with self.assertRaises(TypeError):
+            policy.tiers["spend"] = "B"
+        with self.assertRaises(TypeError):
+            policy._rules["spend"] = {}
+        for name in ("tiers", "_rules", "digest", "policy_id"):
+            with self.assertRaises(AttributeError):
+                setattr(policy, name, {})
+        with self.assertRaises(AttributeError):
+            del policy.tiers
+        with self.assertRaises(gate_enforce.GateRefused):
+            self.go("spend", {"amount": 101, "unit": "units"})
+        self.assertEqual(policy.digest, digest)
+
+    def test_unrecorded_outcome_is_surfaced_after_execution(self):
+        records = Records(fail_on="executed")
+        with self.assertRaises(gate_enforce.ExecutedUnrecorded) as caught:
+            self.go("spend", CASES["spend"][1], recorder=records)
+        self.assertEqual(caught.exception.result, "done")
+        self.assertEqual(len(self.effects.calls), 1)
+        self.assertEqual(records.decisions(), ["allow"])
+
+    def test_unrecorded_failure_keeps_the_original_cause(self):
+        def boom(operation, target=None):
+            raise RuntimeError("x")
+
+        self.effects.apply = boom
+        with self.assertRaises(gate_enforce.ExecutedUnrecorded) as caught:
+            self.go("spend", CASES["spend"][1], recorder=Records(fail_on="failed"))
+        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
+
+
 class FileRecorderTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -577,6 +741,37 @@ class FileRecorderTests(unittest.TestCase):
             previous = lines[-1]
         total = sum(len(f.read_text().splitlines()) for f in files)
         self.assertEqual(total, 40)
+
+    def test_crash_between_rename_and_new_file_continues_from_the_archive(self):
+        rec = gate_enforce.FileRecorder(self.path, max_bytes=700)
+        for index in range(5):
+            rec({"decision": "allow", "n": index})
+        archive = Path(str(self.path) + ".1")
+        os.rename(self.path, archive)  # the crash point: no active file yet
+        last = archive.read_text().splitlines()[-1]
+        rec({"decision": "allow", "n": 99})
+        first = json.loads(self.path.read_text().splitlines()[0])
+        self.assertEqual(first["prev"], hashlib.sha256(last.encode()).hexdigest())
+        self.path.write_text("")  # an empty active file with archives present
+        rec({"decision": "allow", "n": 100})
+        self.assertEqual(
+            json.loads(self.path.read_text().splitlines()[0])["prev"],
+            hashlib.sha256(last.encode()).hexdigest(),
+        )
+
+    def test_corrupt_latest_archive_refuses_instead_of_restarting_the_chain(self):
+        rec = gate_enforce.FileRecorder(self.path, max_bytes=700)
+        Path(str(self.path) + ".1").write_text("not json" + chr(10))
+        with self.assertRaises(OSError):
+            rec({"decision": "allow"})
+
+    def test_duplicate_key_line_breaks_the_chain(self):
+        rec = gate_enforce.FileRecorder(self.path)
+        rec({"decision": "allow"})
+        line = self.path.read_text().splitlines()[0]
+        self.path.write_text(line[:-1] + ',"decision":"x"}' + chr(10))
+        with self.assertRaises(OSError):
+            rec({"decision": "allow"})
 
     def test_entry_larger_than_the_limit_is_refused_clearly(self):
         rec = gate_enforce.FileRecorder(self.path, max_bytes=100)

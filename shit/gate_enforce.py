@@ -15,8 +15,9 @@ import os
 import re
 import stat
 from dataclasses import dataclass
+from types import MappingProxyType
 
-from . import gate_policy, gate_verify
+from . import gate_paths, gate_policy, gate_verify
 from .log import GENESIS
 
 MAX_PAYLOAD = 1024 * 1024
@@ -37,6 +38,63 @@ class GateRefused(Exception):
         self.reason = reason
 
 
+class ExecutedUnrecorded(GateError):
+    """The action ran but its outcome could not be recorded. `result` holds what it returned."""
+
+    def __init__(self, result=None):
+        super().__init__("executed-unrecorded")
+        self.result = result
+
+
+def _no_duplicates(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate key")
+        result[key] = value
+    return result
+
+
+def parse_json_strict(payload):
+    """Parse JSON bytes, rejecting duplicate keys, NaN and Infinity. For adapters and the recorder."""
+
+    def constant(_):
+        raise ValueError("invalid constant")
+
+    try:
+        return json.loads(
+            payload, object_pairs_hook=_no_duplicates, parse_constant=constant
+        )
+    except (ValueError, RecursionError, UnicodeError):
+        raise GateError("bad-json") from None
+
+
+def _freeze(value, depth=0):
+    """Deep-copy parsed data into immutable values; exact types only, bounded depth."""
+    if depth > 8:
+        raise GateError("bad-request")
+    kind = type(value)
+    if kind in (str, int, bool) or value is None:
+        return value
+    if kind in (list, tuple):
+        return tuple(_freeze(item, depth + 1) for item in value)
+    if kind in (dict, MappingProxyType):
+        if any(type(key) is not str for key in value):
+            raise GateError("bad-request")
+        return MappingProxyType(
+            {key: _freeze(item, depth + 1) for key, item in value.items()}
+        )
+    raise GateError("bad-request")
+
+
+def _plain(value):
+    if type(value) is MappingProxyType:
+        return {key: _plain(item) for key, item in value.items()}
+    if type(value) is tuple:
+        return [_plain(item) for item in value]
+    return value
+
+
 @dataclass(frozen=True)
 class Approval:
     """The signed material for one tier A action."""
@@ -51,14 +109,14 @@ def request_bytes(action_class, fields, payload, target=None):
     if (
         type(payload) is not bytes
         or len(payload) > MAX_PAYLOAD
-        or type(fields) is not dict
+        or type(fields) not in (dict, MappingProxyType)
     ):
         raise GateError("bad-request")
     try:
         return json.dumps(
             {
                 "class": action_class,
-                "fields": fields,
+                "fields": _plain(fields),
                 "target": target,
                 "payload": base64.b64encode(payload).decode("ascii"),
             },
@@ -145,48 +203,72 @@ class Gate:
     def run(self, action_class, payload, *, approval=None):
         """Run the registered adapter for action_class on payload only if the policy allows it.
 
-        The adapter parses the payload once; the classification fields, the digest an approval
-        binds and the fields the executor receives all come from that one parse.
+        The adapter parses the payload once into an operation; the gate freezes it. The
+        classification, the digest an approval binds and what the executor receives all come from
+        that one frozen operation. The executor never sees the raw payload. A guard-change target
+        is pinned (parent directory held open, identities recorded) and revalidated right before
+        execution; the executor must act through the pinned handle.
         """
-        digest = "-"
-        tier = None
+        digest, tier, target = "-", None, None
         try:
-            if type(action_class) is not str or type(payload) is not bytes:
-                raise GateRefused("bad-request")
-            adapter = self._adapters.get(action_class)
-            if adapter is None:
-                raise GateRefused("bad-request")
-            fields = adapter.parse(payload)
-            gated, tier, target = self._policy.classify(
-                action_class, fields, root=self._root, policy_path=self._policy_path
-            )
-            body = request_bytes(action_class, fields, payload, target)
-            digest = hashlib.sha256(body).hexdigest()
-        except gate_policy.PolicyError as exc:
-            self._refuse(_code(exc), action_class, tier, digest)
-        except GateRefused as exc:
-            self._refuse(exc.reason, action_class, tier, digest)
-        except Exception:  # noqa: BLE001 - anything unclassifiable is refused.
-            self._refuse("bad-request", action_class, tier, digest)
-        reason = "not-gated"
-        if gated:
-            reason = self._authorize(action_class, tier, approval, digest)
-        try:
-            self._log("allow", action_class, tier, reason, digest)
-        except Exception:  # noqa: BLE001 - no record, no execution.
-            raise GateRefused("record-failed") from None
-        try:
-            result = adapter.apply(fields, payload, target)
-        except BaseException:
-            self._after("failed", action_class, tier, digest)
-            raise
-        self._after("executed", action_class, tier, digest)
-        return result
+            try:
+                if type(action_class) is not str or type(payload) is not bytes:
+                    raise GateRefused("bad-request")
+                adapter = self._adapters.get(action_class)
+                if adapter is None:
+                    raise GateRefused("bad-request")
+                operation = _freeze(adapter.parse(payload))
+                gated, tier, target = self._policy.classify(
+                    action_class,
+                    operation,
+                    root=self._root,
+                    policy_path=self._policy_path,
+                )
+                relative = None if target is None else target.relative
+                body = request_bytes(action_class, operation, payload, relative)
+                digest = hashlib.sha256(body).hexdigest()
+            except gate_policy.PolicyError as exc:
+                self._refuse(_code(exc), action_class, tier, digest)
+            except GateRefused as exc:
+                self._refuse(exc.reason, action_class, tier, digest)
+            except Exception:  # noqa: BLE001 - anything unclassifiable is refused.
+                self._refuse("bad-request", action_class, tier, digest)
+            reason = "not-gated"
+            if gated:
+                reason = self._authorize(action_class, tier, approval, digest)
+            try:
+                self._log("allow", action_class, tier, reason, digest)
+            except Exception:  # noqa: BLE001 - no record, no execution.
+                raise GateRefused("record-failed") from None
+            if target is not None:
+                self._revalidate(target, action_class, tier, digest)
+            try:
+                result = adapter.apply(operation, target)
+            except BaseException as exc:
+                self._after("failed", action_class, tier, digest, None, exc)
+                raise
+            self._after("executed", action_class, tier, digest, result, None)
+            return result
+        finally:
+            if target is not None:
+                target.close()
 
-    def _after(self, decision, action_class, tier, digest):
-        # The side effect happened; the allow entry stands if this write fails.
-        with contextlib.suppress(Exception):
+    def _revalidate(self, target, action_class, tier, digest):
+        """Refuse when the path no longer has the identities pinned at classification."""
+        try:
+            parts = gate_paths.parts_of(target.relative)
+            current = gate_paths.walk(self._root, parts, pin=False)
+        except Exception:  # noqa: BLE001
+            self._refuse("target-changed", action_class, tier, digest)
+        if not current.same_as(target):
+            self._refuse("target-changed", action_class, tier, digest)
+
+    def _after(self, decision, action_class, tier, digest, result, original):
+        try:
             self._log(decision, action_class, tier, "-", digest)
+        except Exception as exc:  # noqa: BLE001 - any recorder failure after execution is surfaced
+            # The side effect happened; say so instead of returning as if all were recorded.
+            raise ExecutedUnrecorded(result) from (original or exc)
 
     def _authorize(self, action_class, tier, approval, digest):
         if tier == "B":
@@ -257,12 +339,17 @@ class FileRecorder:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > self._max:
             raise OSError("unsafe record file")
-        raw = os.pread(fd, info.st_size, 0)
+        return self._verify(os.pread(fd, info.st_size, 0))
+
+    def _verify(self, raw):
         if raw and not raw.endswith(b"\n"):
             raise OSError("record chain broken")
         prev = None
         for line in raw.splitlines():
-            data = json.loads(line)
+            try:
+                data = parse_json_strict(line)
+            except GateError:
+                raise OSError("record chain broken") from None
             stored = data.get("prev") if type(data) is dict else None
             if (
                 type(stored) is not str
@@ -273,14 +360,37 @@ class FileRecorder:
             prev = hashlib.sha256(line).hexdigest()
         return len(raw), prev
 
-    def _archive(self):
+    def _numbers(self):
         directory, name = os.path.split(self._path)
-        numbers = [
+        return [
             int(entry[len(name) + 1 :])
             for entry in os.listdir(directory or ".")
             if entry.startswith(name + ".") and entry[len(name) + 1 :].isdecimal()
         ]
-        number = max(numbers, default=0) + 1
+
+    def _anchor(self):
+        """Last hash of the newest archive: where a new, empty active file must continue the chain.
+
+        A crash between the rename and the creation of the new file leaves archives and no
+        active entries; GENESIS is only right when there is no archive at all.
+        """
+        numbers = self._numbers()
+        if not numbers:
+            return None
+        fd = os.open(
+            f"{self._path}.{max(numbers)}",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        )
+        try:
+            _, last = self._chain(fd)
+        finally:
+            os.close(fd)
+        if last is None:
+            raise OSError("record archive empty")
+        return last
+
+    def _archive(self):
+        number = max(self._numbers(), default=0) + 1
         if number > 10**9:
             raise OSError("too many record archives")
         target = f"{self._path}.{number}"
@@ -299,6 +409,8 @@ class FileRecorder:
             fd = self._open(self._path)
             try:
                 size, last = self._chain(fd)
+                if last is None:
+                    last = self._anchor()
                 out = (
                     json.dumps(
                         {**entry, "prev": last or GENESIS},

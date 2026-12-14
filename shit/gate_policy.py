@@ -1,11 +1,12 @@
 """Per-class tier policy for the approval gate: parse, validate and classify. Grants nothing."""
 
 import hashlib
-import os
-import pathlib
 import posixpath
 import re
 import tomllib
+from types import MappingProxyType
+
+from . import gate_paths
 
 MAX_POLICY_BYTES = 64 * 1024
 MAX_ENTRIES = 256
@@ -29,15 +30,25 @@ class PolicyError(Exception):
 
 
 class Policy:
-    """Validated, immutable policy. Build it only with parse_policy."""
+    """Validated, deeply immutable policy. Build it only with parse_policy."""
 
     __slots__ = ("_rules", "digest", "policy_id", "tiers")
 
     def __init__(self, policy_id, digest, tiers, rules):
-        self.policy_id = policy_id
-        self.digest = digest
-        self.tiers = dict(tiers)
-        self._rules = rules
+        frozen = {name: MappingProxyType(dict(rule)) for name, rule in rules.items()}
+        for name, value in (
+            ("policy_id", policy_id),
+            ("digest", digest),
+            ("tiers", MappingProxyType(dict(tiers))),
+            ("_rules", MappingProxyType(frozen)),
+        ):
+            object.__setattr__(self, name, value)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("policy is immutable")
+
+    def __delattr__(self, name):
+        raise AttributeError("policy is immutable")
 
     def tier_for(self, action_class):
         return self.tiers.get(action_class)
@@ -46,11 +57,12 @@ class Policy:
         """Return (gated, tier, target). Raise PolicyError when the request is unknown, ambiguous or unconfigured.
 
         Fails closed: a class the policy does not configure is refused, never treated as free.
-        For guard-change, target is the symlink-resolved path relative to root; execution must use it.
+        For guard-change, target is a gate_paths.Walk with the parent directory pinned open; the
+        caller must close it and execute through it.
         """
         if type(action_class) is not str or action_class not in CLASSES:
             raise PolicyError("unknown-class")
-        if type(fields) is not dict:
+        if type(fields) not in (dict, MappingProxyType):
             raise PolicyError("bad-request")
         rule = self._rules.get(action_class)
         if rule is None:
@@ -87,34 +99,25 @@ class Policy:
 
 
 def _guard(entries, value, root, policy_path):
-    """Match the resolved request against resolved protected paths by components.
+    """Match the request against protected paths by filesystem identity; pin the request's parent.
 
-    Gated when the request equals a protected path, lies inside it, or is a parent of it.
-    The policy file is always protected. Resolution failure refuses (fail closed).
+    Gated when the request is, lies inside, or is a parent of a protected path (the policy file
+    is always protected). Any resolution failure or symlink refuses (fail closed).
     """
+    target = None
     try:
-        base = os.path.realpath(os.fspath(root), strict=True)
-        request = normalize_path(value).rstrip("/")
-        full = os.path.join(base, request)
-        if os.path.lexists(full):
-            resolved = os.path.realpath(full, strict=True)
-        else:
-            resolved = os.path.join(
-                os.path.realpath(os.path.dirname(full), strict=True),
-                os.path.basename(full),
-            )
-        relative = pathlib.PurePosixPath(resolved).relative_to(base)
-        protected = [
-            pathlib.PurePosixPath(
-                os.path.realpath(os.path.join(base, normalize_path(entry).rstrip("/")))
-            ).parts
-            for entry in (*entries, normalize_path(policy_path))
-        ]
-    except (OSError, ValueError, TypeError):
+        target = gate_paths.walk(
+            root, gate_paths.parts_of(normalize_path(value)), pin=True
+        )
+        gated = False
+        for entry in (*entries, normalize_path(policy_path)):
+            protected = gate_paths.walk(root, gate_paths.parts_of(entry), pin=False)
+            gated = gated or gate_paths.matches(target, protected)
+        return gated, target
+    except (gate_paths.PathError, PolicyError, ValueError, TypeError):
+        if target is not None:
+            target.close()
         raise PolicyError("bad-request") from None
-    parts = pathlib.PurePosixPath(resolved).parts
-    gated = any(parts[: len(p)] == p or p[: len(parts)] == parts for p in protected)
-    return gated, relative.as_posix()
 
 
 def normalize_path(value):
