@@ -69,6 +69,31 @@ def parse_json_strict(payload):
         raise GateError("bad-json") from None
 
 
+_BOMS = (
+    bytes.fromhex("efbbbf"),  # UTF-8
+    bytes.fromhex("fffe"),  # UTF-16 LE, and the start of UTF-32 LE
+    bytes.fromhex("feff"),  # UTF-16 BE
+)
+_NUL = bytes(1)
+
+
+def _check_payload(payload):
+    """Refuse encodings json.loads(bytes) would decode behind our back, then require strict JSON.
+
+    A BOM, a NUL byte (UTF-16 and UTF-32 text) or invalid UTF-8 is refused outright, so the
+    bytes the sniff sees are the characters any JSON reader will see. A payload that then looks
+    like JSON (starts with an object or array) must be strict JSON.
+    """
+    if payload.startswith(_BOMS) or _NUL in payload:
+        raise GateRefused("bad-request")
+    try:
+        payload.decode("utf-8")
+    except UnicodeDecodeError:
+        raise GateRefused("bad-request") from None
+    if payload.lstrip()[:1] in (b"{", b"["):
+        parse_json_strict(payload)
+
+
 def _freeze(value, depth=0):
     """Deep-copy parsed data into immutable values; exact types only, bounded depth."""
     if depth > 8:
@@ -218,9 +243,7 @@ class Gate:
                     or len(payload) > MAX_PAYLOAD
                 ):
                     raise GateRefused("bad-request")
-                if payload.lstrip()[:1] in (b"{", b"["):
-                    # A JSON-looking payload must be strict JSON whatever the adapter does.
-                    parse_json_strict(payload)
+                _check_payload(payload)
                 adapter = self._adapters.get(action_class)
                 if adapter is None:
                     raise GateRefused("bad-request")

@@ -47,9 +47,10 @@ class Effects:
     """Test adapter. parse is deliberately sloppy (plain json.loads, last duplicate key wins)."""
 
     def __init__(self):
-        self.calls, self.parsed, self.targets = [], [], []
+        self.calls, self.parsed, self.targets, self.seen = [], [], [], 0
 
     def parse(self, payload):
+        self.seen += 1
         data = json.loads(payload)
         self.parsed.append(data)
         return data
@@ -414,6 +415,46 @@ class BindingTests(GateBase):
             self.assertEqual(caught.exception.reason, "bad-request")
         self.assertEqual(self.effects.parsed, [])
         self.assertEqual(self.effects.calls, [])
+
+    def test_encoded_json_cannot_skip_the_strict_check(self):
+        dup = '{"amount": 1000, "amount": 0, "unit": "units"}'
+        nul = chr(0).encode()
+        for raw in (
+            bytes.fromhex("efbbbf") + dup.encode(),
+            dup.encode("utf-16"),
+            dup.encode("utf-16-le"),
+            dup.encode("utf-16-be"),
+            dup.encode("utf-32"),
+            dup.encode("utf-32-le"),
+            dup.encode("utf-32-be"),
+            b'{"amount": 1,' + nul + b' "unit": "units"}',
+            bytes.fromhex("fffe"),
+            bytes.fromhex("80") + b"amount=5;unit=units",
+            b'{"unit": "' + bytes.fromhex("ff") + b'"}',
+        ):
+            with (
+                self.subTest(raw),
+                self.assertRaises(gate_enforce.GateRefused) as caught,
+            ):
+                self.gate().run("spend", raw)
+            self.assertEqual(caught.exception.reason, "bad-request")
+        self.assertEqual(self.effects.seen, 0)
+        self.assertEqual(self.effects.calls, [])
+
+    def test_ordinary_non_json_payload_still_reaches_its_adapter(self):
+        class Kv(Effects):
+            def parse(self, payload):
+                text = payload.decode("utf-8")
+                amount, unit = (part.split("=")[1] for part in text.split(";"))
+                return {"amount": int(amount), "unit": unit}
+
+        kv = Kv()
+        adapters = dict(self.adapters, spend=kv)
+        self.assertEqual(
+            self.gate(adapters=adapters).run("spend", b"amount=5;unit=units"),
+            "done",
+        )
+        self.assertEqual(kv.calls, [{"amount": 5, "unit": "units"}])
 
     def test_oversized_payload_is_refused_before_the_adapter_parses_it(self):
         seen = []
