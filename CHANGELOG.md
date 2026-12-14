@@ -1,5 +1,7 @@
 # Changelog
 
+- Approval gate stage 3: each gated action class is enforced at the execution boundary (`Gate.run`) with its configured tier; adapters receive only a frozen, strictly parsed operation; guard paths are matched by filesystem identity and pinned through execution; the decision record is a verified hash chain with rotation and crash recovery.
+
 - Approval keys: owner-only roster of enrolled security keys with list, add, revoke, remove, lockout guard, backup, read-back and rollback, a read-only doctor, and an OpenSSH askpass prompt helper that fails closed (tools/approval_keys.py, tools/approval_askpass.py, shit/key_roster.py); the package still launches no process.
 
 - Record each validated launcher result only once per store, regardless of JSON formatting, reserve run evidence IDs, and consume matching exports atomically when recording results.
