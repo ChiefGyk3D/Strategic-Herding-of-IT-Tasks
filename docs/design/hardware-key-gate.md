@@ -85,7 +85,7 @@ Each row is a separate issue and board card, to be filed before its work begins.
 |---|---:|---|
 | 1. Acknowledgement and tier recording, no key support | M | Setup recommends a key, records the exact dated risk acceptance and chain entry atomically, displays tier and date, expires and revokes it, and refuses forged or invalid state. Clearly label Tier A unavailable and Tier B weaker; no enforcement claim. |
 | 2. Verifier and challenge flow | L | First verify OpenSSH sk keys with SSHSIG by hand, including the open items above; enrollment and independent verifier reviewed; `test_signature_without_user_presence_refused` passes using a key created with `no-touch-required`; touch, exact request and worker binding, nonce consumption, expiry, failure and recovery tests pass end to end. |
-| 3. Gate wiring for each action class | L | Configure each class, threshold and resources; every supported execution path enforces its assigned tier, refuses bypass and records the result; tests cover all classes and side effects. Unsupported direct paths are documented. |
+| 3. Gate wiring for each action class | L | Configure each class, threshold and resources; every supported execution path enforces its assigned tier, refuses bypass and records the result; tests cover all classes and side effects. Unsupported direct paths are documented. **Built (issue #222):** `shit/gate_policy.py` and `shit/gate_enforce.py`, tests in `tests/test_gate_enforce.py`. See Stage 3 wiring below. |
 | 4. Documentation and operator guide | M | Document setup, independent boundary, limitations, status, expiry, revocation, lost-key and administration recovery; exercise the documented flows and verify output. |
 
 Reuse candidates include `shit/config.py` for validated configuration, `shit/store.py` and `shit/log.py` for transactions and chain primitives, `shit/store_check.py` and `shit/check.py` for verification, `shit/cli.py` for command routing, and `shit/pace_guard.py` and `shit/routing.py` for existing advisory and model-routing integration points. Their present behavior does not constitute this gate; schema migration, trust separation and enforcement need new work.
@@ -97,3 +97,34 @@ This is a feature of the portable edition. Keep policy, key mechanism, threshold
 The experimental approval verifier requires user verification by default; callers must explicitly set `require_uv=False` to allow user-present-only signatures. This does not establish an authorization boundary.
 
 The experimental external verifier uses Linux sealed descriptors for signature handoff, including capability probes; it fails closed if memfd sealing or `/proc/self/fd` is unavailable.
+
+## Stage 3 wiring (issue 222)
+
+Policy is a TOML file parsed by `gate_policy.parse_policy`; each class is optional and takes `tier = "A"` (default) or `"B"`:
+
+```toml
+schema_version = 1
+policy_id = "example-policy"
+[spend]        # threshold and unit are required; no threshold never means unlimited
+threshold = 100
+unit = "units"
+[models]       # expensive model or tier names
+expensive = ["example-model"]
+[guard]        # relative guard files; a trailing slash protects a directory
+paths = ["example/guard.yaml", "rules/"]
+[secrets]
+scopes = ["example-scope"]
+[live_assets]
+resources = ["example-asset"]
+```
+
+`gate_enforce.Gate.run(action_class, fields, payload, execute, approval=...)` is the execution boundary. It classifies the request, requires the class tier, records the decision, and only then calls `execute(payload)`. Classes are `spend`, `model-tier`, `guard-change`, `secret-scope` and `live-asset-write`.
+
+- A class the policy does not configure, an unknown class, an ambiguous or malformed request, or a spend in another unit is refused. A refusal raises before `execute` runs, so it has no side effect, and the refusal is recorded best effort.
+- Tier A runs `gate_verify.verify_approval` against a challenge whose digest covers the class, the classification fields and the exact payload bytes; the worker and policy id must match, and the nonce is consumed so a replay is refused.
+- Tier B requires an active no-key acknowledgement (probe supplied by the caller, for example `approval.current_tier`). Tier A never falls back to Tier B.
+- A decision record (`allow`, `refuse`, `executed`, `failed`) must be written before execution; if it cannot be written, nothing runs. `FileRecorder` appends a hash-chained file and refuses a symlink or a broken chain.
+- The worker identity is a constructor argument set by the launcher or configuration. No request field, payload text or tool hook payload can supply a role or an approval. A vendor hook only forwards to `Gate.run`.
+- The policy file path passed to the gate is always a guard path, so a change to the policy needs the guard class tier.
+
+Unsupported direct paths: a process with the same user rights can still call a vendor API, write a file or run a command without going through `Gate.run`; the gate covers only actions routed through it. A hash-chained record in a same-user-writable location does not stop a rewrite. Per-tool adapters, a CLI entry point and Tier A verification through `tools/verify_ssh_approval.py` as the `verify_signature` backend are separate wiring.
