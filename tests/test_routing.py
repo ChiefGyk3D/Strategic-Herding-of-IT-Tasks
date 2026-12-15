@@ -1,6 +1,7 @@
 """Behavior tests for configurable model routing."""
 
 import unittest
+from unittest import mock
 
 import _bootstrap
 
@@ -755,8 +756,10 @@ class LiveHostTests(unittest.TestCase):
         text = text.replace('models = ["model-a"]\nfallbacks = []\npace_models = ["model-a"]',
                             'models = ["model-a"]\nfallbacks = []\npace_models = ["model-b"]')
         settings = config.parse(text)
-        self.assertEqual(routing.resolve(settings, "live-host", role="operator", current_pace=2)["ask_first"][0]["model"],
-                         "model-b")
+        self.assertEqual(routing.resolve(settings, "live-host", role="operator")["models"], ["model-a"])
+        # Under pace the gated model is the only entry: no automatic choice remains, so the class refuses.
+        with self.assertRaisesRegex(ContractError, "live-host: .*automatic"):
+            routing.resolve(settings, "live-host", role="operator", current_pace=2)
         # Marking that worker no-network is refused when the route lists it.
         with self.assertRaisesRegex(ContractError, "no-network"):
             config.parse(text.replace('no_network_models = ["local-model"]',
@@ -779,6 +782,43 @@ class LiveHostTests(unittest.TestCase):
         text = LIVE_HOST_CONFIG.split("\n[routing.tasks.live-host]")[0]
         with self.assertRaisesRegex(ContractError, "live-host: .*route"):
             routing.resolve(config.parse(text), "live-host", role="operator")
+
+    def test_empty_route_is_refused(self):
+        empty = LIVE_HOST_CONFIG.replace('models = ["model-a"]\nfallbacks = []\npace_models = ["model-a"]',
+                                         'models = []\nfallbacks = []\npace_models = []')
+        self.assertNotEqual(empty, LIVE_HOST_CONFIG)
+        with self.assertRaisesRegex(ContractError, "live-host: .*empty"):
+            config.parse(empty)
+        settings = config.parse(LIVE_HOST_CONFIG)
+        settings["routing"]["tasks"]["live-host"] = {"models": [], "fallbacks": [], "pace_models": [], "evidence": None}
+        for pace in (None, 0, 1.0, 5):
+            with self.subTest(pace=pace):
+                with self.assertRaisesRegex(ContractError, "live-host: .*empty"):
+                    routing.resolve(settings, "live-host", current_pace=pace, role="operator")
+                with self.assertRaises(ContractError):
+                    routing.select_model(settings, "live-host", "local-model", current_pace=pace, role="operator")
+
+    def test_only_gated_route_refuses_without_index_error(self):
+        settings = config.parse(LIVE_HOST_CONFIG)
+        settings["routing"]["tasks"]["live-host"] = {
+            "models": ["model-b"], "fallbacks": [], "pace_models": ["model-b"], "evidence": None}
+        settings["routing"]["no_network_models"] = []
+        for pace in (None, 0, 1.0, 5):
+            for local_only in (False, True):
+                with self.subTest(pace=pace, local_only=local_only):
+                    with self.assertRaisesRegex(ContractError, "live-host: .*(automatic|network-capable)"):
+                        routing.resolve(settings, "live-host", current_pace=pace,
+                                        local_only=local_only, role="operator")
+                    with self.assertRaises(ContractError):
+                        routing.select_model(settings, "live-host", current_pace=pace, role="operator")
+
+    def test_select_model_never_index_errors_on_an_empty_choice(self):
+        settings = config.parse(ROUTING_CONFIG)
+        with mock.patch.object(routing, "resolve", return_value={"models": [], "ask_first": []}):
+            with self.assertRaisesRegex(ContractError, "no automatic model"):
+                routing.select_model(settings, "implementer-well-specified")
+            with self.assertRaisesRegex(ContractError, "no automatic model"):
+                routing.select_model(settings, "implementer-well-specified", "model-a")
 
     def test_roles_come_from_configuration(self):
         settings = config.parse(LIVE_HOST_CONFIG)

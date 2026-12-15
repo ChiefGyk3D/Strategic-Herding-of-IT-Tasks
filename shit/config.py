@@ -859,6 +859,8 @@ def _check_routing(value):
         pace_models = _check_model_list(route.get("pace_models", []), **kw)
         if any(name not in models for name in primary + fallbacks + pace_models):
             raise rejected("routing: task model is not listed")
+        if task_class == "live-host" and not (primary + fallbacks + pace_models):
+            raise rejected("routing: live-host: the route is empty; no degraded mode")
         if task_class == "live-host" and any(
             name in no_network for name in primary + fallbacks + pace_models
         ):

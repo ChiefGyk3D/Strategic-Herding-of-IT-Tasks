@@ -107,6 +107,8 @@ def _check_live_host(routing, route, role):
         raise rejected("routing: live-host: needs a configured route; no degraded mode")
     blocked = routing.get("no_network_models", [])
     rows = [n for key in ("models", "fallbacks", "pace_models") for n in route.get(key) or []]
+    if not rows:
+        raise rejected("routing: live-host: the route is empty; no degraded mode")
     if any(n in blocked for n in rows):
         raise rejected("routing: live-host: the route lists a no-network model")
     return [n for n in routing.get("local_models", []) if n in rows]
@@ -119,6 +121,8 @@ def select_model(settings, task_class, model=None, *, current_pace=None, role=No
     configured a named model is required (never the tool's default). Raises on any mismatch."""
     result = resolve(settings, task_class, current_pace=current_pace, role=role)
     chosen = result["models"]
+    if not chosen:
+        raise rejected(f"routing: {task_class}: no automatic model is available")
     if chosen == [ANY_MODEL]:
         cyber = settings.get("routing", {}).get("cyber_model")
         if cyber is None:
@@ -135,6 +139,14 @@ def select_model(settings, task_class, model=None, *, current_pace=None, role=No
 
 
 def resolve(settings, task_class, *, current_pace=None, local_only=False, role=None):
+    """Return the routed choices; the live-host class additionally refuses when no automatic choice remains."""
+    result = _resolve(settings, task_class, current_pace=current_pace, local_only=local_only, role=role)
+    if task_class == "live-host" and not result["models"]:
+        raise rejected("routing: live-host: no automatic network-capable model remains (ask-first models only)")
+    return result
+
+
+def _resolve(settings, task_class, *, current_pace=None, local_only=False, role=None):
     """Return automatic model choices and gated ask-first suggestions.
 
     The configuration parser validates the routing shape. An unconfigured
