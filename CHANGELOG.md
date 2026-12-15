@@ -1,5 +1,7 @@
 # Changelog
 
+- Routing: add the configurable `live-host` task class for network, live-host and install work. `[routing] no_network_models` marks workers without network and `live_host_roles` names the allowed roles; the class never routes to a no-network worker in any pace mode, and a route naming one, or no route, is refused with a clear error.
+
 - Approval gate stage 3: each gated action class is enforced at the execution boundary (`Gate.run`) with its configured tier; adapters receive only a frozen, strictly parsed operation; guard paths are matched by filesystem identity and pinned through execution; the decision record is a verified hash chain with rotation and crash recovery.
 
 - Approval keys: owner-only roster of enrolled security keys with list, add, revoke, remove, lockout guard, backup, read-back and rollback, a read-only doctor, and an OpenSSH askpass prompt helper that fails closed (tools/approval_keys.py, tools/approval_askpass.py, shit/key_roster.py); the package still launches no process.

@@ -171,6 +171,8 @@ Optional task-to-model routing; routing is off when the table is absent. Names a
 | `gated_models` | `{}` | Table of model name to reason. These are returned only as ask-first suggestions, never automatic choices. |
 | `pace_threshold` | none | Non-negative number. When current pace is strictly above it, `pace_models` replaces the primary list. With none, pace switching is off. |
 | `web_read_roles` | `[]` | Role slugs allowed to use `web-read`; an empty list refuses it. |
+| `live_host_roles` | `[]` | Role slugs allowed to use `live-host`; an empty list refuses it. |
+| `no_network_models` | `[]` | Models whose worker has no network. Each must be in `models`; a `live-host` route listing one is refused. |
 | `tasks` | `{}` | One sub-table per task class, `[routing.tasks.CLASS]`, described below. |
 
 ### Task route keys

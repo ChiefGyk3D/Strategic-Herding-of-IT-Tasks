@@ -1,6 +1,7 @@
 """Behavior tests for configurable model routing."""
 
 import unittest
+from unittest import mock
 
 import _bootstrap
 
@@ -399,6 +400,7 @@ class CyberTierGateTests(unittest.TestCase):
                                           pace=pace, variant=variant):
                             routing_cfg = dict(base["routing"])
                             routing_cfg["web_read_roles"] = ["researcher"]
+                            routing_cfg["live_host_roles"] = ["researcher"]
                             routing_cfg["local_models"] = ["local-model", variant]
                             routing_cfg["tasks"] = {
                                 name: {"models": [variant, "model-a"],
@@ -406,6 +408,12 @@ class CyberTierGateTests(unittest.TestCase):
                                        "pace_models": [variant],
                                        "evidence": None}
                             }
+                            if name == "live-host" and local_only:
+                                # No network-capable local route here: refused, never degraded.
+                                with self.assertRaises(ContractError):
+                                    routing.resolve({"routing": routing_cfg}, name, current_pace=pace,
+                                                    local_only=True, role="researcher")
+                                continue
                             result = routing.resolve(
                                 {"routing": routing_cfg}, name,
                                 current_pace=pace, local_only=local_only, role="researcher",
@@ -435,7 +443,8 @@ class CyberTierGateTests(unittest.TestCase):
                 self.assertIn("cyber-model-x", result["excluded"])
 
     def test_degraded_modes_report_the_cyber_model_as_excluded(self):
-        for name in NON_SECURITY:
+        # live-host has no degraded mode: with no route it is refused (see LiveHostTests).
+        for name in (c for c in NON_SECURITY if c != "live-host"):
             with self.subTest(task_class=name):
                 settings = config.parse(ROUTING_CONFIG)
                 settings["routing"]["web_read_roles"] = ["researcher"]
@@ -593,6 +602,7 @@ class ExactCyberCheckTests(unittest.TestCase):
         base = config.parse(ROUTING_CONFIG)
         cfg = dict(base["routing"])
         cfg["web_read_roles"] = ["researcher"]
+        cfg["live_host_roles"] = ["researcher"]
         cfg["local_models"] = local
         cfg["tasks"] = {task_class: {"models": models, "fallbacks": fallbacks,
                                      "pace_models": pace, "evidence": None}}
@@ -650,6 +660,12 @@ class ExactCyberCheckTests(unittest.TestCase):
                     settings = self._hand_settings(
                         task_class, spellings + ["model-a"], spellings, spellings,
                         spellings + ["local-model"])
+                    if task_class == "live-host" and local_only:
+                        # Only lookalikes are local here, so there is no network-capable local route: refused.
+                        with self.assertRaises(ContractError):
+                            routing.resolve(settings, task_class, current_pace=99, local_only=True,
+                                            role="researcher")
+                        continue
                     result = routing.resolve(settings, task_class, current_pace=99,
                                              local_only=local_only, role="researcher")
                     returned = result["models"] + [s["model"] for s in result["ask_first"]]
@@ -698,3 +714,138 @@ class WebReadTests(unittest.TestCase):
                     config.parse(text)
         good = ROUTING_CONFIG.replace("pace_threshold = 1.0", 'pace_threshold = 1.0\nweb_read_roles = ["researcher"]')
         self.assertEqual(config.parse(good)["routing"]["web_read_roles"], ["researcher"])
+
+
+LIVE_HOST_CONFIG = ROUTING_CONFIG.replace(
+    "pace_threshold = 1.0",
+    'pace_threshold = 1.0\nlive_host_roles = ["operator"]\nno_network_models = ["model-b", "local-model"]',
+) + """
+[routing.tasks.live-host]
+models = ["model-a"]
+fallbacks = []
+pace_models = ["model-a"]
+"""
+
+
+class LiveHostTests(unittest.TestCase):
+    """The live-host class (network, live host or real install work) never reaches a no-network worker."""
+
+    def test_never_routes_to_no_network_in_every_pace_mode(self):
+        settings = config.parse(LIVE_HOST_CONFIG)
+        blocked = set(settings["routing"]["no_network_models"])
+        self.assertTrue(blocked)
+        for pace in (None, 0, 1.0, 1.0001, 99):
+            for local_only in (False, True):
+                with self.subTest(pace=pace, local_only=local_only):
+                    if local_only:
+                        with self.assertRaises(ContractError):
+                            routing.resolve(settings, "live-host", current_pace=pace,
+                                            local_only=True, role="operator")
+                        continue
+                    result = routing.resolve(settings, "live-host", current_pace=pace, role="operator")
+                    named = result["models"] + [s["model"] for s in result["ask_first"]]
+                    self.assertEqual(result["models"], ["model-a"])
+                    self.assertFalse(blocked & set(named))
+                    self.assertNotIn(routing.ANY_MODEL, named)
+                    self.assertEqual(routing.select_model(settings, "live-host", current_pace=pace,
+                                                          role="operator"), "model-a")
+
+    def test_config_changes_the_route(self):
+        text = LIVE_HOST_CONFIG.replace('no_network_models = ["model-b", "local-model"]',
+                                        'no_network_models = ["local-model"]')
+        text = text.replace('models = ["model-a"]\nfallbacks = []\npace_models = ["model-a"]',
+                            'models = ["model-a"]\nfallbacks = []\npace_models = ["model-b"]')
+        settings = config.parse(text)
+        self.assertEqual(routing.resolve(settings, "live-host", role="operator")["models"], ["model-a"])
+        # Under pace the gated model is the only entry: no automatic choice remains, so the class refuses.
+        with self.assertRaisesRegex(ContractError, "live-host: .*automatic"):
+            routing.resolve(settings, "live-host", role="operator", current_pace=2)
+        # Marking that worker no-network is refused when the route lists it.
+        with self.assertRaisesRegex(ContractError, "no-network"):
+            config.parse(text.replace('no_network_models = ["local-model"]',
+                                      'no_network_models = ["local-model", "model-b"]'))
+
+    def test_only_no_network_workers_fails_closed(self):
+        only = LIVE_HOST_CONFIG.replace('models = ["model-a"]\nfallbacks = []\npace_models = ["model-a"]',
+                                        'models = ["model-b"]\nfallbacks = []\npace_models = ["local-model"]')
+        with self.assertRaisesRegex(ContractError, "live-host: .*no-network"):
+            config.parse(only)
+        # The resolver judges the same rows even for settings that skipped the loader.
+        settings = config.parse(LIVE_HOST_CONFIG)
+        settings["routing"]["tasks"]["live-host"] = {
+            "models": ["model-b"], "fallbacks": [], "pace_models": ["local-model"], "evidence": None}
+        for pace in (None, 5):
+            with self.subTest(pace=pace), self.assertRaisesRegex(ContractError, "live-host: .*no-network"):
+                routing.resolve(settings, "live-host", current_pace=pace, role="operator")
+
+    def test_no_route_refuses_instead_of_any_model(self):
+        text = LIVE_HOST_CONFIG.split("\n[routing.tasks.live-host]")[0]
+        with self.assertRaisesRegex(ContractError, "live-host: .*route"):
+            routing.resolve(config.parse(text), "live-host", role="operator")
+
+    def test_empty_route_is_refused(self):
+        empty = LIVE_HOST_CONFIG.replace('models = ["model-a"]\nfallbacks = []\npace_models = ["model-a"]',
+                                         'models = []\nfallbacks = []\npace_models = []')
+        self.assertNotEqual(empty, LIVE_HOST_CONFIG)
+        with self.assertRaisesRegex(ContractError, "live-host: .*empty"):
+            config.parse(empty)
+        settings = config.parse(LIVE_HOST_CONFIG)
+        settings["routing"]["tasks"]["live-host"] = {"models": [], "fallbacks": [], "pace_models": [], "evidence": None}
+        for pace in (None, 0, 1.0, 5):
+            with self.subTest(pace=pace):
+                with self.assertRaisesRegex(ContractError, "live-host: .*empty"):
+                    routing.resolve(settings, "live-host", current_pace=pace, role="operator")
+                with self.assertRaises(ContractError):
+                    routing.select_model(settings, "live-host", "local-model", current_pace=pace, role="operator")
+
+    def test_only_gated_route_refuses_without_index_error(self):
+        settings = config.parse(LIVE_HOST_CONFIG)
+        settings["routing"]["tasks"]["live-host"] = {
+            "models": ["model-b"], "fallbacks": [], "pace_models": ["model-b"], "evidence": None}
+        settings["routing"]["no_network_models"] = []
+        for pace in (None, 0, 1.0, 5):
+            for local_only in (False, True):
+                with self.subTest(pace=pace, local_only=local_only):
+                    with self.assertRaisesRegex(ContractError, "live-host: .*(automatic|network-capable)"):
+                        routing.resolve(settings, "live-host", current_pace=pace,
+                                        local_only=local_only, role="operator")
+                    with self.assertRaises(ContractError):
+                        routing.select_model(settings, "live-host", current_pace=pace, role="operator")
+
+    def test_select_model_never_index_errors_on_an_empty_choice(self):
+        settings = config.parse(ROUTING_CONFIG)
+        with mock.patch.object(routing, "resolve", return_value={"models": [], "ask_first": []}):
+            with self.assertRaisesRegex(ContractError, "no automatic model"):
+                routing.select_model(settings, "implementer-well-specified")
+            with self.assertRaisesRegex(ContractError, "no automatic model"):
+                routing.select_model(settings, "implementer-well-specified", "model-a")
+
+    def test_roles_come_from_configuration(self):
+        settings = config.parse(LIVE_HOST_CONFIG)
+        with self.assertRaisesRegex(ContractError, "allowed roles: operator"):
+            routing.resolve(settings, "live-host", role="researcher")
+        with self.assertRaises(ContractError):
+            routing.resolve(settings, "live-host")
+        bare = config.parse(LIVE_HOST_CONFIG.replace('live_host_roles = ["operator"]\n', ""))
+        with self.assertRaisesRegex(ContractError, "allowed roles: none"):
+            routing.resolve(bare, "live-host", role="operator")
+
+    def test_invalid_settings_are_rejected(self):
+        for label, old, new in (
+            ("unlisted no-network model", 'no_network_models = ["model-b", "local-model"]',
+             'no_network_models = ["nope"]'),
+            ("duplicate", 'no_network_models = ["model-b", "local-model"]',
+             'no_network_models = ["model-b", "model-b"]'),
+            ("not a list", 'no_network_models = ["model-b", "local-model"]', 'no_network_models = "model-b"'),
+            ("bad role", 'live_host_roles = ["operator"]', 'live_host_roles = ["Operator"]'),
+            ("duplicate role", 'live_host_roles = ["operator"]', 'live_host_roles = ["operator", "operator"]'),
+        ):
+            with self.subTest(label), self.assertRaises(ContractError):
+                config.parse(LIVE_HOST_CONFIG.replace(old, new))
+
+    def test_class_is_known_and_cyber_model_stays_barred(self):
+        self.assertIn("live-host", routing.TASK_CLASSES)
+        self.assertFalse(routing.cyber_allowed("live-host"))
+        with self.assertRaises(ContractError):
+            config.parse(LIVE_HOST_CONFIG.replace('models = ["model-a"]\nfallbacks = []\npace_models = ["model-a"]',
+                                                  'models = ["cyber-model-x"]\nfallbacks = []\npace_models = []'))

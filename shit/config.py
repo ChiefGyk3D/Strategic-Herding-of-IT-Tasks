@@ -771,6 +771,8 @@ ROUTING_KEYS = frozenset(
         "pace_threshold",
         "tasks",
         "web_read_roles",
+        "live_host_roles",
+        "no_network_models",
     }
 )
 ROUTE_KEYS = frozenset({"models", "fallbacks", "pace_models", "evidence"})
@@ -823,6 +825,21 @@ def _check_routing(value):
         or len(set(roles)) != len(roles)
     ):
         raise rejected("routing: web-read roles must be unique lowercase slugs")
+    live_roles = value.get("live_host_roles", [])
+    if (
+        not isinstance(live_roles, list)
+        or len(live_roles) > _MAX_MODELS
+        or any(
+            not isinstance(role, str)
+            or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", role)
+            for role in live_roles
+        )
+        or len(set(live_roles)) != len(live_roles)
+    ):
+        raise rejected("routing: live-host roles must be unique lowercase slugs")
+    no_network = _check_model_list(value.get("no_network_models", []))
+    if any(name not in models for name in no_network):
+        raise rejected("routing: no-network model is not listed")
     tasks = value.get("tasks", {})
     if not isinstance(tasks, dict):
         raise rejected("routing: tasks must be a table")
@@ -842,6 +859,12 @@ def _check_routing(value):
         pace_models = _check_model_list(route.get("pace_models", []), **kw)
         if any(name not in models for name in primary + fallbacks + pace_models):
             raise rejected("routing: task model is not listed")
+        if task_class == "live-host" and not (primary + fallbacks + pace_models):
+            raise rejected("routing: live-host: the route is empty; no degraded mode")
+        if task_class == "live-host" and any(
+            name in no_network for name in primary + fallbacks + pace_models
+        ):
+            raise rejected("routing: live-host: the route lists a no-network model")
         evidence = route.get("evidence")
         if evidence is not None:
             _check_str(evidence)
@@ -868,6 +891,8 @@ def _check_routing(value):
         "pace_threshold": pace,
         "tasks": clean_tasks,
         "web_read_roles": roles,
+        "live_host_roles": live_roles,
+        "no_network_models": no_network,
     }
 
 
