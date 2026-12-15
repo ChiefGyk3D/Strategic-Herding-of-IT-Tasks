@@ -772,9 +772,8 @@ class LiveHostTests(unittest.TestCase):
         settings["routing"]["tasks"]["live-host"] = {
             "models": ["model-b"], "fallbacks": [], "pace_models": ["local-model"], "evidence": None}
         for pace in (None, 5):
-            with self.subTest(pace=pace):
-                with self.assertRaisesRegex(ContractError, "live-host: .*no-network"):
-                    routing.resolve(settings, "live-host", current_pace=pace, role="operator")
+            with self.subTest(pace=pace), self.assertRaisesRegex(ContractError, "live-host: .*no-network"):
+                routing.resolve(settings, "live-host", current_pace=pace, role="operator")
 
     def test_no_route_refuses_instead_of_any_model(self):
         text = LIVE_HOST_CONFIG.split("\n[routing.tasks.live-host]")[0]
