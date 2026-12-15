@@ -21,6 +21,7 @@ TASK_CLASSES = (
     "cheap-mechanical",
     "local-text",
     "web-read",
+    "live-host",
 )
 
 # The one place that names the classes where the operator-named cyber model may be used: security and
@@ -94,6 +95,23 @@ def _resolve_security(route, cyber, task_class, local_only):
     return {"models": [cyber], "ask_first": []}
 
 
+def _check_live_host(routing, route, role):
+    """The live-host class (network, live host or real install work) goes only to a worker with network access.
+    Every list the resolver could draw from, whatever the pace, is judged: a model the operator marked no-network
+    is refused, never silently skipped, and no degraded sentinel is ever returned. Returns the names a local-only
+    worker may receive: the route's own local models that are not marked no-network."""
+    roles = routing.get("live_host_roles", [])
+    if not roles or role not in roles:
+        raise rejected("routing: live-host: allowed roles: " + (", ".join(roles) or "none"))
+    if route is None:
+        raise rejected("routing: live-host: needs a configured route; no degraded mode")
+    blocked = routing.get("no_network_models", [])
+    rows = [n for key in ("models", "fallbacks", "pace_models") for n in route.get(key) or []]
+    if any(n in blocked for n in rows):
+        raise rejected("routing: live-host: the route lists a no-network model")
+    return [n for n in routing.get("local_models", []) if n in rows]
+
+
 def select_model(settings, task_class, model=None, *, current_pace=None, role=None):
     """The single launch-boundary check: run the resolver and return the model a launch may use, or None for
     'caller's choice'. A model the caller names must be the resolver's result; for a non-security class the
@@ -138,6 +156,10 @@ def resolve(settings, task_class, *, current_pace=None, local_only=False, role=N
             raise rejected("routing: web-read: allowed roles: " + (", ".join(roles) or "none"))
     route = routing.get("tasks", {}).get(task_class)
     local_models = routing.get("local_models", [])
+    if task_class == "live-host":
+        local_models = _check_live_host(routing, route, role)
+        if local_only and not [n for n in local_models if not same_model(n, routing.get("cyber_model") or "")]:
+            raise rejected("routing: live-host: a local-only worker has no network-capable route")
     gated = routing.get("gated_models", {})
     cyber = routing.get("cyber_model")
     if cyber_allowed(task_class):

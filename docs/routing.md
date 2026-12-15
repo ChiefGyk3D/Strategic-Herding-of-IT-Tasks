@@ -81,10 +81,10 @@ Every name used by `models`, `fallbacks`, `pace_models`, `local_models`, `cyber_
 must occur in `routing.models`. Lists are ordered. Duplicate names, unknown keys or classes, unlisted names,
 and invalid types are refused.
 
-The fifteen recognized task classes are `public-voice`, `internal-text`, `implementer-well-specified`,
+The sixteen recognized task classes are `public-voice`, `internal-text`, `implementer-well-specified`,
 `implementer-ambiguous`, `review-non-security`, `security-review`, `adversarial-security-review`,
 `security-findings-report`, `security-handoff`, `security-remediation-advice`, `design-and-judgment`, `lead`,
-`cheap-mechanical`, `local-text`, and `web-read`.
+`cheap-mechanical`, `local-text`, `web-read`, and `live-host`.
 
 The optional `evidence` value is free text retained with the row. Suggested vocabulary is:
 
@@ -100,6 +100,30 @@ Configure `web_read_roles = ["researcher"]` in `[routing]` to allow named read-o
 `web-read`; the default empty list refuses every role. Define a `[routing.tasks.web-read]` route using
 general models, including any pace choices. The configured cyber model is excluded in every mode.
 The role is an operator assertion, not a permissions or network access control.
+
+## Live-host class
+
+Some workers run in a sandbox with no network by default. Work that needs the network, a live host or a real
+install is the `live-host` class and must reach a worker that has network access. Everything is operator
+configuration; SHIT names no provider:
+
+```toml
+[routing]
+no_network_models = ["model-b", "local-model"]  # workers with no network; each must be in models
+live_host_roles = ["operator"]                   # roles allowed to use live-host; empty refuses every role
+
+[routing.tasks.live-host]
+models = ["model-a"]
+fallbacks = []
+pace_models = ["model-a"]   # the route per pace mode
+```
+
+The resolver judges `models`, `fallbacks` and `pace_models` together, so the class never reaches a no-network
+worker in any pace mode. A route that lists a no-network model is refused when the configuration loads and again
+by `resolve`, with an error naming `live-host`. With no route the class is refused (never the `any-model`
+degraded result), and a local-only worker receives only a configured local model that is in the route and not
+marked no-network. Pass `role=` as for `web-read`. The role is an operator assertion, not an access control.
+The class name is fixed at `live-host`.
 
 ## Resolution
 
