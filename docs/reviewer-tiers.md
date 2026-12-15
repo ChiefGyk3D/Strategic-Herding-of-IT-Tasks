@@ -1,6 +1,21 @@
 # Reviewer Providers and Tiers
 
-**Status:** design note for issue #88. Nothing in this document is implemented.
+**Status:** design note for issue #88, partly implemented. The implemented parts are listed below; everything else in this document is future work and is not implemented.
+
+Implemented today:
+
+- Tier confinement and refusal in `shit/routing.py`. A security class (`security-review`, `adversarial-security-review`, `security-findings-report`, `security-handoff`, `security-remediation-advice`) is served only by the exact configured cyber model. With no cyber model, no matching route, or a local-only worker, the resolver refuses with exit 3. There is no fallback to another model or tier. Other classes exclude the cyber model.
+- The launch-boundary model check (`select_model`). For a security class it accepts only the configured cyber model. For other classes it accepts a model the resolver returned, or any caller-supplied model when the class resolves to the `any-model` sentinel, and it always refuses the cyber model there.
+- An optional local model, selected through the routing configuration for non-security classes.
+
+Not implemented (the design below):
+
+- Provider quorum, availability probes, and the adapter probe interface.
+- The reviewer table and the machine-readable review summary in reports.
+- Reviewer independence rules (implementer versus reviewer provider).
+- The `[providers]` configuration and the merge-gate hook for adversarial review.
+
+Policy decision (2026-12-14): when the authorized review tier is unavailable, security review is refused with a visible outcome. The resolver raises a refusal (exit 3) whose message names the class and the reason; the dispatch path holds the task with the fixed reason `routing-refused` and does not copy the detailed message into the queue. There is no default-tier fallback and no labeled downgrade. Sections below that once described a default-tier fallback now describe refusal.
 
 ## Contents
 
@@ -21,7 +36,7 @@
 
 - Run adversarial review only when its configured provider quorum is available. The default quorum requires both `claude` and `openai`, with at least two distinct provider kinds.
 - Make an incomplete review unmistakable. Every report lists every requested reviewer, whether it ran, and why it did not run.
-- Use the cyber-program tier only when the team configured it and a cheap, read-only probe proves it available to the current user. Otherwise, run the provider at its configured default tier and label that tier.
+- Run security review only at the configured authorized (cyber-program) tier, proven available to the current user by a cheap, read-only probe. If the tier is not configured or not proven, refuse that review with a visible reason. Never run it at a default tier.
 - Assign named providers to implementer, reviewer, and adversarial roles through TOML. Adding a provider requires an adapter and configuration, not a new branch in the core.
 - Preserve the existing rules for bounded input, argument arrays, minimal environments, read-only review permissions, fixed messages, human approval, and untrusted model output.
 - Fail the merge gate when a required review did not meet its policy. Absence is evidence, not success.
@@ -42,16 +57,16 @@ The core works with provider instance names. It asks an adapter for a bounded av
 An adapter adds these provider-neutral operations to the current `prepare`, `parse_output`, and `info` interface:
 
 1. `probe_default()` reports whether the executable, authentication, and no-cost readiness checks pass.
-2. `probe_cyber_program()` reports whether the optional tier is available to the current user without an inference call.
+2. `probe_cyber_program()` reports whether the authorized tier is available to the current user without an inference call.
 3. `prepare_role(role, tier, brief)` returns an argument array, standard input, permissions, allowed environment names, and a timeout. Review roles remain read-only.
 
 Probe results use a closed set: `available`, `not_configured`, `not_installed`, `not_authenticated`, `rate_limited`, and `probe_failed`. A result contains no raw subprocess output, account identifier, credential, or provider response. The detailed diagnostic stays in the confined log. Unknown results become `probe_failed`.
 
 The core first expands the role's ordered provider names, probes each once for that review attempt, and selects the tier:
 
-- If `cyber_program = true` and the cyber-program probe returns `available`, use `cyber-program`.
-- Otherwise, if the default probe returns `available`, use `default` and report why the optional tier was not selected.
-- Otherwise, the provider is absent and its fixed reason appears in the report.
+- For a security review, if `cyber_program = true` and the cyber-program probe returns `available`, use `cyber-program`.
+- Otherwise the provider is absent for that review and its fixed reason appears in the report. The default tier is never substituted for a security review.
+- The default probe and `default` tier apply only to roles that are not security review (for example, an implementer).
 
 For adversarial review, the core then checks both `required_provider_kinds` and `minimum_distinct_provider_kinds`. It starts no adversarial reviewer unless the complete quorum is available. This all-or-nothing start avoids presenting one provider's output as partial completion of a two-provider control. Regular review does not use the adversarial quorum.
 
@@ -82,7 +97,7 @@ adapter = "claude"
 local = false
 default_model = "<team-selected model>"
 cyber_program = false
-# Required only when cyber_program is true.
+# Required for security review; without it that review is refused.
 # cyber_program_model = "<team-selected model>"
 
 [providers.openai-main]
@@ -150,13 +165,13 @@ The exact command and response parser belong to the adapter and must be pinned t
 
 ## Degraded modes
 
-In this table, C is an available configured Claude provider and O is an available configured OpenAI provider. A provider is available at either its cyber-program tier or its default tier. The tier affects labeling, not whether it counts toward the default quorum.
+In this table, C is an available configured Claude provider and O is an available configured OpenAI provider. For security review, a provider is available only at its cyber-program tier. A provider without that tier is absent from the quorum.
 
 | Available configured providers | Implementer run | Regular review run | Adversarial review run | Required report text | May the adversarial merge gate pass? |
 |---|---|---|---|---|---|
 | C and O, both quorum rules met | Assigned available provider | Assigned available reviewer | Both run | Each reviewer and selected tier; `adversarial review: complete` only if both finish validly | Yes, if both valid reviews pass policy |
 | C and O, cyber-program available to both | Assigned available provider | Assigned available reviewer | Both run at cyber-program tier when configured | Each row says `cyber-program` | Yes, if both valid reviews pass policy |
-| C and O, cyber-program unavailable to one or both | Assigned available provider | Assigned available reviewer | Both run at default tier where needed | Each fallback row says `default` and gives the tier absence reason | Yes, if both valid reviews pass policy |
+| C and O, cyber-program unavailable to one or both | Assigned available provider | Assigned available reviewer | None; security review is refused | Each unavailable row gives the tier absence reason; `adversarial review: refused, authorized tier unavailable` | No |
 | C only | C if assigned | C if assigned | None | O row gives its absence reason; `adversarial review: incomplete, quorum not met` | No |
 | O only | O if assigned | O if assigned | None | C row gives its absence reason; `adversarial review: incomplete, quorum not met` | No |
 | Other kinds meet the configured replacement quorum | Assigned available provider | Assigned available reviewer | Configured quorum runs | Rows name every provider and tier; report names the non-default quorum policy | Yes, if every configured rule is met |
@@ -179,7 +194,7 @@ QUORUM: required kinds=claude,openai; minimum distinct=2; observed distinct=2
 MERGE GATE: pass | fail | not-applicable
 
 | Requested reviewer | Kind | Role | Requested tier | Selected tier | Ran | Result or absence reason |
-| claude-main | claude | adversarial | cyber-program | default | yes | pass; probe failed for optional tier |
+| claude-main | claude | adversarial | cyber-program | none | no | probe failed |
 | openai-main | openai | adversarial | cyber-program | cyber-program | yes | pass |
 ```
 
@@ -196,8 +211,8 @@ The report records the configured policy, selected tier, adapter name, exact mod
 | Provider dies or times out before returning a valid review | Stop that provider, mark `started, review failed`, retain other finished findings, do not replace it with an unrequested provider, and do not retry automatically. | Fail when the review is required. |
 | Provider returns controls, bidirectional text, an oversized answer, instructions to waive policy, or malformed report data | Treat it as hostile untrusted output, reject it under the existing text and size contracts, record only the fixed failure reason, and keep raw diagnostics confined. | Fail when the review is required. |
 | Probe says available but launch fails | Record the probe result and `started, review failed`; return tool-unavailable behavior for the attempt. | Fail when the review is required. |
-| Probe says tier available but the provider rejects that tier | Do not silently rerun at default tier. Mark the requested reviewer failed. A new attempt may probe again and select default if the tier then reports unavailable. | Fail when the review is required. |
-| Probe times out, is ambiguous, or its parser breaks | Mark `probe failed`. The optional cyber-program tier falls back to a proven default tier. If default availability is also unproven, the provider is absent. | Depends on whether the remaining eligible providers meet the complete quorum. |
+| Probe says tier available but the provider rejects that tier | Do not rerun at default tier. Mark the requested reviewer failed. A new attempt may probe again; if the tier reports unavailable, the review is refused. | Fail when the review is required. |
+| Probe times out, is ambiguous, or its parser breaks | Mark `probe failed`. The provider is absent for security review. There is no fallback to a default tier. | Depends on whether the remaining eligible providers meet the complete quorum. |
 | Provider becomes rate-limited after the probe | Mark `started, review failed` rather than silently substituting another provider. | Fail when the review is required. |
 | Two reviewers disagree | Preserve both findings and mark the review complete but not passed. A human resolves the disagreement. | Fail until policy and the human decision allow progress. |
 | Report writer or merge hook cannot verify the summary | Make no success claim and fail closed with exit code 8. | Fail. |
@@ -208,7 +223,7 @@ The sibling owner-specific project requires the cyber-program tier for security 
 
 | Property | Sibling behavior | This edition's behavior | Configuration switch | Default | Risk of changing it |
 |---|---|---|---|---|---|
-| Cyber-program tier | Mandatory for security review | Optional; selected only when configured and proven available, otherwise the default tier is labeled and allowed | Provider `cyber_program` | `false` | Default-tier models may have weaker security-research capability or stricter content limits. |
+| Cyber-program tier | Mandatory for security review | Required for security review; when unavailable the review is refused, with no default-tier fallback | Provider `cyber_program` | `false` | A team that wants default-tier security review must change the policy in code; configuration cannot enable it. |
 | Provider quorum | Requires its fixed approved security-review providers | Provider kinds and minimum distinct count are configurable; defaults still require Claude and OpenAI | `required_provider_kinds`, `minimum_distinct_provider_kinds` | Claude and OpenAI; 2 | A smaller or correlated quorum reduces independent review. |
 | Local adversarial model | Not accepted for security review | Refused by default, with an explicit team opt-in | `allow_local` | `false` | Hostile input or output can attack a less isolated local serving stack, and model quality may be unknown. |
 | Merge enforcement | Missing required security review blocks progress | Same by default, but a team can make adversarial review advisory | `required_for_merge` | `true` | Advisory review can be ignored while findings or missing reviewers remain. |
@@ -229,14 +244,14 @@ The implementation starts with these tests. Requirement numbers refer to issue #
 | `test_adversarial_starts_only_after_complete_probe_quorum` | No adversarial subprocess starts until all quorum probes succeed. | 1 |
 | `test_cyber_program_requires_config_and_positive_probe` | Tier is selected only when both conditions hold. | 2 |
 | `test_cyber_probe_is_read_only_bounded_and_non_billable` | Probe has no prompt, inference request, login, write, or deadline above the hard bound. | 2 |
-| `test_cyber_probe_failure_falls_back_to_labeled_default` | A proven default tier runs and the report labels the fallback. | 2 |
-| `test_default_tier_adversarial_review_can_complete` | Teams without optional access still receive a labeled two-provider review. | 2 |
+| `test_cyber_probe_failure_refuses_security_review` | An unavailable authorized tier refuses the review with a visible reason and starts no default-tier run. | 2 |
+| `test_default_tier_never_serves_security_review` | A proven default tier cannot satisfy a security review or the quorum. | 2 |
 | `test_report_has_every_requested_reviewer_and_absence_reason` | All requested names appear for each fixed absence result. | 3 |
 | `test_no_silent_substitution_or_retry` | Mid-review death does not invoke an unrequested provider or default-tier retry. | 3 |
 | `test_role_assignments_use_named_provider_instances` | Implementer, reviewer, and adversarial roles resolve through the same provider registry. | 4 |
 | `test_local_adversarial_requires_explicit_opt_in` | Local is allowed for other roles and refused for adversarial by default. | 4 |
 | `test_hostile_reviewer_output_cannot_change_policy_or_approval` | Hostile text is rejected and cannot alter quorum, gate, or lifecycle. | 4 |
-| `test_variation_defaults_match_portable_policy` | Optional tier, two-provider quorum, merge gate, and local refusal have the documented defaults. | 5 |
+| `test_variation_defaults_match_portable_policy` | Required tier for security review, two-provider quorum, merge gate, and local refusal have the documented defaults. | 5 |
 | `test_invalid_reviewer_configuration_exit_codes` | Every schema error maps to 3 and oversize maps to 7. | 1, 2, 4 |
 | `test_required_incomplete_review_fails_hook_closed` | Missing, failed, or unverifiable required review maps to exit 8. | 1, 3 |
 | `test_probe_lie_becomes_incomplete_review` | Successful probe followed by launch failure never yields completion. | 2, 3 |
@@ -259,4 +274,4 @@ Each stage is a separate issue and pull request. Stage 2 must pin each real prob
 1. **Should `required_for_merge` be configurable?** Recommended: keep the switch for enterprise policy flexibility, default it to `true`, and require the report to show when it is disabled.
 2. **Should a failed adversarial attempt retry automatically?** Recommended: no. A new explicit attempt should re-probe, preventing duplicate paid work and silent tier changes.
 3. **Should regular review require a distinct provider from the implementer?** Recommended: yes in the implementation design, with a validation rule when regular review is required. Independence is weakened when the same provider implements and reviews.
-4. **What exact no-cost metadata operation should each first-party adapter use?** Recommended: accept an adapter only after its operation is verified against dated provider documentation and a fixture proves it sends no prompt. If no such operation exists, report the optional tier as unavailable.
+4. **What exact no-cost metadata operation should each first-party adapter use?** Recommended: accept an adapter only after its operation is verified against dated provider documentation and a fixture proves it sends no prompt. If no such operation exists, report the tier as unavailable and refuse the security review.

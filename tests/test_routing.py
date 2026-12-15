@@ -457,6 +457,23 @@ class CyberTierGateTests(unittest.TestCase):
                         routing.resolve(settings, name, local_only=local_only, role="researcher")
                     self.assertEqual(caught.exception.code, 3)
 
+    def test_security_class_without_configured_cyber_model_is_refused_at_resolve(self):
+        text = ROUTING_CONFIG.replace('cyber_model = "cyber-model-x"\n', "").replace(
+            '[routing.tasks.adversarial-security-review]\nmodels = ["cyber-model-x"]\n', "")
+        settings = config.parse(text)
+        self.assertIsNone(settings["routing"]["cyber_model"])
+        for name in SECURITY:
+            with self.subTest(task_class=name):
+                for call in (
+                    lambda n=name: routing.resolve(settings, n),
+                    lambda n=name: routing.select_model(settings, n, "model-a"),
+                ):
+                    with self.assertRaises(ContractError) as caught:
+                        call()
+                    self.assertEqual(caught.exception.code, 3)
+                    self.assertIn(name, str(caught.exception))
+                    self.assertIn("needs the exact cyber model", str(caught.exception))
+
     def test_one_provider_config_without_cyber_model_still_works(self):
         text = ROUTING_CONFIG.replace('cyber_model = "cyber-model-x"\n', "").replace(
             '[routing.tasks.adversarial-security-review]\nmodels = ["cyber-model-x"]\n', "")
