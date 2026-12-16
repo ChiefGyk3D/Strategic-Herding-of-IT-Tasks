@@ -12,7 +12,18 @@ import re
 import secrets
 import sys
 
-from . import _cli, adapters, backend, brief, config, project, records, store_tasks
+from . import (
+    _cli,
+    adapters,
+    backend,
+    brief,
+    config,
+    dispatch_check,
+    project,
+    records,
+    routing,
+    store_tasks,
+)
 from ._text import decode, read_bounded
 from .errors import OK, REJECTED, USAGE, ContractError, ShitError
 
@@ -35,6 +46,27 @@ def resolve_plan(project, task_id, adapter, overrides, task_class=None, settings
         settings=settings,
         task_class=task_class,
     )
+    if settings.get("dispatch_check", {}).get("enforce_on_run"):
+        fields = brief.parse(text)
+        selected_model = fields.get("model")
+        if task_class is not None:
+            routed = routing.select_model(
+                settings, task_class, selected_model, role=fields["role"]
+            )
+            if routed is not None:
+                selected_model = routed
+        verdict = dispatch_check.check_brief(
+            adapter,
+            selected_model,
+            text,
+            kind=fields.get("role"),
+            settings=settings,
+            project=project,
+        )
+        if not verdict.allowed:
+            raise ContractError(
+                REJECTED, "dispatch-check: " + "; ".join(verdict.reasons)
+            )
     return adapters.Plan(
         plan.adapter,
         plan.prompt,

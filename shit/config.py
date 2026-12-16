@@ -23,9 +23,31 @@ import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from shit import backend_name, routing
+from shit import adapters, backend_name, routing
 from shit._text import check_size, check_text, decode, has_placeholder, read_bounded
 from shit.errors import ContractError, rejected
+
+_DC_ISSUE_LOOKUPS = ("store", "file", "pattern_only")
+_DC_MAX_PATTERNS = 16
+_DC_MAX_SLUGS = 32
+_DC_MAX_SECURITY_KINDS = 16
+_DC_MAX_MODEL_CHARS = 200
+_DC_MAX_BRIEF_BYTES = 262144
+_DC_BUILTIN_ISSUE_PATTERNS = frozenset({"task_id", "github", "hash", "jira"})
+_DC_PREFIX_PATTERN = re.compile(r"prefix:[A-Za-z0-9][A-Za-z0-9._/#-]{0,31}")
+_DC_DEFAULT_ISSUE_PATTERNS = ("task_id",)
+
+
+def validate_issue_pattern(pattern):
+    """Validate a provably linear-time issue matcher: a named built-in or `prefix:<PREFIX>`."""
+    if type(pattern) is not str:
+        raise rejected("dispatch_check: invalid issue pattern")
+    if pattern in _DC_BUILTIN_ISSUE_PATTERNS:
+        return pattern
+    if _DC_PREFIX_PATTERN.fullmatch(pattern):
+        return pattern
+    raise rejected("dispatch_check: invalid issue pattern")
+
 
 SETUP_INSTALLERS = frozenset(
     {"apt", "apt-get", "aptitude", "dnf", "yum", "zypper", "apk"}
@@ -256,6 +278,25 @@ SCHEMA = {
         "allow_markup": "bool",
         "on_reject": "model_reject_mode",
     },
+    "dispatch_check": {
+        "clients": "dc_slugs",
+        "worker_kinds": "dc_slugs",
+        "require_kind": "bool",
+        "security_kinds": "dc_slugs_opt",
+        "require_model": "bool",
+        "allowed_models": "dc_allowed_models",
+        "denied_models": "dc_model_list",
+        "require_issue_ref": "bool",
+        "issue_patterns": "dc_issue_patterns",
+        "issue_ref_header_lines": "dc_header_lines",
+        "issue_lookup": "dc_issue_lookup",
+        "issue_file": "dc_issue_file",
+        "max_brief_bytes": "dc_brief_bytes",
+        "privacy_scan": "bool",
+        "require_capabilities": "dc_require_capabilities",
+        "strict_brief_format": "bool",
+        "enforce_on_run": "bool",
+    },
 }
 REQUIRED = {
     "": ["schema_version"],
@@ -368,6 +409,31 @@ DEFAULTS = {
         "allow_links": False,
         "allow_markup": False,
         "on_reject": "block",
+    },
+    "dispatch_check": {
+        "clients": adapters.names(),
+        "worker_kinds": [
+            "implementer",
+            "reviewer",
+            "researcher",
+            "planner",
+            "security",
+            "transcriber",
+        ],
+        "require_kind": False,
+        "security_kinds": ["security"],
+        "require_model": True,
+        "allowed_models": {},
+        "denied_models": [],
+        "require_issue_ref": True,
+        "issue_patterns": list(_DC_DEFAULT_ISSUE_PATTERNS),
+        "issue_ref_header_lines": 5,
+        "issue_lookup": "store",
+        "max_brief_bytes": 65536,
+        "privacy_scan": True,
+        "require_capabilities": {},
+        "strict_brief_format": False,
+        "enforce_on_run": False,
     },
 }
 
@@ -696,6 +762,104 @@ def _check_value(kind, value):
         if value not in _MODEL_REJECT_MODES:
             raise rejected("model_output: on_reject must be block or flag")
         return value
+    if kind in ("dc_slugs", "dc_slugs_opt"):
+        limit = _DC_MAX_SLUGS if kind == "dc_slugs" else _DC_MAX_SECURITY_KINDS
+        allow_empty = kind == "dc_slugs_opt"
+        if (
+            type(value) is not list
+            or len(value) > limit
+            or (not allow_empty and not value)
+        ):
+            raise rejected("dispatch_check: invalid slug list")
+        for item in value:
+            if type(item) is not str or not _SLUG.fullmatch(item):
+                raise rejected("dispatch_check: invalid slug")
+        if len(set(value)) != len(value):
+            raise rejected("dispatch_check: duplicate slug")
+        return list(value)
+    if kind == "dc_model_list":
+        if type(value) is not list or len(value) > _MAX_MODELS:
+            raise rejected("dispatch_check: invalid model list")
+        for item in value:
+            if type(item) is not str or len(item) > _DC_MAX_MODEL_CHARS:
+                raise rejected("dispatch_check: invalid model name")
+            _check_str(item)
+            if item in routing.SENTINELS:
+                raise rejected("dispatch_check: model name is reserved")
+        if len(set(value)) != len(value):
+            raise rejected("dispatch_check: duplicate model name")
+        return list(value)
+    if kind == "dc_allowed_models":
+        if type(value) is not dict or len(value) > _DC_MAX_SLUGS:
+            raise rejected("dispatch_check: allowed_models must be a table")
+        clean_allowed = {}
+        for scope, names in value.items():
+            if type(scope) is not str or (scope != "*" and not _SLUG.fullmatch(scope)):
+                raise rejected("dispatch_check: invalid allowed_models key")
+            if type(names) is not list or not 1 <= len(names) <= _MAX_MODELS:
+                raise rejected("dispatch_check: invalid model list")
+            for item in names:
+                if type(item) is not str or len(item) > _DC_MAX_MODEL_CHARS:
+                    raise rejected("dispatch_check: invalid model name")
+                _check_str(item)
+                if item in routing.SENTINELS:
+                    raise rejected("dispatch_check: model name is reserved")
+            if len(set(names)) != len(names):
+                raise rejected("dispatch_check: duplicate model name")
+            clean_allowed[scope] = list(names)
+        return clean_allowed
+    if kind == "dc_issue_patterns":
+        if type(value) is not list or not 1 <= len(value) <= _DC_MAX_PATTERNS:
+            raise rejected("dispatch_check: issue_patterns must be a non-empty list")
+        clean_patterns = [validate_issue_pattern(item) for item in value]
+        if len(set(clean_patterns)) != len(clean_patterns):
+            raise rejected("dispatch_check: duplicate issue pattern")
+        return clean_patterns
+    if kind == "dc_header_lines":
+        if type(value) is not int or not 0 <= value <= 50:
+            raise rejected(
+                "dispatch_check: issue_ref_header_lines must be an integer from 0 to 50"
+            )
+        return value
+    if kind == "dc_issue_lookup":
+        if type(value) is not str or value not in _DC_ISSUE_LOOKUPS:
+            raise rejected(
+                "dispatch_check: issue_lookup must be store, file or pattern_only"
+            )
+        return value
+    if kind == "dc_issue_file":
+        if (
+            type(value) is not str
+            or not _LOG.fullmatch(value)
+            or ".." in value.split("/")
+        ):
+            raise rejected("dispatch_check: issue_file must stay under .shit")
+        return value
+    if kind == "dc_brief_bytes":
+        if type(value) is not int or not 1 <= value <= _DC_MAX_BRIEF_BYTES:
+            raise rejected(
+                "dispatch_check: max_brief_bytes must be an integer from 1 to 262144"
+            )
+        return value
+    if kind == "dc_require_capabilities":
+        if type(value) is not dict or len(value) > _DC_MAX_SLUGS:
+            raise rejected("dispatch_check: require_capabilities must be a table")
+        valid_controls = frozenset(adapters.CONTROLS)
+        clean_caps = {}
+        for scope, controls in value.items():
+            if type(scope) is not str or (scope != "*" and not _SLUG.fullmatch(scope)):
+                raise rejected("dispatch_check: invalid require_capabilities key")
+            if type(controls) is not list or not 1 <= len(controls) <= len(
+                adapters.CONTROLS
+            ):
+                raise rejected("dispatch_check: invalid required capability list")
+            for control in controls:
+                if type(control) is not str or control not in valid_controls:
+                    raise rejected("dispatch_check: unknown control capability")
+            if len(set(controls)) != len(controls):
+                raise rejected("dispatch_check: duplicate control capability")
+            clean_caps[scope] = list(controls)
+        return clean_caps
     if kind == "backend":
         if value not in _BACKENDS:
             raise rejected("store: backend is not recognized")
@@ -1064,7 +1228,16 @@ def parse(text, *, dispatch_defaults=True):
                     and key in ("limit", "max_seconds")
                     and not dispatch_defaults
                 ):
-                    clean[key] = DEFAULTS[table][key]
+                    default_val = DEFAULTS[table][key]
+                    if isinstance(default_val, list):
+                        clean[key] = list(default_val)
+                    elif isinstance(default_val, dict):
+                        clean[key] = {
+                            k: list(v) if isinstance(v, list) else v
+                            for k, v in default_val.items()
+                        }
+                    else:
+                        clean[key] = default_val
                 continue
             clean[key] = _check_value(kind, section[key])
         if table == "":
@@ -1127,6 +1300,21 @@ def parse(text, *, dispatch_defaults=True):
     thresholds = [pace[k + "_threshold"] for k in ("shift", "lean", "hard", "lockdown")]
     if thresholds != sorted(thresholds) or len(set(thresholds)) != 4:
         raise rejected("pace_guard: thresholds must increase")
+    dc = out["dispatch_check"]
+    if dc["issue_lookup"] == "file" and "issue_file" not in dc:
+        raise rejected(
+            "dispatch_check: issue_file is required when issue_lookup is file"
+        )
+    allowed_model_scopes = {"*", *dc["clients"], *dc["worker_kinds"]}
+    if any(scope not in allowed_model_scopes for scope in dc["allowed_models"]):
+        raise rejected(
+            "dispatch_check: allowed_models key must be *, a client, or a worker kind"
+        )
+    cap_scopes = {"*", *dc["worker_kinds"]}
+    if any(scope not in cap_scopes for scope in dc["require_capabilities"]):
+        raise rejected(
+            "dispatch_check: require_capabilities key must be * or a worker kind"
+        )
     out["queue_providers"] = _check_queue_providers(raw.get("queue_providers", {}))
     out["secrets"] = _check_secrets(raw.get("secrets", {}))
     out["routing"] = _check_routing(raw.get("routing", {}))

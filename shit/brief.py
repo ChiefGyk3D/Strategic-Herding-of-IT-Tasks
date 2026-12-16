@@ -14,7 +14,13 @@ code (docs/exit-codes.md) and never echo the rejected value.
 
 import re
 
-from shit._text import check_size, check_text, decode, read_bounded
+from shit._text import (
+    check_size,
+    check_text,
+    decode,
+    read_bounded,
+    strip_html_comments,
+)
 from shit._text import check_value as _check_value
 from shit.errors import INPUT_LIMIT, ContractError, rejected
 
@@ -114,9 +120,9 @@ def parse(text):
         raise rejected("input must be text")
     check_size(text, MAX_BYTES)
     check_text(text)
-    if "<!--" in re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL):
+    text = strip_html_comments(text)
+    if text is None:
         raise rejected("unterminated comment")
-    text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
     raw = {}
     fenced = False
     for line in text.split("\n"):
