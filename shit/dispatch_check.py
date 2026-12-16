@@ -14,6 +14,7 @@ exception messages.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import re
 import stat
@@ -22,7 +23,7 @@ from dataclasses import dataclass
 
 from . import adapters, backend, brief, config, privacy, records, routing
 from ._text import check_text, decode, strip_html_comments
-from .errors import ContractError, ShitError
+from .errors import PRECONDITION, ContractError, ShitError
 
 ALLOW_EXIT = 0
 DENY_EXIT = 2
@@ -58,6 +59,7 @@ class Result:
 
     allowed: bool
     reasons: tuple[str, ...]
+    brief_sha256: str = ""
 
 
 class FileCheckError(Exception):
@@ -517,14 +519,18 @@ def _verify_issue_refs_store(refs: list[str], proj) -> str | None:
     except (ShitError, ContractError, OSError, ValueError):
         return "project store could not be resolved for issue lookup"
     for ref in refs:
+        if not _is_slug(ref):
+            continue
         try:
             task = selected.tasks.get_task(
                 proj, ref, busy_timeout_ms=selected.busy_timeout_ms
             )
-        except ShitError:
-            continue
+        except ShitError as exc:
+            if exc.code == PRECONDITION:
+                continue
+            return "issue tracker lookup failed"
         except Exception:  # noqa: BLE001 - fail closed on unexpected store failure
-            return "project store lookup failed"
+            return "issue tracker lookup failed"
         if type(task) is dict and task.get("state") != "closed":
             return None
     return "issue reference not found or closed in project store"
@@ -711,10 +717,12 @@ def check_brief(
                 valid_client, valid_kind, policy, capability_overrides, reasons
             )
 
+        brief_sha256 = ""
         if type(text) is not str:
             reasons.append("brief must be text")
         else:
-            if len(text.encode("utf-8", "surrogatepass")) > policy["max_brief_bytes"]:
+            raw_bytes = text.encode("utf-8", "surrogatepass")
+            if len(raw_bytes) > policy["max_brief_bytes"]:
                 reasons.append("brief file exceeds size limit")
             else:
                 normalized = _check_brief_characters(text)
@@ -723,6 +731,10 @@ def check_brief(
                 elif not normalized.strip():
                     reasons.append("brief is empty")
                 else:
+                    try:
+                        brief_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    except UnicodeEncodeError:
+                        reasons.append("brief file is not valid UTF-8")
                     if policy["strict_brief_format"]:
                         try:
                             brief.parse(text)
@@ -790,7 +802,7 @@ def check_brief(
                                 reasons.append("unsupported issue lookup mode")
 
         clean_reasons = tuple(dict.fromkeys(sanitize_reason(r) for r in reasons))
-        return Result(len(clean_reasons) == 0, clean_reasons)
+        return Result(len(clean_reasons) == 0, clean_reasons, brief_sha256=brief_sha256)
     except Exception as exc:  # noqa: BLE001 - fail closed on any unexpected failure
         return Result(
             False,

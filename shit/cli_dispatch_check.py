@@ -65,10 +65,12 @@ def _build_parser():
 
 def _emit(result: dispatch_check.Result, *, as_json: bool, out, err) -> int:
     if as_json:
-        payload = {
+        payload: dict[str, object] = {
             "allowed": result.allowed,
             "reasons": list(result.reasons),
         }
+        if result.brief_sha256:
+            payload["brief_sha256"] = result.brief_sha256
         print(json.dumps(payload, ensure_ascii=True), file=out)
     elif not result.allowed:
         for reason in result.reasons:

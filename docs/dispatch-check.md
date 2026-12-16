@@ -8,15 +8,19 @@
 shit dispatch-check --client NAME --brief-file FILE [--model MODEL] [--kind KIND] [--config FILE] [--json]
 ```
 
-Call it in every worker launcher before spawning the target client:
+Call it in a worker launcher before spawning the target client, binding the checked brief bytes by SHA-256 to eliminate check-then-use (TOCTOU) races:
 
 ```sh
-shit dispatch-check \
+verdict=$(shit dispatch-check \
   --client codex \
   --brief-file brief.md \
   --model MODEL_ID \
-  --kind implementer || exit 2
+  --kind implementer \
+  --json) || exit 2
+# Verify the exact brief bytes handed to the worker match verdict["brief_sha256"].
 ```
+
+Alternatively, enable `[dispatch_check] enforce_on_run = true` in `config.toml` so `shit run` checks the exact in-memory brief bytes inside the same process before exporting a plan (zero TOCTOU).
 
 For machine-readable output, pass `--json`:
 
@@ -24,7 +28,7 @@ For machine-readable output, pass `--json`:
 shit dispatch-check --client claude --brief-file brief.md --model MODEL_ID --json
 ```
 
-Output is one JSON object on standard output: `{"allowed": true, "reasons": []}` or `{"allowed": false, "reasons": ["..."]}`. Without `--json`, allowed invocations exit 0 silently and denied invocations print one fixed or sanitized single-line `dispatch-check: <reason>` message per reason to standard error.
+Output is one JSON object on standard output: `{"allowed": true, "reasons": [], "brief_sha256": "<64-hex>"}` or `{"allowed": false, "reasons": ["..."]}` (including `"brief_sha256"` whenever the brief file was read and valid UTF-8, and omitting it when the file could not be read). Without `--json`, allowed invocations exit 0 silently and denied invocations print one fixed or sanitized single-line `dispatch-check: <reason>` message per reason to standard error.
 
 ## Exit codes
 
@@ -44,7 +48,7 @@ Key capabilities:
 - **Clients and worker kinds**: defaults to the registered adapter names (`antigravity`, `claude`, `codex`, `copilot`, `prompt`) and default worker kinds (`implementer`, `reviewer`, `researcher`, `planner`, `security`, `transcriber`). Both lists are fully configurable.
 - **Brief role/class binding and cyber-tier isolation**: visible `role:` and `class:`/`task_class:` headers in the brief are always inspected (even when `strict_brief_format` is `false`). Any declared `role:` or `class:` must agree with `--kind`. Whenever `--kind` is in `security_kinds` or `--model` matches a configured `[routing] cyber_model`, the brief itself must explicitly declare a security role or security class and agree with `--kind`, preventing an ordinary `role: implementer` or unlabeled brief from being dispatched with a cyber model.
 - **Model policy**: `require_model` defaults to `true`. Configure `allowed_models` globally (`"*"`), per client, or per worker kind (exact case-sensitive match on the allow side), and `denied_models` (case/Unicode/punctuation-folded match on the deny side). When `[routing] cyber_model` is configured, any model folding to it is refused unless `--kind` is in `security_kinds`, the brief declares a matching security role/class, and the model matches the exact configured cyber model ID.
-- **Linear-time issue matchers and tracker lookup**: `require_issue_ref` defaults to `true` and checks the first `issue_ref_header_lines` non-blank lines outside HTML comments and fenced code blocks using provably linear-time matchers (`task_id`, `github`, `hash`, `jira`, or fixed-prefix templates `prefix:<PREFIX>`). Arbitrary user regular expressions are not accepted, eliminating ReDoS by construction. `issue_lookup` defaults to `"store"`, which verifies that an extracted reference exists and is not closed in the project `.shit/` store. Set `issue_lookup = "file"` with `issue_file` to verify against a confined `.shit/` JSON snapshot (`{"open": [...]}`). Opt-in `issue_lookup = "pattern_only"` checks reference syntax only without tracker verification and is never the default. Python callers can also supply an in-process `issue_lookup` callable to `shit.dispatch_check.check_brief` (lookup-supplied free-text reasons are discarded and replaced with fixed reason strings).
+- **Linear-time issue matchers and tracker lookup**: `require_issue_ref` defaults to `true` and checks the first `issue_ref_header_lines` non-blank lines outside HTML comments and fenced code blocks using provably linear-time matchers (`task_id`, `github`, `hash`, `jira`, or fixed-prefix templates `prefix:<PREFIX>`). Arbitrary user regular expressions are not accepted, eliminating ReDoS by construction. By default, `issue_lookup` is `"store"` and `issue_patterns` is `["task_id"]`, verifying that an extracted task slug exists and is not closed in the project `.shit/` store. Configure `github`, `hash`, `jira`, or `prefix:<PREFIX>` when using `issue_lookup = "file"` (with `issue_file` pointing to a confined `.shit/` JSON snapshot `{"open": [...]}`), an in-process Python `issue_lookup` callable, or explicit opt-in `issue_lookup = "pattern_only"` (syntax-only matching without tracker verification, never default). Lookup-supplied free-text reasons from callables are discarded and replaced with fixed reason strings.
 - **Capability checks**: `[dispatch_check.require_capabilities]` checks `shit.adapters.capabilities()` so worker kinds requiring execution-boundary controls (such as `write_surface_gate` or `sandbox_network_off`) deny clients whose declared level is not `"prevention"`.
 - **Brief hygiene and privacy**: bounded component-by-component reads with `O_NOFOLLOW` and `O_NONBLOCK` refuse symlinks in the file path or working directory, FIFOs, directories, devices, and hard links. `privacy_scan` defaults to `true` and denies briefs containing detected secrets or credential patterns without echoing the secret. Set `strict_brief_format = true` to also enforce the full structured `shit.brief` header contract.
 - **Optional `shit run` integration**: set `enforce_on_run = true` under `[dispatch_check]` to also run these checks inside `shit run` before exporting a plan (see [run.md](run.md) and [launcher.md](launcher.md)).

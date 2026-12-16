@@ -18,17 +18,19 @@ the filename contains the task ID only (`TASK.json`). Plan files contain the
 brief and are as sensitive as the brief itself. Create the validated task brief
 before dispatching. The dispatcher reports the filename for each export.
 
-The package never launches a process: the hostile-input invariant forbids process creation throughout `shit`. The separate POSIX launcher is outside that package. For a command adapter, check the brief with `shit dispatch-check`, export and review a plan, then capture the launcher result and record it against a task:
+The package never launches a process: the hostile-input invariant forbids process creation throughout `shit`. The separate POSIX launcher is outside that package. For a command adapter, enable `[dispatch_check] enforce_on_run = true` in `config.toml` so `shit run` checks the exact in-memory brief bytes before exporting (zero TOCTOU), or have your launcher capture `brief_sha256` from `shit dispatch-check --json` and verify the exact brief bytes before spawning the worker. Export and review a plan, then capture the launcher result and record it against a task:
 
 ```sh
 umask 077
-shit dispatch-check --client codex --brief-file .shit/briefs/TASK_ID.md --model MODEL_ID --kind implementer || exit 2
+# Option 1 (recommended): set [dispatch_check] enforce_on_run = true in config.toml.
+# Option 2 (external launcher): run `shit dispatch-check --json` and verify `brief_sha256`
+# matches the exact brief bytes handed to the worker before launching.
 shit run TASK_ID --adapter codex --json > plan.json
 python tools/shit-launch.py plan.json > result.json
 shit run record result.json --task TASK_ID
 ```
 
-Set `[dispatch_check] enforce_on_run = true` in `config.toml` to also enforce the configured dispatch-check policy inside `shit run` before exporting a plan; see [dispatch-check.md](dispatch-check.md).
+See [dispatch-check.md](dispatch-check.md) for the full policy reference and digest-binding flow.
 
 The launcher writes result JSON to standard output. Record only a successful launcher invocation; refusal output is not a result. The result contains a plan digest and stream counts, not an output digest or environment names. SHIT validates the result schema and rejects extra fields, including environment values. The private evidence file contains the validated result, the task ID, and the SHA-256 and size of the original result bytes. Accepted per-run adapter overrides are recorded as evidence before export. These evidence files are created in the project root with owner-only permissions and must be retained with the project. The repository ignores `run-evidence-*.json*`, including temporary files; other projects should configure their own ignore rules.
 

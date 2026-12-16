@@ -35,7 +35,7 @@ _DC_MAX_MODEL_CHARS = 200
 _DC_MAX_BRIEF_BYTES = 262144
 _DC_BUILTIN_ISSUE_PATTERNS = frozenset({"task_id", "github", "hash", "jira"})
 _DC_PREFIX_PATTERN = re.compile(r"prefix:[A-Za-z0-9][A-Za-z0-9._/#-]{0,31}")
-_DC_DEFAULT_ISSUE_PATTERNS = ("task_id", "github", "hash", "jira")
+_DC_DEFAULT_ISSUE_PATTERNS = ("task_id",)
 
 
 def validate_issue_pattern(pattern):

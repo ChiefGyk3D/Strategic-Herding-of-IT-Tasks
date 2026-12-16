@@ -1,6 +1,7 @@
 """Tests for `shit dispatch-check` and `shit.dispatch_check` (issue #345)."""
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -26,7 +27,7 @@ from shit import (
     store,
     store_tasks,
 )
-from shit.errors import ContractError
+from shit.errors import FAILED_CLOSED, PRECONDITION, ContractError, ShitError
 
 ROOT = _bootstrap.ROOT
 
@@ -58,8 +59,10 @@ scan = true
 context_tokens = 32768
 """
 
+ALL_PATTERNS = 'issue_patterns = ["task_id", "github", "hash", "jira"]\n'
+
 PATTERN_ONLY_SETTINGS = config.parse(
-    BASE_CONFIG + '\n[dispatch_check]\nissue_lookup = "pattern_only"\n'
+    BASE_CONFIG + '\n[dispatch_check]\nissue_lookup = "pattern_only"\n' + ALL_PATTERNS
 )
 
 VALID_BRIEF = (
@@ -187,7 +190,7 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertFalse(cfg["strict_brief_format"])
         self.assertFalse(cfg["enforce_on_run"])
         self.assertEqual(cfg["issue_lookup"], "store")
-        self.assertEqual(cfg["issue_patterns"], ["task_id", "github", "hash", "jira"])
+        self.assertEqual(cfg["issue_patterns"], ["task_id"])
         self.assertEqual(cfg["issue_ref_header_lines"], 5)
         self.assertEqual(cfg["max_brief_bytes"], 65536)
 
@@ -274,10 +277,15 @@ security = ["sandbox_network_off"]
 
 class DispatchCheckLibraryTests(unittest.TestCase):
     def test_default_config_denies_unverified_issue_ref_without_store(self):
-        # Default issue_lookup is "store": an unverified "#1" must be denied.
+        # Default issue_lookup is "store" with issue_patterns = ["task_id"]:
+        # an unverified "#1" or task ref without a store must be denied.
         res = dispatch_check.check_brief("codex", "model-x", "Issue: #1\n\nWork.\n")
         self.assertFalse(res.allowed)
-        self.assertTrue(any("store" in r for r in res.reasons))
+        res_task = dispatch_check.check_brief(
+            "codex", "model-x", "Issue: task-1\n\nWork.\n"
+        )
+        self.assertFalse(res_task.allowed)
+        self.assertTrue(any("store" in r for r in res_task.reasons))
 
     def test_allows_valid_brief_variants_with_pattern_only(self):
         for brief_text, kind in (
@@ -322,6 +330,7 @@ class DispatchCheckLibraryTests(unittest.TestCase):
         settings = config.parse(
             BASE_CONFIG
             + '\n[dispatch_check]\nrequire_kind = true\nissue_lookup = "pattern_only"\n'
+            + ALL_PATTERNS
         )
         self.assertFalse(
             dispatch_check.check_brief(
@@ -368,6 +377,7 @@ models = ["cyber-x"]
 
 [dispatch_check]
 issue_lookup = "pattern_only"
+issue_patterns = ["task_id", "github", "hash", "jira"]
 denied_models = ["bad-model"]
 
 [dispatch_check.allowed_models]
@@ -507,6 +517,7 @@ implementer = ["model-a"]
         settings = config.parse(
             BASE_CONFIG
             + '\n[dispatch_check]\nrequire_model = false\nissue_lookup = "pattern_only"\n'
+            + ALL_PATTERNS
         )
         self.assertTrue(
             dispatch_check.check_brief(
@@ -516,6 +527,7 @@ implementer = ["model-a"]
         settings_with_allow = config.parse(
             BASE_CONFIG
             + '\n[dispatch_check]\nrequire_model = false\nissue_lookup = "pattern_only"\n'
+            + ALL_PATTERNS
             + '[dispatch_check.allowed_models]\ncodex = ["m1"]\n'
         )
         self.assertFalse(
@@ -528,6 +540,7 @@ implementer = ["model-a"]
             + '\n[routing]\nmodels = ["c1"]\ncyber_model = "c1"\n'
             + '[routing.tasks.adversarial-security-review]\nmodels = ["c1"]\n'
             + '\n[dispatch_check]\nrequire_model = false\nissue_lookup = "pattern_only"\n'
+            + ALL_PATTERNS
         )
         self.assertFalse(
             dispatch_check.check_brief(
@@ -568,6 +581,7 @@ implementer = ["model-a"]
         line1_settings = config.parse(
             BASE_CONFIG
             + '\n[dispatch_check]\nissue_lookup = "pattern_only"\nissue_ref_header_lines = 1\n'
+            + ALL_PATTERNS
         )
         line2_brief = "First line without ref\nIssue: owner/repo#42\n"
         self.assertFalse(
@@ -585,6 +599,7 @@ implementer = ["model-a"]
         anywhere_settings = config.parse(
             BASE_CONFIG
             + '\n[dispatch_check]\nissue_lookup = "pattern_only"\nissue_ref_header_lines = 0\n'
+            + ALL_PATTERNS
         )
         late_brief = "\n".join(f"Line {i}" for i in range(1, 12)) + "\nSee PROJ-77\n"
         self.assertTrue(
@@ -594,6 +609,9 @@ implementer = ["model-a"]
         )
 
     def test_issue_lookup_callable_discards_free_text_reasons(self):
+        gh_settings = config.parse(
+            BASE_CONFIG + '\n[dispatch_check]\nissue_patterns = ["github"]\n'
+        )
         seen = []
 
         def ok_lookup(ref):
@@ -601,13 +619,20 @@ implementer = ["model-a"]
             return True
 
         res = dispatch_check.check_brief(
-            "codex", "m1", VALID_BRIEF, issue_lookup=ok_lookup
+            "codex", "m1", VALID_BRIEF, settings=gh_settings, issue_lookup=ok_lookup
         )
         self.assertTrue(res.allowed)
         self.assertEqual(seen, ["example-owner/example-repo#42"])
+        self.assertEqual(
+            res.brief_sha256, hashlib.sha256(VALID_BRIEF.encode("utf-8")).hexdigest()
+        )
 
         res = dispatch_check.check_brief(
-            "codex", "m1", VALID_BRIEF, issue_lookup=lambda _r: False
+            "codex",
+            "m1",
+            VALID_BRIEF,
+            settings=gh_settings,
+            issue_lookup=lambda _r: False,
         )
         self.assertFalse(res.allowed)
 
@@ -616,6 +641,7 @@ implementer = ["model-a"]
             "codex",
             "m1",
             VALID_BRIEF,
+            settings=gh_settings,
             issue_lookup=lambda _r: (False, "password=example-secret /private/path"),
         )
         self.assertFalse(res.allowed)
@@ -628,14 +654,18 @@ implementer = ["model-a"]
             raise RuntimeError("PRIVATE_TOKEN_XYZ")
 
         res = dispatch_check.check_brief(
-            "codex", "m1", VALID_BRIEF, issue_lookup=exploding
+            "codex", "m1", VALID_BRIEF, settings=gh_settings, issue_lookup=exploding
         )
         self.assertFalse(res.allowed)
         self.assertNotIn("PRIVATE_TOKEN_XYZ", " ".join(res.reasons))
 
         # Non-bool return fails closed.
         res = dispatch_check.check_brief(
-            "codex", "m1", VALID_BRIEF, issue_lookup=lambda _r: "yes"
+            "codex",
+            "m1",
+            VALID_BRIEF,
+            settings=gh_settings,
+            issue_lookup=lambda _r: "yes",
         )
         self.assertFalse(res.allowed)
 
@@ -645,6 +675,7 @@ implementer = ["model-a"]
             + """
 [dispatch_check]
 issue_lookup = "pattern_only"
+issue_patterns = ["task_id", "github", "hash", "jira"]
 clients = ["antigravity", "claude", "codex", "custom-runner"]
 
 [dispatch_check.require_capabilities]
@@ -695,6 +726,7 @@ implementer = ["dispatch_brief_gate"]
         strict_settings = config.parse(
             BASE_CONFIG
             + '\n[dispatch_check]\nstrict_brief_format = true\nissue_lookup = "pattern_only"\n'
+            + ALL_PATTERNS
         )
         self.assertFalse(
             dispatch_check.check_brief(
@@ -761,11 +793,22 @@ class DispatchCheckCLITests(unittest.TestCase):
         )
         self.assertEqual((code, out, err), (0, "", ""))
 
-        # Brief referencing "#1" that does not exist in .shit store -> deny under default config.
+        # Brief referencing "#1" or an absent task -> deny under default config.
         untracked = self.repo / "untracked.md"
         untracked.write_text("Issue: #1\n\nUntracked work.\n", encoding="utf-8")
         code, out, err = run_cli(
             ["--client", "codex", "--brief-file", str(untracked), "--model", "m1"],
+            cwd=str(self.repo),
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+
+        missing_task = self.repo / "missing-task.md"
+        missing_task.write_text(
+            "Issue: task-999\n\nUntracked work.\n", encoding="utf-8"
+        )
+        code, out, err = run_cli(
+            ["--client", "codex", "--brief-file", str(missing_task), "--model", "m1"],
             cwd=str(self.repo),
         )
         self.assertEqual(code, 2)
@@ -783,7 +826,8 @@ class DispatchCheckCLITests(unittest.TestCase):
         )
         self.assertEqual(code, 2)
 
-    def test_cli_allow_json(self):
+    def test_cli_allow_json_includes_brief_sha256(self):
+        expected_sha = hashlib.sha256(self.brief.read_bytes()).hexdigest()
         code, out, err = run_cli(
             [
                 "--client",
@@ -800,7 +844,26 @@ class DispatchCheckCLITests(unittest.TestCase):
         )
         self.assertEqual(code, 0)
         self.assertEqual(err, "")
-        self.assertEqual(json.loads(out), {"allowed": True, "reasons": []})
+        self.assertEqual(
+            json.loads(out),
+            {"allowed": True, "reasons": [], "brief_sha256": expected_sha},
+        )
+
+        # Unreadable/missing brief omits brief_sha256 in JSON output.
+        code, out, err = run_cli(
+            [
+                "--client",
+                "codex",
+                "--brief-file",
+                str(self.repo / "no-such.md"),
+                "--model",
+                "m1",
+                "--json",
+            ],
+            cwd=str(self.repo),
+        )
+        self.assertEqual(code, 2)
+        self.assertNotIn("brief_sha256", json.loads(out))
 
     def test_cli_help_always_exits_two_never_zero(self):
         for argv in (
@@ -855,8 +918,12 @@ class DispatchCheckCLITests(unittest.TestCase):
             timeout=30,
             check=False,
         )
+        expected_sha = hashlib.sha256(self.brief.read_bytes()).hexdigest()
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads(proc.stdout), {"allowed": True, "reasons": []})
+        self.assertEqual(
+            json.loads(proc.stdout),
+            {"allowed": True, "reasons": [], "brief_sha256": expected_sha},
+        )
 
     def test_cli_bad_args_and_json_deny(self):
         code, out, err = run_cli(["--bogus-secret-flag"], cwd=str(self.repo))
@@ -1216,12 +1283,42 @@ class DispatchCheckCLITests(unittest.TestCase):
                 2,
             )
 
+        # Non-not-found ShitError on first ref MUST fail closed immediately even when a second ref is open.
+        two_refs = self.repo / "two-refs.md"
+        two_refs.write_text(
+            "Issue: task-bad\nTask: task-1\n\nDo work.\n", encoding="utf-8"
+        )
+
+        def fail_on_first(_proj, task_id, **_kw):
+            if task_id == "task-bad":
+                raise ShitError(FAILED_CLOSED)
+            return {"id": task_id, "state": "open"}
+
+        with mock.patch.object(store_tasks, "get_task", side_effect=fail_on_first):
+            res = dispatch_check.check_brief(
+                "codex", "m1", two_refs.read_text(encoding="utf-8"), project=self.proj
+            )
+        self.assertFalse(res.allowed)
+        self.assertEqual(res.reasons, ("issue tracker lookup failed",))
+
+        # PRECONDITION (absent task) on first ref still allows an open second ref.
+        def missing_first(_proj, task_id, **_kw):
+            if task_id == "task-bad":
+                raise ShitError(PRECONDITION)
+            return {"id": task_id, "state": "open"}
+
+        with mock.patch.object(store_tasks, "get_task", side_effect=missing_first):
+            res = dispatch_check.check_brief(
+                "codex", "m1", two_refs.read_text(encoding="utf-8"), project=self.proj
+            )
+        self.assertTrue(res.allowed, res.reasons)
+
         # File lookup mode.
         gh_brief = self.repo / "gh-brief.md"
         gh_brief.write_text(VALID_BRIEF, encoding="utf-8")
         (self.repo / "config.toml").write_text(
             BASE_CONFIG
-            + '\n[dispatch_check]\nissue_lookup = "file"\nissue_file = ".shit/open-issues.json"\n',
+            + '\n[dispatch_check]\nissue_lookup = "file"\nissue_file = ".shit/open-issues.json"\nissue_patterns = ["github"]\n',
             encoding="utf-8",
         )
         # Missing issue file -> fail closed.
@@ -1309,6 +1406,7 @@ class DispatchCheckCLITests(unittest.TestCase):
 [dispatch_check]
 enforce_on_run = true
 issue_lookup = "pattern_only"
+issue_patterns = ["github"]
 
 [dispatch_check.require_capabilities]
 implementer = ["dispatch_brief_gate"]
