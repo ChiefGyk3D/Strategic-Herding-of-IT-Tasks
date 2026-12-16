@@ -6,6 +6,7 @@
 |---|---|---|
 | `shit run` | export a task plan through an adapter | [run.md](run.md) |
 | `shit dispatch` | run one bounded dispatch pass | [Dispatch](#dispatch) |
+| `shit dispatch-check` | check a worker brief and client policy before launching a worker | [dispatch-check.md](dispatch-check.md) |
 | `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
 | `shit queue` | inspect the queue, hold tasks or retry failed tasks | [queue.md](queue.md) |
 | `shit queue enqueue` | add an open task to the queue | [queue.md](queue.md) |

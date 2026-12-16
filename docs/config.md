@@ -320,3 +320,27 @@ Report-triggered passes use `[dispatch] limit` and `max_seconds`, defaulting to 
 CLI, report, and idle passes share `run_configured_pass`; see [queue entry points](queue.md#entry-points) for their output and bounds.
 
 Dispatch defaults are CLI and idle: 100 items and 60 seconds; report: 10 items and 5 seconds. `[dispatch] limit` and `max_seconds` override these defaults for every trigger; the ceilings of 1000 items and 3600 seconds still apply.
+
+## `[dispatch_check]`
+
+Optional policy for `shit dispatch-check` (see [dispatch-check.md](dispatch-check.md)). When the table is absent, safe defaults apply. Unknown keys, duplicate keys, and invalid issue matchers are rejected.
+
+| Key | Default | Effect |
+|---|---|---|
+| `clients` | registered adapter names | Non-empty list of 1 to 32 unique lowercase client slugs allowed to launch workers. |
+| `worker_kinds` | `implementer`, `reviewer`, `researcher`, `planner`, `security`, `transcriber` | Non-empty list of 1 to 32 unique lowercase worker kind slugs accepted by `--kind`. |
+| `require_kind` | `false` | Require `--kind` to be passed on every invocation. |
+| `security_kinds` | `["security"]` | Up to 16 unique lowercase slugs allowed to use `[routing] cyber_model` when configured. |
+| `require_model` | `true` | Require `--model` to be supplied and non-empty. |
+| `allowed_models` | `{}` | Table mapping `"*"`, a configured client, or a configured worker kind to a non-empty list of up to 64 exact model identifiers. |
+| `denied_models` | `[]` | List of up to 64 model identifiers refused via case, Unicode, and punctuation folding. |
+| `require_issue_ref` | `true` | Require at least one matching issue or task reference in the brief header. |
+| `issue_patterns` | `["task_id", "github", "hash", "jira"]` | Non-empty list of 1 to 16 unique linear-time issue matchers: named built-ins (`task_id`, `github`, `hash`, `jira`) or fixed-prefix numeric templates (`prefix:<PREFIX>`, where `<PREFIX>` is 1 to 32 characters of `[A-Za-z0-9._/#-]` starting with an alphanumeric character). Arbitrary regexes are rejected. |
+| `issue_ref_header_lines` | `5` | Number of leading non-blank lines (outside HTML comments and fenced code blocks) searched for issue references, 0 to 50. Use `1` for strict line-1 enforcement or `0` to search the full brief. |
+| `issue_lookup` | `"store"` | Verification mode for matched issue references: `store` (default: verifies a non-closed task in the `.shit/` store), `file` (verifies against a confined JSON open-issues list under `.shit/`), or opt-in `pattern_only` (syntax-only matching with no tracker verification). |
+| `issue_file` | none | Required when `issue_lookup` is `file`. Confined path under `.shit/` holding `{"open": ["..."]}`. |
+| `max_brief_bytes` | `65536` | Maximum brief size in bytes, 1 to 262144. |
+| `privacy_scan` | `true` | Scan the brief for secret patterns and deny if any match (never echoing matched text). |
+| `require_capabilities` | `{}` | Table mapping `"*"` or a configured worker kind to a non-empty list of control names from `shit.adapters.CONTROLS` that the client must declare at `"prevention"` level. |
+| `strict_brief_format` | `false` | Also validate the brief against the full structured `shit.brief` contract. |
+| `enforce_on_run` | `false` | Also run the `[dispatch_check]` policy inside `shit run` before exporting a plan. |
