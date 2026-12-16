@@ -58,6 +58,14 @@ class RegistryTests(unittest.TestCase):
             ["antigravity", "claude", "codex", "copilot", "prompt"],
         )
 
+    def test_config_run_adapter_matches_registry(self):
+        from shit import config
+
+        for name in adapters.names():
+            self.assertEqual(config._check_value("run_adapter", name), name)
+        with self.assertRaises(ContractError):
+            config._check_value("run_adapter", "unknown-adapter")
+
     def test_unknown_name_is_usage_error(self):
         with self.assertRaises(ContractError) as cm:
             adapters.get("nope")

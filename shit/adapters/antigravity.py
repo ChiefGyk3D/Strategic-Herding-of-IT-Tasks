@@ -7,7 +7,7 @@ array element that always starts with fixed text, so it is never empty and canno
 Nothing here starts the tool. Check flags with `agy --help`.
 """
 
-from types import MappingProxyType
+from typing import ClassVar
 
 from shit.adapters.base import Adapter
 
@@ -24,17 +24,15 @@ class AntigravityAdapter(Adapter):
         "(read and propose only; no auto-edits, no unlisted network)"
     )
     safe_extra_args = frozenset({"--disable-slash-commands"})
-    controls = MappingProxyType(
-        {
-            "pre_action_hook": "prevention",
-            "hook_fail_closed": "detection",
-            "agent_identity": "prevention",
-            "write_surface_gate": "prevention",
-            "dispatch_brief_gate": "prevention",
-            "sandbox_network_off": "prevention",
-            "usage_meter": "detection",
-        }
-    )
+    controls: ClassVar[dict[str, str]] = {
+        "pre_action_hook": "prevention",
+        "hook_fail_closed": "detection",
+        "agent_identity": "prevention",
+        "write_surface_gate": "prevention",
+        "dispatch_brief_gate": "prevention",
+        "sandbox_network_off": "prevention",
+        "usage_meter": "detection",
+    }
 
     def command(self, fields, prompt, extra):
         argv = ["agy", "--mode", "plan", "--sandbox", "--output-format", "text"]

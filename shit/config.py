@@ -583,7 +583,13 @@ def _check_value(kind, value):
             )
         return value
     if kind == "run_adapter":
-        if value not in ("prompt", "codex", "claude", "copilot"):
+        if not isinstance(value, str) or value not in (
+            "antigravity",
+            "prompt",
+            "codex",
+            "claude",
+            "copilot",
+        ):
             raise rejected("run: unknown adapter")
         return value
     if kind == "dispatch_export_dir":
