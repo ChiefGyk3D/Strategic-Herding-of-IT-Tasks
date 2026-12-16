@@ -52,8 +52,19 @@ def brief_text(**changes):
 
 
 class RegistryTests(unittest.TestCase):
-    def test_four_adapters_registered(self):
-        self.assertEqual(sorted(adapters.names()), ["claude", "codex", "copilot", "prompt"])
+    def test_five_adapters_registered(self):
+        self.assertEqual(
+            sorted(adapters.names()),
+            ["antigravity", "claude", "codex", "copilot", "prompt"],
+        )
+
+    def test_config_run_adapter_matches_registry(self):
+        from shit import config
+
+        for name in adapters.names():
+            self.assertEqual(config._check_value("run_adapter", name), name)
+        with self.assertRaises(ContractError):
+            config._check_value("run_adapter", "unknown-adapter")
 
     def test_unknown_name_is_usage_error(self):
         with self.assertRaises(ContractError) as cm:
@@ -67,16 +78,62 @@ class RegistryTests(unittest.TestCase):
 
     def test_self_description(self):
         infos = adapters.doctor()
-        self.assertEqual(len(infos), 4)
+        self.assertEqual(len(infos), 5)
+        caps = adapters.capabilities()
         for info in infos:
             self.assertTrue(info["name"])
             self.assertTrue(info["needs"])
             self.assertTrue(info["never"])
             self.assertIn("invoke", " ".join(info["never"]))
             self.assertIn("network", " ".join(info["never"]))
+            self.assertEqual(info["controls"], caps[info["name"]])
+            self.assertEqual(set(info["controls"]), set(adapters.CONTROLS))
+            self.assertTrue(
+                all(v in adapters.CAPABILITY_LEVELS for v in info["controls"].values())
+            )
 
 
 class ArgvTests(unittest.TestCase):
+    def test_antigravity_exact_argv(self):
+        plan = adapters.get("antigravity").prepare(brief_text())
+        self.assertEqual(
+            plan.argv[:8],
+            (
+                "agy",
+                "--mode",
+                "plan",
+                "--sandbox",
+                "--output-format",
+                "text",
+                "--model",
+                "example-model-1",
+            ),
+        )
+        self.assertEqual(plan.argv[8], "-p")
+        self.assertEqual(plan.argv[9], plan.prompt)
+        self.assertEqual(len(plan.argv), 10)
+        self.assertEqual(plan.stdin, "")
+
+    def test_antigravity_never_combines_stdin_with_prompt_flag(self):
+        for config in (None, {"extra_args": ["--disable-slash-commands"]}):
+            plan = adapters.get("antigravity").prepare(brief_text(), config=config)
+            self.assertIn("--mode", plan.argv)
+            self.assertEqual(plan.argv[plan.argv.index("--mode") + 1], "plan")
+            self.assertIn("--sandbox", plan.argv)
+            self.assertIn("-p", plan.argv)
+            self.assertEqual(plan.argv[plan.argv.index("-p") + 1], plan.prompt)
+            self.assertEqual(plan.stdin, "")
+
+    def test_antigravity_disable_slash_commands_is_a_safe_extra_arg(self):
+        plan = adapters.get("antigravity").prepare(
+            brief_text(), config={"extra_args": ["--disable-slash-commands"]}
+        )
+        self.assertIn("--disable-slash-commands", plan.argv)
+        self.assertLess(
+            plan.argv.index("--disable-slash-commands"), plan.argv.index("-p")
+        )
+        self.assertEqual(plan.overrides, ())
+
     def test_claude_exact_argv(self):
         plan = adapters.get("claude").prepare(brief_text())
         self.assertEqual(plan.argv, ("claude", "-p", "--permission-mode", "plan", "--output-format", "text",
@@ -122,8 +179,8 @@ class ArgvTests(unittest.TestCase):
         fields = dict(GOOD_BRIEF)
         del fields["model"]
         text = brief.render(fields)
-        self.assertNotIn("--model", adapters.get("claude").prepare(text).argv)
-        self.assertNotIn("--model", adapters.get("codex").prepare(text).argv)
+        for name in ("antigravity", "claude", "codex", "copilot"):
+            self.assertNotIn("--model", adapters.get(name).prepare(text).argv)
 
     def test_prompt_adapter_has_no_argv(self):
         plan = adapters.get("prompt").prepare(brief_text())
@@ -131,12 +188,15 @@ class ArgvTests(unittest.TestCase):
         self.assertIn("Write the adapter layer.", plan.prompt)
 
     def test_default_permissions_are_least_capable(self):
+        agy_perms = adapters.get("antigravity").prepare(brief_text()).permissions
+        self.assertIn("plan", agy_perms)
+        self.assertIn("sandbox", agy_perms)
         self.assertIn("plan", adapters.get("claude").prepare(brief_text()).permissions)
         self.assertIn("read-only", adapters.get("codex").prepare(brief_text()).permissions)
         self.assertIn("no allow flag passed", adapters.get("copilot").prepare(brief_text()).permissions)
 
     def test_argv_is_a_tuple_of_strings(self):
-        for name in ("claude", "codex", "copilot"):
+        for name in ("antigravity", "claude", "codex", "copilot"):
             plan = adapters.get(name).prepare(brief_text())
             self.assertIsInstance(plan.argv, tuple)
             self.assertTrue(all(isinstance(a, str) for a in plan.argv))
@@ -159,6 +219,12 @@ class HostileTitleTests(unittest.TestCase):
             self.assertEqual(plan.argv[4], plan.prompt)  # the whole prompt is exactly one element
             self.assertIn(payload, plan.prompt)
             self.assertFalse(plan.prompt.startswith("-"))
+            agy = adapters.get("antigravity").prepare(text)
+            self.assertEqual(agy.argv[-2], "-p")
+            self.assertEqual(agy.argv[-1], agy.prompt)
+            self.assertEqual(agy.stdin, "")
+            self.assertIn(payload, agy.prompt)
+            self.assertFalse(agy.prompt.startswith("-"))
 
     def test_payload_in_model_field_is_rejected_by_contract(self):
         for payload in ("$(touch pwned)", "x; y", "--flag", "a`b`"):
@@ -178,7 +244,7 @@ class HostileTitleTests(unittest.TestCase):
 
     def test_adapter_sources_have_no_process_or_network_use(self):
         sources = [p.read_text() for p in (ROOT / "shit" / "adapters").glob("*.py")]
-        self.assertGreaterEqual(len(sources), 5)
+        self.assertGreaterEqual(len(sources), 6)
         for src in sources:
             for banned in ("import subprocess", "import socket", "import urllib", "import http", "os.system",
                            "os.popen", "shell=True"):
@@ -233,6 +299,7 @@ class ConfigTests(unittest.TestCase):
 
     def test_unsafe_extra_args_need_approval(self):
         unsafe = {
+            "antigravity": ["--dangerously-skip-permissions", "--mode", "agent", "--no-sandbox"],
             "claude": ["--dangerously-skip-permissions", "--permission-mode", "bypassPermissions",
                        "--allowedTools"],
             "codex": ["--dangerously-bypass-approvals-and-sandbox", "--sandbox", "danger-full-access",
@@ -249,6 +316,19 @@ class ConfigTests(unittest.TestCase):
         plan = adapters.get("codex").prepare(
             brief_text(), config={"extra_args": ["--full-auto"]}, override=True)
         self.assertIn("--full-auto", plan.argv)
+        self.assertEqual(len(plan.overrides), 1)
+        self.assertIn("override", plan.describe())
+
+    def test_antigravity_dangerous_flag_override_is_recorded(self):
+        plan = adapters.get("antigravity").prepare(
+            brief_text(),
+            config={"extra_args": ["--dangerously-skip-permissions"]},
+            override=True,
+        )
+        self.assertIn("--dangerously-skip-permissions", plan.argv)
+        self.assertLess(
+            plan.argv.index("--dangerously-skip-permissions"), plan.argv.index("-p")
+        )
         self.assertEqual(len(plan.overrides), 1)
         self.assertIn("override", plan.describe())
 
@@ -399,14 +479,14 @@ class RoutedLaunchTests(unittest.TestCase):
             task_class=task_class)
 
     def test_security_class_gets_the_cyber_model_for_every_tool(self):
-        for name in ("claude", "codex", "copilot"):
+        for name in ("antigravity", "claude", "codex", "copilot"):
             for named in (None, self.CYBER):
                 with self.subTest(adapter=name, named=named):
                     argv = self.prepare(name, "adversarial-security-review", named).argv
                     self.assertEqual(argv[argv.index("--model") + 1], self.CYBER)
 
     def test_general_class_naming_the_cyber_model_is_refused(self):
-        for name in ("claude", "codex", "copilot", "prompt"):
+        for name in ("antigravity", "claude", "codex", "copilot", "prompt"):
             for spelling in (self.CYBER, "CYBER-MODEL-X", "cybermodelx"):
                 with self.subTest(adapter=name, spelling=spelling):
                     with self.assertRaises(ContractError) as cm:
@@ -414,7 +494,7 @@ class RoutedLaunchTests(unittest.TestCase):
                     self.assertEqual(cm.exception.code, 3)
 
     def test_security_class_naming_another_model_is_refused(self):
-        for name in ("claude", "codex", "copilot", "prompt"):
+        for name in ("antigravity", "claude", "codex", "copilot", "prompt"):
             for other in ("model-a", "CYBER-MODEL-X", self.CYBER + " "):
                 with self.subTest(adapter=name, other=other):
                     with self.assertRaises(ContractError) as cm:
@@ -447,14 +527,14 @@ class RoutedLaunchTests(unittest.TestCase):
     # A general class with no route resolves to the any-model sentinel; the deny check still has to hold.
 
     def test_sentinel_result_refuses_a_named_cyber_model(self):
-        for name in ("claude", "codex", "copilot", "prompt"):
+        for name in ("antigravity", "claude", "codex", "copilot", "prompt"):
             for spelling in (self.CYBER, "CYBER-MODEL-X", " cyber-model-x", "cybermodelx"):
                 with self.subTest(adapter=name, spelling=spelling), self.assertRaises(ContractError) as cm:
                     self.prepare(name, "public-voice", spelling)
                 self.assertEqual(cm.exception.code, 3)
 
     def test_sentinel_result_refuses_an_unnamed_model_when_cyber_is_configured(self):
-        for name in ("claude", "codex", "copilot", "prompt"):
+        for name in ("antigravity", "claude", "codex", "copilot", "prompt"):
             with self.subTest(adapter=name), self.assertRaises(ContractError) as cm:
                 self.prepare(name, "public-voice", None)
             self.assertEqual(cm.exception.code, 3)
@@ -483,3 +563,117 @@ class WebReadLaunchTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "researcher"):
             adapter.prepare(brief_text(role="implementer", model="model-a"),
                             settings=settings, task_class="web-read")
+
+
+class CapabilityTests(unittest.TestCase):
+    """Per-client control capability declarations: explicit, complete, no silent defaults."""
+
+    def test_capabilities_lists_all_clients_and_controls(self):
+        table = adapters.capabilities()
+        self.assertEqual(
+            sorted(table), ["antigravity", "claude", "codex", "copilot", "prompt"]
+        )
+        for client in ("claude", "codex", "antigravity", "copilot", "prompt"):
+            self.assertIn(client, table)
+            self.assertEqual(tuple(table[client]), adapters.CONTROLS)
+            for control, level in table[client].items():
+                self.assertIn(level, adapters.CAPABILITY_LEVELS, (client, control))
+        self.assertEqual(table["antigravity"]["pre_action_hook"], "prevention")
+        self.assertEqual(table["antigravity"]["hook_fail_closed"], "detection")
+        self.assertEqual(table["antigravity"]["agent_identity"], "prevention")
+        self.assertEqual(table["antigravity"]["sandbox_network_off"], "prevention")
+        self.assertEqual(table["antigravity"]["usage_meter"], "detection")
+        table["antigravity"]["hook_fail_closed"] = "prevention"
+        self.assertEqual(
+            adapters.capabilities()["antigravity"]["hook_fail_closed"], "detection"
+        )
+
+    def test_capabilities_table_matches_docs(self):
+        page = (ROOT / "docs" / "adapters.md").read_text(encoding="utf-8")
+        section = page.split("## Control capabilities", 1)[1].split("\n## ", 1)[0]
+        rows = [line for line in section.splitlines() if line.startswith("| `")]
+        self.assertEqual(len(rows), len(adapters.names()))
+        header = next(
+            line for line in section.splitlines() if line.startswith("| Client |")
+        )
+        cols = [cell.strip().strip("`") for cell in header.strip("|").split("|")[1:]]
+        self.assertEqual(tuple(cols), adapters.CONTROLS)
+        documented = {}
+        for row in rows:
+            cells = [cell.strip().strip("`") for cell in row.strip("|").split("|")]
+            documented[cells[0]] = dict(zip(cols, cells[1:], strict=True))
+        self.assertEqual(documented, adapters.capabilities())
+
+    def test_registration_fails_loudly_on_missing_or_invalid_controls(self):
+        complete = adapters.capabilities()["antigravity"]
+
+        class BaseFake(adapters.Adapter):
+            name = "fake"
+
+            def command(self, fields, prompt, extra):
+                return None, ""
+
+        cases = [
+            ("omitted", None),
+            ("non-mapping", ["prevention"]),
+            ("extra-control", {**complete, "SENTINEL-CONTROL": "prevention"}),
+            ("unknown-level", {**complete, "usage_meter": "SENTINEL-LEVEL"}),
+            ("wrong-case-level", {**complete, "usage_meter": "DETECTION"}),
+            ("bool-level", {**complete, "usage_meter": True}),
+            ("none-level", {**complete, "usage_meter": None}),
+        ]
+        for control in adapters.CONTROLS:
+            incomplete = dict(complete)
+            del incomplete[control]
+            cases.append((f"missing-{control}", incomplete))
+
+        for label, bad_controls in cases:
+            with self.subTest(case=label):
+                fake_cls = type("Fake", (BaseFake,), {"controls": bad_controls})
+                with self.assertRaises(ContractError) as cm:
+                    adapters._build_registry((fake_cls(),))
+                self.assertEqual(cm.exception.code, 2)
+                self.assertNotIn("SENTINEL", str(cm.exception))
+                with self.assertRaises(ContractError) as info_cm:
+                    fake_cls().info()
+                self.assertEqual(info_cm.exception.code, 2)
+
+    def test_validate_capabilities_and_overrides_accept_complete_override(self):
+        org_agy = dict(adapters.capabilities()["antigravity"])
+        org_agy["hook_fail_closed"] = "prevention"
+        validated = adapters.validate_capabilities({"antigravity": org_agy})
+        self.assertEqual(validated, {"antigravity": org_agy})
+        merged = adapters.capabilities(overrides={"antigravity": org_agy})
+        self.assertEqual(merged["antigravity"]["hook_fail_closed"], "prevention")
+        self.assertEqual(
+            adapters.capabilities()["antigravity"]["hook_fail_closed"], "detection"
+        )
+
+    def test_validate_capabilities_and_overrides_reject_incomplete_or_unknown(self):
+        complete = adapters.capabilities()["antigravity"]
+        bad_tables = [
+            ("empty", {}),
+            ("non-mapping", ["antigravity"]),
+            ("unknown-client", {"SENTINEL-CLIENT": complete}),
+            ("mixed-non-string-client", {123: complete, "antigravity": complete}),
+            ("non-mapping-controls", {"antigravity": ["prevention"]}),
+            ("single-control-partial", {"antigravity": {"hook_fail_closed": "prevention"}}),
+            ("extra-control", {"antigravity": {**complete, "SENTINEL-CTRL": "prevention"}}),
+            ("unknown-level", {"antigravity": {**complete, "usage_meter": "SENTINEL-LVL"}}),
+            ("non-string-level", {"antigravity": {**complete, "usage_meter": 1}}),
+        ]
+        for control in adapters.CONTROLS:
+            missing = dict(complete)
+            del missing[control]
+            bad_tables.append((f"missing-{control}", {"antigravity": missing}))
+
+        for label, bad in bad_tables:
+            with self.subTest(case=label):
+                with self.assertRaises(ContractError) as cm:
+                    adapters.validate_capabilities(bad)
+                self.assertEqual(cm.exception.code, 2)
+                self.assertNotIn("SENTINEL", str(cm.exception))
+                with self.assertRaises(ContractError) as ov_cm:
+                    adapters.capabilities(overrides=bad)
+                self.assertEqual(ov_cm.exception.code, 2)
+                self.assertNotIn("SENTINEL", str(ov_cm.exception))

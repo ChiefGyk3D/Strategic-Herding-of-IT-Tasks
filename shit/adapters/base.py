@@ -12,7 +12,9 @@ Refusals use the shared exit codes (docs/exit-codes.md) and never echo the rejec
 """
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import ClassVar
 
 from shit import brief, evidence, routing
 from shit._text import check_size, check_text
@@ -28,6 +30,18 @@ MAX_ARG_CHARS = 200
 # The only parent environment variables that may reach a child process. No credential is on the list.
 ENV_ALLOW = ("PATH", "HOME", "LANG", "LC_ALL", "TERM", "TZ")
 CONFIG_KEYS = ("extra_args", "timeout")
+CONTROLS = (
+    "pre_action_hook",
+    "hook_fail_closed",
+    "agent_identity",
+    "write_surface_gate",
+    "dispatch_brief_gate",
+    "sandbox_network_off",
+    "usage_meter",
+)
+CAPABILITY_LEVELS = ("prevention", "detection", "unsupported")
+_CONTROLS_SET = frozenset(CONTROLS)
+_CAPABILITY_LEVELS_SET = frozenset(CAPABILITY_LEVELS)
 
 _ARG = re.compile(
     rf"[ -~]{{1,{MAX_ARG_CHARS}}}"
@@ -110,20 +124,38 @@ def _usage(message):
     return ContractError(USAGE, message)
 
 
+def validate_adapter_controls(controls):
+    """Validate one client's complete control-capability mapping, with no silent defaults."""
+    if not isinstance(controls, Mapping):
+        raise _usage("adapter controls must be a mapping")
+    if any(not isinstance(key, str) or key not in _CONTROLS_SET for key in controls):
+        raise _usage("unknown control capability")
+    if len(controls) != len(CONTROLS):
+        raise _usage("missing control capability")
+    if any(
+        not isinstance(value, str) or value not in _CAPABILITY_LEVELS_SET
+        for value in controls.values()
+    ):
+        raise _usage("unknown control capability level")
+    return {control: controls[control] for control in CONTROLS}
+
+
 class Adapter:
     """Base class. A subclass sets the class attributes and implements `command`."""
 
-    name = ""
-    needs = ()
-    never = (
+    name: ClassVar[str] = ""
+    executable: ClassVar[str | None] = None
+    needs: ClassVar[tuple[str, ...]] = ()
+    never: ClassVar[tuple[str, ...]] = (
         "invoke the tool or any process",
         "make a network call",
         "write a file",
         "read the environment or any credential",
     )
-    default_permissions = ""
-    safe_extra_args = frozenset()
-    takes_extra_args = True
+    default_permissions: ClassVar[str] = ""
+    safe_extra_args: ClassVar[frozenset[str]] = frozenset()
+    takes_extra_args: ClassVar[bool] = True
+    controls: ClassVar[Mapping[str, str] | None] = None
 
     def info(self):
         return {
@@ -131,6 +163,7 @@ class Adapter:
             "needs": list(self.needs),
             "never": list(self.never),
             "permissions": self.default_permissions,
+            "controls": validate_adapter_controls(self.controls),
         }
 
     def command(self, fields, prompt, extra):

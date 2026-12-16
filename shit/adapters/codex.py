@@ -4,14 +4,26 @@ Default is the read-only sandbox. Nothing here starts the tool. Flags follow the
 reference at the time of writing; check them with `codex exec --help`.
 """
 
+from typing import ClassVar
+
 from shit.adapters.base import Adapter
 
 
 class CodexAdapter(Adapter):
     name = "codex"
+    executable = "codex"
     needs = ("the codex command installed by the worker", "a brief file that passes the brief contract")
     default_permissions = "read-only sandbox (no writes, no network from the tool's sandbox)"
     safe_extra_args = frozenset({"--skip-git-repo-check"})
+    controls: ClassVar[dict[str, str]] = {
+        "pre_action_hook": "unsupported",
+        "hook_fail_closed": "unsupported",
+        "agent_identity": "detection",
+        "write_surface_gate": "prevention",
+        "dispatch_brief_gate": "detection",
+        "sandbox_network_off": "prevention",
+        "usage_meter": "detection",
+    }
 
     def command(self, fields, prompt, extra):
         argv = ["codex", "exec", "--sandbox", "read-only"]

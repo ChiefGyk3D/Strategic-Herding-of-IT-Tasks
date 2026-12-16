@@ -878,7 +878,7 @@ class RunTests(unittest.TestCase):
 
     def test_json_plan_fields_for_each_adapter_and_text_stability(self):
         hostile = "title ; $(touch nope) 'quoted' Ω"
-        for name in ("codex", "claude", "copilot", "prompt"):
+        for name in ("antigravity", "codex", "claude", "copilot", "prompt"):
             with self.subTest(adapter=name):
                 plan = adapters.get(name).prepare(
                     BRIEF.replace("Do the thing.", hostile)
@@ -896,7 +896,7 @@ class RunTests(unittest.TestCase):
                 )
                 if plan.stdin:
                     self.assertIn(hostile, data["stdin_text"])
-                if name == "copilot":
+                if name in ("antigravity", "copilot"):
                     self.assertEqual(sum(hostile in arg for arg in data["argv"]), 1)
                 if plan.argv is None:
                     self.assertEqual(data["prompt"], plan.prompt)
@@ -979,14 +979,20 @@ class RunTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_default_plan_is_safe_for_every_adapter(self):
-        for name in ("codex", "claude", "copilot", "prompt"):
+        for name in ("antigravity", "codex", "claude", "copilot", "prompt"):
             with self.subTest(adapter=name):
                 plan = run.resolve_plan(self.proj, "t1", name, [])
                 self.assertEqual(plan.overrides, ())
                 self.assertEqual(run.plan_data(plan, self.repo)["overrides"], [])
                 for arg in plan.argv or ():
                     self.assertNotIn(
-                        arg, ("--full-auto", "--yolo", "--allow-all-tools")
+                        arg,
+                        (
+                            "--full-auto",
+                            "--yolo",
+                            "--allow-all-tools",
+                            "--dangerously-skip-permissions",
+                        ),
                     )
         self.assertEqual(
             run.resolve_plan(self.proj, "t1", "codex", []).argv,

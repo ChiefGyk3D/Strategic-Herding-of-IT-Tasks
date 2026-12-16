@@ -306,8 +306,8 @@ The dispatcher reads this table and `[routing]` from the validated project `conf
 | `on_report` | `false` | Run a bounded dispatch pass after adding a report. |
 | `task_class` | `implementer-well-specified` | Known routing task class used for each dispatch. |
 
-`[run] adapter` selects the adapter for dispatch: `prompt`, `codex`, `claude`,
-or `copilot`. It has no default; dispatch requires one. `[dispatch] export_dir`
+`[run] adapter` selects the adapter for dispatch: `antigravity`, `prompt`,
+`codex`, `claude`, or `copilot`. It has no default; dispatch requires one. `[dispatch] export_dir`
 is an absolute path to a directory directly under the project's `.shit` directory;
 the default is `.shit/exports`. The directory must be owned by the caller and
 must not be a symlink or writable by group or others. Exported plans are as
