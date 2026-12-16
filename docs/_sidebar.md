@@ -21,6 +21,7 @@
 - [Attach](attach.md)
 - [run](run.md)
 - [Dispatch check](dispatch-check.md)
+- [Pool guard](pool-guard.md)
 - [External launcher](launcher.md)
 - [Records](records.md)
 - [close](close.md)

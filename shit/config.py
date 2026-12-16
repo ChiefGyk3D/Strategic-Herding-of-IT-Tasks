@@ -1066,6 +1066,18 @@ def _check_routing(value):
     }
 
 
+def _check_pool_guard(value):
+    """Validate the optional [pool_guard] table (shit/pool_guard.py owns the rules) into a plain dict."""
+    from shit import (
+        pool_guard,
+    )  # local import: pool_guard needs dispatch_check, which imports this module
+
+    try:
+        return pool_guard.policy_to_dict(pool_guard.validate_policy(value))
+    except pool_guard.PolicyError as exc:
+        raise rejected(exc.reason) from None
+
+
 def _check_secrets(value):
     if not isinstance(value, dict) or len(value) > 64:
         raise rejected("secrets: must be a table of at most 64 providers")
@@ -1201,7 +1213,7 @@ def parse(text, *, dispatch_defaults=True):
             if not isinstance(value, dict):
                 raise rejected(f"{name}: must be a table")
         elif (
-            name not in ("routing", "secrets", "queue_providers")
+            name not in ("routing", "secrets", "queue_providers", "pool_guard")
             and name not in SCHEMA[""]
         ):
             raise rejected("unknown key or table")
@@ -1209,7 +1221,8 @@ def parse(text, *, dispatch_defaults=True):
         section = raw if table == "" else raw.get(table, {})
         for key in section:
             if table == "" and (
-                key in SCHEMA or key in ("routing", "secrets", "queue_providers")
+                key in SCHEMA
+                or key in ("routing", "secrets", "queue_providers", "pool_guard")
             ):
                 continue
             if key not in keys:
@@ -1318,6 +1331,8 @@ def parse(text, *, dispatch_defaults=True):
     out["queue_providers"] = _check_queue_providers(raw.get("queue_providers", {}))
     out["secrets"] = _check_secrets(raw.get("secrets", {}))
     out["routing"] = _check_routing(raw.get("routing", {}))
+    if "pool_guard" in raw:
+        out["pool_guard"] = _check_pool_guard(raw["pool_guard"])
     return out
 
 
