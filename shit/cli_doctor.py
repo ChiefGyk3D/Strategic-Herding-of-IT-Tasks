@@ -222,10 +222,11 @@ def main(argv=None):
                 + ", ".join(_escape_repo_text(name) for name in adapters.names())
             )
         for name in sorted(configured):
-            if name == "prompt":
-                print("adapter prompt: no command required")
+            cmd = adapters.get(name).executable if name in adapters.names() else name
+            if cmd is None:
+                print(f"adapter {_escape_repo_text(name)}: no command required")
             else:
-                found = shutil.which(name) is not None
+                found = shutil.which(cmd) is not None
                 print(
                     f"adapter {_escape_repo_text(name)}: "
                     + ("found" if found else "missing")

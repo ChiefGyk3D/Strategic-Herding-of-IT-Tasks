@@ -1,4 +1,4 @@
-"""Export plans without launching: Codex and Claude use stdin, Copilot an argument.
+"""Export plans without launching: Codex and Claude use stdin, Antigravity and Copilot an argument.
 
 The prompt adapter has no command. Text and JSON exports expose argument prompts.
 """
@@ -388,7 +388,7 @@ def _parser():
         prog="shit run",
         description=(
             "Export a task plan without launching. Codex and Claude use stdin; "
-            "Copilot uses one argument; prompt has no command. "
+            "Antigravity and Copilot use one argument; prompt has no command. "
             "Text and JSON expose brief arguments."
         ),
     )

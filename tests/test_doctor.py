@@ -208,6 +208,20 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("adapter prompt:", output)
         self.assertNotIn("missing", output)
 
+    def test_configured_antigravity_checks_agy_binary(self):
+        (self.repo / "config.toml").write_text(
+            '[providers.agy]\nadapter = "antigravity"\n'
+        )
+        with mock.patch.object(
+            cli_doctor.shutil,
+            "which",
+            side_effect=lambda cmd: "/usr/bin/agy" if cmd == "agy" else None,
+        ) as which_mock:
+            code, output = self.run_doctor()
+        self.assertEqual(code, 0, output)
+        which_mock.assert_called_once_with("agy")
+        self.assertIn("adapter antigravity: found", output)
+
     def test_parent_swap_during_open_refused(self):
         self.init_store()
         original = cli_doctor.store.connect_for_migration
