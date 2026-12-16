@@ -121,8 +121,24 @@ def check_value(key, value, limit):
         raise rejected(f"{key}: unfilled placeholder")
 
 
-_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 _KEY_LINE = re.compile(r"([a-z][a-z_]*): ?(.*)")
+
+
+def strip_html_comments(text):
+    """Remove `<!-- ... -->` comments in linear O(n) time; return None if any comment is unterminated."""
+    out = []
+    pos = 0
+    while True:
+        start = text.find("<!--", pos)
+        if start < 0:
+            out.append(text[pos:])
+            result = "".join(out)
+            return None if "<!--" in result else result
+        out.append(text[pos:start])
+        end = text.find("-->", start + 4)
+        if end < 0:
+            return None
+        pos = end + 3
 
 
 def read_fields(text, spec):
@@ -133,8 +149,8 @@ def read_fields(text, spec):
     are never stripped: a padded value is refused, as rendering would refuse it.
     """
     check_text(text)
-    body = _COMMENT.sub("", text)
-    if "<!--" in body:
+    body = strip_html_comments(text)
+    if body is None:
         raise rejected("unterminated comment")
     fields = {}
     fenced = False

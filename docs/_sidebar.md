@@ -20,6 +20,7 @@
 - [task](task.md)
 - [Attach](attach.md)
 - [run](run.md)
+- [Dispatch check](dispatch-check.md)
 - [External launcher](launcher.md)
 - [Records](records.md)
 - [close](close.md)

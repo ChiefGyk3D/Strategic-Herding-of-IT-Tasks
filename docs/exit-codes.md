@@ -43,6 +43,8 @@ For privacy scan findings, output contains only the file path and line number. I
 | `dispatch` | 2 | Arguments are invalid or outside the dispatch bounds. |
 | `dispatch` | 9 | A required project or store is missing, or the exporter is not yet available. |
 | `dispatch` | 8 | Store verification failed closed. |
+| `dispatch-check` | 0 | The brief, client, model, worker kind, and tracker check passed all configured rules. |
+| `dispatch-check` | 2 | Denied, or failed closed on any error or `--help` (so help flags can never bypass a launcher checking exit 0 as allow). |
 | `doctor` | 0 | No failing check; an uninitialized store and missing adapters are notes. |
 | `doctor` | 2 | Arguments are invalid. |
 | `doctor` | 8 | Unsupported Python, an unreadable or unsupported existing store, overly open store permissions, or an active write-ahead log. |
