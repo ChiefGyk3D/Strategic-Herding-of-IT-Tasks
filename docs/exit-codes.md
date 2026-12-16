@@ -45,6 +45,8 @@ For privacy scan findings, output contains only the file path and line number. I
 | `dispatch` | 8 | Store verification failed closed. |
 | `dispatch-check` | 0 | The brief, client, model, worker kind, and tracker check passed all configured rules. |
 | `dispatch-check` | 2 | Denied, or failed closed on any error or `--help` (so help flags can never bypass a launcher checking exit 0 as allow). |
+| `pool-guard` | 0 | Allowed (a warn-mode warning or a missing-data notice may go to standard error), or `--status` printed cleanly. |
+| `pool-guard` | 2 | Denied, or failed closed on any error, a corrupt or unsafe policy, or `--help` (so help flags can never bypass a hook or launcher checking exit 0 as allow). |
 | `doctor` | 0 | No failing check; an uninitialized store and missing adapters are notes. |
 | `doctor` | 2 | Arguments are invalid. |
 | `doctor` | 8 | Unsupported Python, an unreadable or unsupported existing store, overly open store permissions, or an active write-ahead log. |

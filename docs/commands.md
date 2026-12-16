@@ -30,6 +30,7 @@
 | `shit audit` | export and verify the hash-chained audit record | [audit-export.md](audit-export.md) |
 | `shit ready` | print the ready task ids | [idle-policy.md](idle-policy.md) |
 | `shit pace-guard` | advise on dispatch pace | [pace-guard.md](pace-guard.md) |
+| `shit pool-guard` | deny work aimed at a quota pool far hotter than the coolest worker pool | [pool-guard.md](pool-guard.md) |
 | `shit quota` | read weekly quota pace | [quota.md](quota.md) |
 | `shit text-guard` | require local-model evidence for long issue and pull request text | [text-guard.md](text-guard.md) |
 | `shit digest` | save big captured output and print a capped digest | [digest.md](digest.md) |
