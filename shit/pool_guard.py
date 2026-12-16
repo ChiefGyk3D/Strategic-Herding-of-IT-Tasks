@@ -311,6 +311,29 @@ def default_policy() -> Policy:
     return validate_policy({})
 
 
+def _patterns_overlap(first: str, second: str, *, multi_word: bool) -> bool:
+    """True when two case-folded patterns can match the same model or command."""
+    if first == second:
+        return True
+    if not multi_word:
+        a, b = first, second
+    else:
+        wa, wb = first.split(), second.split()
+        if len(wa) != len(wb) or wa[:-1] != wb[:-1]:
+            return False
+        a, b = wa[-1], wb[-1]
+    if a == b:
+        return True
+    if a.endswith("*") and b.endswith("*"):
+        pa, pb = a[:-1], b[:-1]
+        return pa.startswith(pb) or pb.startswith(pa)
+    if a.endswith("*"):
+        return b.startswith(a[:-1])
+    if b.endswith("*"):
+        return a.startswith(b[:-1])
+    return False
+
+
 def validate_policy(raw: object) -> Policy:
     """Validate a `[pool_guard]` mapping with strict key and type checks. Raises PolicyError."""
     if type(raw) is not dict:
@@ -357,17 +380,21 @@ def validate_policy(raw: object) -> Policy:
     if type(raw_pools) is not dict or len(raw_pools) > MAX_POOLS:
         raise PolicyError("pool_guard: pools must be a table of at most 32 pools")
     pools = tuple(_validate_pool(name, spec) for name, spec in raw_pools.items())
-    for label, entries in (
-        ("match_models", (p.match_models for p in pools)),
-        ("match_commands", (p.match_commands for p in pools)),
+    for label, entries, multi_word in (
+        ("match_models", (p.match_models for p in pools), False),
+        ("match_commands", (p.match_commands for p in pools), True),
     ):
-        seen = set()
+        seen: list[str] = []
         for group in entries:
             for entry in group:
                 key = entry.casefold()
-                if key in seen:
-                    raise PolicyError(f"pool_guard: {label} entries must be unique")
-                seen.add(key)
+                if any(
+                    _patterns_overlap(key, prev, multi_word=multi_word) for prev in seen
+                ):
+                    raise PolicyError(
+                        f"pool_guard: {label} entries must be unique and non-overlapping"
+                    )
+                seen.append(key)
     default_pool = raw.get("default_pool")
     if default_pool is not None and (
         type(default_pool) is not str or default_pool not in raw_pools
@@ -528,8 +555,13 @@ def _generic_pools(table, top_as_of) -> dict:
     return readings
 
 
-def _window_percent(windows, labels):
-    """The percent of the single window with a label in `labels`, else None (zero or many)."""
+def _is_not_stale(value: object) -> bool:
+    """True when a FAFO stale field explicitly marks fresh (`False` or integer `0`)."""
+    return value is False or (type(value) is int and value == 0)
+
+
+def _window_entry(windows, labels):
+    """The single matching window dict for `labels`, else None (zero or many)."""
     found = [
         w
         for w in windows
@@ -537,43 +569,93 @@ def _window_percent(windows, labels):
         and type(w.get("label")) is str
         and w["label"].lower() in labels
     ]
-    if len(found) != 1:
+    return found[0] if len(found) == 1 else None
+
+
+def _window_percent(windows, labels):
+    """The percent of the single window with a label in `labels`, else None (zero or many)."""
+    item = _window_entry(windows, labels)
+    if item is None:
         return None
-    return _percent(found[0].get("used_percent"))
+    if "stale" in item and not _is_not_stale(item.get("stale")):
+        return None
+    for key in ("used_percent", "used_pct"):
+        if key in item:
+            return _percent(item.get(key))
+    return None
+
+
+def _fafo_stamp(entry: dict, taken, windows=None):
+    """Anchor timestamp for a FAFO pool entry: entry `as_of`, `taken - age_s`, or per-window `captured_at`."""
+    if "as_of" in entry:
+        return _stamp(entry.get("as_of"))
+    age = entry.get("age_s")
+    if (
+        taken is not None
+        and type(age) in (int, float)
+        and math.isfinite(age)
+        and age >= 0
+    ):
+        return taken - float(age)
+    if type(windows) is list:
+        stamps = []
+        for item in windows:
+            if type(item) is not dict:
+                continue
+            raw_ts = item.get("captured_at", item.get("as_of"))
+            ts = _stamp(raw_ts)
+            if ts is not None:
+                stamps.append(ts)
+        if stamps:
+            return min(stamps)
+    return None
 
 
 def _fafo_pools(table, taken) -> dict:
-    """FAFO `quota` readings. `age_s` is anchored to the snapshot's own `taken` time, never to now.
+    """FAFO `quota` readings. Accepts both `windows`-list entries and flat Codex rows (`5h`/`wk`).
 
-    Without a valid `taken` (or a valid per-entry `as_of`) the reading is undated, hence unknown.
-    A `taken` that is old makes `taken - age_s` old, so `_usable` rejects it as stale.
+    `age_s` is anchored to the snapshot's own `taken` time, never to now. Without a valid `as_of`,
+    per-window `captured_at`, or `taken - age_s`, the reading is undated and therefore unknown.
     """
     readings = {}
     for name, entry in table.items():
         if name == "recommendation" or type(name) is not str or type(entry) is not dict:
             continue
-        windows = entry.get("windows")
-        age = entry.get("age_s")
-        if (
-            entry.get("stale") is not False
-            or type(windows) is not list
-            or type(age) not in (int, float)
-            or not math.isfinite(age)
-            or age < 0
-        ):
+        if "stale" in entry and not _is_not_stale(entry.get("stale")):
             readings[name] = Reading(None, None, None)
             continue
-        if "as_of" in entry:
-            stamp = _stamp(entry.get("as_of"))
-        elif taken is not None:
-            stamp = taken - float(age)
-        else:
-            stamp = None
-        readings[name] = Reading(
-            _window_percent(windows, _WEEKLY_LABELS),
-            _window_percent(windows, _SHORT_LABELS),
-            stamp,
-        )
+        windows = entry.get("windows")
+        if type(windows) is list:
+            if "stale" not in entry and all(
+                type(w) is not dict or "captured_at" not in w for w in windows
+            ):
+                readings[name] = Reading(None, None, None)
+                continue
+            stamp = _fafo_stamp(entry, taken, windows)
+            readings[name] = Reading(
+                _window_percent(windows, _WEEKLY_LABELS),
+                _window_percent(windows, _SHORT_LABELS),
+                stamp,
+            )
+            continue
+        if "windows" in entry:
+            readings[name] = Reading(None, None, None)
+            continue
+        weekly = None
+        for key in ("wk", "weekly", "weekly_used_pct"):
+            if key in entry:
+                weekly = _percent(entry.get(key))
+                break
+        short = None
+        for key in ("5h", "five_hour", "short_used_pct"):
+            if key in entry:
+                short = _percent(entry.get(key))
+                break
+        if weekly is None and short is None:
+            readings[name] = Reading(None, None, None)
+            continue
+        stamp = _fafo_stamp(entry, taken)
+        readings[name] = Reading(weekly, short, stamp)
     return readings
 
 
@@ -1177,9 +1259,15 @@ def _inspect_segment(
     if base in _SHELLS:
         script = _shell_script(seg[1:])
         if script is None:
+            before_sep = []
+            for arg in seg[1:]:
+                if not arg[1] and arg[0] == "--":
+                    break
+                before_sep.append(arg)
             if (
                 prev_op in ("|", "|&")
                 or next_op.startswith("<")
+                or any(arg[2] for arg in before_sep)
                 or _shell_reads_stdin(seg[1:])
             ):
                 return True, None

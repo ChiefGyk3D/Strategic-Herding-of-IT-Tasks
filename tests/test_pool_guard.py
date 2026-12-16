@@ -334,6 +334,59 @@ class SnapshotLoading(Workdir):
         self.assertEqual(readings["claude"], pool_guard.Reading(None, None, None))
         self.assertNotIn("recommendation", readings)
 
+    def test_fafo_flat_codex_and_per_window_claude_shapes(self):
+        doc = {
+            "quota": {
+                "codex": {
+                    "5h": 15.0,
+                    "wk": 22.5,
+                    "as_of": NOW - 60,
+                    "stale": 0,
+                },
+                "codex_stale": {
+                    "5h": 15.0,
+                    "wk": 22.5,
+                    "as_of": NOW - 60,
+                    "stale": 1,
+                },
+                "claude": {
+                    "windows": [
+                        {
+                            "label": "5h",
+                            "used_percent": 41.4,
+                            "captured_at": NOW - 60,
+                        },
+                        {
+                            "label": "weekly",
+                            "used_percent": 18.0,
+                            "captured_at": NOW - 90,
+                        },
+                    ]
+                },
+            }
+        }
+        readings = self.load(doc).readings
+        self.assertEqual(readings["codex"], pool_guard.Reading(22.5, 15.0, NOW - 60))
+        self.assertEqual(readings["codex_stale"], pool_guard.Reading(None, None, None))
+        self.assertEqual(readings["claude"], pool_guard.Reading(18.0, 41.4, NOW - 90))
+
+    def test_overlapping_pool_patterns_are_rejected(self):
+        bad_models = {
+            "pools": {
+                "a": {"match_models": ["lead-*"]},
+                "b": {"match_models": ["lead-large"]},
+            }
+        }
+        bad_commands = {
+            "pools": {
+                "a": {"match_commands": ["worker-a*"]},
+                "b": {"match_commands": ["worker-a-cli"]},
+            }
+        }
+        for raw in (bad_models, bad_commands):
+            with self.subTest(raw=raw), self.assertRaises(pool_guard.PolicyError):
+                pool_guard.validate_policy(raw)
+
     def fafo_doc(self, **top):
         entry = {
             "stale": False,
@@ -997,6 +1050,7 @@ class Enforcement(unittest.TestCase):
             "worker-a-{cli,foo} go",
             "bash --rcfile /dev/null -c 'worker-a-cli go'",
             "bash --init-file /dev/null -c 'worker-a-cli go'",
+            "bash \"$OP\" 'worker-a-cli go'",
         ):
             with self.subTest(command=command):
                 self.assertFalse(verdict(shell(command), hot).allowed)
