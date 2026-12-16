@@ -26,6 +26,7 @@ MAX_CONFIG_BYTES = 64 * 1024
 MAX_JSON_DEPTH = 32
 MAX_CLIENTS = 64
 MAX_GUARD_ARGS = 128
+MAX_PASS_ENV = 64
 MAX_REASON_CHARS = 500
 DEFAULT_TIMEOUT = 25.0
 CLIENT_HOOK_TIMEOUT = 600.0
@@ -55,9 +56,23 @@ HOOK_ALLOW_KEYS = frozenset(
     }
 )
 
-_CONFIG_KEYS = frozenset(
-    {"schema_version", "default_timeout", "silent_allow", "guard", "clients"}
+ENV_ALLOW_EXACT = frozenset(
+    {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ", "TMPDIR"}
 )
+ENV_ALLOW_PREFIXES = ("LC_", "XDG_", "SHIT_", "SAFO_")
+ENV_FORBIDDEN_PREFIXES = ("LD_", "DYLD_", "PYTHON")
+
+_CONFIG_KEYS = frozenset(
+    {
+        "schema_version",
+        "default_timeout",
+        "silent_allow",
+        "guard",
+        "pass_env",
+        "clients",
+    }
+)
+_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _CLIENT_KEYS = frozenset(
     {
         "deny_exit",
@@ -110,6 +125,7 @@ class WrapperConfig:
     default_timeout: float | None = None
     silent_allow: bool = False
     guard: tuple[str, ...] = ()
+    pass_env: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -120,6 +136,7 @@ class ParsedInvocation:
     timeout: float
     silent_allow: bool
     guard: tuple[str, ...]
+    pass_env: tuple[str, ...] = ()
 
 
 CODEX_PROFILE = ClientProfile(
@@ -290,6 +307,43 @@ def _check_guard_argv(value: Any) -> tuple[str, ...]:
     return tuple(items)
 
 
+def _check_pass_env(value: Any) -> tuple[str, ...]:
+    if type(value) is not list or len(value) > MAX_PASS_ENV:
+        raise Denied("the wrapper config pass_env must be a bounded list of names")
+    seen: set[str] = set()
+    items: list[str] = []
+    for item in value:
+        if type(item) is not str or not _ENV_NAME_RE.fullmatch(item):
+            raise Denied("the wrapper config pass_env contains an invalid name")
+        if item.upper().startswith(ENV_FORBIDDEN_PREFIXES):
+            raise Denied("the wrapper config pass_env contains a forbidden name")
+        if item in seen:
+            raise Denied("the wrapper config pass_env contains a duplicate name")
+        seen.add(item)
+        items.append(item)
+    return tuple(items)
+
+
+def build_guard_env(
+    environ: Mapping[str, str], pass_env: Sequence[str] = ()
+) -> dict[str, str]:
+    """Build an allowlisted environment for the guard subprocess without leaking secrets."""
+    allowed_extra = frozenset(pass_env)
+    out: dict[str, str] = {}
+    for key, value in environ.items():
+        if type(key) is not str or type(value) is not str:
+            continue
+        if key.upper().startswith(ENV_FORBIDDEN_PREFIXES):
+            continue
+        if (
+            key in ENV_ALLOW_EXACT
+            or key.startswith(ENV_ALLOW_PREFIXES)
+            or key in allowed_extra
+        ):
+            out[key] = value
+    return out
+
+
 def _validate_client_profile(name: Any, spec: Any) -> ClientProfile:
     if type(name) is not str or not _CLIENT_NAME_RE.fullmatch(name):
         raise Denied("the wrapper config has an invalid client name")
@@ -381,6 +435,7 @@ def validate_config(data: Any) -> WrapperConfig:
         silent_allow = raw_silent
 
     guard = _check_guard_argv(data["guard"]) if "guard" in data else ()
+    pass_env = _check_pass_env(data["pass_env"]) if "pass_env" in data else ()
 
     clients = dict(DEFAULT_CLIENTS)
     if "clients" in data:
@@ -398,6 +453,7 @@ def validate_config(data: Any) -> WrapperConfig:
         default_timeout=default_timeout,
         silent_allow=silent_allow,
         guard=guard,
+        pass_env=pass_env,
     )
 
 
@@ -512,7 +568,7 @@ def extract_config_path(argv: Sequence[str]) -> str | None:
         if word == "--config":
             if found is not None:
                 raise Denied("the wrapper was given --config more than once")
-            if i + 1 >= limit:
+            if i + 1 >= limit or argv[i + 1].startswith("-"):
                 raise Denied("the wrapper was given --config without a path")
             found = argv[i + 1]
             i += 2
@@ -522,7 +578,7 @@ def extract_config_path(argv: Sequence[str]) -> str | None:
         if (
             word in ("--client", "--timeout", "--deny-protocol")
             and i + 1 < limit
-            and not argv[i + 1].startswith("--")
+            and not argv[i + 1].startswith("-")
         ):
             i += 2
             continue
@@ -546,20 +602,26 @@ def detect_client_profile(
     i = 0
     while i < limit:
         word = argv[i]
-        if word == "--client" and i + 1 < limit:
-            if first_client is None:
-                first_client = (i, argv[i + 1])
-            i += 2
+        if word == "--client":
+            if i + 1 < limit and not argv[i + 1].startswith("-"):
+                if first_client is None:
+                    first_client = (i, argv[i + 1])
+                i += 2
+                continue
+            i += 1
             continue
         if word.startswith("--client="):
             if first_client is None:
                 first_client = (i, word.split("=", 1)[1])
             i += 1
             continue
-        if word == "--deny-protocol" and i + 1 < limit:
-            if first_protocol is None:
-                first_protocol = (i, argv[i + 1])
-            i += 2
+        if word == "--deny-protocol":
+            if i + 1 < limit and not argv[i + 1].startswith("-"):
+                if first_protocol is None:
+                    first_protocol = (i, argv[i + 1])
+                i += 2
+                continue
+            i += 1
             continue
         if word.startswith("--deny-protocol="):
             if first_protocol is None:
@@ -569,7 +631,7 @@ def detect_client_profile(
         if (
             word in ("--config", "--timeout")
             and i + 1 < limit
-            and not argv[i + 1].startswith("--")
+            and not argv[i + 1].startswith("-")
         ):
             i += 2
             continue
@@ -703,6 +765,7 @@ def parse_args(
         timeout=effective_timeout,
         silent_allow=effective_silent,
         guard=guard,
+        pass_env=cfg.pass_env,
     )
 
 
@@ -770,4 +833,11 @@ def judge(
         raise Denied("the guard wrote no explicit allow decision")
     if permission != "allow":
         raise Denied("the guard wrote a decision the client does not support")
+    if "systemMessage" in data and type(data["systemMessage"]) is not str:
+        raise Denied("the guard wrote an invalid systemMessage")
+    for str_key in ("hookEventName", "permissionDecisionReason", "additionalContext"):
+        if str_key in hook and type(hook[str_key]) is not str:
+            raise Denied(f"the guard wrote an invalid {str_key}")
+    if "updatedInput" in hook and type(hook["updatedInput"]) is not dict:
+        raise Denied("the guard wrote an invalid updatedInput")
     return text

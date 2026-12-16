@@ -215,6 +215,14 @@ class ConfigValidationTests(unittest.TestCase):
             ("empty_guard_exe", {"guard": [""]}),
             ("guard_nul", {"guard": ["python3", "a\x00b"]}),
             ("guard_non_str", {"guard": [123]}),
+            ("pass_env_not_list", {"pass_env": "FOO"}),
+            ("pass_env_ld_preload", {"pass_env": ["LD_PRELOAD"]}),
+            ("pass_env_dyld", {"pass_env": ["DYLD_INSERT_LIBRARIES"]}),
+            ("pass_env_pythonpath", {"pass_env": ["PYTHONPATH"]}),
+            ("pass_env_python_lower", {"pass_env": ["pythonhome"]}),
+            ("pass_env_invalid_chars", {"pass_env": ["BAD-NAME"]}),
+            ("pass_env_equals", {"pass_env": ["A=B"]}),
+            ("pass_env_duplicate", {"pass_env": ["FOO", "FOO"]}),
             (
                 "bad_client_name_upper",
                 {
@@ -640,6 +648,25 @@ class PureHelpersTests(unittest.TestCase):
             ).deny_format,
             "claude_json",
         )
+        # Missing option values before another option must not swallow the next flag.
+        self.assertEqual(
+            failclosed.detect_client_profile(
+                ["--client", "--deny-protocol", "antigravity_json"]
+            ).deny_format,
+            "antigravity_json",
+        )
+        self.assertEqual(
+            RUNNER._emergency_detect_protocol(
+                ["--client", "--deny-protocol", "antigravity_json"]
+            ),
+            "antigravity_json",
+        )
+        self.assertEqual(
+            RUNNER._emergency_detect_protocol(
+                ["--client", "--deny-protocol", "claude_json"]
+            ),
+            "claude_json",
+        )
         self.assertEqual(
             failclosed.detect_client_profile(
                 ["--client", "codex", "--", "guard", "--client", "antigravity"]
@@ -794,6 +821,74 @@ class PureHelpersTests(unittest.TestCase):
                 ):
                     failclosed.judge(0, raw, b"", False, allow_format=allow_format)
 
+        # Malformed optional protocol field types must be denied.
+        bad_optional_payloads = [
+            {
+                "hookSpecificOutput": {"permissionDecision": "allow"},
+                "systemMessage": 123,
+            },
+            {
+                "hookSpecificOutput": {
+                    "permissionDecision": "allow",
+                    "hookEventName": ["PreToolUse"],
+                }
+            },
+            {
+                "hookSpecificOutput": {
+                    "permissionDecision": "allow",
+                    "permissionDecisionReason": True,
+                }
+            },
+            {
+                "hookSpecificOutput": {
+                    "permissionDecision": "allow",
+                    "additionalContext": {},
+                }
+            },
+            {
+                "hookSpecificOutput": {
+                    "permissionDecision": "allow",
+                    "updatedInput": "not-a-dict",
+                }
+            },
+        ]
+        for payload in bad_optional_payloads:
+            with (
+                self.subTest(payload=payload),
+                self.assertRaises(failclosed.Denied),
+            ):
+                failclosed.judge(
+                    0,
+                    json.dumps(payload).encode("utf-8"),
+                    b"",
+                    False,
+                    allow_format="passthrough",
+                )
+
+        # Valid optional protocol field types are accepted.
+        valid_full = json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "allow",
+                    "permissionDecisionReason": "verified",
+                    "additionalContext": "extra info",
+                    "updatedInput": {"command": "ls -la"},
+                },
+                "systemMessage": "ok",
+            }
+        )
+        self.assertEqual(
+            failclosed.judge(
+                0,
+                valid_full.encode("utf-8"),
+                b"",
+                False,
+                allow_format="passthrough",
+            ),
+            valid_full,
+        )
+
         # Explicit allow decisions succeed.
         self.assertEqual(
             failclosed.judge(
@@ -832,6 +927,45 @@ class PureHelpersTests(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module != "__future__":
                 top_imports.add(node.module or "")
         self.assertEqual(top_imports, {"os", "sys"})
+
+    def test_sanitize_sys_path_and_build_guard_env(self) -> None:
+        evil = str(self.tmp_dir_path())
+        raw_paths = ["", "relative/dir", evil, sys.base_prefix]
+        cleaned = RUNNER._sanitize_sys_path(
+            str(ROOT), raw_sys_path=raw_paths, raw_pythonpath=evil
+        )
+        self.assertNotIn("", cleaned)
+        self.assertNotIn("relative/dir", cleaned)
+        self.assertNotIn(os.path.realpath(evil), cleaned)
+        self.assertIn(os.path.realpath(str(ROOT)), cleaned)
+
+        env = failclosed.build_guard_env(
+            {
+                "PATH": "/usr/bin",
+                "HOME": "/home/user",
+                "LC_ALL": "C",
+                "SHIT_MODE": "strict",
+                "UNALLOWLISTED_SECRET": "topsecret",
+                "PYTHONPATH": "/tmp/evil",
+                "LD_PRELOAD": "/tmp/evil.so",
+                "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+                "CUSTOM_OPT": "yes",
+            },
+            pass_env=("CUSTOM_OPT",),
+        )
+        self.assertEqual(
+            env,
+            {
+                "PATH": "/usr/bin",
+                "HOME": "/home/user",
+                "LC_ALL": "C",
+                "SHIT_MODE": "strict",
+                "CUSTOM_OPT": "yes",
+            },
+        )
+
+    def tmp_dir_path(self) -> Path:
+        return Path(tempfile.gettempdir()) / "shit-failclosed-evil-probe"
 
     def test_docs_cover_round1_limits_and_defaults(self) -> None:
         doc = (ROOT / "docs" / "failclosed.md").read_text(encoding="utf-8")
@@ -977,13 +1111,14 @@ class SubprocessWrapperTests(unittest.TestCase):
             "systemMessage": "ok",
         }
         done_codex = self.run_guard(
-            f"print({json.dumps(json.dumps(out))})\n", client="codex"
+            f"sys.stdin.read()\nprint({json.dumps(json.dumps(out))})\n", client="codex"
         )
         self.assertEqual(done_codex.returncode, 0, done_codex.stderr)
         self.assertEqual(json.loads(done_codex.stdout), out)
 
         done_agy = self.run_guard(
-            f"print({json.dumps(json.dumps(out))})\n", client="antigravity"
+            f"sys.stdin.read()\nprint({json.dumps(json.dumps(out))})\n",
+            client="antigravity",
         )
         self.assertEqual(done_agy.returncode, 0, done_agy.stderr)
         self.assertEqual(done_agy.stderr, "")
@@ -992,21 +1127,25 @@ class SubprocessWrapperTests(unittest.TestCase):
         self.assertNotIn("systemMessage", done_agy.stdout)
 
         done_native_agy = self.run_guard(
-            'print(\'{"decision": "allow"}\')\n', client="antigravity"
+            'sys.stdin.read()\nprint(\'{"decision": "allow"}\')\n', client="antigravity"
         )
         self.assertEqual(done_native_agy.returncode, 0)
         self.assertEqual(json.loads(done_native_agy.stdout), {"decision": "allow"})
 
         self.assert_denied(
-            self.run_guard('print(\'{"decision": "allow"}\')\n', client="codex")
+            self.run_guard(
+                'sys.stdin.read()\nprint(\'{"decision": "allow"}\')\n', client="codex"
+            )
         )
 
     def test_silent_allow_flag(self) -> None:
-        done_codex = self.run_guard("pass\n", client="codex", extra=("--silent-allow",))
+        done_codex = self.run_guard(
+            "sys.stdin.read()\n", client="codex", extra=("--silent-allow",)
+        )
         self.assertEqual((done_codex.returncode, done_codex.stdout), (0, ""))
 
         done_agy = self.run_guard(
-            "pass\n", client="antigravity", extra=("--silent-allow",)
+            "sys.stdin.read()\n", client="antigravity", extra=("--silent-allow",)
         )
         self.assertEqual((done_agy.returncode, done_agy.stderr), (0, ""))
         self.assertEqual(json.loads(done_agy.stdout), {"decision": "allow"})
@@ -1099,7 +1238,7 @@ class SubprocessWrapperTests(unittest.TestCase):
             )
         )
         # Codex ceiling: 570 allowed, 600 denied.
-        allow_script = f"print({json.dumps(EXPLICIT_ALLOW)})\n"
+        allow_script = f"sys.stdin.read()\nprint({json.dumps(EXPLICIT_ALLOW)})\n"
         self.assert_denied(self.run_guard(allow_script, client="codex", timeout="600"))
         self.assertEqual(
             self.run_guard(allow_script, client="codex", timeout="570").returncode, 0
@@ -1127,7 +1266,9 @@ class SubprocessWrapperTests(unittest.TestCase):
             },
             ensure_ascii=False,
         )
-        path = self.guard(f"sys.stdout.buffer.write({allow.encode()!r})\n")
+        path = self.guard(
+            f"sys.stdin.buffer.read()\nsys.stdout.buffer.write({allow.encode()!r})\n"
+        )
         env = {"PATH": os.environ.get("PATH", ""), "PYTHONIOENCODING": "ascii"}
         done = subprocess.run(
             [
@@ -1148,7 +1289,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         self.assertEqual((done.returncode, done.stdout), (0, allow.encode()))
 
     def test_custom_configured_clients_and_deny_protocol_binding(self) -> None:
-        guard_allow = self.guard("pass\n", name="silent_guard.py")
+        guard_allow = self.guard("sys.stdin.read()\n", name="silent_guard.py")
         guard_fail = self.guard("sys.exit(1)\n", name="fail_guard.py")
         cfg_file = self.tmp / "custom.toml"
         cfg_file.write_text(
@@ -1442,7 +1583,9 @@ class SubprocessWrapperTests(unittest.TestCase):
                 "systemMessage": "x" * 900_000,
             }
         )
-        big_guard = self.guard(f"sys.stdout.write({big!r})\n", name="big.py")
+        big_guard = self.guard(
+            f"sys.stdin.read()\nsys.stdout.write({big!r})\n", name="big.py"
+        )
         r3, w3 = os.pipe()
         try:
             proc = subprocess.Popen(
@@ -1519,6 +1662,7 @@ class SubprocessWrapperTests(unittest.TestCase):
             ],
             ["--unknown-flag", "--client", "antigravity"],
             ["--client=antigravity", "--", sys.executable, "-c", "pass"],
+            ["--client", "--deny-protocol", "antigravity_json", "--", "true"],
         ]
         for bad_argv in antigravity_bad:
             with self.subTest(bad_argv=bad_argv):
@@ -1727,6 +1871,7 @@ class SubprocessWrapperTests(unittest.TestCase):
                 gc_pid_file = self.tmp / f"gc_devnull_{client}.pid"
                 body = f"""
                 import pathlib, subprocess
+                sys.stdin.read()
                 child = subprocess.Popen(
                     [sys.executable, "-c", "import time; time.sleep(60)"],
                     stdin=subprocess.DEVNULL,
@@ -1761,7 +1906,122 @@ class SubprocessWrapperTests(unittest.TestCase):
                 self.assertIn("timed out", done.stderr)
                 _wait_pid_dead(int(gc_pid_file.read_text().strip()), allow_zombie=True)
 
-    def test_broken_package_and_stdlib_import_emergency_fallback_fails_closed(
+    def test_guard_closing_stdin_early_is_denied(self) -> None:
+        large_event = json.dumps(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": {"command": "x" * 262_144},
+            }
+        )
+        early_close = f"sys.stdin.close()\nprint({json.dumps(EXPLICIT_ALLOW)})\n"
+        for client in ("codex", "antigravity"):
+            with self.subTest(client=client):
+                done = self.run_guard(early_close, client=client, stdin=large_event)
+                self.assert_denied(done, client)
+                self.assertIn("closed stdin", done.stderr)
+
+    def test_guard_env_allowlist_and_pass_env(self) -> None:
+        probe = self.guard(
+            """
+            import json, os
+            sys.stdin.read()
+            seen = {
+                "secret": "UNALLOWLISTED_SECRET" in os.environ,
+                "pypath": "PYTHONPATH" in os.environ,
+                "ld_preload": "LD_PRELOAD" in os.environ,
+                "shit_var": os.environ.get("SHIT_TEST_VAR"),
+                "custom": os.environ.get("CUSTOM_GUARD_OPT"),
+            }
+            print(
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "allow",
+                        },
+                        "systemMessage": json.dumps(seen, sort_keys=True),
+                    }
+                )
+            )
+            """,
+            name="env_probe.py",
+        )
+        cfg_file = self.tmp / "env_cfg.toml"
+        cfg_file.write_text(
+            'schema_version = 1\npass_env = ["CUSTOM_GUARD_OPT"]\n', encoding="utf-8"
+        )
+        extra_env = {
+            "UNALLOWLISTED_SECRET": "1",
+            "PYTHONPATH": str(self.tmp),
+            "LD_PRELOAD": "/nonexistent/evil.so",
+            "SHIT_TEST_VAR": "visible",
+            "CUSTOM_GUARD_OPT": "forwarded",
+        }
+        done_default = self.wrap_raw(
+            ["--client", "codex", "--", sys.executable, str(probe)],
+            env_extra=extra_env,
+        )
+        self.assertEqual(done_default.returncode, 0, done_default.stderr)
+        seen_default = json.loads(json.loads(done_default.stdout)["systemMessage"])
+        self.assertEqual(
+            seen_default,
+            {
+                "secret": False,
+                "pypath": False,
+                "ld_preload": False,
+                "shit_var": "visible",
+                "custom": None,
+            },
+        )
+
+        done_pass = self.wrap_raw(
+            [
+                "--config",
+                str(cfg_file),
+                "--client",
+                "codex",
+                "--",
+                sys.executable,
+                str(probe),
+            ],
+            env_extra=extra_env,
+        )
+        self.assertEqual(done_pass.returncode, 0, done_pass.stderr)
+        seen_pass = json.loads(json.loads(done_pass.stdout)["systemMessage"])
+        self.assertEqual(
+            seen_pass,
+            {
+                "secret": False,
+                "pypath": False,
+                "ld_preload": False,
+                "shit_var": "visible",
+                "custom": "forwarded",
+            },
+        )
+
+    def test_rogue_pythonpath_cannot_hijack_wrapper_imports(self) -> None:
+        evil_dir = self.tmp / "evil_pypath"
+        (evil_dir / "shit").mkdir(parents=True)
+        (evil_dir / "selectors.py").write_text(
+            "raise RuntimeError('hijacked selectors')\n", encoding="utf-8"
+        )
+        (evil_dir / "shit" / "__init__.py").write_text("", encoding="utf-8")
+        (evil_dir / "shit" / "failclosed.py").write_text(
+            "raise RuntimeError('hijacked failclosed')\n", encoding="utf-8"
+        )
+        guard_ok = self.guard(
+            f"sys.stdin.read()\nprint({json.dumps(EXPLICIT_ALLOW)})\n",
+            name="ok_guard.py",
+        )
+        done = self.wrap_raw(
+            ["--client", "codex", "--", sys.executable, str(guard_ok)],
+            env_extra={"PYTHONPATH": str(evil_dir)},
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout), json.loads(EXPLICIT_ALLOW))
+
+    def test_broken_package_import_emergency_fallback_fails_closed(
         self,
     ) -> None:
         broken_root = self.tmp / "broken_repo"
@@ -1772,7 +2032,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         (broken_root / "shit" / "failclosed.py").write_text(
             "raise RuntimeError('corrupted install')\n", encoding="utf-8"
         )
-        env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(broken_root)}
+        env = {"PATH": os.environ.get("PATH", "")}
         script_copy = broken_root / "scripts" / "failclosed_run.py"
 
         done_codex = subprocess.run(
@@ -1820,16 +2080,12 @@ class SubprocessWrapperTests(unittest.TestCase):
         self.assert_denied(done_agy, "antigravity")
         self.assertIn("failed to load", json.loads(done_agy.stdout)["reason"])
 
-        # Custom client with --deny-protocol claude_json fails closed in Claude JSON even if stdlib import breaks.
-        (broken_root / "selectors.py").write_text(
-            "raise RuntimeError('broken stdlib selectors')\n", encoding="utf-8"
-        )
+        # Missing --client value before --deny-protocol claude_json still emits Claude deny JSON.
         done_claude = subprocess.run(
             [
                 sys.executable,
                 str(script_copy),
                 "--client",
-                "corp_claude",
                 "--deny-protocol",
                 "claude_json",
                 "--",
@@ -1905,7 +2161,7 @@ class RunnerInternalHardeningTests(unittest.TestCase):
             mock.patch.object(
                 RUNNER,
                 "run_guard",
-                lambda _argv, _ev, _left: (0, EXPLICIT_ALLOW_BYTES, b""),
+                lambda _argv, _ev, _left, **_kw: (0, EXPLICIT_ALLOW_BYTES, b""),
             ),
             mock.patch.object(os, "write", flaky_write),
         ):
@@ -1915,7 +2171,40 @@ class RunnerInternalHardeningTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(out, '{"dec')
         self.assertNotIn("deny", out)
-        self.assertIn("shit fail-closed: denied:", err)
+        self.assertIn("the answer could not be written", err)
+
+    def test_late_sigterm_after_complete_allow_write_does_not_append_second_json(
+        self,
+    ) -> None:
+        real_write_bounded = RUNNER.write_bounded
+
+        def write_then_sigterm(
+            fd: int,
+            data: bytes,
+            deadline: float,
+            *,
+            wrote_flag: list[bool] | None = None,
+        ) -> None:
+            real_write_bounded(fd, data, deadline, wrote_flag=wrote_flag)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+        with (
+            mock.patch.object(RUNNER, "read_event", lambda _fd, _deadline: b"{}"),
+            mock.patch.object(
+                RUNNER,
+                "run_guard",
+                lambda _argv, _ev, _left, **_kw: (0, EXPLICIT_ALLOW_BYTES, b""),
+            ),
+            mock.patch.object(RUNNER, "write_bounded", write_then_sigterm),
+        ):
+            code, out, err = _capture_main_fds(
+                ["--client", "antigravity", "--", "true"]
+            )
+        self.assertEqual(code, 2)
+        # Exactly one valid JSON object (the allow), never a second appended deny JSON.
+        self.assertEqual(json.loads(out), {"decision": "allow"})
+        self.assertNotIn("deny", out)
+        self.assertIn("terminated", err)
 
     def test_run_guard_selector_error_kills_and_reaps_child(self) -> None:
         spawned: list[subprocess.Popen[bytes]] = []
@@ -1970,7 +2259,11 @@ class RunnerInternalHardeningTests(unittest.TestCase):
             mock.patch.object(subprocess, "Popen", tracking_popen),
         ):
             code, stdout, stderr = RUNNER.run_guard(
-                [sys.executable, "-c", f"print({json.dumps(EXPLICIT_ALLOW)})"],
+                [
+                    sys.executable,
+                    "-c",
+                    f"import sys; sys.stdin.read(); print({json.dumps(EXPLICIT_ALLOW)})",
+                ],
                 b"{}",
                 5.0,
             )

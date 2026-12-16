@@ -3,8 +3,8 @@
 
 Some AI clients allow a tool call when a hook crashes, exits 1, times out, or prints invalid JSON.
 This script sits outside the `shit` package (see tests/test_hostile.py H-29f) and runs a configured
-guard command with no shell, bounded input/output, process-group cleanup, and strict fail-closed
-verdicts for built-in and user-configured client protocols.
+guard command with no shell, bounded input/output, allowlisted environment, process-group cleanup,
+and strict fail-closed verdicts for built-in and user-configured client protocols.
 
 Usage:
     python3 scripts/failclosed_run.py --client codex [--timeout SECONDS] [--silent-allow] -- <guard argv...>
@@ -56,20 +56,26 @@ def _emergency_detect_protocol(argv: list[str]) -> str:
     i = 0
     while i < limit:
         word = argv[i]
-        if word == "--client" and i + 1 < limit:
-            if first_client is None:
-                first_client = (i, argv[i + 1])
-            i += 2
+        if word == "--client":
+            if i + 1 < limit and not argv[i + 1].startswith("-"):
+                if first_client is None:
+                    first_client = (i, argv[i + 1])
+                i += 2
+                continue
+            i += 1
             continue
         if word.startswith("--client="):
             if first_client is None:
                 first_client = (i, word.split("=", 1)[1])
             i += 1
             continue
-        if word == "--deny-protocol" and i + 1 < limit:
-            if first_protocol is None:
-                first_protocol = (i, argv[i + 1])
-            i += 2
+        if word == "--deny-protocol":
+            if i + 1 < limit and not argv[i + 1].startswith("-"):
+                if first_protocol is None:
+                    first_protocol = (i, argv[i + 1])
+                i += 2
+                continue
+            i += 1
             continue
         if word.startswith("--deny-protocol="):
             if first_protocol is None:
@@ -79,7 +85,7 @@ def _emergency_detect_protocol(argv: list[str]) -> str:
         if (
             word in ("--config", "--timeout")
             and i + 1 < limit
-            and not argv[i + 1].startswith("--")
+            and not argv[i + 1].startswith("-")
         ):
             i += 2
             continue
@@ -127,19 +133,61 @@ def _emergency_deny(argv: list[str]) -> int:
     return _EMERGENCY_DENY_EXIT
 
 
+def _sanitize_sys_path(
+    repo_root: str,
+    raw_sys_path: list[str] | None = None,
+    raw_pythonpath: str | None = None,
+) -> list[str]:
+    """Strip cwd, relative, script-dir, and PYTHONPATH entries; keep stdlib prefixes plus repo_root."""
+    trusted_prefixes: list[str] = []
+    for raw in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
+        if raw:
+            real = os.path.realpath(raw)
+            if real not in trusted_prefixes:
+                trusted_prefixes.append(real)
+    pypath_str = (
+        os.environ.get("PYTHONPATH", "") if raw_pythonpath is None else raw_pythonpath
+    )
+    pypath_entries = {
+        os.path.realpath(item) for item in pypath_str.split(os.pathsep) if item
+    }
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    source_paths = sys.path if raw_sys_path is None else raw_sys_path
+    cleaned: list[str] = []
+    for entry in source_paths:
+        if not entry or not os.path.isabs(entry):
+            continue
+        real_entry = os.path.realpath(entry)
+        if real_entry == script_dir or real_entry in pypath_entries:
+            continue
+        for prefix in trusted_prefixes:
+            try:
+                if os.path.commonpath([real_entry, prefix]) == prefix:
+                    if real_entry not in cleaned:
+                        cleaned.append(real_entry)
+                    break
+            except ValueError:
+                continue
+    real_root = os.path.realpath(repo_root)
+    if real_root not in cleaned:
+        cleaned.append(real_root)
+    return cleaned
+
+
 try:
+    _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    if __name__ == "__main__":
+        sys.path[:] = _sanitize_sys_path(_REPO_ROOT)
+    elif _REPO_ROOT not in sys.path:
+        sys.path.append(_REPO_ROOT)
     import contextlib
     import selectors
     import signal
     import subprocess
     import time
-    from collections.abc import Sequence
-    from pathlib import Path
+    from collections.abc import Mapping, Sequence
     from typing import IO, Any, cast
 
-    _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
-    if _REPO_ROOT not in sys.path:
-        sys.path.append(_REPO_ROOT)
     from shit import failclosed
 except BaseException:  # noqa: BLE001
     sys.exit(_emergency_deny(sys.argv[1:]))
@@ -166,15 +214,21 @@ def _wait_unreaped(pid: int, deadline: float) -> None:
 
 
 def run_guard(
-    argv: Sequence[str], event: bytes, timeout: float
+    argv: Sequence[str],
+    event: bytes,
+    timeout: float,
+    *,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[int, bytes, bytes]:
-    """Run the guard with `event` on stdin; raise Denied on start failure, timeout, or oversize output."""
+    """Run the guard with `event` on stdin; raise Denied on start failure, early stdin close, timeout, or oversize output."""
+    guard_env = failclosed.build_guard_env(os.environ) if env is None else dict(env)
     try:
         proc = subprocess.Popen(  # explicit argv vector, never a shell
             list(argv),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=guard_env,
             start_new_session=True,
         )
     except (OSError, ValueError):
@@ -208,7 +262,9 @@ def run_guard(
                     except BlockingIOError:
                         continue
                     except OSError:
-                        view = view[len(view) :]
+                        raise failclosed.Denied(
+                            "the guard closed stdin before reading the event"
+                        ) from None
                     if not view:
                         selector.unregister(stream)
                         proc.stdin.close()
@@ -279,7 +335,13 @@ def read_event(fd: int, deadline: float) -> bytes:
             os.set_blocking(fd, prev_blocking)
 
 
-def write_bounded(fd: int, data: bytes, deadline: float) -> None:
+def write_bounded(
+    fd: int,
+    data: bytes,
+    deadline: float,
+    *,
+    wrote_flag: list[bool] | None = None,
+) -> None:
     """Write all of `data` before the deadline or raise Denied / PartialWriteError."""
     view = memoryview(data)
     wrote_any = False
@@ -313,6 +375,8 @@ def write_bounded(fd: int, data: bytes, deadline: float) -> None:
                 )
                 raise err_cls("the answer could not be written")
             wrote_any = True
+            if wrote_flag is not None:
+                wrote_flag[0] = True
             view = view[written:]
     except failclosed.Denied as err:
         if wrote_any and not isinstance(err, failclosed.PartialWriteError):
@@ -367,6 +431,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     profile = failclosed.CODEX_PROFILE
     prev_sigterm: Any = None
     sigterm_installed = False
+    allow_wrote = [False]
+    allow_delivered = False
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         with contextlib.suppress(ValueError, OSError):
@@ -390,11 +456,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parsed = failclosed.parse_args(raw_argv, cfg)
         profile = parsed.profile
         deadline = time.monotonic() + parsed.timeout
-        event = read_event(sys.stdin.fileno(), deadline)
+        event = read_event(0, deadline)
         left = deadline - time.monotonic()
         if left <= 0:
             raise failclosed.Denied("the event did not end in time")
-        code, stdout, stderr = run_guard(parsed.guard, event, left)
+        guard_env = failclosed.build_guard_env(os.environ, parsed.pass_env)
+        code, stdout, stderr = run_guard(parsed.guard, event, left, env=guard_env)
         text = failclosed.judge(
             code,
             stdout,
@@ -405,20 +472,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         out_text = failclosed.format_allow_output(profile, text)
         if out_text:
             write_bounded(
-                sys.stdout.fileno(),
+                1,
                 out_text.encode("utf-8"),
                 deadline + failclosed.WRITE_GRACE,
+                wrote_flag=allow_wrote,
             )
+        allow_delivered = True
+        _disarm_sigterm(sigterm_installed)
     except failclosed.PartialWriteError as denial:
         _disarm_sigterm(sigterm_installed)
         write_denial(profile, denial.reason, write_stdout=False)
         return failclosed.deny_exit_code(profile, delivered=False)
     except failclosed.Denied as denial:
         _disarm_sigterm(sigterm_installed)
+        if allow_delivered or allow_wrote[0]:
+            write_denial(profile, denial.reason, write_stdout=False)
+            return failclosed.deny_exit_code(profile, delivered=False)
         delivered = write_denial(profile, denial.reason)
         return failclosed.deny_exit_code(profile, delivered=delivered)
     except BaseException:  # noqa: BLE001
         _disarm_sigterm(sigterm_installed)
+        if allow_delivered or allow_wrote[0]:
+            write_denial(profile, "the wrapper failed", write_stdout=False)
+            return failclosed.deny_exit_code(profile, delivered=False)
         delivered = write_denial(profile, "the wrapper failed")
         return failclosed.deny_exit_code(profile, delivered=delivered)
     finally:
