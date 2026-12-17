@@ -183,8 +183,13 @@ def _verified(ledger_path, *, writing=False, after_seq=None):
 
 
 def _sync_write(fd, data):
-    if os.write(fd, data) != len(data):
-        raise AuditChainError("incomplete audit write")
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        chunk = os.write(fd, view[written:])
+        if chunk <= 0:
+            raise AuditChainError("incomplete audit write")
+        written += chunk
     os.fsync(fd)
 
 
