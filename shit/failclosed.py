@@ -57,7 +57,7 @@ HOOK_ALLOW_KEYS = frozenset(
 )
 
 ENV_ALLOW_EXACT = frozenset(
-    {"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ", "TMPDIR"}
+    {"HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ", "TMPDIR"}
 )
 ENV_ALLOW_PREFIXES = ("LC_", "XDG_", "SHIT_", "SAFO_")
 ENV_FORBIDDEN_PREFIXES = ("LD_", "DYLD_", "PYTHON")
@@ -87,9 +87,12 @@ _REQUIRED_CLIENT_KEYS = frozenset(
     {"deny_exit", "deny_format", "allow_format", "timeout_ceiling"}
 )
 _CLIENT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
-_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-_DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
-_CONFIG_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
+try:
+    _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    _CONFIG_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+except AttributeError:
+    # Import remains safe on platforms without descriptor-relative Unix opens.
+    _DIR_OPEN_FLAGS = _CONFIG_OPEN_FLAGS = None
 
 
 class Denied(Exception):
@@ -301,8 +304,8 @@ def _check_guard_argv(value: Any) -> tuple[str, ...]:
             raise Denied(
                 "the wrapper config guard arguments must be valid UTF-8"
             ) from None
-        if index == 0 and not item:
-            raise Denied("the wrapper config guard executable must not be empty")
+        if index == 0 and not os.path.isabs(item):
+            raise Denied("the wrapper config guard executable must be an absolute path")
         items.append(item)
     return tuple(items)
 
@@ -341,6 +344,8 @@ def build_guard_env(
             or key in allowed_extra
         ):
             out[key] = value
+    # Even an explicit pass_env entry must not control helper lookup.
+    out["PATH"] = "/usr/bin:/bin"
     return out
 
 
@@ -496,6 +501,14 @@ def _split_path_components(text: str) -> list[str]:
     return parts
 
 
+def _check_config_directory(fd: int, uid: int, *, intermediate: bool) -> None:
+    parent = os.fstat(fd)
+    # A sticky shared directory can protect a trusted subdirectory, never a direct config.
+    sticky = intermediate and parent.st_uid == 0 and parent.st_mode & stat.S_ISVTX
+    if parent.st_uid not in (0, uid) or (parent.st_mode & 0o022 and not sticky):
+        raise Denied("the wrapper config directory is not trusted")
+
+
 def read_config_bytes(path: str | Path) -> tuple[bytes, str]:
     """Open a regular config file by walking every component from `/` with O_NOFOLLOW."""
     try:
@@ -522,30 +535,35 @@ def read_config_bytes(path: str | Path) -> tuple[bytes, str]:
     if not components:
         raise Denied("the wrapper config path is not valid")
 
-    dfd: int | None = None
+    if _DIR_OPEN_FLAGS is None or _CONFIG_OPEN_FLAGS is None:
+        raise Denied("secure wrapper config access is unavailable")
     try:
+        uid = os.geteuid()
         dfd = os.open(os.sep, _DIR_OPEN_FLAGS)
-        for part in components[:-1]:
-            nfd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=dfd)
+        try:
+            for part in components[:-1]:
+                _check_config_directory(dfd, uid, intermediate=True)
+                previous = dfd
+                dfd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=previous)
+                os.close(previous)
+            _check_config_directory(dfd, uid, intermediate=False)
+            fd = os.open(components[-1], _CONFIG_OPEN_FLAGS, dir_fd=dfd)
+        finally:
             os.close(dfd)
-            dfd = nfd
-        fd = os.open(components[-1], _CONFIG_OPEN_FLAGS, dir_fd=dfd)
-    except OSError:
-        raise Denied("the wrapper config could not be read") from None
-    finally:
-        if dfd is not None:
-            os.close(dfd)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise Denied("the wrapper config must be a regular file")
-    except BaseException:
-        os.close(fd)
-        raise
-    try:
-        with os.fdopen(fd, "rb") as handle:
-            raw = handle.read(MAX_CONFIG_BYTES + 1)
-    except OSError:
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or st.st_uid not in (0, uid)
+                or st.st_mode & 0o022
+            ):
+                raise Denied("the wrapper config is not a trusted regular file")
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                raw = handle.read(MAX_CONFIG_BYTES + 1)
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError, NotImplementedError):
         raise Denied("the wrapper config could not be read") from None
     if len(raw) > MAX_CONFIG_BYTES:
         raise Denied("the wrapper config is larger than the wrapper accepts")
@@ -752,14 +770,14 @@ def parse_args(
     if saw_separator:
         if not cli_guard:
             raise Denied("the wrapper was given no guard command")
-        if not cli_guard[0] or any("\x00" in arg for arg in cli_guard):
-            raise Denied("the wrapper guard command is not valid")
         guard = tuple(cli_guard)
     elif cfg.guard:
         guard = cfg.guard
     else:
         raise Denied("the wrapper was given no guard command")
 
+    if not os.path.isabs(guard[0]) or any("\x00" in arg for arg in guard):
+        raise Denied("the wrapper guard command requires a valid absolute executable")
     return ParsedInvocation(
         profile=profile,
         timeout=effective_timeout,

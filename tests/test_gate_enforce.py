@@ -931,6 +931,44 @@ class FrozenAndOutcomeTests(GateBase):
             self.go("spend", {"amount": 101, "unit": "units"})
         self.assertEqual(policy.digest, digest)
 
+    def test_record_parent_swap_during_fsync_refuses_before_effect(self):
+        self._assert_record_swap_refused(swap_directory=True)
+
+    def test_record_file_swap_during_fsync_refuses_before_effect(self):
+        self._assert_record_swap_refused(swap_directory=False)
+
+    def _assert_record_swap_refused(self, *, swap_directory):
+        parent = self.root.parent / "records"
+        directory = parent / "logs"
+        directory.mkdir(parents=True)
+        path = directory / "decisions.log"
+        recorder = gate_enforce.FileRecorder(path)
+        self.addCleanup(recorder.close)
+        real_fsync = os.fsync
+        moved = self.root.parent / "moved"
+
+        def swap(fd):
+            real_fsync(fd)
+            if fd != recorder._dir_fd or moved.exists():
+                return
+            if swap_directory:
+                parent.rename(moved)
+                directory.mkdir(parents=True)
+                # Keep the same record inode to isolate the directory check.
+                os.link(moved / "logs" / path.name, path)
+            else:
+                path.rename(moved)
+                path.touch()
+
+        with (
+            mock.patch("os.fsync", swap),
+            self.assertRaises(gate_enforce.GateRefused) as caught,
+        ):
+            self.go("spend", CASES["spend"][1], recorder=recorder)
+        self.assertTrue(moved.exists())
+        self.assertEqual(caught.exception.reason, "record-failed")
+        self.assertEqual(self.effects.calls, [])
+
     def test_held_record_lock_refuses_with_record_failed_and_no_effect(self):
         path = self.root.parent / "gate-decisions.log"
         recorder = gate_enforce.FileRecorder(path, lock_timeout=0.1)

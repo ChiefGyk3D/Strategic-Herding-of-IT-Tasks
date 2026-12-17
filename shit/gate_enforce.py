@@ -388,8 +388,8 @@ class FileRecorder:
         with contextlib.suppress(Exception):
             self.close()
 
-    def _check_directory(self):
-        """Refuse unless the path still names the pinned directory (no symlink, no swap)."""
+    def _check_directory(self, record_fd=None):
+        """Re-walk the configured path and check the pinned directory and optional record."""
         if self._dir_fd is None:
             raise OSError("record directory closed")
         try:
@@ -398,10 +398,15 @@ class FileRecorder:
             raise OSError("record directory changed") from None
         try:
             info = os.fstat(fd)
+            if (info.st_dev, info.st_ino) != self._dir_id:
+                raise OSError("record directory changed")
+            if record_fd is not None:
+                written = os.fstat(record_fd)
+                named = os.stat(self._name, dir_fd=fd, follow_symlinks=False)
+                if (named.st_dev, named.st_ino) != (written.st_dev, written.st_ino):
+                    raise OSError("record file changed")
         finally:
             os.close(fd)
-        if (info.st_dev, info.st_ino) != self._dir_id:
-            raise OSError("record directory changed")
 
     def _open(self, name):
         flags = (
@@ -546,6 +551,7 @@ class FileRecorder:
                 if size == 0:
                     # A new active file: make its directory entry durable before the caller acts.
                     os.fsync(self._dir_fd)
+                self._check_directory(fd)
             finally:
                 if fd >= 0:
                     os.close(fd)
