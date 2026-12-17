@@ -140,7 +140,7 @@ def verify(args):
         args.allowed_signers, 65536, base=args.allowed_signers.absolute().parent
     )
     with tempfile.TemporaryDirectory() as folder:
-        os.chmod(folder, 0o700)
+        # tempfile.TemporaryDirectory creates mode 0700 atomically via mkdtemp.
         pinned_sig = Path(folder) / "receipt.sig"
         pinned_signers = Path(folder) / "allowed_signers"
         with new_output(pinned_sig) as s_out:
