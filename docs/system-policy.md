@@ -34,7 +34,8 @@ and invalid arguments return `2`.
   permitted only for intermediate path components.
 - The effective user must own the user policy directory and file. Use private
   modes such as `0700` for the directory and `0600` for the file. Linux also
-  permits group access for a user-private group.
+  permits group access for a user-private group. These checks inspect standard
+  POSIX ownership and mode bits and do not evaluate extended POSIX ACLs.
 
 ## Design tradeoffs
 

@@ -11,8 +11,14 @@ from .highwater import _private_group
 
 DEFAULT_SYSTEM_DIR = Path("/etc/shit")
 _DEFAULT_LIMIT = 65536
-_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-_FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+try:
+    _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    _POSIX_FLAGS_AVAILABLE = True
+except AttributeError:
+    _DIRECTORY = 0
+    _FILE = 0
+    _POSIX_FLAGS_AVAILABLE = False
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
@@ -55,6 +61,8 @@ def _check_permissions(info, scope, *, allow_sticky=False):
 @contextmanager
 def _directory(path, scope):
     """Only ENOENT during the walk permits a missing directory."""
+    if not _POSIX_FLAGS_AVAILABLE:
+        raise SystemPolicyError("system policy checks require POSIX descriptor flags")
     if ".." in path.parts or "\0" in str(path):
         raise SystemPolicyError("invalid policy directory")
     path = path.absolute()
@@ -134,7 +142,7 @@ def _audit_entries(directory):
 
 def _lookup(filename, user_dir, system_dir, limit, read):
     _validate_name(filename)
-    if type(limit) is not int or limit < 0:
+    if type(limit) is not int or limit < 0 or limit > _DEFAULT_LIMIT:
         raise SystemPolicyError("invalid policy size limit")
     for scope, base in (("system", system_dir), ("user", user_dir)):
         try:
