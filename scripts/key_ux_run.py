@@ -9,8 +9,10 @@ import json
 import os
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from dataclasses import asdict
@@ -57,14 +59,33 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def _trusted_ssh_keygen():
+    for directory in ("/usr/local/bin", "/usr/bin", "/bin"):
+        candidate = Path(directory) / "ssh-keygen"
+        try:
+            resolved = candidate.resolve(strict=True)
+            info = os.lstat(resolved)
+        except OSError:
+            continue
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == 0
+            and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+            and info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ):
+            return str(resolved)
+    found = shutil.which("ssh-keygen", path="/usr/local/bin:/usr/bin:/bin")
+    if found is None:
+        raise ux.KeyUxError("ssh-keygen unavailable")
+    return str(Path(found).resolve(strict=True))
+
+
 def keygen(operation, raw, *options):
     # Supply the exact bytes via stdin. OpenSSH handles PIN entry on the terminal.
-    binary = shutil.which("ssh-keygen")
-    if binary is None:
-        raise ux.KeyUxError("ssh-keygen unavailable")
-    # Verified ssh-keygen binary, explicit argv list, shell=False, fixed minimal env.
-    return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
-        [Path(binary).absolute(), "-Y", operation, *options, "-n", NAMESPACE],
+    binary = _trusted_ssh_keygen()
+    # Verified system ssh-keygen binary, explicit argv list, shell=False, fixed minimal env.
+    return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
+        [binary, "-Y", operation, *options, "-n", NAMESPACE],
         input=raw,
         stdout=subprocess.PIPE if operation == "sign" else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -114,9 +135,28 @@ def verify(args):
     )
     if not args.principal.strip():
         raise ValueError
-    keygen(
-        "verify", raw, "-f", args.allowed_signers, "-I", args.principal, "-s", args.sig
+    sig_bytes = read_bounded(args.sig, 16384, base=args.sig.absolute().parent)
+    signers_bytes = read_bounded(
+        args.allowed_signers, 65536, base=args.allowed_signers.absolute().parent
     )
+    with tempfile.TemporaryDirectory() as folder:
+        os.chmod(folder, 0o700)
+        pinned_sig = Path(folder) / "receipt.sig"
+        pinned_signers = Path(folder) / "allowed_signers"
+        with new_output(pinned_sig) as s_out:
+            s_out.write(sig_bytes)
+        with new_output(pinned_signers) as a_out:
+            a_out.write(signers_bytes)
+        keygen(
+            "verify",
+            raw,
+            "-f",
+            pinned_signers,
+            "-I",
+            args.principal,
+            "-s",
+            pinned_sig,
+        )
     ux.claim_nonce(
         args.replay_dir, fields["nonce"], fields["expires_at"], now=int(time.time())
     )
