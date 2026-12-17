@@ -27,8 +27,9 @@ import re
 import time
 import tomllib
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from pathlib import Path
 
 from . import config, dispatch_check
 
@@ -75,6 +76,8 @@ _POLICY_KEYS = frozenset(
         "stale_seconds",
         "fail_closed_on_missing",
         "snapshot_path",
+        "highwater_path",
+        "highwater_jitter_seconds",
         "pools",
         "default_pool",
         "exempt_subagents",
@@ -144,6 +147,8 @@ class Policy:
     default_pool: str | None
     exempt_subagents: tuple[str, ...]
     security_exempt_flags: tuple[str, ...]
+    highwater_path: str | None = None
+    highwater_jitter_seconds: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -153,6 +158,8 @@ class Reading:
     weekly: float | None
     short: float | None
     as_of: float | None
+    weekly_resets_at: float | None = None
+    short_resets_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -241,12 +248,13 @@ def parse_json(raw: bytes):
 
 
 def _number(value, label, low, high, *, open_low=False):
-    if type(value) not in (int, float) or not math.isfinite(value):
+    if type(value) not in (int, float) or (
+        type(value) is float and not math.isfinite(value)
+    ):
         raise PolicyError(f"pool_guard: {label} must be a finite number")
-    num = float(value)
-    if (num <= low if open_low else num < low) or num > high:
+    if (value <= low if open_low else value < low) or value > high:
         raise PolicyError(f"pool_guard: {label} is out of range")
-    return num
+    return float(value)
 
 
 def _line(value, label, maximum):
@@ -376,6 +384,15 @@ def validate_policy(raw: object) -> Policy:
         if "\x00" in snapshot_path:
             raise PolicyError("pool_guard: snapshot_path is invalid")
 
+    highwater_path = raw.get("highwater_path")
+    if highwater_path is not None:
+        highwater_path = _line(highwater_path, "highwater_path", 4096)
+    jitter = _number(
+        raw.get("highwater_jitter_seconds", 60.0),
+        "highwater_jitter_seconds",
+        0.0,
+        3600.0,
+    )
     raw_pools = raw.get("pools", {})
     if type(raw_pools) is not dict or len(raw_pools) > MAX_POOLS:
         raise PolicyError("pool_guard: pools must be a table of at most 32 pools")
@@ -421,6 +438,8 @@ def validate_policy(raw: object) -> Policy:
         default_pool=default_pool,
         exempt_subagents=exempt,
         security_exempt_flags=flags,
+        highwater_path=highwater_path,
+        highwater_jitter_seconds=jitter,
     )
 
 
@@ -435,6 +454,7 @@ def policy_to_dict(policy: Policy) -> dict:
         "lockdown_pct": policy.lockdown_pct,
         "stale_seconds": policy.stale_seconds,
         "fail_closed_on_missing": policy.fail_closed_on_missing,
+        "highwater_jitter_seconds": policy.highwater_jitter_seconds,
         "pools": {
             p.name: {
                 "role": p.role,
@@ -450,6 +470,8 @@ def policy_to_dict(policy: Policy) -> dict:
     }
     if policy.snapshot_path is not None:
         out["snapshot_path"] = policy.snapshot_path
+    if policy.highwater_path is not None:
+        out["highwater_path"] = policy.highwater_path
     if policy.default_pool is not None:
         out["default_pool"] = policy.default_pool
     return out
@@ -531,7 +553,10 @@ def _percent(value):
 def _stamp(value):
     """Epoch seconds from a number or a timezone-aware ISO 8601 string, else None."""
     if type(value) in (int, float):
-        return float(value) if math.isfinite(value) and value > 0 else None
+        try:
+            return float(value) if math.isfinite(value) and value > 0 else None
+        except OverflowError:
+            return None
     if type(value) is str and value:
         try:
             parsed = datetime.fromisoformat(value)
@@ -551,6 +576,8 @@ def _generic_pools(table, top_as_of) -> dict:
             _percent(entry.get("weekly_used_pct")),
             _percent(entry.get("short_used_pct")),
             stamp,
+            _stamp(entry.get("weekly_resets_at")),
+            _stamp(entry.get("short_resets_at")),
         )
     return readings
 
@@ -572,17 +599,28 @@ def _window_entry(windows, labels):
     return found[0] if len(found) == 1 else None
 
 
-def _window_percent(windows, labels):
-    """The percent of the single window with a label in `labels`, else None (zero or many)."""
+def _reset_at(item, anchor, absolute, relative):
+    """Resolve a reset against the captured snapshot, never against the reader's clock."""
+    if absolute in item:
+        return _stamp(item[absolute])
+    seconds = item.get(relative)
+    if anchor is None or type(seconds) not in (int, float) or seconds < 0:
+        return None
+    try:
+        return _stamp(anchor + seconds)
+    except OverflowError:
+        return None
+
+
+def _window_reading(windows, labels, anchor):
+    """Return percent and reset time from the same fresh, unambiguous window."""
     item = _window_entry(windows, labels)
-    if item is None:
-        return None
-    if "stale" in item and not _is_not_stale(item.get("stale")):
-        return None
-    for key in ("used_percent", "used_pct"):
-        if key in item:
-            return _percent(item.get(key))
-    return None
+    if item is None or ("stale" in item and not _is_not_stale(item.get("stale"))):
+        return None, None
+    percent = _percent(item.get("used_percent", item.get("used_pct")))
+    absolute = "resets_at" if "resets_at" in item else "reset_time"
+    captured = _stamp(item.get("as_of", item.get("captured_at")))
+    return percent, _reset_at(item, captured or anchor, absolute, "resets_in_s")
 
 
 def _fafo_stamp(entry: dict, taken, windows=None):
@@ -632,11 +670,10 @@ def _fafo_pools(table, taken) -> dict:
                 readings[name] = Reading(None, None, None)
                 continue
             stamp = _fafo_stamp(entry, taken, windows)
-            readings[name] = Reading(
-                _window_percent(windows, _WEEKLY_LABELS),
-                _window_percent(windows, _SHORT_LABELS),
-                stamp,
-            )
+            anchor = stamp if stamp is not None else taken
+            weekly, weekly_reset = _window_reading(windows, _WEEKLY_LABELS, anchor)
+            short, short_reset = _window_reading(windows, _SHORT_LABELS, anchor)
+            readings[name] = Reading(weekly, short, stamp, weekly_reset, short_reset)
             continue
         if "windows" in entry:
             readings[name] = Reading(None, None, None)
@@ -655,7 +692,14 @@ def _fafo_pools(table, taken) -> dict:
             readings[name] = Reading(None, None, None)
             continue
         stamp = _fafo_stamp(entry, taken)
-        readings[name] = Reading(weekly, short, stamp)
+        anchor = stamp if stamp is not None else taken
+        readings[name] = Reading(
+            weekly,
+            short,
+            stamp,
+            _reset_at(entry, anchor, "weekly_resets_at", "wk_resets_in_s"),
+            _reset_at(entry, anchor, "short_resets_at", "5h_resets_in_s"),
+        )
     return readings
 
 
@@ -685,7 +729,57 @@ def parse_snapshot(raw: bytes, now: float) -> dict:
     return _fafo_pools(table, _stamp(doc.get("taken")))
 
 
-def load_usage(path: str | None, *, cwd: str | None, now: float) -> Usage:
+def apply_highwater(
+    usage: Usage,
+    policy: Policy,
+    *,
+    cwd: str | None,
+    now: float,
+    highwater_path: str | None = None,
+    persist: bool = True,
+) -> Usage:
+    """Clamp fresh configured pools independently, preserving missing values and timestamps."""
+    selected = policy.highwater_path if highwater_path is None else highwater_path
+    if not selected or not usage.readings:
+        return usage
+
+    from .highwater import clamp
+
+    path = Path(cwd or ".") / selected
+    readings = usage.readings.copy()
+    for pool in policy.pools:
+        reading = _usable(readings.get(pool.name), policy, now)
+        if reading is None:
+            continue
+        updates = {}
+        for window, percent, reset in (
+            ("weekly", reading.weekly, reading.weekly_resets_at),
+            ("short", reading.short, reading.short_resets_at),
+        ):
+            if percent is not None:
+                updates[window] = clamp(
+                    path,
+                    pool.name,
+                    window,
+                    percent,
+                    reset,
+                    now,
+                    jitter_seconds=policy.highwater_jitter_seconds,
+                    persist=persist,
+                )
+        readings[pool.name] = replace(reading, **updates)
+    return replace(usage, readings=readings)
+
+
+def load_usage(
+    path: str | None,
+    *,
+    cwd: str | None,
+    now: float,
+    policy: Policy | None = None,
+    highwater_path: str | None = None,
+    persist: bool = True,
+) -> Usage:
     """Read a snapshot file. Any problem becomes `Usage({}, reason)`; it never raises."""
     if not path:
         return Usage({}, "no snapshot is configured")
@@ -693,7 +787,17 @@ def load_usage(path: str | None, *, cwd: str | None, now: float) -> Usage:
         raw = dispatch_check.read_regular_bounded(
             path, MAX_SNAPSHOT_BYTES, label="snapshot", cwd=cwd
         )
-        return Usage(parse_snapshot(raw, now))
+        usage = Usage(parse_snapshot(raw, now))
+        if policy is None:
+            return usage
+        return apply_highwater(
+            usage,
+            policy,
+            cwd=cwd,
+            now=now,
+            highwater_path=highwater_path,
+            persist=persist,
+        )
     except dispatch_check.FileCheckError as exc:
         return Usage({}, sanitize(exc.reason))
     except SnapshotError as exc:
