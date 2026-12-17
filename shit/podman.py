@@ -12,8 +12,9 @@ import re
 import stat
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple, Self
 
 
 class PodmanError(Exception):
@@ -140,8 +141,7 @@ def _check_worktree(path: Path) -> None:
         raise PodmanError("unsafe worktree") from None
 
 
-@dataclass(frozen=True)
-class PodmanConfig:
+class _PodmanFields(NamedTuple):
     image: str
     worktree: Path
     network: str = "none"
@@ -150,60 +150,78 @@ class PodmanConfig:
     pids_limit: int = 256
     tmpfs_mb: int = 256
     timeout_s: int = 900
-    env: Mapping[str, str] = field(default=(), repr=False)
+    env: Mapping[str, str] = ()
     container_workdir: str = "/work"
     require_digest: bool = False
     allow_latest: bool = False
     allow_network: bool = False
 
-    def __post_init__(self) -> None:
+
+class PodmanConfig(_PodmanFields):
+    """Validated, immutable Tier-2 Podman worker configuration."""
+
+    def __new__(
+        cls,
+        image: str,
+        worktree: Path,
+        network: str = "none",
+        cpus: float = 2.0,
+        memory_mb: int = 2048,
+        pids_limit: int = 256,
+        tmpfs_mb: int = 256,
+        timeout_s: int = 900,
+        env: Mapping[str, str] = (),
+        container_workdir: str = "/work",
+        require_digest: bool = False,
+        allow_latest: bool = False,
+        allow_network: bool = False,
+    ) -> Self:
         if any(
-            type(s) is not bool
-            for s in (self.require_digest, self.allow_latest, self.allow_network)
+            type(s) is not bool for s in (require_digest, allow_latest, allow_network)
         ):
             raise PodmanError("invalid policy switch")
         ref = (
-            _IMAGE.fullmatch(self.image)
-            if isinstance(self.image, str) and len(self.image) <= 512
+            _IMAGE.fullmatch(image)
+            if isinstance(image, str) and len(image) <= 512
             else None
         )
         if (
             not ref
-            or self.image.startswith("-")
+            or image.startswith("-")
             or (ref["port"] and not 1 <= int(ref["port"]) <= 65535)
-            or (self.require_digest and not ref["digest"])
-            or (ref["tag"] == "latest" and not self.allow_latest)
+            or (require_digest and not ref["digest"])
+            or (ref["tag"] == "latest" and not allow_latest)
         ):
             raise PodmanError("invalid image reference")
-        if self.network != "none" and not (
-            self.allow_network and self.network in ("slirp4netns", "pasta")
+        if network != "none" and not (
+            allow_network and network in ("slirp4netns", "pasta")
         ):
             raise PodmanError("invalid network policy")
         if (
-            type(self.cpus) not in (float, int)
-            or not 0.25 <= self.cpus <= 16
+            type(cpus) not in (float, int)
+            or not 0.25 <= cpus <= 16
             or any(
                 type(value) is not int or not low <= value <= high
                 for value, low, high in (
-                    (self.memory_mb, 128, 65536),
-                    (self.pids_limit, 16, 4096),
-                    (self.tmpfs_mb, 16, 4096),
-                    (self.timeout_s, 5, 7200),
+                    (memory_mb, 128, 65536),
+                    (pids_limit, 16, 4096),
+                    (tmpfs_mb, 16, 4096),
+                    (timeout_s, 5, 7200),
                 )
             )
         ):
             raise PodmanError("invalid resource limits")
-        dest = self.container_workdir
+        dest = container_workdir
         if (
             not isinstance(dest, str)
             or not _mount_path(dest)
             or str(PurePosixPath(dest)) != dest
         ):
             raise PodmanError("invalid container workdir")
-        if self.env != () and not isinstance(self.env, Mapping):
+        if env != () and not isinstance(env, Mapping):
             raise PodmanError("invalid environment")
-        env = dict(self.env)
-        for key, value in env.items():
+        env_copy = dict(env)
+        for key, value in env_copy.items():
             if (
                 not isinstance(key, str)
                 or not _KEY.fullmatch(key)
@@ -214,9 +232,36 @@ class PodmanConfig:
                 or "\0" in value
             ):
                 raise PodmanError("invalid environment")
+        _check_worktree(worktree)
         # A dictionary view exposes a read-only proxy for our private copy.
-        object.__setattr__(self, "env", env.items().mapping)
-        _check_worktree(self.worktree)
+        return super().__new__(
+            cls,
+            image=image,
+            worktree=worktree,
+            network=network,
+            cpus=cpus,
+            memory_mb=memory_mb,
+            pids_limit=pids_limit,
+            tmpfs_mb=tmpfs_mb,
+            timeout_s=timeout_s,
+            env=env_copy.items().mapping,
+            container_workdir=dest,
+            require_digest=require_digest,
+            allow_latest=allow_latest,
+            allow_network=allow_network,
+        )
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise FrozenInstanceError(f"cannot delete field {name!r}")
+
+    def __repr__(self) -> str:
+        return (
+            f"PodmanConfig(image={self.image!r}, worktree={self.worktree!r}, "
+            f"network={self.network!r}, container_workdir={self.container_workdir!r})"
+        )
 
 
 @dataclass(frozen=True)
@@ -265,7 +310,7 @@ def parse_info_json(raw: str | bytes, *, binary: str = "podman") -> PodmanStatus
         return PodmanStatus(
             binary, _label(version), True, _label(host.get("cgroupVersion"))
         )
-    except (KeyError, TypeError, ValueError, RecursionError):
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError, RecursionError):
         raise PodmanError("invalid Podman info") from None
 
 

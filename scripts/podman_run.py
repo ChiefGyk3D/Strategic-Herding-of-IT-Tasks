@@ -29,15 +29,21 @@ if __name__ == "__main__":
     ]
 
 import argparse
+import contextlib
 import json
+import selectors
 import shutil
+import signal
 import subprocess
+import time
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn
 
 from shit import podman
+
+_MAX_INFO_BYTES = 1024 * 1024
 
 
 class _CliError(Exception):
@@ -48,6 +54,53 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         # argparse includes raw argument values in its diagnostics.
         raise _CliError("invalid arguments, see --help")
+
+
+def _kill_group(proc: subprocess.Popen[bytes]) -> None:
+    with contextlib.suppress(ProcessLookupError, OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)
+
+
+def _read_bounded(proc: subprocess.Popen[bytes], limit: int, timeout_s: float) -> bytes:
+    """Read stdout up to `limit` bytes within `timeout_s`, killing the group on overflow or timeout."""
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    os.set_blocking(fd, False)
+    deadline = time.monotonic() + timeout_s
+    chunks: list[bytes] = []
+    total = 0
+    with selectors.PollSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _kill_group(proc)
+                raise subprocess.TimeoutExpired(proc.args, timeout_s)
+            events = sel.select(timeout=min(remaining, 0.25))
+            if not events:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(fd, min(65536, limit + 1 - total))
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                _kill_group(proc)
+                raise _CliError("Podman info output exceeded size limit")
+            chunks.append(chunk)
+    remaining = max(0.05, deadline - time.monotonic())
+    try:
+        proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        raise
+    return b"".join(chunks)
 
 
 def _parse(argv: list[str]) -> tuple[bool, podman.PodmanConfig | None, list[str]]:
@@ -97,19 +150,23 @@ def _check(env: dict[str, str]) -> podman.PodmanStatus:
     binary = shutil.which("podman")
     if not binary or not os.path.isabs(binary):
         raise _CliError("Podman is missing from absolute PATH entries")
-    result = subprocess.run(
+    proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
         [binary, "info", "--format", "json"],
         shell=False,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env=env,
-        timeout=10,
-        check=False,
+        start_new_session=True,
     )
-    if result.returncode:
+    try:
+        raw = _read_bounded(proc, _MAX_INFO_BYTES, 10.0)
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+    if proc.returncode:
         raise _CliError("Podman info failed")
-    status = podman.parse_info_json(result.stdout, binary=binary)
+    status = podman.parse_info_json(raw, binary=binary)
     if not status.rootless:
         raise _CliError("rootless Podman is required")
     return status
@@ -134,15 +191,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         args = podman.build_command(config, command, binary=status.binary)
         running = True
-        result = subprocess.run(
+        # Explicit argv list built by shit.podman.build_command, verified binary, shell=False, sanitized env.
+        proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
             args,
             shell=False,
             stdin=subprocess.DEVNULL,
             env=env,
-            timeout=config.timeout_s,
-            check=False,
+            start_new_session=True,
         )
-        return result.returncode if result.returncode >= 0 else 128 - result.returncode
+        try:
+            rc = proc.wait(timeout=config.timeout_s)
+        except subprocess.TimeoutExpired:
+            _kill_group(proc)
+            raise
+        return rc if rc >= 0 else 128 - rc
     except _CliError as exc:
         reason = str(exc)
     except podman.PodmanError as exc:

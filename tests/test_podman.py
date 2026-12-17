@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -290,6 +290,31 @@ class ClientTests(unittest.TestCase):
                 parse_info_json(raw)
 
 
+class _FakeProc:
+    def __init__(self, returncode=0, stdout=b"", *, wait_exc=None):
+        self.returncode = returncode
+        self.pid = 424242
+        self.args = ["podman"]
+        self._wait_exc = wait_exc
+        self.stdout = None
+        if stdout is not None:
+            buf = TemporaryFile()  # noqa: SIM115 - closed by _check finally block
+            buf.write(stdout)
+            buf.seek(0)
+            self.stdout = buf
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        self.last_timeout = timeout
+        if self._wait_exc is not None:
+            exc = self._wait_exc
+            self._wait_exc = None
+            raise exc
+        return self.returncode
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.which = self.enterContext(
@@ -307,23 +332,25 @@ class CliTests(unittest.TestCase):
                 return check(env)
 
         self.enterContext(patch.object(podman_run, "_check", probe))
-        self.run_process = self.enterContext(patch("subprocess.run"))
-        self.run_process.return_value = subprocess.CompletedProcess(
-            [], 0, INFO.encode(), b""
-        )
+        self.killpg = self.enterContext(patch("os.killpg"))
+        self.popen = self.enterContext(patch("subprocess.Popen"))
+        self.popen.side_effect = lambda *a, **kw: _FakeProc(0, INFO.encode())
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.err = self.enterContext(redirect_stderr(io.StringIO()))
 
     def test_check(self):
         self.assertEqual(podman_run.main(["--check", "--json"]), 0)
         self.assertIs(json.loads(self.out.getvalue())["rootless"], True)
-        self.run_process.assert_called_once()
-        self.assertIn("info", self.run_process.call_args.args[0])
+        self.popen.assert_called_once()
+        self.assertIn("info", self.popen.call_args.args[0])
+        self.assertIs(self.popen.call_args.kwargs["start_new_session"], True)
 
     def test_rootful_refusal(self):
-        self.run_process.return_value.stdout = INFO.replace("true", "false").encode()
+        self.popen.side_effect = lambda *a, **kw: _FakeProc(
+            0, INFO.replace("true", "false").encode()
+        )
         self.assertEqual(podman_run.main(["--check", "--json"]), 2)
-        self.run_process.assert_called_once()
+        self.popen.assert_called_once()
 
     def test_root_or_missing_engine(self):
         self.which.return_value = "./podman"
@@ -336,12 +363,22 @@ class CliTests(unittest.TestCase):
         self.euid = 1000
         self.uid = 0
         self.assertEqual(podman_run.main(["--check"]), 2)
-        self.run_process.assert_not_called()
+        self.popen.assert_not_called()
 
     def test_info_timeout(self):
-        self.run_process.side_effect = subprocess.TimeoutExpired("podman", 10)
+        self.popen.side_effect = lambda *a, **kw: _FakeProc(
+            0, b"", wait_exc=subprocess.TimeoutExpired("podman", 10)
+        )
         self.assertEqual(podman_run.main(["--check", "--json"]), 2)
         self.assertIs(json.loads(self.out.getvalue())["ready"], False)
+        self.killpg.assert_called()
+
+    def test_info_oversized_refusal(self):
+        big = b"x" * (1024 * 1024 + 64)
+        self.popen.side_effect = lambda *a, **kw: _FakeProc(0, big)
+        self.assertEqual(podman_run.main(["--check", "--json"]), 2)
+        self.assertIs(json.loads(self.out.getvalue())["ready"], False)
+        self.killpg.assert_called()
 
     def test_invalid_options_stop_before_launch(self):
         tree = self.enterContext(TemporaryDirectory())
@@ -357,29 +394,29 @@ class CliTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertEqual(podman_run.main(args + extra), 2)
         self.assertNotIn("private-value", self.err.getvalue())
-        self.run_process.assert_not_called()
+        self.popen.assert_not_called()
 
     def test_run_stops_on_preflight_failure(self):
         tree = self.enterContext(TemporaryDirectory())
         args = ["--image", IMAGE, "--worktree", tree, "--", "build"]
         for code, data in ((1, INFO), (0, INFO.replace("true", "false")), (0, "{}")):
-            self.run_process.reset_mock()
-            self.run_process.return_value = subprocess.CompletedProcess(
-                [], code, data.encode()
-            )
+            self.popen.reset_mock()
+            self.popen.side_effect = [
+                _FakeProc(code, data.encode()),
+            ]
             self.assertEqual(podman_run.main(args), 2)
-            self.run_process.assert_called_once()
+            self.popen.assert_called_once()
             self.assertEqual(
-                self.run_process.call_args.args[0],
+                self.popen.call_args.args[0],
                 ["/usr/bin/podman", "info", "--format", "json"],
             )
 
     def test_run_timeout_and_options(self):
         tree = self.enterContext(TemporaryDirectory())
-        self.run_process.side_effect = [
-            self.run_process.return_value,
-            subprocess.TimeoutExpired("private-value", 6),
-        ]
+        run_proc = _FakeProc(
+            0, None, wait_exc=subprocess.TimeoutExpired("private-value", 6)
+        )
+        self.popen.side_effect = [_FakeProc(0, INFO.encode()), run_proc]
         args = [
             "--image",
             DIGEST,
@@ -405,8 +442,10 @@ class CliTests(unittest.TestCase):
             "build",
         ]
         self.assertEqual(podman_run.main(args), 124)
-        call = self.run_process.call_args
-        self.assertEqual(call.kwargs["timeout"], 6)
+        self.assertEqual(run_proc.last_timeout, 5)
+        self.killpg.assert_called()
+        call = self.popen.call_args
+        self.assertIs(call.kwargs["start_new_session"], True)
         for arg in (
             "--cpus=0.5",
             "--network=pasta",
@@ -420,19 +459,18 @@ class CliTests(unittest.TestCase):
 
     def test_run_propagates_exit_status(self):
         tree = self.enterContext(TemporaryDirectory())
-        self.run_process.side_effect = [
-            self.run_process.return_value,
-            subprocess.CompletedProcess([], 7),
-        ]
+        run_proc = _FakeProc(7, None)
+        self.popen.side_effect = [_FakeProc(0, INFO.encode()), run_proc]
         args = ["--image", IMAGE, "--worktree", tree, "--", "build", "--flag"]
         self.assertEqual(podman_run.main(args), 7)
-        info, run = self.run_process.call_args_list
+        info, run = self.popen.call_args_list
         self.assertIn("info", info.args[0])
         self.assertEqual(run.args[0][-4:], ["--", IMAGE, "build", "--flag"])
+        self.assertGreater(run_proc.last_timeout, 0)
         for call in (info, run):
             self.assertIs(call.kwargs["shell"], False)
             self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
-            self.assertGreater(call.kwargs["timeout"], 0)
+            self.assertIs(call.kwargs["start_new_session"], True)
             self.assertLessEqual(
                 set(call.kwargs["env"]), {"PATH", "HOME", "XDG_RUNTIME_DIR"}
             )
