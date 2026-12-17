@@ -1,0 +1,324 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tier-2 worker policy. Only the standalone launcher invokes Podman."""
+
+from __future__ import annotations
+
+import grp
+import json
+import math
+import os
+import pwd
+import re
+import stat
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+
+
+class PodmanError(Exception):
+    """Only fixed diagnostics can reach the caller."""
+
+    def __init__(self, reason: str):
+        self.reason = (
+            reason
+            if reason
+            in (
+                "invalid image reference",
+                "invalid network policy",
+                "invalid resource limits",
+                "invalid environment",
+                "invalid container workdir",
+                "unsafe worktree",
+                "invalid Podman info",
+                "rootless Podman required",
+                "invalid command",
+                "invalid policy switch",
+            )
+            else "Podman request refused"
+        )
+        super().__init__(self.reason)
+
+
+_COMPONENT = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*"
+_LABEL = r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?"
+_IMAGE = re.compile(
+    rf"(?:(?:{_LABEL}\.)*{_LABEL}(?::(?P<port>[0-9]{{1,5}}))?/)?"
+    rf"{_COMPONENT}(?:/{_COMPONENT})*"
+    r"(?::(?P<tag>[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})|@sha256:(?P<digest>[a-f0-9]{64}))"
+)
+_KEY = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
+_SECRET = ("_TOKEN", "_API_KEY", "_PASSWORD", "_SECRET", "_PRIVATE_KEY")
+_SENSITIVE_HOME_DIRS = (
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config",
+    ".kube",
+    ".docker",
+    ".gemini",
+    ".claude",
+    ".codex",
+)
+
+
+def _private_group(gid: int) -> bool:
+    """Check both supplementary members and accounts with this primary group."""
+    if sys.platform != "linux":
+        return False
+    try:
+        user = pwd.getpwuid(os.getuid())
+        group = grp.getgrgid(gid)
+        return (
+            gid == user.pw_gid
+            and group.gr_name == user.pw_name
+            and all(name == user.pw_name for name in group.gr_mem)
+            and all(p.pw_gid != gid or p.pw_uid == user.pw_uid for p in pwd.getpwall())
+        )
+    except (KeyError, OSError):
+        return False
+
+
+def _mount_path(path: str) -> bool:
+    return (
+        path.startswith("/")
+        and not path.startswith("//")
+        and path != "/"
+        and path.isprintable()
+        and not any(c in path for c in ',"')
+        and ".." not in PurePosixPath(path).parts
+    )
+
+
+def _check_worktree(path: Path) -> None:
+    if not isinstance(path, Path) or not _mount_path(str(path)):
+        raise PodmanError("unsafe worktree")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    uid = os.getuid()
+    try:
+        homes = (Path.home(), Path(pwd.getpwuid(uid).pw_dir))
+        if path in homes:
+            raise PodmanError("unsafe worktree")
+        for home in homes:
+            for subdir in _SENSITIVE_HOME_DIRS:
+                blocked = home / subdir
+                if path == blocked or blocked in path.parents:
+                    raise PodmanError("unsafe worktree")
+        fd = os.open("/", flags)
+        try:
+            # The filesystem root may have a mapped owner in a user namespace.
+            root_info = os.fstat(fd)
+            root_uid = root_info.st_uid
+            if root_info.st_mode & 0o002 or (
+                root_info.st_mode & 0o020 and not _private_group(root_info.st_gid)
+            ):
+                raise PodmanError("unsafe worktree")
+            for index, part in enumerate(path.parts[1:], 1):
+                old = fd
+                fd = os.open(part, flags, dir_fd=old)
+                os.close(old)
+                info = os.fstat(fd)
+                leaf = index == len(path.parts) - 1
+                mode = info.st_mode
+                if leaf:
+                    if info.st_uid != uid or mode & 0o007:
+                        raise PodmanError("unsafe worktree")
+                elif info.st_uid not in (0, root_uid, uid):
+                    raise PodmanError("unsafe worktree")
+                elif mode & stat.S_ISVTX and info.st_uid in (0, root_uid):
+                    # A system temporary directory protects user-owned entries.
+                    continue
+                elif mode & 0o002:
+                    raise PodmanError("unsafe worktree")
+                if mode & (0o070 if leaf else 0o020) and not _private_group(
+                    info.st_gid
+                ):
+                    raise PodmanError("unsafe worktree")
+        finally:
+            os.close(fd)
+    except (OSError, KeyError, RuntimeError, ValueError):
+        raise PodmanError("unsafe worktree") from None
+
+
+@dataclass(frozen=True)
+class PodmanConfig:
+    image: str
+    worktree: Path
+    network: str = "none"
+    cpus: float = 2.0
+    memory_mb: int = 2048
+    pids_limit: int = 256
+    tmpfs_mb: int = 256
+    timeout_s: int = 900
+    env: Mapping[str, str] = field(default=(), repr=False)
+    container_workdir: str = "/work"
+    require_digest: bool = False
+    allow_latest: bool = False
+    allow_network: bool = False
+
+    def __post_init__(self) -> None:
+        if any(
+            type(s) is not bool
+            for s in (self.require_digest, self.allow_latest, self.allow_network)
+        ):
+            raise PodmanError("invalid policy switch")
+        ref = (
+            _IMAGE.fullmatch(self.image)
+            if isinstance(self.image, str) and len(self.image) <= 512
+            else None
+        )
+        if (
+            not ref
+            or self.image.startswith("-")
+            or (ref["port"] and not 1 <= int(ref["port"]) <= 65535)
+            or (self.require_digest and not ref["digest"])
+            or (ref["tag"] == "latest" and not self.allow_latest)
+        ):
+            raise PodmanError("invalid image reference")
+        if self.network != "none" and not (
+            self.allow_network and self.network in ("slirp4netns", "pasta")
+        ):
+            raise PodmanError("invalid network policy")
+        if (
+            type(self.cpus) not in (float, int)
+            or not 0.25 <= self.cpus <= 16
+            or any(
+                type(value) is not int or not low <= value <= high
+                for value, low, high in (
+                    (self.memory_mb, 128, 65536),
+                    (self.pids_limit, 16, 4096),
+                    (self.tmpfs_mb, 16, 4096),
+                    (self.timeout_s, 5, 7200),
+                )
+            )
+        ):
+            raise PodmanError("invalid resource limits")
+        dest = self.container_workdir
+        if (
+            not isinstance(dest, str)
+            or not _mount_path(dest)
+            or str(PurePosixPath(dest)) != dest
+        ):
+            raise PodmanError("invalid container workdir")
+        if self.env != () and not isinstance(self.env, Mapping):
+            raise PodmanError("invalid environment")
+        env = dict(self.env)
+        for key, value in env.items():
+            if (
+                not isinstance(key, str)
+                or not _KEY.fullmatch(key)
+                or key.startswith(("AWS_", "DOPPLER_"))
+                or key == "SSH_AUTH_SOCK"
+                or key.endswith(_SECRET)
+                or not isinstance(value, str)
+                or "\0" in value
+            ):
+                raise PodmanError("invalid environment")
+        # A dictionary view exposes a read-only proxy for our private copy.
+        object.__setattr__(self, "env", env.items().mapping)
+        _check_worktree(self.worktree)
+
+
+@dataclass(frozen=True)
+class PodmanStatus:
+    binary: str
+    version: str
+    rootless: bool
+    cgroup_version: str
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
+def _finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError
+    return value
+
+
+def _label(value: object) -> str:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", value):
+        return value
+    return "unknown"
+
+
+def parse_info_json(raw: str | bytes, *, binary: str = "podman") -> PodmanStatus:
+    try:
+        if not isinstance(raw, (str, bytes)) or len(raw) > 1024 * 1024:
+            raise ValueError
+        data = json.loads(
+            raw, object_pairs_hook=_unique, parse_float=_finite, parse_constant=_finite
+        )
+        host = data["host"]
+        if host["security"]["rootless"] is not True:
+            raise PodmanError("rootless Podman required")
+        version = data.get("version", {})
+        if isinstance(version, dict):
+            version = version.get("Version", version.get("version"))
+        return PodmanStatus(
+            binary, _label(version), True, _label(host.get("cgroupVersion"))
+        )
+    except (KeyError, TypeError, ValueError, RecursionError):
+        raise PodmanError("invalid Podman info") from None
+
+
+def build_command(
+    config: PodmanConfig, argv: Sequence[str], *, binary: str = "podman"
+) -> list[str]:
+    if (
+        not isinstance(config, PodmanConfig)
+        or not isinstance(binary, str)
+        or not binary
+        or "\0" in binary
+        or not isinstance(argv, Sequence)
+        or isinstance(argv, (str, bytes))
+    ):
+        raise PodmanError("invalid command")
+    args = list(argv)
+    if (
+        not args
+        or not args[0]
+        or any(not isinstance(a, str) or "\0" in a for a in args)
+    ):
+        raise PodmanError("invalid command")
+    # Recheck immediately before handing the bind source name to the client.
+    _check_worktree(config.worktree)
+    dest = config.container_workdir
+    cpus = str(float(config.cpus)).removesuffix(".0")
+    return [
+        binary,
+        "run",
+        "--rm",
+        "--init",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        "--userns=keep-id",
+        f"--network={config.network}",
+        f"--pids-limit={config.pids_limit}",
+        f"--cpus={cpus}",
+        f"--memory={config.memory_mb}m",
+        f"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={config.tmpfs_mb}m",
+        f"--mount=type=bind,src={config.worktree},dst={dest},rw",
+        f"--workdir={dest}",
+        "--env-host=false",
+        *(arg for key, value in config.env.items() for arg in ("-e", f"{key}={value}")),
+        "--",
+        config.image,
+        *args,
+    ]
+
+
+def client_env(environ: Mapping[str, str]) -> dict[str, str]:
+    return {
+        key: environ[key]
+        for key in ("PATH", "HOME", "XDG_RUNTIME_DIR")
+        if key in environ
+    }
