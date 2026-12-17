@@ -114,6 +114,15 @@ REFLECTORS = {"getattr", "hasattr", "setattr", "delattr", "attrgetter", "methodc
 STORE = "shit/store.py"
 # The exact functions of the store that may call each database method. C3 and later add to this list on purpose.
 ALLOWED_METHODS = {
+    "memory_connection": {"execute"},
+    "memory_rows": {"execute"},
+    "memory_fts_rows": {"execute"},
+    "memory_meta_get": {"execute"},
+    "memory_meta_set": {"execute"},
+    "memory_get": {"execute"},
+    "memory_search": {"execute"},
+    "memory_insert": {"execute"},
+    "memory_snapshot": {"backup"},
     "_verify_gate": {"execute"},
     "migration_add_gate_actions": {"execute"},
     "gate_mark_executed": {"execute"},
@@ -230,6 +239,8 @@ IN_TRANSACTION = {
 }
 ALLOWED_REFLECTION = {("_open_once", "setconfig")}
 CONNECTORS = {
+    "memory_connection",
+    "memory_snapshot",
     "_open_once",
     "expected_fingerprint",
     "database_image",
@@ -257,6 +268,7 @@ BUILDERS = {
 }
 # Functions of the store that run their own BEGIN IMMEDIATE / pragmas / scratch in-memory database.
 TXN_OWNERS = {
+    "memory_connection",
     "_open_once",
     "_install_schema",
     "write_transaction",
