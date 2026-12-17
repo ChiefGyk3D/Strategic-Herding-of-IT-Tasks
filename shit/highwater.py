@@ -150,6 +150,7 @@ def _publish(directory, name, state, original):
                 dst_dir_fd=directory,
                 follow_symlinks=False,
             )
+            os.fsync(directory)
         else:
             current = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if (original.st_dev, original.st_ino) != (
@@ -160,6 +161,7 @@ def _publish(directory, name, state, original):
             # POSIX rename atomically replaces the old file under the directory lock.
             os.rename(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
             renamed = True
+            os.fsync(directory)
     finally:
         if not renamed:
             os.unlink(temp, dir_fd=directory)
