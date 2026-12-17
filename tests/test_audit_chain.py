@@ -1,0 +1,242 @@
+"""Standalone audit ledger, checkpoint and CLI behavior (issue #363)."""
+
+import contextlib
+import io
+import itertools
+import json
+import stat
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import _bootstrap  # noqa: F401
+
+from shit import audit_chain as chain
+from shit import cli
+
+
+class AuditChain(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.ledger = Path(directory.name) / "audit.jsonl"
+
+    def append(self, number):
+        return chain.append(self.ledger, "review", "worker", {"number": number})
+
+    def test_sequence_links_checkpoint_and_incremental_export(self):
+        rows = [self.append(i) for i in range(3)]
+        self.assertEqual(stat.S_IMODE(self.ledger.stat().st_mode), 0o600)
+        self.assertEqual(
+            [json.loads(line) for line in self.ledger.read_bytes().splitlines()], rows
+        )
+        self.assertEqual([row["seq"] for row in rows], [1, 2, 3])
+        self.assertEqual(rows[0]["prev_hash"], "0" * 64)
+        for previous, current in itertools.pairwise(rows):
+            self.assertEqual(current["prev_hash"], previous["entry_hash"])
+        tip = {"seq": 3, "entry_hash": rows[-1]["entry_hash"]}
+        self.assertEqual(chain.verify(self.ledger), tip)
+        self.assertEqual(chain.checkpoint(self.ledger), tip)
+        self.assertEqual(chain.export_since(self.ledger), rows)
+        self.assertEqual(chain.export_since(self.ledger, after_seq=1), rows[1:])
+        self.assertEqual(chain.export_since(self.ledger, after_seq=3), [])
+
+    def assert_corrupt(self, data):
+        self.ledger.write_bytes(data)
+        for action in (chain.verify, chain.checkpoint, chain.export_since):
+            with (
+                self.subTest(action=action.__name__),
+                self.assertRaises(chain.AuditChainError),
+            ):
+                action(self.ledger)
+        with self.assertRaises(chain.AuditChainError):
+            self.append(4)
+        self.assertEqual(self.ledger.read_bytes(), data)
+
+    def test_one_byte_edit_before_export_cursor(self):
+        self.append(1)
+        self.append(2)
+        original = self.ledger.read_bytes()
+        edited = original.replace(b"worker", b"Worker", 1)
+        self.assertNotEqual(original, edited)
+        self.assert_corrupt(edited)
+        with self.assertRaises(chain.AuditChainError):
+            chain.export_since(self.ledger, after_seq=1)
+
+    def test_missing_middle_line(self):
+        for i in range(3):
+            self.append(i)
+        first, _, last = self.ledger.read_bytes().splitlines(keepends=True)
+        self.assert_corrupt(first + last)
+
+    def test_valid_prefix_behind_automatic_checkpoint(self):
+        self.append(1)
+        prefix = self.ledger.read_bytes()
+        self.append(2)
+        self.assert_corrupt(prefix)
+
+    def test_duplicate_key_with_same_value(self):
+        self.append(1)
+        self.assert_corrupt(b'{"seq":1,' + self.ledger.read_bytes()[1:])
+
+    def test_oversized_line_with_unchanged_json_value(self):
+        self.append(1)
+        self.assert_corrupt(b" " * (16 * 1024) + self.ledger.read_bytes())
+
+    def test_secret_key_refused_before_write(self):
+        self.append(1)
+        before = self.ledger.read_bytes()
+        with self.assertRaises(chain.AuditChainError):
+            chain.append(self.ledger, "review", "worker", {"password": "sample"})
+        self.assertEqual(self.ledger.read_bytes(), before)
+
+    def test_symlink_refused(self):
+        self.append(1)
+        before = self.ledger.read_bytes()
+        target = self.ledger.with_suffix(".original")
+        self.ledger.rename(target)
+        self.ledger.symlink_to(target)
+        with self.assertRaises(chain.AuditChainError):
+            chain.verify(self.ledger)
+        with self.assertRaises(chain.AuditChainError):
+            self.append(2)
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_shared_mode_refused(self):
+        self.append(1)
+        self.ledger.chmod(0o644)
+        with self.assertRaises(chain.AuditChainError):
+            chain.verify(self.ledger)
+        with self.assertRaises(chain.AuditChainError):
+            self.append(2)
+
+    def test_concurrent_writers_preserve_every_event(self):
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            rows = list(pool.map(self.append, range(100), timeout=20))
+        self.assertEqual(chain.verify(self.ledger)["seq"], 100)
+        saved = chain.export_since(self.ledger)
+        self.assertEqual(saved, sorted(rows, key=lambda row: row["seq"]))
+        self.assertCountEqual([row["detail"]["number"] for row in saved], range(100))
+
+    def command(self, action, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cli.main(
+                ["audit-chain", action, "--ledger", str(self.ledger), "--json", *args]
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def test_cli_rejected_detail_is_private_and_does_not_append(self):
+        self.append(1)
+        before = self.ledger.read_bytes()
+        for detail in (
+            '{"key":"sample","key":"duplicate"}',
+            '{"password":"sample"}',
+            "sample",
+        ):
+            with self.subTest(detail=detail):
+                code, out, err = self.command(
+                    "append",
+                    "--event",
+                    "review",
+                    "--actor",
+                    "worker",
+                    "--detail",
+                    detail,
+                )
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err)
+                self.assertNotIn("sample", err)
+                self.assertEqual(self.ledger.read_bytes(), before)
+
+    def test_cli_round_trip_and_failure(self):
+        self.append(1)
+        code, out, err = self.command(
+            "append",
+            "--event",
+            "review",
+            "--actor",
+            "worker",
+            "--detail",
+            '{"number":2}',
+        )
+        self.assertEqual(code, 0, err)
+        row = json.loads(out)
+        self.assertEqual(row["detail"], {"number": 2})
+        for action in ("verify", "checkpoint"):
+            code, out, err = self.command(action)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out)["entry_hash"], row["entry_hash"])
+        code, out, err = self.command("export", "--after-seq", "1")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [row])
+        self.ledger.write_bytes(b"invalid-record\n")
+        code, out, err = self.command("verify")
+        self.assertEqual((code, out), (2, ""))
+        self.assertTrue(err)
+        self.assertNotIn("invalid-record", err)
+
+    def test_nested_invalid_detail_never_creates_a_ledger(self):
+        for value in (
+            {"API_Key": 1},
+            {"private-key": 1},
+            {"AccessToken": 1},
+            {"secret": 1},
+            "a\0b",
+            float("nan"),
+            float("inf"),
+            "a" * 16384,
+        ):
+            with self.assertRaises(chain.AuditChainError):
+                chain.append(self.ledger, "event", "actor", {"nested": [value]})
+        self.assertFalse(self.ledger.exists())
+
+    def test_checkpoint_mode_symlink_and_removal(self):
+        self.append(1)
+        anchor = Path(str(self.ledger) + ".checkpoint.json")
+        self.assertEqual(stat.S_IMODE(anchor.stat().st_mode), 0o600)
+        anchor.chmod(0o644)
+        with self.assertRaises(chain.AuditChainError):
+            chain.checkpoint(self.ledger)
+        anchor.chmod(0o600)
+        saved = anchor.with_suffix(".saved")
+        anchor.rename(saved)
+        with self.assertRaises(chain.AuditChainError):
+            self.append(2)
+        anchor.symlink_to(saved)
+        with self.assertRaises(chain.AuditChainError):
+            chain.verify(self.ledger)
+
+    def test_missing_ledger_cannot_restart_behind_checkpoint(self):
+        self.append(1)
+        self.ledger.unlink()
+        with self.assertRaises(chain.AuditChainError):
+            self.append(2)
+        self.assertFalse(self.ledger.exists())
+
+    def test_directory_mode_and_symlink(self):
+        self.append(1)
+        parent = self.ledger.parent
+        parent.chmod(0o755)
+        with self.assertRaises(chain.AuditChainError):
+            chain.verify(self.ledger)
+        parent.chmod(0o700)
+        alias = parent / "alias"
+        alias.symlink_to(parent, target_is_directory=True)
+        with self.assertRaises(chain.AuditChainError):
+            chain.verify(alias / self.ledger.name)
+
+    def test_default_export_matches_utf8_ledger(self):
+        chain.append(self.ledger, "review", "worker", {"note": "café"})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(["audit-chain", "export", "--ledger", str(self.ledger)])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue().encode(), self.ledger.read_bytes())
+
+    def test_noncanonical_or_truncated_line(self):
+        self.append(1)
+        line = self.ledger.read_bytes()
+        self.assert_corrupt(b" " + line)
+        self.assert_corrupt(line[:-1])
