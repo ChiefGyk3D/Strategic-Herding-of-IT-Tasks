@@ -193,7 +193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         running = True
         # Explicit argv list built by shit.podman.build_command, verified binary, shell=False, sanitized env.
         proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-            args,
+            args,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             shell=False,
             stdin=subprocess.DEVNULL,
             env=env,
