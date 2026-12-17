@@ -150,7 +150,7 @@ def _check(env: dict[str, str]) -> podman.PodmanStatus:
     binary = shutil.which("podman")
     if not binary or not os.path.isabs(binary):
         raise _CliError("Podman is missing from absolute PATH entries")
-    proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+    proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         [binary, "info", "--format", "json"],
         shell=False,
         stdin=subprocess.DEVNULL,
@@ -192,7 +192,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = podman.build_command(config, command, binary=status.binary)
         running = True
         # Explicit argv list built by shit.podman.build_command, verified binary, shell=False, sanitized env.
-        proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args
+        proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             args,
             shell=False,
             stdin=subprocess.DEVNULL,
