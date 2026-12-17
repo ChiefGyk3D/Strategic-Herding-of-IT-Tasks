@@ -76,3 +76,4 @@
 
 
 - [Approval tier record](approval.md)
+- [Key approval UX](key-approval-ux.md)

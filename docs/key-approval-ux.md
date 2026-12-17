@@ -1,0 +1,88 @@
+# Hardware-key approvals
+
+Stage 1 adds a standalone receipt workflow for [#355](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/355).
+It leaves the existing [approval tier](approval.md) unchanged. Run the launcher from a trusted checkout with Python 3.11 or newer on a POSIX system with directory locks and a trusted OpenSSH installation on PATH.
+
+## What the operator sees
+
+Both `prompt` and `sign` print two lines. Only `sign` requests a signature.
+
+```text
+Approve deploy in staging for 120s? Target "release-12"
+SHA-256 abababababababababababababababababababababababababababababababab | Touch key within 20s (FIDO2 ssh-keygen)
+```
+
+Check the action, scope, lifetime, quoted target and full digest before touching the key.
+Action and scope start with an ASCII letter or digit and allow letters, digits, dots, underscores and hyphens up to 128 characters.
+The target accepts 1 to 160 printable characters without surrounding whitespace.
+The receipt lifetime defaults to 120 seconds and accepts 15 through 900 seconds, measured from creation before signing.
+Each OpenSSH invocation has a separate 20-second timeout.
+
+## Choosing a tier
+
+```sh
+python3 scripts/key_ux_run.py detect --firmware 5.8.0 --json
+python3 scripts/key_ux_run.py detect --firmware 5.7.4
+```
+
+Firmware 5.8+ selects `ctap23_preview`. Integrations calling
+`select_backend` can also supply CTAP version `FIDO_2_3` or extension
+`previewSign` to select that tier. Older or unknown firmware without those
+hints uses `fido2_ssh_keygen`. Set `prefer_ctap23=False` in Python to force
+the FIDO2 fallback.
+
+These hints express a preference. Stage 1 performs no USB discovery or native
+CTAP transaction and cannot attest to a hardware display or touch. Both tiers
+require a signature through `ssh-keygen -Y` in namespace `shit-key-ux-v1`.
+Use a hardware-backed signing key and restrict the trusted allowed-signers file
+to the intended hardware keys and principals. Software keys also work when
+explicitly trusted, as in the integration test.
+
+## Sign and consume a receipt
+
+Supply the signing key path in `KEY` and the 64-hex SHA-256 of the intended
+operation in `DIGEST`. Choose a fresh output name in a trusted private directory.
+The launcher creates both files exclusively.
+
+```sh
+python3 scripts/key_ux_run.py prompt --action deploy --scope staging \
+  --target release-12 --digest "$DIGEST" --firmware 5.8.0
+python3 scripts/key_ux_run.py sign --action deploy --scope staging \
+  --target release-12 --digest "$DIGEST" --firmware 5.8.0 \
+  --key "$KEY" --out receipt.json
+```
+
+The verifier must independently determine the expected action, scope and digest
+from the operation it will perform. Configure `SIGNERS`, `PRINCIPAL` and
+`REPLAY_DIR` in trusted policy. Keep these inputs outside the receipt.
+
+```sh
+python3 scripts/key_ux_run.py verify --receipt receipt.json --sig receipt.json.sig \
+  --action deploy --scope staging --digest "$DIGEST" --allowed-signers "$SIGNERS" \
+  --principal "$PRINCIPAL" --replay-dir "$REPLAY_DIR" --json
+```
+
+Proceed only on exit 0. Successful verification prints `{"verified": true}`
+with `--json` and consumes the nonce even if the subsequent action fails.
+A refusal exits 2. A second use reports `receipt already used`.
+
+## Implementation and tradeoffs
+
+- **Confidentiality**. Receipt, signature and ledger files use mode 0600.
+  The target appears in command arguments, terminal output and the receipt.
+  Keep secrets out of it.
+- **Integrity**. The standard-library module `shit/approval_ux.py` formats the
+  prompt, checks canonical ASCII JSON with sorted keys and compact separators,
+  rejects duplicate keys and validates the exact bindings. It permits issuance
+  up to 30 seconds ahead and accepts the expiry second. Only
+  `scripts/key_ux_run.py` starts OpenSSH. It verifies the same bytes it parsed
+  before claiming the random 128-bit nonce.
+- **Availability**. All verifiers must share one persistent, owner-controlled
+  replay directory under a trusted parent and a reliable clock. The module
+  creates the final directory at mode 0700, refuses symlink traversal and
+  locks the directory for up to two seconds of waiting. It prunes expired
+  entries, syncs a temporary file, atomically renames it to `replay.json`
+  and syncs the directory. Corrupt state, unsafe permissions or a full
+  1 MiB ledger deny approval. Deleting or rolling back state loses replay
+  protection. This fail-closed design can require a fresh signature after
+  an interrupted verification.
