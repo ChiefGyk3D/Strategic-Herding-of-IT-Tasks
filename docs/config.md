@@ -360,6 +360,8 @@ Optional policy for `shit pool-guard` (see [pool-guard.md](pool-guard.md)). The 
 | `stale_seconds` | `1800` | Positive number: older readings, or readings dated over 300 seconds ahead, are unknown. |
 | `fail_closed_on_missing` | `false` | `true` denies when usage is unknown; `false` allows with a notice on standard error. |
 | `snapshot_path` | none | Path to the read-only JSON usage snapshot. |
+| `highwater_path` | none | Optional JSON file for peak usage per pool and window. Relative paths start in the working directory. Omit to disable state reads and writes. |
+| `highwater_jitter_seconds` | `60.0` | Maximum difference in reset times for the same window, from 0 through 3600 seconds inclusive. |
 | `pools` | none | Up to 32 pools, each a table with `role`, `priority`, `command_hint`, `match_models` and `match_commands`. |
 | `default_pool` | none | Pool used when a subagent call names no matching model. |
 | `exempt_subagents` | `[]` | Subagent types allowed unless the target pool is at lockdown. |

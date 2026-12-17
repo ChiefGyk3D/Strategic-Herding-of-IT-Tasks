@@ -2,14 +2,14 @@
 
 `shit pool-guard` is a fail-closed pool-balance gate. A "pool" is any quota you meter separately: a vendor account, a plan tier, a seat group. The gate reads a read-only usage snapshot, works out which pool a tool call would spend from, and denies the call when that pool is much hotter than the coolest eligible worker pool. Work gets spread before one pool runs dry.
 
-It is pure Python. It starts no process, opens no network connection, and writes nothing. Every pool name, model, command and hint comes from your configuration; nothing about any vendor is built in.
+It is pure Python. It starts no process and opens no network connection. By default it writes nothing. Every pool name, model, command and hint comes from your configuration; nothing about any vendor is built in.
 
 ## Usage
 
 ```sh
-shit pool-guard --config FILE [--snapshot PATH] --hook
-shit pool-guard --config FILE [--snapshot PATH] --target-pool NAME [--task-class CLASS] [--json]
-shit pool-guard --config FILE [--snapshot PATH] --status [--json]
+shit pool-guard --config FILE [--snapshot PATH] [--highwater PATH] --hook
+shit pool-guard --config FILE [--snapshot PATH] [--highwater PATH] --target-pool NAME [--task-class CLASS] [--json]
+shit pool-guard --config FILE [--snapshot PATH] [--highwater PATH] --status [--json]
 ```
 
 - `--hook` reads one PreToolUse event from standard input (at most 1 MiB). It writes nothing to standard output. An allow exits 0, silently. A deny prints one sanitized reason line to standard error and exits 2.
@@ -18,6 +18,7 @@ shit pool-guard --config FILE [--snapshot PATH] --status [--json]
 - `--json` writes a structured verdict (or status) to standard output. It is not accepted with `--hook`.
 - `--config FILE` is a `.toml` or `.json` file holding a `pool_guard` table (and optionally `schema_version = 1`). Without it, the gate reads the `[pool_guard]` table of `.shit/config.toml` in the working directory; if there is none, it exits 2.
 - `--snapshot PATH` overrides `snapshot_path` from the policy. A relative path is resolved from the working directory.
+- `--highwater PATH` enables peak tracking or overrides the policy's `highwater_path` for this invocation.
 
 ## Exit codes
 
@@ -95,6 +96,8 @@ The same table works as JSON: `{"schema_version": 1, "pool_guard": {...}}`.
 | `stale_seconds` | `1800` | A reading older than this, or dated more than 300 seconds in the future, is unknown. |
 | `fail_closed_on_missing` | `false` | `false` allows with a visible notice when the target's usage is unknown; `true` denies (exit 2). |
 | `snapshot_path` | none | Path to the read-only JSON snapshot. |
+| `highwater_path` | none | Optional JSON file for peak usage per pool and window. Relative paths start in the working directory. Omit to disable state reads and writes. |
+| `highwater_jitter_seconds` | `60.0` | Maximum difference in reset times for the same window, from 0 through 3600 seconds inclusive. |
 | `pools` | none | Table of pool definitions (below). |
 | `default_pool` | none | Pool used for a subagent call that names no model, or none that matches. Without it, the only `lead` pool is used; if there is not exactly one, the call is allowed with a notice. |
 | `exempt_subagents` | `[]` | Subagent types allowed regardless of balance, unless the target pool is at or above `lockdown_pct`. |
@@ -113,6 +116,16 @@ The snapshot is JSON, at most 1 MiB, read through the same confined reader as th
 `as_of` is epoch seconds or an ISO 8601 time with a time zone; a top-level `as_of` applies to pools that have none. The second shape is the `quota` object written by [FAFO](https://github.com/ChiefGyk3D/FAFO): either a `windows` list (with `label` `wk`/`weekly` or `5h`/`short`, `used_percent`/`used_pct`, and `as_of`, `taken - age_s`, or per-window `captured_at`) or a flat Codex row (`wk`/`weekly`, `5h`/`five_hour`, `as_of`, `stale`: `0`/`false`). An entry with `stale` true or `1` is unknown. Each entry's `age_s` is counted back from the snapshot's own top-level `taken` time (epoch seconds or an ISO 8601 time with a time zone), so the reading's time is `taken - age_s` and an old snapshot ages out. It is never counted from the moment the gate runs. With no valid `as_of`, `captured_at`, or `taken - age_s`, the entry is undated and therefore unknown.
 
 A reading is never invented. A missing value, a value outside 0 to 100, a stale or undated entry, or a future-skewed entry is unknown, and an unknown pool is skipped as a comparison target.
+
+### Optional peak tracking
+
+Set `highwater_path = "state/peaks.json"` in `[pool_guard]` or pass `--highwater state/peaks.json`. Use a separate file for each set of pools. Hook, target and status checks share peaks when they use the same file. Only fresh readings for configured pools with a future reset time participate. The snapshot stays read-only.
+
+Generic snapshots can include `weekly_resets_at` and `short_resets_at` on each pool. In the quota format, windows can supply `resets_at`, `reset_time` or `resets_in_s`. Flat rows accept the generic reset fields or `wk_resets_in_s` and `5h_resets_in_s`. Absolute times use epoch seconds or timezone-aware ISO 8601. Relative seconds count from the reading time or the snapshot's `taken` time.
+
+If weekly usage falls from 38% to 6% with the same reset time, the gate still uses 38%. Small timestamp changes within `highwater_jitter_seconds` keep the original reset time as the reference. A later reset beyond that tolerance starts a new peak. An older window cannot replace a newer one. Once the stored reset expires, the next valid reading starts fresh. Short and weekly peaks are independent.
+
+The gate creates missing directories with mode `0700` and the state file with mode `0600`. Use a private parent directory owned by the running user. Linux also permits group access for a user-private group. State is limited to 16 KiB. If the path contains a symlink, permissions are unsafe, the file is corrupt or oversized, or the directory lock stays busy for 0.25 seconds, the gate uses the snapshot percentage for that reading.
 
 ## Decision order
 
