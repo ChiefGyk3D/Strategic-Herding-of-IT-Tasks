@@ -1,6 +1,7 @@
 """CLI entry point for `shit pool-guard` (issue #351).
 
-    shit pool-guard --config FILE [--snapshot PATH] [--hook | --target-pool NAME [--task-class CLASS] | --status] [--json]
+    shit pool-guard --config FILE [--snapshot PATH] [--highwater PATH]
+        [--hook | --target-pool NAME [--task-class CLASS] | --status] [--json]
 
 Exit 0 means allow (or `--status` printed cleanly); exit 2 means deny or any error, including `--help`
 in every mode, so a launcher or hook that treats exit 0 as allow cannot be bypassed by `--help`.
@@ -48,6 +49,11 @@ def _build_parser():
         "--snapshot",
         default=None,
         help="read-only JSON usage snapshot; overrides snapshot_path from the policy",
+    )
+    parser.add_argument(
+        "--highwater",
+        metavar="PATH",
+        help="store per-window usage peaks here, overriding highwater_path from the policy",
     )
     parser.add_argument(
         "--hook",
@@ -186,6 +192,7 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None, stdin=None, now=None)
             sum(1 for flag in chosen if flag) != 1
             or (args.task_class is not None and args.target_pool is None)
             or (args.hook and args.json)
+            or (args.highwater is not None and not args.highwater.strip())
         ):
             return _deny(
                 "invalid command arguments", as_json=wants_json, out=out, err=err
@@ -207,15 +214,17 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None, stdin=None, now=None)
                 )
             if policy.mode == "off":
                 return pool_guard.ALLOW_EXIT
-            usage = pool_guard.load_usage(
-                args.snapshot or policy.snapshot_path, cwd=base, now=stamp
-            )
-            result = pool_guard.evaluate_pool_event(event, policy, usage, now=stamp)
-            return _emit(result, as_json=False, out=out, err=err)
 
         usage = pool_guard.load_usage(
-            args.snapshot or policy.snapshot_path, cwd=base, now=stamp
+            args.snapshot or policy.snapshot_path,
+            cwd=base,
+            now=stamp,
+            policy=policy,
+            highwater_path=args.highwater,
         )
+        if args.hook:
+            result = pool_guard.evaluate_pool_event(event, policy, usage, now=stamp)
+            return _emit(result, as_json=False, out=out, err=err)
         if args.status:
             return _status(policy, usage, stamp, as_json=wants_json, out=out)
         result = pool_guard.evaluate_target(

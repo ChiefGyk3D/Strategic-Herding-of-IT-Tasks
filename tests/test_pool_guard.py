@@ -138,6 +138,8 @@ class PolicyValidation(Workdir):
         )
         self.assertEqual((pol.weekly_high_pct, pol.lockdown_pct), (70.0, 95.0))
         self.assertEqual(pol.stale_seconds, 1800)
+        self.assertIsNone(pol.highwater_path)
+        self.assertEqual(pol.highwater_jitter_seconds, 60)
         self.assertFalse(pol.fail_closed_on_missing)
         self.assertEqual(pol.pools, ())
         self.assertEqual(
@@ -173,6 +175,11 @@ class PolicyValidation(Workdir):
             {"fail_closed_on_missing": "yes"},
             {"snapshot_path": ""},
             {"snapshot_path": 5},
+            {"highwater_path": ""},
+            {"highwater_path": 5},
+            {"highwater_jitter_seconds": -1},
+            {"highwater_jitter_seconds": 3601},
+            {"highwater_jitter_seconds": True},
             {"pools": []},
             {"pools": {"Bad Name": {"role": "worker"}}},
             {"pools": {"a": {"role": "boss"}}},
@@ -192,6 +199,10 @@ class PolicyValidation(Workdir):
                 pool_guard.validate_policy(raw)
 
     def test_valid_toml_and_json_files_load(self):
+        for jitter in (0, 3600):
+            self.assertEqual(
+                policy(highwater_jitter_seconds=jitter).highwater_jitter_seconds, jitter
+            )
         toml = (
             'schema_version = 1\n[pool_guard]\nmode = "warn"\nspread_pct = 12\n'
             '[pool_guard.pools.alpha]\nrole = "worker"\nmatch_commands = ["alpha-cli"]\n'
@@ -500,6 +511,106 @@ class SnapshotLoading(Workdir):
         ):
             with self.subTest(reading=reading):
                 self.assertEqual(pool_guard._usable(reading, pol, NOW) is not None, ok)
+
+
+class HighWaterLoading(Workdir):
+    def read(self, doc, pol):
+        usage = pool_guard.load_usage(
+            str(self.snapshot_file(doc)),
+            cwd=str(self.tmp),
+            now=NOW,
+            policy=pol,
+            persist=True,
+        )
+        self.assertEqual(usage.problem, "")
+        lead = usage.readings["lead"]
+        return lead.weekly, lead.short
+
+    def test_only_fresh_configured_readings_update_state(self):
+        pol = policy(highwater_path="private/state.json")
+        doc = snapshot(lead=(88, 95, NOW - pol.stale_seconds - 1), unknown=(72, 81))
+        for row in doc["pools"].values():
+            row.update(weekly_resets_at=NOW + 3600, short_resets_at=NOW + 900)
+        self.read(doc, pol)
+        self.assertFalse((self.tmp / "private").exists())
+        doc["pools"]["lead"]["as_of"] = NOW
+        self.read(doc, policy())
+        self.assertFalse((self.tmp / "private").exists())
+        self.read(doc, pol)
+        state = json.loads((self.tmp / "private/state.json").read_bytes())
+        self.assertEqual(set(state), {"lead:weekly", "lead:short"})
+
+    def test_relative_resets_use_each_windows_own_capture_time(self):
+        windows = [
+            {
+                "label": "wk",
+                "used_pct": 45,
+                "captured_at": NOW - 300,
+                "resets_in_s": 900,
+            },
+            {
+                "label": "5h",
+                "used_pct": 9,
+                "captured_at": NOW - 100,
+                "resets_in_s": 500,
+            },
+        ]
+        raw = json.dumps({"quota": {"lead": {"windows": windows}}}).encode()
+        reading = pool_guard.parse_snapshot(raw, NOW)["lead"]
+        self.assertEqual(reading.weekly_resets_at, NOW + 600)
+        self.assertEqual(reading.short_resets_at, NOW + 400)
+
+    def test_quota_reset_formats_share_windows_with_generic_snapshots(self):
+        # A delayed read must not shift a relative reset by the snapshot's age.
+        stamp = NOW - 300
+        weekly, short = stamp + 86400, stamp + 3600
+        rows = [
+            {
+                "wk": 40,
+                "5h": 85,
+                "as_of": stamp,
+                "weekly_resets_at": weekly,
+                "short_resets_at": short,
+            },
+            {
+                "wk": 40,
+                "5h": 85,
+                "as_of": stamp,
+                "wk_resets_in_s": 86400,
+                "5h_resets_in_s": 3600,
+            },
+            {
+                "age_s": 0,
+                "stale": False,
+                "windows": [
+                    {"label": "wk", "used_percent": 40, "resets_at": weekly},
+                    {"label": "5h", "used_percent": 85, "reset_time": short},
+                ],
+            },
+            {
+                "age_s": 0,
+                "stale": False,
+                "windows": [
+                    {"label": "wk", "used_percent": 40, "resets_in_s": 86400},
+                    {"label": "5h", "used_percent": 85, "resets_in_s": 3600},
+                ],
+            },
+        ]
+        for index, row in enumerate(rows):
+            with self.subTest(row=row):
+                pol = policy(highwater_path=str(self.tmp / f"state-{index}.json"))
+                doc = {"quota": {"lead": row}}
+                if "age_s" in row:
+                    doc["taken"] = stamp
+                self.assertEqual(self.read(doc, pol), (40, 85))
+                lower = snapshot(lead=(10, 15))
+                lead = lower["pools"]["lead"]
+                lead.update(weekly_resets_at=weekly, short_resets_at=short)
+                self.assertEqual(self.read(lower, pol), (40, 85))
+                lead["short_resets_at"] += 18000
+                self.assertEqual(self.read(lower, pol), (40, 15))
+                lead["weekly_resets_at"] += 604800
+                self.assertEqual(self.read(lower, pol), (10, 15))
 
 
 class Enforcement(unittest.TestCase):
@@ -1390,6 +1501,44 @@ class Cli(Workdir):
         self.assertEqual(code, 0)
         self.assertIn("weekly=unknown", out)
         self.assertIn("state=stale", out)
+
+    def test_status_persists_policy_highwater_for_gate_until_rollover(self):
+        state = self.tmp / "state.json"
+        self.config_file(highwater_path=str(state), highwater_jitter_seconds=5)
+        doc = snapshot(lead=(5, 90, NOW - 120), worker_a=(5, 5))
+        lead = doc["pools"]["lead"]
+        lead["short_resets_at"] = NOW + 900
+        self.snapshot_file(doc)
+        self.assertEqual(self.run_cli(self.base + ["--status"])[0], 0)
+        self.assertTrue(state.is_file())
+        gate = self.base + ["--target-pool", "lead"]
+        lead.update(short_used_pct=10, as_of=NOW - 60)
+        lead["short_resets_at"] += 4
+        self.snapshot_file(doc)
+        code, _, err = self.run_cli(gate)
+        self.assertEqual(code, 2)
+        self.assertIn("worker-a", err)
+        lead["short_resets_at"] += 10
+        self.snapshot_file(doc)
+        self.assertEqual(self.run_cli(gate)[0], 0)
+
+    def test_gate_persists_highwater_override_and_status_reads_it(self):
+        configured = self.tmp / "configured.json"
+        override = self.tmp / "override.json"
+        self.config_file(highwater_path=str(configured))
+        args = self.base + ["--highwater", str(override)]
+        doc = snapshot(lead=(40, 5, NOW - 120), worker_a=(5, 5))
+        lead = doc["pools"]["lead"]
+        lead["weekly_resets_at"] = NOW + 86400
+        self.snapshot_file(doc)
+        self.assertEqual(self.run_cli(args + ["--target-pool", "lead"])[0], 2)
+        self.assertTrue(override.is_file())
+        lead.update(weekly_used_pct=5, as_of=NOW - 60)
+        self.snapshot_file(doc)
+        code, out, _ = self.run_cli(args + ["--status"])
+        self.assertEqual(code, 0)
+        self.assertIn("pool=lead role=lead priority=0 weekly=40.0%", out)
+        self.assertFalse(configured.exists())
 
     def test_snapshot_path_comes_from_the_policy_and_the_flag_overrides_it(self):
         cfg = self.config_file(snapshot_path=str(self.snap), name="withsnap.json")
