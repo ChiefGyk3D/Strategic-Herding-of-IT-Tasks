@@ -182,7 +182,8 @@ def _result(row):
 def get(root: Path, zone, seq):
     if type(seq) is not int or not 1 <= seq < 2**63:
         raise ValueError("invalid memory sequence")
-    with _database(root, zone) as (_, conn):
+    with _database(root, zone) as (directory, conn):
+        _verify(directory, zone, conn)
         row = store.memory_get(conn, seq)
         if row is None:
             raise ValueError("memory entry not found")
@@ -194,7 +195,8 @@ def search(root: Path, zone, query, limit=10):
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("limit must be between 1 and 50")
     phrase = '"' + query.replace('"', '""') + '"'
-    with _database(root, zone) as (_, conn):
+    with _database(root, zone) as (directory, conn):
+        _verify(directory, zone, conn)
         return [_result(row) for row in store.memory_search(conn, phrase, limit)]
 
 
@@ -229,10 +231,18 @@ def _read_checkpoint(directory, zone):
 def _verify(directory, zone, conn):
     try:
         anchor = _read_checkpoint(directory, zone)
+        recorded_raw = store.memory_meta_get(conn, "checkpointed_seq")
+        if recorded_raw is not None:
+            recorded_seq = int(recorded_raw)
+            if anchor is None:
+                raise MemIntegrityError("memory checkpoint is missing")
+            if anchor["tip_seq"] < recorded_seq:
+                raise MemIntegrityError("memory checkpoint rolled back")
         seq, tip = 0, _GENESIS
         anchored = anchor is None or (
             anchor["tip_seq"] == 0 and anchor["tip_hash"] == tip
         )
+        expected_fts = []
         for row in store.memory_rows(conn):
             seq += 1
             fields = dict(row)
@@ -243,11 +253,26 @@ def _verify(directory, zone, conn):
                 or _digest(fields) != digest
             ):
                 raise MemIntegrityError(f"broken memory chain at sequence {seq}")
+            expected_fts.append(
+                (
+                    seq,
+                    fields["title"],
+                    fields["body"],
+                    fields["source_ref"],
+                    fields["tags"],
+                )
+            )
             tip = digest
             if anchor and anchor["tip_seq"] == seq:
                 anchored = tip == anchor["tip_hash"]
         if not anchored:
             raise MemIntegrityError("memory chain does not match checkpoint")
+        actual_fts = [
+            (r["rowid"], r["title"], r["body"], r["source_ref"], r["tags"])
+            for r in store.memory_fts_rows(conn)
+        ]
+        if actual_fts != expected_fts:
+            raise MemIntegrityError("memory FTS5 index does not match entries")
         return {
             "zone": zone,
             "entry_count": seq,
@@ -295,6 +320,7 @@ def checkpoint(root: Path, zone):
     with _database(root, zone, write=True) as (directory, conn):
         tip, _ = _verify(directory, zone, conn)
         record = dict(tip, schema=1, created_at=int(time.time()))
+        store.memory_meta_set(conn, "checkpointed_seq", str(tip["tip_seq"]))
         _write_checkpoint(directory, zone, record)
         return record
 
@@ -315,8 +341,18 @@ def backup(root: Path, zone, dest: Path):
                 for suffix in ("-journal", "-wal", "-shm")
             ):
                 raise MemIntegrityError("backup destination has database sidecars")
-            if _exists(target, zone + ".checkpoint.json") and not anchor:
-                raise MemIntegrityError("cannot discard a destination checkpoint")
+            dest_anchor = _read_checkpoint(target, zone)
+            if dest_anchor is not None and (
+                anchor is None
+                or anchor["tip_seq"] < dest_anchor["tip_seq"]
+                or (
+                    anchor["tip_seq"] == dest_anchor["tip_seq"]
+                    and anchor["tip_hash"] != dest_anchor["tip_hash"]
+                )
+            ):
+                raise MemIntegrityError(
+                    "cannot discard or downgrade a destination checkpoint"
+                )
             with _atomic(target, name) as fd:
                 store.memory_snapshot(conn, fd)
             if anchor:

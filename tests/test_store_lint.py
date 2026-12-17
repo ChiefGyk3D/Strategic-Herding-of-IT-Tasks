@@ -116,6 +116,9 @@ STORE = "shit/store.py"
 ALLOWED_METHODS = {
     "memory_connection": {"execute"},
     "memory_rows": {"execute"},
+    "memory_fts_rows": {"execute"},
+    "memory_meta_get": {"execute"},
+    "memory_meta_set": {"execute"},
     "memory_get": {"execute"},
     "memory_search": {"execute"},
     "memory_insert": {"execute"},

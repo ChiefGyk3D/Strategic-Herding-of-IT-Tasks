@@ -4966,6 +4966,9 @@ def memory_connection(fd, *, write=False, create=False):
                     VALUES(new.seq, new.title, new.body, new.source_ref, new.tags);
                     END"""
                 )
+                conn.execute(
+                    "CREATE TABLE mem_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+                )
             yield conn
             conn.execute("COMMIT")
     except sqlite3.Error as exc:
@@ -4974,6 +4977,34 @@ def memory_connection(fd, *, write=False, create=False):
 
 def memory_rows(conn):
     return conn.execute("SELECT * FROM entries ORDER BY seq")
+
+
+def memory_fts_rows(conn):
+    return conn.execute(
+        "SELECT rowid, title, body, source_ref, tags FROM entries_fts ORDER BY rowid"
+    )
+
+
+def memory_meta_get(conn, key):
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mem_meta'"
+    ).fetchone()
+    if has_table is None:
+        return None
+    row = conn.execute("SELECT value FROM mem_meta WHERE key = ?", (key,)).fetchone()
+    return None if row is None else row[0]
+
+
+def memory_meta_set(conn, key, value):
+    with write_transaction(conn, joined=True):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS mem_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT INTO mem_meta(key, value) VALUES(?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
 
 
 def memory_get(conn, seq):

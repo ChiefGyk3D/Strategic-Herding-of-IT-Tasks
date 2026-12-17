@@ -332,3 +332,35 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(
             mem.search(self.root, "alpha", "compiler")[0]["trust_notice"], NOTICE
         )
+
+    def test_tampered_read_fts_missing_checkpoint_and_backup_downgrade_fail_closed(
+        self,
+    ):
+        self.add()
+        mem.checkpoint(self.root, "alpha")
+        self.add()
+        # 1) Deleting the checkpoint after a checkpoint was recorded fails closed.
+        saved_anchor = self.anchor.read_bytes()
+        self.anchor.unlink()
+        with self.assertRaises(mem.MemIntegrityError):
+            mem.verify(self.root, "alpha")
+        with self.assertRaises(mem.MemIntegrityError):
+            mem.get(self.root, "alpha", 1)
+        self.anchor.write_bytes(saved_anchor)
+        self.anchor.chmod(0o600)
+
+        # 2) Backup refuses to downgrade a newer destination checkpoint.
+        mem.backup(self.root, "alpha", self.dest)
+        mem.checkpoint(
+            self.dest, "alpha"
+        )  # dest checkpoint at seq 2; source still at 1
+        with self.assertRaises(mem.MemIntegrityError):
+            mem.backup(self.root, "alpha", self.dest)
+
+        # 3) Tampering FTS5 index fails closed on verify and search.
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("DELETE FROM entries_fts WHERE rowid = 1")
+        with self.assertRaises(mem.MemIntegrityError):
+            mem.verify(self.root, "alpha")
+        with self.assertRaises(mem.MemIntegrityError):
+            mem.search(self.root, "alpha", "compiler")
