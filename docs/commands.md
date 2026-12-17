@@ -17,6 +17,7 @@
 | `shit queue retry` | retry a failed task | [queue.md](queue.md) |
 | `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |
+| `shit mem` | manage local memory by zone | [memory.md](memory.md) |
 | `shit init` | create the .shit store or manage the privacy hook | [init.md](init.md) |
 | `shit attach` | record a work attachment | [attach.md](attach.md) |
 | `shit init` | create the .shit store | [init.md](init.md) |

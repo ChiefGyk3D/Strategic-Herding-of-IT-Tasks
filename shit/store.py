@@ -4929,3 +4929,74 @@ def gate_reissue(conn, nonce, issue):
             (nonce, new_nonce),
         )
         return result
+
+
+class MemIntegrityError(ValueError):
+    """A memory database or its checkpoint could not be verified."""
+
+
+@contextlib.contextmanager
+def memory_connection(fd, *, write=False, create=False):
+    """Open only a pinned zone file. Hold one snapshot through verification and copying."""
+    try:
+        with contextlib.closing(
+            sqlite3.connect(f"/proc/self/fd/{fd}", isolation_level=None)
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
+                raise MemIntegrityError("memory journal mode unavailable")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            else:
+                conn.execute("BEGIN")
+            if create:
+                conn.execute(
+                    """CREATE TABLE entries (
+                    seq INTEGER PRIMARY KEY, created_at INTEGER NOT NULL,
+                    source_ref TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL,
+                    tags TEXT NOT NULL, prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL)"""
+                )
+                conn.execute(
+                    "CREATE VIRTUAL TABLE entries_fts USING fts5(title, body, source_ref, tags)"
+                )
+                conn.execute(
+                    """CREATE TRIGGER entries_insert AFTER INSERT ON entries BEGIN
+                    INSERT INTO entries_fts(rowid, title, body, source_ref, tags)
+                    VALUES(new.seq, new.title, new.body, new.source_ref, new.tags);
+                    END"""
+                )
+            yield conn
+            conn.execute("COMMIT")
+    except sqlite3.Error as exc:
+        raise MemIntegrityError("cannot access memory database or FTS5 index") from exc
+
+
+def memory_rows(conn):
+    return conn.execute("SELECT * FROM entries ORDER BY seq")
+
+
+def memory_get(conn, seq):
+    return conn.execute("SELECT * FROM entries WHERE seq = ?", (seq,)).fetchone()
+
+
+def memory_search(conn, phrase, limit):
+    return conn.execute(
+        """SELECT e.* FROM entries_fts JOIN entries AS e ON e.seq = entries_fts.rowid
+        WHERE entries_fts MATCH ? ORDER BY rank, e.seq DESC LIMIT ?""",
+        (phrase, limit),
+    )
+
+
+def memory_insert(conn, entry):
+    with write_transaction(conn, joined=True):
+        conn.execute(
+            """INSERT INTO entries(seq, created_at, source_ref, title, body, tags, prev_hash, entry_hash)
+            VALUES(:seq, :created_at, :source_ref, :title, :body, :tags, :prev_hash, :entry_hash)""",
+            entry,
+        )
+
+
+def memory_snapshot(conn, dest_fd):
+    with contextlib.closing(sqlite3.connect(f"/proc/self/fd/{dest_fd}")) as target:
+        conn.backup(target)
