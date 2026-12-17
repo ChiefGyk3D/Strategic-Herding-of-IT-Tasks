@@ -8,6 +8,7 @@
 | `shit dispatch` | run one bounded dispatch pass | [Dispatch](#dispatch) |
 | `shit dispatch-check` | check a worker brief and client policy before launching a worker | [dispatch-check.md](dispatch-check.md) |
 | `shit doctor` | check local project readiness | [doctor.md](doctor.md) |
+| `shit system-policy` | check the system directory or resolve a policy file by name | [system-policy.md](system-policy.md) |
 | `shit queue` | inspect the queue, hold tasks or retry failed tasks | [queue.md](queue.md) |
 | `shit queue enqueue` | add an open task to the queue | [queue.md](queue.md) |
 | `shit queue status` | show queue state and failure counts | [queue.md](queue.md) |
