@@ -1,10 +1,39 @@
-# Pre-Clone Repository Guard (`shit.clone_guard`)
+# Pre-clone repository guard
 
-`shit.clone_guard` provides a portable, configurable pre-clone security gate designed to pair with a sandboxed repository scanner such as `git-bouncer` running on rootless Podman (`--runtime podman`).
+[The policy library](../shit/clone_guard.py) parses literal commands, repository URLs, Git settings, and scanner reports without starting processes or reading files. [The runner](../scripts/clone_guard_run.py) verifies paths, probes Git configuration in each effective working directory, and runs the configured scanner on explicit request. The runner never executes the command under review.
 
-## Key Controls
+## Check a command
 
-- **Configurable trust policy:** Organizations specify `trusted_hosts`, `trusted_owners`, `runtime` (default `"podman"`), an explicit verified `scanner_path`, and opt-in `snyk: bool = False`.
-- **No `PATH` hijacking:** `verify_executable()` checks absolute regular files with symlink-free ancestors owned by root or the current user (no group/world write, never under `/tmp`), and `build_scanner_env()` pins `PATH` to `/usr/local/bin:/usr/bin:/bin`.
-- **Opt-in host-only Snyk scanning:** When `snyk=True`, `build_scanner_argv()` passes `--snyk` and `build_scanner_env()` forwards `SNYK_TOKEN` only to the host scanner process (never inside the sandbox container).
-- **Hardened acquisition coverage:** Gates `git clone`, `gh repo clone`, `git submodule` (`add`, `set-url`, `update`, `sync`), `git remote` (`add`, `set-url`, `update`), `git fetch`, `git pull`, `git ls-remote`, and `git archive --remote`; denies recursive submodule clones even on trusted owners; blocks `url.*.insteadOf` rewrites, preceding `git config`, `git -c` shell aliases/dangerous options, `--exec-path`, earlier/ambient `GIT_*` overrides, and indirect shell launchers (`eval`, `watch`, `sh -c`, `python -c`).
+Keep the runner and configuration outside the checkout being inspected. Use a trusted configuration path supplied by the operator. The TOML file must be a regular file owned by root or the current user, at most 64 KiB, with no group or world write access.
+
+```toml
+[clone_guard]
+trusted_hosts = ["git.example.org"]
+trusted_owners = ["example-team"]
+git_path = "/usr/bin/git"
+scanner_path = "/usr/local/bin/bouncer"
+runtime = "podman"
+snyk = false
+```
+
+Run from the command's working directory with its actual environment. Use Python isolated mode to exclude caller-supplied module paths.
+
+```sh
+python3 -I scripts/clone_guard_run.py --config /etc/shit/guard.toml \
+  --command 'git clone https://git.example.org/example-team/app.git'
+```
+
+Proceed only on exit 0. A denial or configuration error returns 2. A caller must also deny on startup failure or timeout. The command check covers Git clone, fetch, pull, remote, submodule, ls-remote, remote archive, and GitHub CLI repository acquisition. It checks HTTPS, SSH, and SCP-style targets against both allowlists. Explicit ports must match the transport. IP literals, embedded credentials other than the SSH username `git`, and ambiguous paths fail validation.
+
+Git probes have a five-second deadline and a 64 KiB output limit. Rewrites, hooks paths, and unapproved credential helpers block acquisition. Allowed helpers require a verified executable. Executables and their ancestors must be free of symlinks and group or world write access. User ownership requires `allow_user_owned_binaries = true`. Paths under `/tmp` are excluded.
+
+## Scan a repository
+
+```sh
+python3 -I scripts/clone_guard_run.py --config /etc/shit/guard.toml \
+  --scan https://git.example.org/another-team/app.git --ref release/v1
+```
+
+The runner passes `--runtime podman --json` to the configured scanner by default. Provision rootless Podman separately. The scanner gets a fixed system search path and receives `SNYK_TOKEN` only with `snyk = true`. The scanner controls its container environment.
+
+A successful scan requires exit 0 and a complete git-bouncer schema 1 pass for the requested target within 300 seconds and 1 MiB of stdout. A full commit ID supplied as the ref must match the report. A scan does not change the allowlists or authorize a later clone. Keep arbitrary scripts and interpreter code inside a separate execution sandbox because literal command checks cannot predict their runtime behavior.

@@ -15,18 +15,13 @@ and branch protection are enforced by separate push/repository controls.
 
 from __future__ import annotations
 
-import os
+import json
 import re
-import selectors
 import shlex
-import shutil
-import stat
-import subprocess
-import time
-from collections.abc import Mapping
+import tomllib
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
 
 DEFAULT_RUNTIME = "podman"
 DEFAULT_GIT_BIN = "/usr/bin/git"
@@ -37,10 +32,9 @@ _SAFE_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _SAFE_HOST = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
-_SAFE_SCAN_URL = re.compile(
-    r"^(?:(?:https|http|ssh)://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+|"
-    r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+|"
-    r"(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+)$"
+_URL = re.compile(
+    r"(?P<scheme>https|ssh)://(?P<user>git@)?(?P<host>[A-Za-z0-9.-]+)"
+    r"(?::(?P<port>[0-9]+))?/(?P<path>[^?#]+)"
 )
 _SCP_RE = re.compile(r"^(?:git@)?([A-Za-z0-9.-]+):([^/].*)$")
 _OVERRIDE_ENV = re.compile(
@@ -330,20 +324,43 @@ class CloneDecision:
 def validate_config(cfg: CloneGuardConfig) -> CloneGuardConfig:
     if not isinstance(cfg, CloneGuardConfig):
         raise CloneGuardError("expected CloneGuardConfig")
+    if any(
+        type(value) is not bool
+        for value in (cfg.snyk, cfg.allow_local_paths, cfg.allow_user_owned_binaries)
+    ):
+        raise CloneGuardError("expected boolean configuration flags")
+    if any(
+        not isinstance(values, tuple)
+        for values in (
+            cfg.trusted_hosts,
+            cfg.trusted_owners,
+            cfg.allowed_credential_helpers,
+        )
+    ):
+        raise CloneGuardError("expected configuration lists")
+    if cfg.scanner_path is not None and (
+        not isinstance(cfg.scanner_path, str)
+        or not Path(cfg.scanner_path).is_absolute()
+        or "\0" in cfg.scanner_path
+    ):
+        raise CloneGuardError("invalid scanner_path")
     if cfg.runtime not in ("podman", "docker"):
         raise CloneGuardError("runtime must be 'podman' or 'docker'")
     for host in cfg.trusted_hosts:
-        if not isinstance(host, str) or not _SAFE_HOST.fullmatch(host.lower()):
+        if not isinstance(host, str) or not _valid_host(host):
             raise CloneGuardError(f"invalid trusted host: {host!r}")
     if cfg.gh_default_host is not None and (
-        not isinstance(cfg.gh_default_host, str)
-        or not _SAFE_HOST.fullmatch(cfg.gh_default_host.lower())
+        not isinstance(cfg.gh_default_host, str) or not _valid_host(cfg.gh_default_host)
     ):
         raise CloneGuardError("invalid gh_default_host")
     for owner in cfg.trusted_owners:
         if not isinstance(owner, str) or not _SAFE_OWNER.fullmatch(owner):
             raise CloneGuardError(f"invalid trusted owner: {owner!r}")
-    if not isinstance(cfg.git_path, str) or not os.path.isabs(cfg.git_path):
+    if (
+        not isinstance(cfg.git_path, str)
+        or "\0" in cfg.git_path
+        or not Path(cfg.git_path).is_absolute()
+    ):
         raise CloneGuardError("git_path must be an absolute path")
     for helper in cfg.allowed_credential_helpers:
         if (
@@ -357,90 +374,29 @@ def validate_config(cfg: CloneGuardConfig) -> CloneGuardConfig:
     return cfg
 
 
-def _owner_ok(path: Path, uid: int, owners: set[int]) -> bool:
-    if uid in owners:
-        return True
-    # Read-only system mounts inside an unprivileged user namespace expose uid 65534 (overflowuid),
-    # and bwrap root "/" can be owned by the outer user with mode 0555 (no write bits).
-    if uid == 65534 and bool(os.statvfs(path).f_flag & os.ST_RDONLY):
-        return True
-    return path == Path("/") and (path.lstat().st_mode & 0o222) == 0
-
-
-def verify_executable(path: str, *, allow_user_owned: bool = False) -> str:
-    """Verify an absolute regular executable owned by root (or euid only if explicitly opted in) with safe ancestors."""
-    if not isinstance(path, str) or not os.path.isabs(path) or "\x00" in path:
-        raise CloneGuardError("executable must be an absolute path")
-    binary = Path(path)
-    if ".." in binary.parts or binary.anchor != "/" or binary.parts[1:2] == ("tmp",):
-        raise CloneGuardError("executable path not allowed")
-    owners = {0, os.geteuid()} if allow_user_owned else {0}
-    try:
-        for component in (*reversed(binary.parents), binary):
-            info = component.lstat()
-            expected = stat.S_ISREG if component == binary else stat.S_ISDIR
-            if (
-                not expected(info.st_mode)
-                or not _owner_ok(component, info.st_uid, owners)
-                or (info.st_mode & 0o022)
-            ):
-                raise CloneGuardError("untrusted executable ownership or permissions")
-        if binary.resolve(strict=True) != binary or not os.access(binary, os.X_OK):
-            raise CloneGuardError("executable is symlinked or not executable")
-    except OSError as exc:
-        raise CloneGuardError("executable unavailable") from exc
-    return str(binary)
-
-
-def _is_trusted_path_dir(entry: str, *, allow_user_owned: bool) -> bool:
-    if (
-        not entry
-        or not entry.startswith("/")
-        or entry == "/tmp"
-        or entry.startswith("/tmp/")
-    ):
-        return False
-    p = Path(entry)
-    if ".." in p.parts:
-        return False
-    owners = {0, os.geteuid()} if allow_user_owned else {0}
-    try:
-        for component in (*reversed(p.parents), p):
-            info = component.lstat()
-            if (
-                not stat.S_ISDIR(info.st_mode)
-                or not _owner_ok(component, info.st_uid, owners)
-                or (info.st_mode & 0o022)
-            ):
-                return False
-        return p.resolve(strict=True) == p
-    except OSError:
-        return False
-
-
 def build_scanner_argv(
     cfg: CloneGuardConfig, url: str, *, ref: str | None = None
 ) -> list[str]:
-    """Construct verified scanner invocation (defaults to rootless podman; --snyk only if opted in)."""
+    """Construct scanner arguments for runner verification (defaults to rootless podman; --snyk only if opted in)."""
     validate_config(cfg)
     if not cfg.scanner_path:
         raise CloneGuardError("scanner_path must be an explicit absolute path")
-    if (
-        not isinstance(url, str)
-        or not url
-        or url.startswith("-")
-        or any(c in url for c in "\x00\r\n\t ")
-        or not _SAFE_SCAN_URL.fullmatch(url)
-    ):
-        raise CloneGuardError("invalid scanner url")
-    binary = verify_executable(
-        cfg.scanner_path, allow_user_owned=cfg.allow_user_owned_binaries
-    )
+    canonical_target(url)
+    binary = cfg.scanner_path
     argv = [binary, "scan", "--runtime", cfg.runtime, "--json"]
     if cfg.snyk:
         argv.append("--snyk")
     if ref is not None:
-        if not ref or ref.startswith("-") or any(c in ref for c in "\x00\r\n"):
+        if (
+            not isinstance(ref, str)
+            or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_./-]{0,199}", ref)
+            or ".." in ref
+            or ref.endswith(".")
+            or any(
+                not part or part.startswith(".") or part.endswith(".lock")
+                for part in ref.split("/")
+            )
+        ):
             raise CloneGuardError("invalid ref")
         argv.extend(("--ref", ref))
     argv.append(url)
@@ -464,159 +420,80 @@ def build_scanner_env(
     return env
 
 
-def is_trusted_url(url: str, cfg: CloneGuardConfig) -> bool:
-    """True only when url cleanly parses to a configured trusted host + trusted owner without userinfo/queries."""
-    validate_config(cfg)
-    if not isinstance(url, str) or not url or any(c in url for c in "\x00\r\n\t $`"):
-        return False
-    low = url.lower()
-    if low.startswith(("ext::", "file://", "git://")):
-        return False
-    host = ""
-    path_str = ""
-    if "://" in url:
-        try:
-            sp = urlsplit(url)
-            port = sp.port
-        except ValueError:
-            return False
-        if (
-            sp.scheme not in ("https", "ssh")
-            or sp.query
-            or sp.fragment
-            or port not in (None, 443, 22)
+def _valid_host(host: str) -> bool:
+    return (
+        host.isascii()
+        and len(host) <= 253
+        and bool(_SAFE_HOST.fullmatch(host.lower()))
+        and not re.fullmatch(
+            r"(?:0x[0-9a-f]+|[0-9]+)(?:\.(?:0x[0-9a-f]+|[0-9]+))*", host.lower()
+        )
+    )
+
+
+def canonical_target(url: str) -> str:
+    """Parse only the supported Git transports and return the scanner display name."""
+    if not isinstance(url, str):
+        raise CloneGuardError("invalid repository URL")
+    match = _URL.fullmatch(url)
+    if match:
+        scheme, user, host, port, path = match.groups()
+        if (user and scheme != "ssh") or port not in (
+            None,
+            "443" if scheme == "https" else "22",
         ):
-            return False
-        if sp.scheme == "https" and (
-            sp.username is not None or sp.password is not None
-        ):
-            return False
-        if sp.scheme == "ssh" and (
-            sp.password is not None or (sp.username not in (None, "git"))
-        ):
-            return False
-        host = (sp.hostname or "").lower()
-        path_str = sp.path.lstrip("/")
+            raise CloneGuardError("invalid repository authority")
     else:
-        m = _SCP_RE.fullmatch(url)
-        if not m:
-            return False
-        host = m.group(1).lower()
-        path_str = m.group(2)
-    if host not in {h.lower() for h in cfg.trusted_hosts}:
-        return False
-    parts = [p for p in path_str.split("/") if p]
-    if len(parts) != 2 or any(p in (".", "..") for p in parts):
-        return False
-    if not _SAFE_OWNER.fullmatch(parts[0]) or not _SAFE_REPO.fullmatch(parts[1]):
-        return False
-    owner = parts[0].lower()
-    return owner in {o.lower() for o in cfg.trusted_owners}
+        scp = _SCP_RE.fullmatch(url)
+        if not scp:
+            raise CloneGuardError("invalid repository URL")
+        host, path = scp.groups()
+    owner, _, repo = path.partition("/")
+    if (
+        not _valid_host(host)
+        or not _SAFE_OWNER.fullmatch(owner)
+        or not _SAFE_REPO.fullmatch(repo)
+        or repo.removesuffix(".git") in ("", ".", "..")
+    ):
+        raise CloneGuardError("invalid repository target")
+    return f"{host.lower()}/{owner}/{repo.removesuffix('.git')}"
 
 
-def _read_fd_bounded(fd: int, deadline: float, limit: int = 65536) -> bytes:
-    """Non-blocking deadline- and size-bounded pipe reader."""
-    data = bytearray()
-    blocking = os.get_blocking(fd)
-    os.set_blocking(fd, False)
+def is_trusted_url(url: str, cfg: CloneGuardConfig) -> bool:
+    validate_config(cfg)
     try:
-        with selectors.PollSelector() as poll:
-            poll.register(fd, selectors.EVENT_READ)
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0 or not poll.select(left):
-                    raise TimeoutError("git config read timed out")
-                try:
-                    chunk = os.read(fd, min(16384, limit + 1 - len(data)))
-                except BlockingIOError:
-                    continue
-                if not chunk:
-                    return bytes(data)
-                data.extend(chunk)
-                if len(data) > limit:
-                    raise CloneGuardError("git config output exceeded limit")
-    finally:
-        os.set_blocking(fd, blocking)
-
-
-_SAFE_CREDENTIAL_HELPERS = frozenset(
-    {
-        "!/usr/bin/gh auth git-credential",
-        "!/usr/local/bin/gh auth git-credential",
+        host, owner, _ = canonical_target(url).split("/")
+    except CloneGuardError:
+        return False
+    return host in {h.lower() for h in cfg.trusted_hosts} and owner.lower() in {
+        o.lower() for o in cfg.trusted_owners
     }
-)
 
 
-def _has_git_insteadof(
-    cfg: CloneGuardConfig,
-    cwd: Path | None,
-    caller_env: Mapping[str, str] | None = None,
-) -> bool:
-    """Return True (or fail-closed True on error) if local Git config contains url insteadOf or helper overrides."""
-    try:
-        git_bin = verify_executable(
-            cfg.git_path, allow_user_owned=cfg.allow_user_owned_binaries
-        )
-        if cwd is not None and not cwd.is_dir():
-            return True
-        cmd = [
-            git_bin,
-            "config",
-            "--null",
-            "--get-regexp",
-            (
-                r"^(url\..*\.(insteadof|pushinsteadof)|remote\..*\.(vcs|uploadpack)|"
-                r"core\.(sshcommand|gitproxy|fsmonitor|hookspath|pager|askpass|editor)|"
-                r"fetch\.recursesubmodules|submodule\.recurse|"
-                r"http\.|init\.templatedir|pager\.|filter\.|diff\.|difftool\.|merge\.|mergetool\.|gpg\.|uploadpack\.|"
-                r"credential\..*helper)$"
-            ),
-        ]
-        src_env = os.environ if caller_env is None else caller_env
-        env = {"PATH": TRUSTED_SYSTEM_PATH, "LC_ALL": "C"}
-        for key in ("HOME", "XDG_CONFIG_HOME"):
-            if key in src_env:
-                env[key] = src_env[key]
-        deadline = time.monotonic() + 5.0
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(cwd) if cwd is not None else None,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-        )
+def parse_git_config(cfg: CloneGuardConfig, rc: int, data: bytes) -> tuple[str, ...]:
+    """Reject all selected settings except explicit helpers pending executable checks."""
+    if rc == 1 and not data:
+        return ()
+    if rc != 0 or not data.endswith(b"\0"):
+        raise CloneGuardError("invalid git config response")
+    helpers = []
+    for record in data[:-1].split(b"\0"):
+        key, sep, value = record.partition(b"\n")
+        if not sep or not (
+            key == b"credential.helper"
+            or (key.startswith(b"credential.") and key.endswith(b".helper"))
+        ):
+            raise CloneGuardError("unsafe git config")
+        if not value:
+            continue
         try:
-            assert proc.stdout is not None
-            data = _read_fd_bounded(proc.stdout.fileno(), deadline, 65536)
-            left = max(0.0, deadline - time.monotonic())
-            rc = proc.wait(timeout=left)
-            if rc not in (0, 1):
-                return True
-            if rc == 1 and not data:
-                return False
-            for rec in data.decode("utf-8", "replace").split("\0"):
-                if not rec:
-                    continue
-                key, sep, val = rec.partition("\n")
-                if key.startswith("credential.") and key.endswith("helper") and sep:
-                    helper_val = val.strip()
-                    if helper_val == "":
-                        continue
-                    if helper_val in cfg.allowed_credential_helpers:
-                        helper_bin = helper_val.removeprefix("!").split()[0]
-                        verify_executable(
-                            helper_bin, allow_user_owned=cfg.allow_user_owned_binaries
-                        )
-                        continue
-                return True
-            return False
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=2)
-    except (OSError, subprocess.SubprocessError, TimeoutError, CloneGuardError):
-        return True
+            helper = value.decode("utf-8")
+        except UnicodeError as exc:
+            raise CloneGuardError("invalid credential helper") from exc
+        if helper not in cfg.allowed_credential_helpers:
+            raise CloneGuardError("unexpected credential helper")
+        helpers.append(helper.removeprefix("!").split()[0])
+    return tuple(helpers)
 
 
 def _strip_shell_comments(text: str) -> str:
@@ -810,36 +687,35 @@ def _has_disallowed_clone_flag(args: list[str]) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class ExecutableCheck:
+    program: str
+
+
+@dataclass(frozen=True)
+class GitConfigCheck:
+    cwd: Path | None
+
+
 def check_command(
     command: str,
     cfg: CloneGuardConfig,
     *,
     cwd: Path | None = None,
-    environ: Mapping[str, str] | None = None,
-    check_insteadof: bool = True,
+    environ: Mapping[str, str],
+    unsafe_path: bool,
     _depth: int = 0,
-) -> CloneDecision:
+) -> Generator[ExecutableCheck | GitConfigCheck, bool, CloneDecision]:
     """Evaluate a shell command against pre-clone security policy; fails closed on ambiguity or bypasses."""
     validate_config(cfg)
     if _depth > 4:
         return CloneDecision(False, "nested shell depth exceeded; precheck required")
-    env = os.environ if environ is None else environ
+    env = environ
     try:
         stmts, saw_redir, saw_pipe = _split_shell_statements(command)
     except (ValueError, CloneGuardError):
         return CloneDecision(False, "unparseable shell command; precheck required")
 
-    has_path_key = "PATH" in env
-    path_env = env.get("PATH", "")
-    unsafe_path = (has_path_key and not path_env) or (
-        bool(path_env)
-        and any(
-            not _is_trusted_path_dir(
-                entry, allow_user_owned=cfg.allow_user_owned_binaries
-            )
-            for entry in path_env.split(":")
-        )
-    )
     chain_override = (
         saw_redir
         or unsafe_path
@@ -890,37 +766,12 @@ def check_command(
                 False,
                 "dynamic, expanded, braced, or globbed command name cannot be verified; precheck required",
             )
-        if prog in ("git", "gh"):
-            if "/" in words[0]:
-                try:
-                    verify_executable(
-                        words[0], allow_user_owned=cfg.allow_user_owned_binaries
-                    )
-                except CloneGuardError:
-                    return CloneDecision(
-                        False,
-                        f"untrusted explicit executable path {words[0]!r}; precheck required",
-                    )
-            elif has_path_key:
-                if not path_env:
-                    return CloneDecision(
-                        False,
-                        "empty PATH cannot safely resolve executable; precheck required",
-                    )
-                resolved = shutil.which(prog, path=path_env)
-                if resolved is None:
-                    return CloneDecision(
-                        False, f"unable to resolve {prog!r} in PATH; precheck required"
-                    )
-                try:
-                    verify_executable(
-                        resolved, allow_user_owned=cfg.allow_user_owned_binaries
-                    )
-                except CloneGuardError:
-                    return CloneDecision(
-                        False,
-                        f"untrusted resolved {prog} binary {resolved!r}; precheck required",
-                    )
+        if (
+            prog in ("git", "gh")
+            and ("/" in words[0] or "PATH" in env)
+            and (yield ExecutableCheck(words[0])) is not True
+        ):
+            return CloneDecision(False, "untrusted executable; precheck required")
         if _is_indirect(prog):
             chain_override = True
             joined = " ".join(words[1:])
@@ -952,12 +803,12 @@ def check_command(
                                 False,
                                 "malformed shell -c invocation; precheck required",
                             )
-                        inner = check_command(
+                        inner = yield from check_command(
                             words[opt_i + 1],
                             cfg,
                             cwd=cwd,
                             environ=env,
-                            check_insteadof=check_insteadof,
+                            unsafe_path=unsafe_path,
                             _depth=_depth + 1,
                         )
                         if not inner.allow:
@@ -1037,7 +888,7 @@ def check_command(
                 if "://" in raw_target or ":" in raw_target:
                     url = raw_target
                 else:
-                    slug_parts = [p for p in raw_target.split("/") if p]
+                    slug_parts = raw_target.split("/")
                     if len(slug_parts) == 3 and _SAFE_HOST.fullmatch(
                         slug_parts[0].lower()
                     ):
@@ -1106,12 +957,12 @@ def check_command(
                     return CloneDecision(
                         False, "tilde expansion in git -C path; precheck required"
                     )
-                if os.path.isabs(chdir_arg):
+                if Path(chdir_arg).is_absolute():
                     eff_cwd = Path(chdir_arg)
                 elif eff_cwd is not None:
                     eff_cwd = eff_cwd / chdir_arg
                 else:
-                    eff_cwd = Path.cwd() / chdir_arg
+                    eff_cwd = Path(chdir_arg)
                 pos += step
                 continue
             pos += 1
@@ -1264,17 +1115,11 @@ def check_command(
         return CloneDecision(True, "no repository acquisition detected")
 
     target_urls = tuple(url for url, _ in targets)
-    if check_insteadof:
-        checked_dirs: set[Path | None] = set()
-        for _, target_cwd in targets:
-            if target_cwd not in checked_dirs:
-                checked_dirs.add(target_cwd)
-                if _has_git_insteadof(cfg, target_cwd, env):
-                    return CloneDecision(
-                        False,
-                        "git url.*.insteadOf or helper config active; precheck required",
-                        target_urls,
-                    )
+    for target_cwd in dict.fromkeys(directory for _, directory in targets):
+        if (yield GitConfigCheck(target_cwd)) is not True:
+            return CloneDecision(
+                False, "unsafe git config; precheck required", target_urls
+            )
 
     for url in target_urls:
         if not is_trusted_url(url, cfg):
@@ -1286,3 +1131,80 @@ def check_command(
     return CloneDecision(
         True, "all acquisition targets match trusted hosts and owners", target_urls
     )
+
+
+def parse_config(data: bytes) -> CloneGuardConfig:
+    """Read a [clone_guard] table without consulting the filesystem."""
+    try:
+        values = tomllib.loads(data.decode("utf-8"))["clone_guard"]
+        if not isinstance(values, dict):
+            raise CloneGuardError("expected clone_guard table")
+        for key in ("trusted_hosts", "trusted_owners", "allowed_credential_helpers"):
+            if isinstance(values.get(key), list):
+                values[key] = tuple(values[key])
+        return validate_config(CloneGuardConfig(**values))
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise CloneGuardError("invalid clone guard configuration") from exc
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise CloneGuardError("duplicate scanner field")
+    return obj
+
+
+def scanner_passed(data: bytes, url: str, ref: str | None = None) -> bool:
+    """Require a complete schema-1 pass for this exact target, never a cached grant."""
+    try:
+        result = json.loads(
+            data.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
+        if not isinstance(result, dict) or any(
+            key in result for key in ("stage", "error", "plan")
+        ):
+            return False
+        if not (
+            type(result["schema"]) is int
+            and result["schema"] == 1
+            and result["outcome"] == result["verdict"] == "pass"
+            and result["target"] == canonical_target(url)
+            and result["sandbox_only"] is False
+            and result["reason_codes"] == result["problems"] == []
+            and isinstance(result["scanner_version"], str)
+            and result["scanner_version"].strip()
+            and all(
+                re.fullmatch("[0-9a-f]{40}", result[key]) and result[key] != "0" * 40
+                for key in ("commit", "tree")
+            )
+        ):
+            return False
+        if (
+            ref
+            and re.fullmatch("[0-9a-fA-F]{40}", ref)
+            and result["commit"] != ref.lower()
+        ):
+            return False
+        counts = dict.fromkeys(
+            ("critical", "high", "medium", "low", "info", "unknown"), 0
+        )
+        if not isinstance(result["findings"], list):
+            return False
+        for finding in result["findings"]:
+            if not isinstance(finding, dict) or finding["severity"] not in (
+                "low",
+                "info",
+            ):
+                return False
+            counts[finding["severity"]] += 1
+        return result["counts"] == counts and all(
+            type(n) is int for n in result["counts"].values()
+        )
+    except (KeyError, ValueError, TypeError, RecursionError):
+        return False
+
+
+def _reject_constant(value: str) -> None:
+    raise CloneGuardError("invalid JSON number")

@@ -63,6 +63,7 @@
 - [Hostile revert proofs](hostile-revert-proofs.md)
 - [Fail-closed hook wrapper](failclosed.md)
 - [Podman isolation](podman-isolation.md)
+- [Pre-clone guard](clone-guard.md)
 
 - [Pace guard](pace-guard.md)
 
