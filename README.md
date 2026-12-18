@@ -58,6 +58,10 @@ The [`run` command](docs/run.md) exports an adapter plan for a launcher you cont
 
 The proposed provider-neutral reviewer policy, required cyber-program tier for security review, availability probes, adversarial quorum and fail-closed reporting are described in [docs/reviewer-tiers.md](docs/reviewer-tiers.md). This is a design note. Tier confinement and refusal in the routing resolver exist today; the quorum, probes and report table are not implemented.
 
+## Worker pools
+
+See [multi-pool load balancing](docs/pool-balance.md) for how to configure weekly usage thresholds and five-hour headroom.
+
 ## Wiki
 
 The GitHub wiki is generated from `docs/` by `scripts/gen_wiki.py` and is never edited by hand. The sidebar comes from `docs/_sidebar.md`; every page must be listed in it. Generate it locally with `python3 scripts/gen_wiki.py --out wiki-out --repo-url URL`. The `Wiki` workflow calls the shared publish workflow from git-your-ship-together: pushes to `main` publish the generated pages to the wiki, and pull requests only generate and upload the tree.
