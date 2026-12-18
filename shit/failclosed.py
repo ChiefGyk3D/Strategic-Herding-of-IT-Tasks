@@ -57,9 +57,23 @@ HOOK_ALLOW_KEYS = frozenset(
 )
 
 ENV_ALLOW_EXACT = frozenset(
-    {"HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TZ", "TMPDIR"}
+    {
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "LANG",
+        "TERM",
+        "TZ",
+        "TMPDIR",
+        "XDG_CONFIG_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR",
+    }
 )
-ENV_ALLOW_PREFIXES = ("LC_", "XDG_", "SHIT_", "SAFO_")
+ENV_ALLOW_PREFIXES = ("LC_",)
 ENV_FORBIDDEN_PREFIXES = ("LD_", "DYLD_", "PYTHON")
 
 _CONFIG_KEYS = frozenset(
@@ -501,15 +515,37 @@ def _split_path_components(text: str) -> list[str]:
     return parts
 
 
-def _check_config_directory(fd: int, uid: int, *, intermediate: bool) -> None:
+def _check_config_directory(
+    fd: int, uid: int, cwd: tuple[int, int] | None, *, intermediate: bool
+) -> None:
     parent = os.fstat(fd)
-    # A sticky shared directory can protect a trusted subdirectory, never a direct config.
-    sticky = intermediate and parent.st_uid == 0 and parent.st_mode & stat.S_ISVTX
+    if cwd is not None:
+        if (parent.st_dev, parent.st_ino) == cwd:
+            raise Denied("user config inside the working directory is not trusted")
+        try:
+            os.stat(".git", dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise Denied("user config inside a checkout is not trusted")
+        if not intermediate and (
+            parent.st_uid != uid or stat.S_IMODE(parent.st_mode) != 0o700
+        ):
+            raise Denied("the user config directory must be private")
+    # Only the opt-in user policy permits a sticky shared ancestor such as /tmp.
+    sticky = (
+        cwd is not None
+        and intermediate
+        and parent.st_uid == 0
+        and parent.st_mode & stat.S_ISVTX
+    )
     if parent.st_uid not in (0, uid) or (parent.st_mode & 0o022 and not sticky):
         raise Denied("the wrapper config directory is not trusted")
 
 
-def read_config_bytes(path: str | Path) -> tuple[bytes, str]:
+def read_config_bytes(
+    path: str | Path, *, allow_user_owned: bool = False
+) -> tuple[bytes, str]:
     """Open a regular config file by walking every component from `/` with O_NOFOLLOW."""
     try:
         text = os.fspath(path)
@@ -528,25 +564,27 @@ def read_config_bytes(path: str | Path) -> tuple[bytes, str]:
         components = _split_path_components(text)
     else:
         try:
-            cwd = os.getcwd()
+            base = os.getcwd()
         except OSError:
             raise Denied("the wrapper config could not be read") from None
-        components = _split_path_components(cwd) + _split_path_components(text)
+        components = _split_path_components(base) + _split_path_components(text)
     if not components:
         raise Denied("the wrapper config path is not valid")
 
     if _DIR_OPEN_FLAGS is None or _CONFIG_OPEN_FLAGS is None:
         raise Denied("secure wrapper config access is unavailable")
     try:
-        uid = os.geteuid()
+        uid = os.geteuid() if allow_user_owned else 0
+        here = os.stat(".") if allow_user_owned else None
+        cwd = (here.st_dev, here.st_ino) if here is not None else None
         dfd = os.open(os.sep, _DIR_OPEN_FLAGS)
         try:
             for part in components[:-1]:
-                _check_config_directory(dfd, uid, intermediate=True)
+                _check_config_directory(dfd, uid, cwd, intermediate=True)
                 previous = dfd
                 dfd = os.open(part, _DIR_OPEN_FLAGS, dir_fd=previous)
                 os.close(previous)
-            _check_config_directory(dfd, uid, intermediate=False)
+            _check_config_directory(dfd, uid, cwd, intermediate=False)
             fd = os.open(components[-1], _CONFIG_OPEN_FLAGS, dir_fd=dfd)
         finally:
             os.close(dfd)
@@ -555,7 +593,8 @@ def read_config_bytes(path: str | Path) -> tuple[bytes, str]:
             if (
                 not stat.S_ISREG(st.st_mode)
                 or st.st_nlink != 1
-                or st.st_uid not in (0, uid)
+                or st.st_uid != uid
+                or (allow_user_owned and stat.S_IMODE(st.st_mode) != 0o600)
                 or st.st_mode & 0o022
             ):
                 raise Denied("the wrapper config is not a trusted regular file")
@@ -570,20 +609,26 @@ def read_config_bytes(path: str | Path) -> tuple[bytes, str]:
     return raw, fmt
 
 
-def load_config(path: str | Path) -> WrapperConfig:
+def load_config(path: str | Path, *, allow_user_owned: bool = False) -> WrapperConfig:
     """Read, size-cap, and validate a TOML or JSON fail-closed wrapper config file."""
-    raw, fmt = read_config_bytes(path)
+    raw, fmt = read_config_bytes(path, allow_user_owned=allow_user_owned)
     return parse_config_bytes(raw, fmt)
 
 
 def extract_config_path(argv: Sequence[str]) -> str | None:
-    """Scan options before `--` for a single `--config PATH`; reject repeats or missing values."""
+    return extract_config_source(argv)[0]
+
+
+def extract_config_source(argv: Sequence[str]) -> tuple[str | None, bool]:
+    """Bind the trust policy to the single config option before the guard command."""
+    user_owned = False
     limit = argv.index("--") if "--" in argv else len(argv)
     found: str | None = None
     i = 0
     while i < limit:
         word = argv[i]
-        if word == "--config":
+        if word in ("--config", "--user-config"):
+            user_owned = word == "--user-config"
             if found is not None:
                 raise Denied("the wrapper was given --config more than once")
             if i + 1 >= limit or argv[i + 1].startswith("-"):
@@ -591,7 +636,7 @@ def extract_config_path(argv: Sequence[str]) -> str | None:
             found = argv[i + 1]
             i += 2
             continue
-        if word.startswith("--config="):
+        if word.startswith(("--config=", "--user-config=")):
             raise Denied("the wrapper was started with an argument it does not know")
         if (
             word in ("--client", "--timeout", "--deny-protocol")
@@ -601,7 +646,7 @@ def extract_config_path(argv: Sequence[str]) -> str | None:
             i += 2
             continue
         i += 1
-    return found
+    return found, user_owned
 
 
 def detect_client_profile(
@@ -647,7 +692,7 @@ def detect_client_profile(
             i += 1
             continue
         if (
-            word in ("--config", "--timeout")
+            word in ("--config", "--user-config", "--timeout")
             and i + 1 < limit
             and not argv[i + 1].startswith("-")
         ):
@@ -717,7 +762,7 @@ def parse_args(
             if value not in DENY_FORMATS:
                 raise Denied("the wrapper --deny-protocol is not supported")
             deny_protocol = value
-        elif word == "--config" and rest:
+        elif word in ("--config", "--user-config") and rest:
             rest.pop(0)
             if config_seen:
                 raise Denied("the wrapper was given --config more than once")

@@ -940,7 +940,7 @@ class FrozenAndOutcomeTests(GateBase):
     def _assert_record_swap_refused(self, *, swap_directory):
         parent = self.root.parent / "records"
         directory = parent / "logs"
-        directory.mkdir(parents=True)
+        directory.mkdir(mode=0o700, parents=True)
         path = directory / "decisions.log"
         recorder = gate_enforce.FileRecorder(path)
         self.addCleanup(recorder.close)
@@ -953,7 +953,7 @@ class FrozenAndOutcomeTests(GateBase):
                 return
             if swap_directory:
                 parent.rename(moved)
-                directory.mkdir(parents=True)
+                directory.mkdir(mode=0o700, parents=True)
                 # Keep the same record inode to isolate the directory check.
                 os.link(moved / "logs" / path.name, path)
             else:
@@ -1005,6 +1005,51 @@ class FileRecorderTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.path = Path(self._tmp.name).resolve() / "decisions.log"
         os.chmod(self._tmp.name, 0o700)
+
+    def test_private_directory_and_checkout_rechecked_on_append(self):
+        base = self.path.parent
+        logs = base / "logs"
+        logs.mkdir(mode=0o700)
+        path = logs / self.path.name
+        rec = gate_enforce.FileRecorder(path)
+        self.addCleanup(rec.close)
+        for kind in ("mode", "worktree", "repository", "symlink"):
+            marker = base / ".git"
+            if kind == "mode":
+                logs.chmod(0o750)
+            elif kind == "worktree":
+                marker.write_text("gitdir: elsewhere")
+            elif kind == "repository":
+                marker = logs / ".git"
+                marker.mkdir()
+            else:
+                marker.symlink_to("missing")
+            with self.subTest(kind=kind):
+                with self.assertRaises(gate_enforce.GateError):
+                    gate_enforce.FileRecorder(path)
+                with self.assertRaises(OSError):
+                    rec({"decision": "allow"})
+                self.assertFalse(path.exists())
+            if kind == "mode":
+                logs.chmod(0o700)
+            elif kind == "repository":
+                marker.rmdir()
+            else:
+                marker.unlink()
+
+    def test_swap_before_append_leaves_both_files_untouched(self):
+        rec = gate_enforce.FileRecorder(self.path)
+        self.addCleanup(rec.close)
+        moved = self.path.with_name("moved")
+
+        def swap():
+            self.path.rename(moved)
+            self.path.touch()
+
+        with mock.patch.object(rec, "_anchor", swap), self.assertRaises(OSError):
+            rec({"decision": "allow"})
+        self.assertEqual(moved.read_bytes(), b"")
+        self.assertEqual(self.path.read_bytes(), b"")
 
     def test_append_chain_and_refuse_symlink_and_tamper(self):
         rec = gate_enforce.FileRecorder(self.path)
@@ -1137,7 +1182,7 @@ class FileRecorderTests(unittest.TestCase):
 
     def test_symlinked_or_relative_record_directory_is_refused(self):
         real = Path(self._tmp.name).resolve() / "real"
-        real.mkdir()
+        real.mkdir(mode=0o700)
         link = Path(self._tmp.name).resolve() / "link-dir"
         link.symlink_to(real)
         for bad in (
@@ -1155,7 +1200,7 @@ class FileRecorderTests(unittest.TestCase):
         for index, swap in enumerate(("symlink", "directory")):
             home = base / f"rec{index}"
             elsewhere = base / f"elsewhere{index}"
-            home.mkdir()
+            home.mkdir(mode=0o700)
             elsewhere.mkdir()
             rec = gate_enforce.FileRecorder(home / "decisions.log")
             rec({"decision": "allow"})
@@ -1163,7 +1208,7 @@ class FileRecorderTests(unittest.TestCase):
             if swap == "symlink":
                 home.symlink_to(elsewhere)
             else:
-                home.mkdir()
+                home.mkdir(mode=0o700)
             with self.subTest(swap), self.assertRaises(OSError):
                 rec({"decision": "allow"})
             self.assertEqual(list(elsewhere.iterdir()), [])

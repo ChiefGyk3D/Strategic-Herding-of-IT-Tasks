@@ -11,7 +11,7 @@ Pure configuration loading, argument parsing, verdict judging, and protocol form
 ```sh
 python3 scripts/failclosed_run.py --client codex --timeout 25 -- /path/to/guard --flag
 python3 scripts/failclosed_run.py --client antigravity --timeout 10 -- /path/to/guard --flag
-python3 scripts/failclosed_run.py --config failclosed.toml --client internal_cli --deny-protocol claude_json -- /path/to/guard
+python3 scripts/failclosed_run.py --config /etc/shit/failclosed.toml --client internal_cli --deny-protocol claude_json -- /path/to/guard
 ```
 
 Options before `--`:
@@ -19,7 +19,8 @@ Options before `--`:
 | Option | Purpose |
 | --- | --- |
 | `--client NAME` | Required client profile name (built-in or from `--config`). Repeated flags are denied. |
-| `--config PATH` | Optional strict `.toml` or `.json` configuration file (at most 65,536 bytes, regular file, every path component walked from `/` with `O_NOFOLLOW`). Repeated flags are denied. |
+| `--user-config PATH` | Explicitly trust a private user policy outside the working directory and Git checkouts. Mutually exclusive with `--config`. |
+| `--config PATH` | Optional root-owned strict `.toml` or `.json` configuration file (at most 65,536 bytes, regular file, every path component walked from `/` with `O_NOFOLLOW`). Repeated flags are denied. |
 | `--deny-protocol PROTO` | Optional install-time deny protocol (`stderr`, `antigravity_json`, or `claude_json`). Required for any custom exit-0 client so config-load failures still emit that client's exit-0 deny JSON. Rejected if repeated or if it conflicts with the loaded client's `deny_format`. |
 | `--timeout SECONDS` | Optional positive finite timeout up to the client profile's `timeout_ceiling`. Defaults to top-level `default_timeout` if set in config, else the client profile's `default_timeout`, else `25`. Repeated flags are denied. |
 | `--silent-allow` | Accept exit 0 with truly empty stdout (`""`) as an allow. Without it, empty stdout is denied. Whitespace is never silence. |
@@ -42,7 +43,45 @@ Everything after the first `--` is passed verbatim to the guard and never parsed
 
 Pass `--config PATH` with a `.toml` or `.json` file to add custom clients, override built-in client profiles, or set a default `default_timeout`, `silent_allow`, or `guard` command. Unknown keys, duplicate JSON keys, non-finite numbers (`NaN`, `Infinity`), lone UTF-8 surrogates, deep nesting (over 32 levels), `..` path components, symlinked parent directories, final symlinks, FIFOs, and files over 65,536 bytes are rejected fail-closed.
 
-Example TOML:
+### Policy ownership
+
+Use `--config /etc/shit/failclosed.toml` for a system policy. The default
+`read_config_bytes` and `load_config` policy requires UID 0 on the file and
+every directory from `/` down. None may be group- or other-writable, even
+with the sticky bit. Only this fully root-owned path qualifies inside the
+working directory or a checkout. Both policies require a single-link file.
+Keep the wrapper, invocation arguments and guard executable under trusted
+control too. A root-managed installation protects policy from an unprivileged
+agent sharing the invoking user's UID. It cannot constrain a root agent.
+
+For a private installation, explicitly select `--user-config PATH` or pass
+`allow_user_owned=True` to either loader. Supply a trusted path such as
+`~/.config/shit/failclosed.toml` expanded by the caller. The effective user
+must own the file (0600) and its immediate directory (0700). Earlier
+directories must belong to root or the effective user and deny group and
+other writes, except for root-owned sticky ancestors. The walk rejects the
+current directory and any directory with a `.git` entry, including worktree
+files and dangling links. These checks cannot protect user policy from
+another process with the same UID. That process can rewrite policy or
+change the directory during the walk. Use system policy for that threat.
+
+### Gate decision records
+
+`FileRecorder` requires an absolute path in a 0700 directory owned by the
+verifier's effective UID. Symlink components and any `.git` entry in the
+directory or its ancestors cause refusal. The recorder checks the pinned
+directory and active file against their names before and after appending,
+creates new files exclusively, and syncs the file and new directory entries.
+A detected mismatch stops the operation and may leave an entry on disk.
+
+These checks detect changes at the time of inspection. A same-UID worker
+can still swap names after the final check or rewrite the chain. For strict
+enforcement, run the verifier under a separate account with the directory
+and its ancestors protected from the worker, or isolate the worker in a
+Tier-2 Podman container without mounting the record path. Keep the record
+directory outside all worker-writable workspaces.
+
+### Example TOML
 
 ```toml
 schema_version = 1
