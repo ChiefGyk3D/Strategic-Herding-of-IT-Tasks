@@ -1,0 +1,973 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Local policy fixtures and offline end-to-end hook checks."""
+
+import hashlib
+import json
+import os
+import shlex
+import subprocess
+import time
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from shit import review_gate as gate
+
+ROOT = Path(__file__).resolve().parents[1]
+
+SCRIPTS = ROOT / "scripts"
+RUNNER = SCRIPTS / "review_gate_run.py"
+COMMIT = "c" * 40
+TREE = "a" * 40
+BASE_SHA = "b" * 40
+
+
+def evidence(root, commit=COMMIT, tree=TREE, base_sha=BASE_SHA, classes=("security",)):
+    output = root / "output"
+    covered = ", ".join(classes)
+    output.write_text(
+        f"Reviewed-Commit: {commit}\n"
+        f"Reviewed-Tree: {tree}\n"
+        "No findings.\n"
+        f"COVERED: {covered}\n"
+        "NOT COVERED:\n"
+        "Stop rule: S1\n",
+        encoding="utf-8",
+    )
+    receipt = {
+        "schema": 1,
+        "commit_sha": commit,
+        "tree_sha": tree,
+        "base_ref": "main",
+        "base_sha": base_sha,
+        "run_id": "one",
+        "review_class": "security",
+        "stop_rule": "S1",
+        "open_critical": 0,
+        "open_high": 0,
+        "covered_classes": list(classes),
+        "artifact_path": str(output),
+        "artifact_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+        "timestamp": time.time(),
+    }
+    (root / "receipt").write_text(json.dumps(receipt))
+    (root / "ledger").write_text(
+        json.dumps(dict(receipt, event="finished", exit=0)) + "\n"
+    )
+    for name in ("ledger", "receipt", "output"):
+        (root / name).chmod(0o600)
+    return receipt
+
+
+def verify(root, **kw):
+    return gate.verify_review_receipt(
+        root / "receipt", root / "ledger", COMMIT, TREE, "main", BASE_SHA, **kw
+    ).ok
+
+
+def git(root, *args):
+    return (
+        subprocess.check_output(
+            [
+                "/usr/bin/git",
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=root,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+            },
+            timeout=10,
+        )
+        .decode()
+        .strip()
+    )
+
+
+def make_repo(tmp_path):
+    git(tmp_path, "init", "-q", "-b", "main")
+    git(tmp_path, "commit", "-qm", "base", "--allow-empty")
+    git(tmp_path, "checkout", "-qb", "topic")
+    (tmp_path / "code.py").write_text("pass")
+    git(tmp_path, "add", "code.py")
+    git(tmp_path, "commit", "-qm", "change")
+    evidence(
+        tmp_path,
+        git(tmp_path, "rev-parse", "HEAD"),
+        git(tmp_path, "rev-parse", "HEAD^{tree}"),
+        git(tmp_path, "rev-parse", "main"),
+    )
+    return tmp_path
+
+
+def invoke(root, *args, payload="", expected=0, wrapped=None):
+    argv = wrapped or [
+        RUNNER,
+        "--ledger",
+        root / "ledger",
+        "--receipts-dir",
+        root / "receipts",
+        *args,
+    ]
+    proc = subprocess.run(
+        argv,
+        check=False,
+        input=payload,
+        text=True,
+        capture_output=True,
+        cwd=root,
+        timeout=10,
+    )
+    assert proc.returncode == expected, proc.stderr
+    return proc.stdout
+
+
+class ReviewGateTests(unittest.TestCase):
+    def setUp(self):
+        # Direct classifier calls and runner subprocesses also see the parent environment.
+        self.enterContext(patch.dict(os.environ))
+        for key in list(os.environ):
+            if key.startswith("GIT_CONFIG"):
+                del os.environ[key]
+
+    def test_creation(self):
+        for command in [
+            "gh pr create",
+            "gh pr create --base main",
+            "glab mr create -B main",
+            "glab mr create --target-branch=main",
+            "/usr/bin/gh pr create --base main",
+        ]:
+            with self.subTest(command=command):
+                assert gate.classify_pr_command(command) == (
+                    True,
+                    "main" if "main" in command else None,
+                )
+
+    def test_wrapped_and_override_commands_denied(self):
+        for command in [
+            "env A=1 timeout 3 nice command exec gh pr create",
+            "bash -c 'gh pr create --base main'",
+            "sh -c 'glab mr create -B main'",
+            "sh -c 'gh pr cre${X}ate'",
+            "sh -c 'gh pr create # --base other'",
+            """python3 -c "system('gh pr create --base=main')" """,
+            """python3 -c "run(['gh','pr','create','-B','main'])" """,
+            "(gh pr create) | cat",
+            "true && gh pr create; echo ok",
+            "opaque 'pr create'",
+            "gh pr create --repo other/repo --base main",
+            "gh pr create --head otherbranch --base main",
+            "gh pr create -R other/repo",
+            "gh pr create -H otherbranch",
+        ]:
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                gate.classify_pr_command(command)
+
+    def test_custom_pattern(self):
+        assert gate.classify_pr_command("gh pr view") == (False, None)
+        assert gate.classify_pr_command("ship now", ["ship now"]) == (True, None)
+
+    def test_ambiguous(self):
+        for flags in [
+            "-B",
+            "--base=",
+            "--base main -B main",
+            "--base $REF",
+            "--base 'two words'",
+        ]:
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                gate.classify_pr_command("gh pr create " + flags)
+
+    def test_review_required(self):
+        for entry in [
+            (),
+            None,
+            ("100755", "M", "docs/run.md"),
+            ("120000", "A", "README.md"),
+            ("160000", "M", "docs/sub.md"),
+            ("100000", "M", "docs/doc.md"),
+            ("100644", "?", "docs/doc.md"),
+            ("100644", "A", ".github/workflows/x.yml"),
+            ("100644", "M", "docs/main.py"),
+            ("100644", "M", "docs/../x.md"),
+            ("100644", "M", "docs/conf.toml"),
+            ("100644", "M", ""),
+        ]:
+            with self.subTest(entry=entry):
+                assert gate.requires_review([entry], ["*"])
+
+    def test_raw_diff(self):
+        assert gate.requires_review([])
+        assert not gate.requires_review(
+            gate.parse_diff(
+                b":100644 100644 a b M\0docs/a/b.md\0:100644 000000 a 0 D\0CHANGELOG.md\0"
+            )
+        )
+        assert gate.requires_review(
+            gate.parse_diff(b":100755 100644 a b M\0README.md\0")
+        )
+        with self.assertRaises(ValueError):
+            gate.parse_diff(b":100644 100644 a b M\0README.md")
+
+    def test_bad_evidence(self):
+        for field, value in [
+            ("tree_sha", "b" * 40),
+            ("base_ref", "dev"),
+            ("stop_rule", "CONTINUE"),
+            ("open_high", 1),
+            ("open_critical", 1),
+            ("open_high", False),
+            ("covered_classes", []),
+            ("covered_classes", "security"),
+            ("timestamp", 0),
+            ("timestamp", time.time() + 500),
+            ("review_class", "other"),
+            ("schema", True),
+            ("artifact_sha256", "a" * 64),
+        ]:
+            with (
+                self.subTest(field=field, value=value),
+                TemporaryDirectory() as directory,
+            ):
+                tmp_path = Path(directory)
+                row = evidence(tmp_path)
+                assert verify(tmp_path)
+                row[field] = value
+                (tmp_path / "receipt").write_text(json.dumps(row))
+                (tmp_path / "ledger").write_text(
+                    json.dumps(dict(row, event="finished", exit=0))
+                )
+                assert not verify(tmp_path)
+
+    def test_forgery(self):
+        for change in [
+            {"run_id": "other"},
+            {"exit": 1},
+            {"exit": False},
+            {"event": "started"},
+            {"tree_sha": "b" * 40},
+            {"artifact_path": "/different"},
+            {"open_high": 1},
+            {"stop_rule": "S2"},
+        ]:
+            with self.subTest(change=change), TemporaryDirectory() as directory:
+                tmp_path = Path(directory)
+                row = evidence(tmp_path)
+                (tmp_path / "ledger").write_text(
+                    json.dumps(dict(row, event="finished", exit=0) | change)
+                )
+                assert not verify(tmp_path)
+
+    def test_coverage_and_digest(self):
+        with TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            evidence(tmp_path)
+            assert not verify(tmp_path, required_classes=["security", "extra"])
+            (tmp_path / "output").write_bytes(b"changed")
+            assert not verify(tmp_path)
+
+    def test_unsafe_file(self):
+        for name in ["receipt", "ledger", "output"]:
+            with self.subTest(name=name):
+                for kind in ["symlink", "hardlink", "writable", "fifo", "oversize"]:
+                    with self.subTest(kind=kind), TemporaryDirectory() as directory:
+                        tmp_path = Path(directory)
+                        evidence(tmp_path)
+                        path = tmp_path / name
+                        other = tmp_path / "other"
+                        if kind == "symlink":
+                            path.rename(other)
+                            path.symlink_to(other)
+                        elif kind == "hardlink":
+                            other.hardlink_to(path)
+                        elif kind == "writable":
+                            path.chmod(0o666)
+                        elif kind == "fifo":
+                            path.unlink()
+                            os.mkfifo(path)
+                        else:
+                            with path.open("ab") as stream:
+                                stream.truncate(4 * gate.MIB + 1)
+                        assert not verify(tmp_path)
+
+    def test_invalid_json(self):
+        for prefix in ['"schema":1,', '"x":NaN,', '"x":1e999,', '"x":Infinity,']:
+            with self.subTest(prefix=prefix), TemporaryDirectory() as directory:
+                tmp_path = Path(directory)
+                evidence(tmp_path)
+                path = tmp_path / "ledger"
+                path.write_text("{" + prefix + path.read_text()[1:])
+                assert not verify(tmp_path)
+
+    def test_cli(self):
+        with TemporaryDirectory() as directory:
+            repo = make_repo(Path(directory))
+            invoke(repo, "--verify", expected=2)
+            invoke(repo, "--record", "--run-id", "unknown", expected=2)
+            invoke(repo, "--record", "--run-id", "one")
+            assert next((repo / "receipts").iterdir()).stat().st_mode & 0o777 == 0o600
+            invoke(repo, "--verify")
+            (repo / "code.py").write_text("changed")
+            git(repo, "commit", "-qam", "new tree")
+            invoke(repo, "--verify", expected=2)
+
+    def test_hooks(self):
+        for client in ["claude", "antigravity"]:
+            with self.subTest(client=client), TemporaryDirectory() as directory:
+                self.check_hooks(make_repo(Path(directory)), client)
+
+    def check_hooks(self, repo, client):
+        config = repo / "profile.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "clients": {
+                        "claude": {
+                            "deny_exit": 0,
+                            "deny_format": "claude_json",
+                            "allow_format": "passthrough",
+                            "timeout_ceiling": 60,
+                        }
+                    },
+                }
+            )
+        )
+        config.chmod(0o600)
+        hooks = gate.render_hook_config(
+            client,
+            scripts_dir=SCRIPTS,
+            ledger=repo / "ledger",
+            receipts_dir=repo / "receipts",
+            wrapper_config=config if client == "claude" else None,
+            session_start=[["/usr/bin/true"]],
+            stop=[["/usr/bin/true"]],
+            broker=False,
+        )["hooks"]
+        assert all(
+            "failclosed_run.py" in hooks[event][0]["hooks"][0]["command"]
+            for event in ("SessionStart", "PreToolUse", "Stop")
+        )
+        wrapped = shlex.split(hooks["PreToolUse"][0]["hooks"][0]["command"])
+
+        def check(command, decision):
+            tool, key = (
+                ("Bash", "command")
+                if client == "claude"
+                else ("run_command", "CommandLine")
+            )
+            payload = json.dumps({"tool_name": tool, "tool_input": {key: command}})
+            for argv in (None, wrapped):
+                result = json.loads(
+                    invoke(
+                        repo,
+                        "--hook",
+                        "--client",
+                        client,
+                        payload=payload,
+                        wrapped=argv,
+                    )
+                )
+                actual = (
+                    result["decision"]
+                    if client == "antigravity"
+                    else result["hookSpecificOutput"]["permissionDecision"]
+                )
+                assert actual == decision, result
+
+        check("gh pr view", "allow")
+        check("gh pr create", "deny")
+        check("hub pull-request -b main", "deny")
+        check("tea pulls create", "deny")
+        invoke(repo, "--record", "--run-id", "one")
+        check("hub pull-request -b main", "allow")
+        check("tea pulls create", "allow")
+        check("tea pull create -b missing", "deny")
+        check("gh pr create", "allow")
+        check("gh pr create --base missing", "deny")
+        check("gh pr create --base main -B main", "deny")
+
+    def temporary_root(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return Path(directory.name)
+
+    def test_docs_cli(self):
+        repo = make_repo(self.temporary_root())
+        git(repo, "branch", "before")
+        (repo / "README.md").write_text("intro")
+        git(repo, "add", "README.md")
+        git(repo, "commit", "-qm", "docs")
+        invoke(repo, "--verify", "--base", "before")
+        git(repo, "update-index", "--chmod=+x", "README.md")
+        git(repo, "commit", "-qm", "mode")
+        invoke(repo, "--verify", "--base", "before", expected=2)
+
+    def test_non_utf8_name_requires_review(self):
+        self.assertTrue(
+            gate.requires_review(
+                gate.parse_diff(b":100644 100644 a b M\0docs/\xff.md\0")
+            )
+        )
+
+    def test_bad_payload(self):
+        for case, payload in zip(
+            ["truncated", "wrong-type", "oversize"],
+            ["{", "[]", "x" * 262145],
+            strict=True,
+        ):
+            with self.subTest(case=case):
+                repo = make_repo(self.temporary_root())
+                result = json.loads(
+                    invoke(repo, "--hook", "--client", "antigravity", payload=payload)
+                )
+                self.assertEqual(result["decision"], "deny")
+
+    def test_custom_policy(self):
+        repo = make_repo(self.temporary_root())
+        evidence(
+            repo,
+            git(repo, "rev-parse", "HEAD"),
+            git(repo, "rev-parse", "HEAD^{tree}"),
+            git(repo, "rev-parse", "main"),
+            classes=("first", "second"),
+        )
+        ledger = repo / "ledger"
+        row = json.loads(ledger.read_text())
+        row.update(review_class="configured", covered_classes=["first", "second"])
+        ledger.write_text(json.dumps(row))
+        options = [
+            "--review-class",
+            "configured",
+            "--require",
+            "first",
+            "--require",
+            "second",
+        ]
+        invoke(repo, "--record", "--run-id", "one", *options)
+        invoke(repo, "--verify", *options)
+        invoke(repo, "--verify", expected=2)
+
+    def test_duplicate_receipt_key(self):
+        root = self.temporary_root()
+        evidence(root)
+        path = root / "receipt"
+        path.write_text('{"schema":1,' + path.read_text()[1:])
+        self.assertFalse(verify(root))
+
+    def test_body_is_not_base(self):
+        for command in [
+            "gh pr create -b 'release notes'",
+            "gh pr create --title 'notes --base next'",
+        ]:
+            self.assertEqual(gate.classify_pr_command(command), (True, None))
+        with self.assertRaises(ValueError):
+            gate.classify_pr_command("gh pr create; other --base next")
+
+    def assert_denied(self, commands):
+        for command in commands:
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                gate.classify_pr_command(command)
+
+    def test_daybreak_r1_shell_evasion_and_comment_spoofing(self):
+        self.assert_denied(
+            [
+                "gh pr cre${EMPTY}ate",
+                "gh pr create $'--base' other # --base main",
+                "gh api -X POST repos/a/b/pulls",
+            ]
+        )
+        self.assertEqual(
+            gate.classify_pr_command("gh pr create --base other # --base main"),
+            (True, "other"),
+        )
+        with (
+            patch.dict(os.environ, GH_REPO="other/repo"),
+            self.assertRaises(ValueError),
+        ):
+            gate.classify_pr_command("gh pr create")
+
+    def check_artifact(self, root, text, stop_rule="S1", *, accepted=False):
+        row = evidence(root)
+        out = root / "output"
+        out.write_text(text, encoding="utf-8")
+        row["stop_rule"] = stop_rule
+        row["artifact_sha256"] = hashlib.sha256(out.read_bytes()).hexdigest()
+        (root / "receipt").write_text(json.dumps(row))
+        (root / "ledger").write_text(json.dumps(dict(row, event="finished", exit=0)))
+        self.assertEqual(verify(root), accepted)
+
+    def test_daybreak_r1_unstructured_artifact_rejected(self):
+        self.check_artifact(self.temporary_root(), "review results")
+
+    def test_daybreak_r1_same_tree_new_commit_invalidates_receipt(self):
+        repo = make_repo(self.temporary_root())
+        invoke(repo, "--record", "--run-id", "one")
+        invoke(repo, "--verify")
+        git(repo, "commit", "--allow-empty", "-qm", "same tree new commit")
+        invoke(repo, "--verify", expected=2)
+
+    def test_daybreak_r1_broker_mode_blocks_local_record_and_user_evidence(self):
+        repo = make_repo(self.temporary_root())
+        invoke(repo, "--record", "--run-id", "one")
+        with patch.dict(os.environ, SHIT_REVIEW_GATE_BROKER="1"):
+            invoke(repo, "--record", "--run-id", "one", expected=2)
+            invoke(repo, "--verify", expected=2)
+
+    def check_rejected_artifacts(self, root, cases):
+        for rule, text in cases:
+            with self.subTest(text=text):
+                self.check_artifact(root, text, rule)
+        row = evidence(root)
+        (root / "ledger").write_text(
+            json.dumps(dict(row, event="finished", exit=0, open_info=1))
+        )
+        self.assertFalse(verify(root))
+
+    def test_daybreak_r2_artifact_strict_bindings_tokens_and_prose_findings(self):
+        self.check_rejected_artifacts(
+            self.temporary_root(),
+            [
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nCOVERED: insecurity\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n- High: remote code execution\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n- Finding 1 (High): remote code execution\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n- Finding 1 (High): RCE; no open high\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| F1 | High (open) | RCE |\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+            ],
+        )
+
+    def test_daybreak_r3_direct_http_pr_and_origin_base_protection(self):
+        self.assert_denied(
+            [
+                "curl -X POST https://api.github.com/repos/O/R/pulls",
+                "curl -X POST https://api.github.com:443/repos/O/R/pulls",
+                "curl -X POST --url=https://api.github.com/repos/O/R/pulls",
+            ]
+        )
+        repo = make_repo(self.temporary_root())
+        base_sha = git(repo, "rev-parse", "main")
+        git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+        invoke(repo, "--record", "--run-id", "one")
+        invoke(repo, "--verify")
+        head_sha = git(repo, "rev-parse", "HEAD")
+        invoke(repo, "--verify", "--base-sha", head_sha, expected=2)
+        git(repo, "branch", "-f", "main", "HEAD")
+        (repo / "README.md").write_text("docs")
+        git(repo, "add", "README.md")
+        git(repo, "commit", "-qm", "docs")
+        invoke(repo, "--verify", expected=2)
+        invoke(repo, "--verify", "--base-sha", base_sha, expected=2)
+
+    def test_daybreak_r6_url_norm_table_header_prose_s1_and_default_broker(self):
+        root = self.temporary_root()
+        self.assert_denied(
+            [
+                "curl -X POST https://api.github.com/repos/O/R/other/../pulls",
+                "curl -X POST https://api.github.com/repos/O/R/other/%2e%2e/pulls",
+            ]
+        )
+        hooks = gate.render_hook_config(
+            "antigravity",
+            scripts_dir=SCRIPTS,
+            ledger=root / "ledger",
+            receipts_dir=root / "receipts",
+        )["hooks"]
+        self.assertIn("--broker", hooks["PreToolUse"][0]["hooks"][0]["command"])
+        self.check_rejected_artifacts(
+            root,
+            [
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| F1 | Severity | High (open) | RCE |\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nFinding F1: High - RCE\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| ID | Severity | Finding |\n|---|---|---|\n| F1 | Medium | minor bug |\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nFinding F1: Low - leak\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+            ],
+        )
+        self.check_artifact(
+            root,
+            f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| ID | Severity | Finding |\n|---|---|---|\n| F1 | Medium | minor bug |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+            "S2",
+            accepted=True,
+        )
+
+    def test_daybreak_r7_graphql_file_mutation_and_numeric_prose_findings(self):
+        self.assert_denied(
+            [
+                "gh api graphql -F query=@mutation.graphql",
+                "gh api graphql --raw-field query=@mutation.graphql",
+                "gh a\\pi graphql -F query=@mutation.graphql",
+                "gh pr create *",
+                "gh pr create {--repo=attacker/repo,--title=hello}",
+                "curl -X POST https://gitlab.example/api/v4/projects/group%2Fproject/merge_requests",
+                "curl -X POST https://api.github.com/repos/O/R/pulls;",
+                "wget --post-file=payload.json https://api.github.com/graphql",
+                "curl -X POST https://api.github.com/repos/O/R/{pulls,issues}",
+                "curl -X POST https://api.github.com/{repos,other}/O/R/pulls",
+                "curl -X POST --request-target /repos/O/R/pulls https://api.github.com",
+                "curl -X POST --request-target '/repos/O/R/pulls?x=1' https://api.github.com",
+                "curl -X POST --request-target=/repos/O/R/pulls?x=1 https://api.github.com",
+                "curl -X POST gitlab.internal/api/v4/projects/1/merge_requests -d '{}'",
+                "curl -X POST --url=gitlab.internal/api/v4/projects/1/merge_requests -d '{}'",
+                "curl -X POST 'https://api.github.com/(x)/../repos/O/R/pulls' -d '{}'",
+                "env curl -X POST --request-target=/repos/O/R/pulls https://api.github.com -d '{}'",
+                "env curl -X POST gitlab.internal/api/v4/projects/1/merge_requests -d '{}'",
+                "bash -c \"curl -X POST --request-target=/repos/O/R/pulls https://api.github.com -d '{}'\"",
+            ]
+        )
+        for command in [
+            "curl -X POST 'https://metrics.example.invalid/ingest?source=ci'",
+            "rg 'gitlab.internal/api/v4/projects/1/merge_requests' .",
+            "rg -- '--request-target=/repos/O/R/pulls' .",
+        ]:
+            self.assertEqual(gate.classify_pr_command(command), (False, None))
+        self.check_rejected_artifacts(
+            self.temporary_root(),
+            [
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n<!-- F1: High: open -->\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n- F1: H[ig](https://example.invalid/a(b))h: open\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| F1 | H<b>igh | open |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| F1 | H[ig](https://example.invalid)h | open |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| F1 | H[ig](https://example.invalid/a(b))h | open |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nCOVERED: security.omitted\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nOpen findings: 1 High\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nOpen findings: 1 Medium\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nOpen findings: 1\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nOpen findings: one\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nCOVERED: security; Open findings: one\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| F1 | H\u034figh | open |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nCOVERED: security; Open findings: 1 High\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nCOVERED: security\nNOT COVERED:\nStop rule: S2 (1 High)\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| High | Unresolved | fixed |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| F1 | H&#105;gh | open |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| F1 | H\u200bigh | open |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| Severity | Status | Notes |\n|---|---|---|\n| High | fixed | Unresolved |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| Severity | Status | Notes |\n|---|---|---|\n| High | fixed | not-fixed |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| Severity | Status | Notes |\n|---|---|---|\n| High | fixed | not yet fixed |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+                (
+                    "S1",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| Severity | Status | Notes |\n|---|---|---|\n| Informational | open | note |\nCOVERED: security\nNOT COVERED:\nStop rule: S1\n",
+                ),
+                (
+                    "S2",
+                    f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n| Severity | Status |\n|---|---|\n\n| High | fixed |\nCOVERED: security\nNOT COVERED:\nStop rule: S2\n",
+                ),
+            ],
+        )
+
+    def test_r21_nested_quoted_http_client(self):
+        self.assert_denied(
+            [
+                "bash -c 'c\"\"url -X POST api.github.com/repos/O/R/pulls'",
+                "bash -c 'c\"\"url -X POST --request-target=/repos/O/R/pulls https://api.github.com'",
+            ]
+        )
+
+    def test_r21_broker_docs_require_explicit_base_sha(self):
+        repo = make_repo(self.temporary_root())
+        base_sha = git(repo, "rev-parse", "HEAD")
+        git(repo, "update-ref", "refs/remotes/origin/main", "main")
+        git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
+        (repo / "README.md").write_text("intro")
+        git(repo, "add", "README.md")
+        git(repo, "commit", "-qm", "docs")
+        invoke(repo, "--verify", "--broker", expected=2)
+        invoke(repo, "--verify", "--broker", "--base-sha", base_sha)
+
+    def check_decision(self, repo, command, expected, *args, **fields):
+        payload = {
+            "tool_name": "run_command",
+            "tool_input": {"CommandLine": command},
+            **fields,
+        }
+        result = invoke(
+            repo,
+            "--hook",
+            "--client",
+            "antigravity",
+            *args,
+            payload=json.dumps(payload),
+        )
+        self.assertEqual(json.loads(result)["decision"], expected)
+
+    def test_r21_top_level_cwd_mismatch(self):
+        repo = make_repo(self.temporary_root())
+        invoke(repo, "--record", "--run-id", "one")
+        for cwd, expected in ((repo, "allow"), (repo.parent, "deny")):
+            self.check_decision(repo, "gh pr create", expected, Cwd=str(cwd))
+
+    def test_r22_http_denied(self):
+        self.assert_denied(
+            [
+                "bash -c 'c{ur,ur}l -X POST --proto-default https api.github.com/repos/O/R/pulls'",
+                "c{ur,ur}l -X POST --proto-default https api.github.com/repos/O/R/pulls",
+                "c[u]rl -X POST --request-target=/repos/O/R/pulls https://api.github.com",
+                "c{ur,ur}l api.github.com/repos/O/R/pulls",
+                "c[u]rl /graphql",
+                "client --proto-default=https gitlab.com/api/v4/projects/1/merge_requests",
+                "client --request-target /repos/O/R/pulls",
+                "client -X POST api.github.com/repos/O/R/pulls",
+                "bash -c 'c[u]rl api.github.com/repos/O/R/pulls'",
+                "bash -c 'client -X POST api.github.com/repos/O/R/pu\"\"lls'",
+                "bash -c 'client --proto-default=https -d body api.github.com/graphql'",
+            ]
+        )
+
+    def test_r22_benign(self):
+        for command in [
+            "git status",
+            "echo hello",
+            "pytest",
+            "git log --grep pulls",
+            "git log --grep pulls*",
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(gate.classify_pr_command(command), (False, None))
+                self.assertEqual(
+                    gate.classify_pr_command(f"bash -c '{command}'"), (False, None)
+                )
+
+    def test_r22_hook_base_sha_docs(self):
+        for target, decision in (("feature", "deny"), ("main", "allow")):
+            with self.subTest(target=target):
+                repo = make_repo(self.temporary_root())
+                git(repo, "branch", "feature", "main")
+                git(repo, "branch", "-f", "main", "HEAD")
+                main_sha = git(repo, "rev-parse", "main")
+                (repo / "README.md").write_text("intro")
+                git(repo, "add", "README.md")
+                git(repo, "commit", "-qm", "docs")
+                self.check_decision(
+                    repo,
+                    f"gh pr create --base {target}",
+                    decision,
+                    "--base",
+                    "main",
+                    "--base-sha",
+                    main_sha,
+                )
+
+    def test_r22_hook_rejects_receipt_for_mismatched_pin(self):
+        repo = make_repo(self.temporary_root())
+        main_sha = git(repo, "rev-parse", "main")
+        git(repo, "branch", "feature", "main")
+        ledger = repo / "ledger"
+        row = json.loads(ledger.read_text())
+        row["base_ref"] = "feature"
+        ledger.write_text(json.dumps(row) + "\n")
+        invoke(repo, "--record", "--run-id", "one", "--base", "feature")
+        for base, decision in (("feature", "allow"), ("main", "deny")):
+            self.check_decision(
+                repo,
+                "gh pr create --base feature",
+                decision,
+                "--base",
+                base,
+                "--base-sha",
+                main_sha,
+            )
+
+    def test_r23_ambiguous_creation(self):
+        for command in [
+            "gh pr creat[e] --base main",
+            "gh {pr,pr} create",
+            "git status && glab mr cre*",
+            "hub pull-reques[t]",
+            "tea p[r] create",
+            "g[h] pr creat[e]",
+            "curl -X POST --proto-default https api.github.com/repos/O/R/pu{ll,ll}s",
+            "curl -X POST --request-target=/repos/O/R/pu{ll,ll}s https://api.github.com",
+            "curl --request-target /repos/O/R/pu[ll]s https://api.github.com",
+            "curl api.github.com/repos/O/R/pu[ll]s",
+            "gh pr cre*",
+            "glab mr cre*",
+            "bb pr cre?",
+        ]:
+            self.assert_denied([command, f"bash -c '{command}'"])
+
+    def test_r23_literal_commands(self):
+        for command in [
+            "gh pr list",
+            "gh pr view 1",
+            "gh issue list",
+            "gh issue create",
+            "gh pr list --search 'fix*'",
+            "gh pr list --search fix*",
+            "gh pr list && git log --grep pulls*",
+            "gh pr 'creat[e]'",
+            "gh pr creat\\[e]",
+            "gh issue list --json number --jq '.[].number'",
+            "git status",
+            "curl https://example.com/health",
+            "glab mr list",
+            "hub status",
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(gate.classify_pr_command(command), (False, None))
+
+    def test_r23_ledger_example(self):
+        doc = (ROOT / "docs" / "review-gate.md").read_text(encoding="utf-8")
+        row = json.loads(doc.split("```json", 1)[1].split("```", 1)[0])
+        self.assertTrue(gate._FIELDS <= row.keys())
+        row["timestamp"] = time.time()
+        gate._check(
+            row,
+            row["commit_sha"],
+            row["tree_sha"],
+            row["base_ref"],
+            row["base_sha"],
+            ["security"],
+            3600,
+            "security",
+        )
+
+    def test_r25_http_pr_creation(self):
+        cloud = "https://api.bitbucket.org/2.0/repositories/workspace/repo/pullrequests"
+        server = "https://bitbucket.example.com/rest/api/1.0/projects/PROJ/repos/repo/pull-requests"
+        azure = "https://dev.azure.com/org/proj/_apis/git/repositories/repo/pullrequests?api-version=7.1"
+        for url in (cloud, server, azure):
+            with self.subTest(url=url):
+                self.assertTrue(gate._match_pr_http_path(url))
+                command = f"curl -X POST {url} -d '{{}}'"
+                expanded = url.replace("pull", "{pull,other}")
+                self.assert_denied(
+                    [
+                        command,
+                        f'bash -c "{command}"',
+                        f"curl -X POST {url.removeprefix('https://')}",
+                        f"curl -X POST {url.replace('pull', '%70ull')}",
+                        f"curl {expanded}",
+                        f"curl {expanded.removeprefix('https://')}",
+                        f"bash -c 'curl {expanded}'",
+                    ]
+                )
+        self.check_decision(
+            make_repo(self.temporary_root()), f"curl -X POST {cloud} -d '{{}}'", "deny"
+        )
+
+    def test_alternate_pr_clients(self):
+        for command in ("hub pull-request", "tea pulls create", "tea pull create"):
+            for flags, base in (
+                ("", None),
+                (" -b main", "main"),
+                (" --base release", "release"),
+                (" -bhotfix", "hotfix"),
+            ):
+                with self.subTest(command=command, flags=flags):
+                    self.assertEqual(
+                        gate.classify_pr_command(command + flags), (True, base)
+                    )
+            for flags in (
+                "-h other:branch",
+                "-hother:branch",
+                "--head=other",
+                "-H other",
+                "--repo other/repo",
+                "-Rother/repo",
+                "-b main --base next",
+            ):
+                with (
+                    self.subTest(command=command, flags=flags),
+                    self.assertRaises(ValueError),
+                ):
+                    gate.classify_pr_command(f"{command} {flags}")
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                gate.classify_pr_command(f"git status && {command}")
