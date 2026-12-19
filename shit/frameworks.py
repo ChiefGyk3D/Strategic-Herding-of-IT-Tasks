@@ -256,7 +256,7 @@ _FILLER = {
 _CONTEXT_WORD = re.compile(r"[^\W\d_]{3,}")
 for _label in _CIA | _STRIDE | set(FRAMEWORKS):
     _FILLER.update(_CONTEXT_WORD.findall(_label.casefold()))
-_HTML = re.compile(r"<(?:/?[A-Za-z]|[!?])|-->")
+_HTML = re.compile(r"<(?:/?[A-Za-z]|[!?])|--!?>")
 _WAIVER = re.compile(r"scope:\s++(.+?)(?<!\s)\s++because\s++(.+)", re.IGNORECASE)
 _PLACEHOLDER = re.compile(
     r"\b(?:no reason|no justification|not applicable|does not apply|not needed|not required|"

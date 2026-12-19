@@ -283,6 +283,7 @@ class FrameworkTests(unittest.TestCase):
             "<!--",
             "<!-- comment -->",
             "-->",
+            "--!>",
             "> <!-- comment -->",
             "<script/>",
             "<![CDATA[ >\nHigh: ignored\n]]>",
