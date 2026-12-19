@@ -56,6 +56,8 @@ The [`run` command](docs/run.md) exports an adapter plan for a launcher you cont
 
 ## Reviewer providers and tiers
 
+The [multi-framework review guide](docs/multi-framework-review.md) explains how changed paths determine which security frameworks apply and how reviewers document coverage.
+
 The proposed provider-neutral reviewer policy, required cyber-program tier for security review, availability probes, adversarial quorum and fail-closed reporting are described in [docs/reviewer-tiers.md](docs/reviewer-tiers.md). This is a design note. Tier confinement and refusal in the routing resolver exist today; the quorum, probes and report table are not implemented.
 
 ## Worker pools
