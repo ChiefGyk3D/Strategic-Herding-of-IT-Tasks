@@ -271,6 +271,12 @@ class Gate:
                 raise GateRefused("record-failed") from None
             if target is not None:
                 self._revalidate(target, action_class, tier, digest)
+            # The recorder has released its lock and any target check has completed.
+            if isinstance(self._record, FileRecorder):
+                try:
+                    self._record._check_directory()
+                except OSError:
+                    raise GateRefused("record-failed") from None
             try:
                 result = adapter.apply(operation, target)
             except BaseException as exc:
@@ -347,7 +353,9 @@ class FileRecorder:
     The record directory is opened once, component by component with no symlink on the way (an
     absolute path is required), and every open, rename, listing and fsync is relative to that
     descriptor. Each call also re-walks the path and refuses if it no longer names the pinned
-    directory. Refuses a symlink, a non-regular file or a broken chain. When the pending entry
+    private verifier-owned directory outside Git checkouts. Checks sample identity before
+    and after writing. A same-UID writer can still replace a name after the last check.
+    Refuses a symlink, a non-regular file or a broken chain. When the pending entry
     would not fit, the full file is renamed to `<name>.<n>` and a new file starts whose first
     entry carries the previous file's last hash, so the chain continues across files. Archives
     are never deleted here; the operator prunes them. The anchor of an active file is trusted,
@@ -373,9 +381,12 @@ class FileRecorder:
         self._max, self._timeout = max_bytes, float(lock_timeout)
         self._dir_fd = None
         try:
-            self._dir_fd = gate_paths.open_directory(self._directory)
-            info = os.fstat(self._dir_fd)
-        except gate_paths.PathError:
+            self._dir_fd = gate_paths.open_directory(
+                self._directory, outside_checkout=True
+            )
+            info = self._directory_info()
+        except (gate_paths.PathError, OSError):
+            self.close()
             raise GateError("bad-config") from None
         self._dir_id = (info.st_dev, info.st_ino)
 
@@ -388,31 +399,56 @@ class FileRecorder:
         with contextlib.suppress(Exception):
             self.close()
 
-    def _check_directory(self):
-        """Refuse unless the path still names the pinned directory (no symlink, no swap)."""
+    def _directory_info(self):
+        info = os.fstat(self._dir_fd)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise OSError("unsafe record directory")
+        return info
+
+    def _check_directory(self, record_fd=None):
+        """Re-walk the configured path and check the pinned directory and optional record."""
         if self._dir_fd is None:
             raise OSError("record directory closed")
+        if record_fd is not None:
+            written = os.fstat(record_fd)
+            named = os.stat(self._name, dir_fd=self._dir_fd, follow_symlinks=False)
+            if (
+                written.st_nlink != 1
+                or written.st_uid != os.geteuid()
+                or not stat.S_ISREG(written.st_mode)
+                or (named.st_dev, named.st_ino) != (written.st_dev, written.st_ino)
+            ):
+                raise OSError("record file changed")
+
+        # Re-walk last, for identity comparison only. Never use this fresh
+        # descriptor for record I/O, even if it names the same directory.
         try:
-            fd = gate_paths.open_directory(self._directory)
+            fd = gate_paths.open_directory(self._directory, outside_checkout=True)
         except gate_paths.PathError:
             raise OSError("record directory changed") from None
         try:
-            info = os.fstat(fd)
+            pinned = self._directory_info()
+            current = os.fstat(fd)
+            if (pinned.st_dev, pinned.st_ino) != self._dir_id or (
+                current.st_dev,
+                current.st_ino,
+            ) != self._dir_id:
+                raise OSError("record directory changed")
         finally:
             os.close(fd)
-        if (info.st_dev, info.st_ino) != self._dir_id:
-            raise OSError("record directory changed")
 
-    def _open(self, name):
-        flags = (
-            os.O_RDWR
-            | os.O_CREAT
-            | os.O_APPEND
-            | os.O_NOFOLLOW
-            | os.O_CLOEXEC
-            | os.O_NONBLOCK
-        )
-        return os.open(name, flags, 0o600, dir_fd=self._dir_fd)
+    def _open(self, name, *, new=False):
+        flags = os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        if not new:
+            try:
+                return os.open(name, flags, dir_fd=self._dir_fd)
+            except FileNotFoundError:
+                pass
+        return os.open(name, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=self._dir_fd)
 
     def _lock(self):
         fd = os.open(
@@ -463,9 +499,20 @@ class FileRecorder:
 
     def _numbers(self):
         prefix = self._name + "."
+        # Start a fresh listing after rotation, even on filesystems that cache
+        # directory entries for the lifetime of an open directory description.
+        listing = os.open(
+            ".",
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            dir_fd=self._dir_fd,
+        )
+        try:
+            entries = os.listdir(listing)
+        finally:
+            os.close(listing)
         return [
             int(entry[len(prefix) :])
-            for entry in os.listdir(self._dir_fd)
+            for entry in entries
             if entry.startswith(prefix) and entry[len(prefix) :].isdecimal()
         ]
 
@@ -527,6 +574,7 @@ class FileRecorder:
                 )
                 if len(out) > min(self._max, MAX_RECORD_LINE):
                     raise OSError("record too large")
+                self._check_directory(fd)
                 if size + len(out) > self._max:
                     os.close(fd)
                     fd = -1
@@ -537,8 +585,8 @@ class FileRecorder:
                         dst_dir_fd=self._dir_fd,
                     )
                     os.fsync(self._dir_fd)
-                    fd = self._open(self._name)
-                    self._chain(fd)
+                    fd = self._open(self._name, new=True)
+                    self._check_directory(fd)
                     size = 0
                 if os.write(fd, out) != len(out):
                     raise OSError("short write")
@@ -546,6 +594,7 @@ class FileRecorder:
                 if size == 0:
                     # A new active file: make its directory entry durable before the caller acts.
                     os.fsync(self._dir_fd)
+                self._check_directory(fd)
             finally:
                 if fd >= 0:
                     os.close(fd)
