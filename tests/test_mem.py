@@ -5,6 +5,7 @@ import io
 import json
 import sqlite3
 import stat
+import subprocess
 import unittest
 from contextlib import closing, redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -13,6 +14,7 @@ from tempfile import TemporaryDirectory
 import _bootstrap  # noqa: F401
 
 from shit import cli, mem
+from tools.verify_mem_checkpoint import _valid_signers, verify_signature
 
 NOTICE = (
     "UNTRUSTED HISTORICAL EVIDENCE ONLY - verify against live code; "
@@ -180,6 +182,142 @@ class MemoryTests(unittest.TestCase):
             with self.subTest(action=action), self.assertRaises(mem.MemIntegrityError):
                 action(self.root, "alpha")
         self.assertEqual(self.anchor.read_bytes(), before)
+
+    def test_unanchored_and_required_checkpoint(self):
+        self.add()
+        self.assertIs(mem.verify(self.root, "alpha")["anchored"], False)
+        for options in (
+            {"require_signed_checkpoint": True},
+            {"checkpoint_path": self.anchor},
+            {"require_hardware_key": True},
+        ):
+            with (
+                self.subTest(options=options),
+                self.assertRaises(mem.MemIntegrityError),
+            ):
+                mem.verify(self.root, "alpha", **options)
+        mem.checkpoint(self.root, "alpha")
+        self.assertIs(mem.verify(self.root, "alpha")["anchored"], True)
+        with self.assertRaises(mem.MemIntegrityError):
+            mem.verify(self.root, "alpha", checkpoint_path=self.anchor)
+
+    def signed_checkpoint(self):
+        self.add()
+        mem.checkpoint(self.root, "alpha")
+        key = self.base / "key"
+        signers = self.base / "signers"
+        for args in (
+            ["-t", "ed25519", "-N", "", "-C", "test", "-f", key],
+            ["-Y", "sign", "-n", "shit-mem", "-f", key, self.anchor],
+        ):
+            subprocess.run(["/usr/bin/ssh-keygen", "-q", *args], check=True, timeout=10)
+        signers.write_text("alpha " + key.with_suffix(".pub").read_text())
+        signers.chmod(0o600)
+        Path(str(self.anchor) + ".sig").chmod(0o600)
+        return {"allowed_signers": signers, "signature_verifier": verify_signature}
+
+    def test_signed_checkpoint_rejects_rebuilt_database_and_local_anchor(self):
+        options = self.signed_checkpoint()
+        external = self.base / "retained"
+        external.write_bytes(self.anchor.read_bytes())
+        signature = Path(str(self.anchor) + ".sig")
+        (self.base / "retained.sig").write_bytes(signature.read_bytes())
+        external.chmod(0o600)
+        (self.base / "retained.sig").chmod(0o600)
+        reads = ((mem.verify, ()), (mem.get, (1,)), (mem.search, ("compiler",)))
+        policies = (
+            dict(options, checkpoint_path=external),
+            dict(options, require_signed_checkpoint=True),
+        )
+        for policy in policies:
+            for read, args in reads:
+                self.assertTrue(read(self.root, "alpha", *args, **policy))
+        # A fresh chain, index and matching unsigned checkpoint pass local checks.
+        mem.add(self.dest, "alpha", source_ref="x", title="x", body="compiler forgery")
+        mem.checkpoint(self.dest, "alpha")
+        for path in (self.anchor, self.db):
+            (self.dest / path.name).replace(path)
+        self.assertTrue(mem.verify(self.root, "alpha")["anchored"])
+        for policy in policies:
+            for read, args in reads:
+                with (
+                    self.subTest(read=read, policy=policy),
+                    self.assertRaises(mem.MemIntegrityError),
+                ):
+                    read(self.root, "alpha", *args, **policy)
+
+    def test_signed_checkpoint_requires_signature_and_current_tip(self):
+        options = self.signed_checkpoint()
+        options["checkpoint_path"] = self.anchor
+        signature = Path(str(self.anchor) + ".sig")
+        for path in (signature, self.anchor):
+            saved = path.read_bytes()
+            path.unlink()
+            with self.assertRaises(mem.MemIntegrityError):
+                mem.verify(self.root, "alpha", **options)
+            path.write_bytes(saved)
+            path.chmod(0o600)
+        self.assertTrue(mem.verify(self.root, "alpha", **options)["anchored"])
+        self.add()
+        with self.assertRaises(mem.MemIntegrityError):
+            mem.verify(self.root, "alpha", **options)
+
+    def test_signer_key_type_is_not_taken_from_comment_or_ca(self):
+        options = self.signed_checkpoint()
+        signers = options["allowed_signers"]
+        key = signers.read_text().split(" ", 1)[1].strip()
+        for prefix in ("alpha ", 'alpha namespaces="shit-mem" '):
+            signers.write_text(prefix + key + " sk-ssh-ed25519@openssh.com AAAA\n")
+            self.assertTrue(mem.verify(self.root, "alpha", **options)["anchored"])
+            with self.assertRaises(mem.MemIntegrityError):
+                mem.verify(self.root, "alpha", require_hardware_key=True, **options)
+        for prefix in ("alpha cert-authority ", "cert-authority ", "other "):
+            signers.write_text(prefix + key)
+            with self.assertRaises(mem.MemIntegrityError):
+                mem.verify(self.root, "alpha", **options)
+
+    def test_hardware_signer_grammar(self):
+        key = b"sk-ssh-ed25519@openssh.com AAAA"
+        self.assertTrue(_valid_signers(b'alpha\tnamespaces="shit-mem" ' + key, True))
+        for prefix in (
+            b"alpha cert-authority ",
+            b"cert-authority ",
+            b"alpha ssh-ed25519 AAAA ",
+            b'alpha cert-authority,namespaces="shit-mem" ',
+        ):
+            self.assertFalse(_valid_signers(prefix + key, True))
+
+    def test_backup_checks_genesis(self):
+        self.add()
+        record = mem.checkpoint(self.root, "alpha")
+        self.dest.mkdir(mode=0o700)
+        path = self.dest / self.anchor.name
+        record.update(tip_seq=0, entry_count=0, tip_hash="1" * 64)
+        path.write_text(mem._canonical(record))
+        path.chmod(0o600)
+        with self.assertRaisesRegex(mem.MemIntegrityError, "not a continuation"):
+            mem.backup(self.root, "alpha", self.dest)
+        record["tip_hash"] = "0" * 64
+        path.write_text(mem._canonical(record))
+        self.assertEqual(mem.backup(self.root, "alpha", self.dest)["tip_seq"], 1)
+
+    def test_backup_requires_continuation_at_older_checkpoint(self):
+        self.add()
+        mem.checkpoint(self.root, "alpha")
+        mem.backup(self.root, "alpha", self.dest)
+        self.add()
+        mem.checkpoint(self.root, "alpha")
+        self.assertEqual(mem.backup(self.root, "alpha", self.dest)["tip_seq"], 2)
+        other = self.base / "unrelated"
+        mem.add(other, "alpha", source_ref="x", title="x", body="other")
+        mem.checkpoint(other, "alpha")
+        before = {p: p.read_bytes() for p in other.iterdir()}
+        with self.assertRaisesRegex(
+            mem.MemIntegrityError,
+            "backup source is not a continuation of destination checkpoint",
+        ):
+            mem.backup(self.root, "alpha", other)
+        self.assertEqual(before, {p: p.read_bytes() for p in other.iterdir()})
 
     def test_backup_is_verifiable_and_independent(self):
         self.add()

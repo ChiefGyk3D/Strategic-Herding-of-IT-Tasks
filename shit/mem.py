@@ -179,24 +179,63 @@ def _result(row):
         raise MemIntegrityError("malformed memory entry") from exc
 
 
-def get(root: Path, zone, seq):
+def get(
+    root: Path,
+    zone,
+    seq,
+    *,
+    checkpoint_path=None,
+    allowed_signers=None,
+    require_signed_checkpoint=False,
+    require_hardware_key=False,
+    signature_verifier=None,
+):
     if type(seq) is not int or not 1 <= seq < 2**63:
         raise ValueError("invalid memory sequence")
     with _database(root, zone) as (directory, conn):
-        _verify(directory, zone, conn)
+        _verify(
+            directory,
+            zone,
+            conn,
+            checkpoint_path=checkpoint_path,
+            allowed_signers=allowed_signers,
+            require_signed_checkpoint=require_signed_checkpoint,
+            require_hardware_key=require_hardware_key,
+            signature_verifier=signature_verifier,
+        )
         row = store.memory_get(conn, seq)
         if row is None:
             raise ValueError("memory entry not found")
         return _result(row)
 
 
-def search(root: Path, zone, query, limit=10):
+def search(
+    root: Path,
+    zone,
+    query,
+    limit=10,
+    *,
+    checkpoint_path=None,
+    allowed_signers=None,
+    require_signed_checkpoint=False,
+    require_hardware_key=False,
+    signature_verifier=None,
+):
     _text(query, "query", 32768)
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("limit must be between 1 and 50")
     phrase = '"' + query.replace('"', '""') + '"'
     with _database(root, zone) as (directory, conn):
-        _verify(directory, zone, conn)
+        _verify(
+            directory,
+            zone,
+            conn,
+            checkpoint_path=checkpoint_path,
+            allowed_signers=allowed_signers,
+            require_signed_checkpoint=require_signed_checkpoint,
+            require_hardware_key=require_hardware_key,
+            signature_verifier=signature_verifier,
+        )
         return [_result(row) for row in store.memory_search(conn, phrase, limit)]
 
 
@@ -204,12 +243,24 @@ def _read_checkpoint(directory, zone):
     name = zone + ".checkpoint.json"
     if not _exists(directory, name):
         return None
+    return _parse_checkpoint(_read_file(directory, name, 4096, private=True), zone)
+
+
+def _read_file(directory, name, limit, *, private=False):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     with os.fdopen(fd, "rb") as stream:
-        _check_file(os.fstat(fd))
-        data = stream.read(4097)
-    if len(data) > 4096:
-        raise MemIntegrityError("oversized memory checkpoint")
+        info = os.fstat(fd)
+        if private:
+            _check_file(info)
+        elif not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
+            raise MemIntegrityError("unsafe memory verification file")
+        data = stream.read(limit + 1)
+    if not data or len(data) > limit:
+        raise MemIntegrityError("empty or oversized memory verification file")
+    return data
+
+
+def _parse_checkpoint(data, zone):
     record = json.loads(data)
     if (
         not isinstance(record, dict)
@@ -228,9 +279,47 @@ def _read_checkpoint(directory, zone):
     return record
 
 
-def _verify(directory, zone, conn):
+def _verify(
+    directory,
+    zone,
+    conn,
+    *,
+    checkpoint_path=None,
+    allowed_signers=None,
+    require_signed_checkpoint=False,
+    require_hardware_key=False,
+    signature_verifier=None,
+):
     try:
-        anchor = _read_checkpoint(directory, zone)
+        signed = (
+            checkpoint_path is not None
+            or allowed_signers is not None
+            or require_signed_checkpoint
+            or require_hardware_key
+            or signature_verifier is not None
+        )
+        if signed:
+            if allowed_signers is None or signature_verifier is None:
+                raise MemIntegrityError(
+                    "signed checkpoint requires allowed signers and verifier"
+                )
+            folder = directory if checkpoint_path is None else None
+            name = (
+                zone + ".checkpoint.json"
+                if checkpoint_path is None
+                else os.fspath(checkpoint_path)
+            )
+            data = _read_file(folder, name, 4096, private=folder is not None)
+            anchor = _parse_checkpoint(data, zone)
+            signature = _read_file(folder, name + ".sig", 16384)
+            signers = _read_file(None, allowed_signers, 65536)
+            if (
+                signature_verifier(data, signature, signers, zone, require_hardware_key)
+                is not True
+            ):
+                raise MemIntegrityError("invalid memory checkpoint signature")
+        else:
+            anchor = _read_checkpoint(directory, zone)
         recorded_raw = store.memory_meta_get(conn, "checkpointed_seq")
         if recorded_raw is not None:
             recorded_seq = int(recorded_raw)
@@ -239,7 +328,7 @@ def _verify(directory, zone, conn):
             if anchor["tip_seq"] < recorded_seq:
                 raise MemIntegrityError("memory checkpoint rolled back")
         seq, tip = 0, _GENESIS
-        anchored = anchor is None or (
+        anchored = anchor is not None and (
             anchor["tip_seq"] == 0 and anchor["tip_hash"] == tip
         )
         expected_fts = []
@@ -265,7 +354,9 @@ def _verify(directory, zone, conn):
             tip = digest
             if anchor and anchor["tip_seq"] == seq:
                 anchored = tip == anchor["tip_hash"]
-        if not anchored:
+        if anchor is not None and (
+            not anchored or (signed and anchor["tip_seq"] != seq)
+        ):
             raise MemIntegrityError("memory chain does not match checkpoint")
         actual_fts = [
             (r["rowid"], r["title"], r["body"], r["source_ref"], r["tags"])
@@ -278,16 +369,35 @@ def _verify(directory, zone, conn):
             "entry_count": seq,
             "tip_seq": seq,
             "tip_hash": tip,
+            "anchored": anchor is not None,
         }, anchor
     except MemIntegrityError:
         raise
-    except (ValueError, TypeError, KeyError, RecursionError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         raise MemIntegrityError("malformed memory database or checkpoint") from exc
 
 
-def verify(root: Path, zone):
+def verify(
+    root: Path,
+    zone,
+    *,
+    checkpoint_path=None,
+    allowed_signers=None,
+    require_signed_checkpoint=False,
+    require_hardware_key=False,
+    signature_verifier=None,
+):
     with _database(root, zone) as (directory, conn):
-        return _verify(directory, zone, conn)[0]
+        return _verify(
+            directory,
+            zone,
+            conn,
+            checkpoint_path=checkpoint_path,
+            allowed_signers=allowed_signers,
+            require_signed_checkpoint=require_signed_checkpoint,
+            require_hardware_key=require_hardware_key,
+            signature_verifier=signature_verifier,
+        )[0]
 
 
 @contextmanager
@@ -319,6 +429,7 @@ def _write_checkpoint(directory, zone, record):
 def checkpoint(root: Path, zone):
     with _database(root, zone, write=True) as (directory, conn):
         tip, _ = _verify(directory, zone, conn)
+        del tip["anchored"]  # Verification status is not part of schema 1.
         record = dict(tip, schema=1, created_at=int(time.time()))
         store.memory_meta_set(conn, "checkpointed_seq", str(tip["tip_seq"]))
         _write_checkpoint(directory, zone, record)
@@ -342,17 +453,20 @@ def backup(root: Path, zone, dest: Path):
             ):
                 raise MemIntegrityError("backup destination has database sidecars")
             dest_anchor = _read_checkpoint(target, zone)
-            if dest_anchor is not None and (
-                anchor is None
-                or anchor["tip_seq"] < dest_anchor["tip_seq"]
-                or (
-                    anchor["tip_seq"] == dest_anchor["tip_seq"]
-                    and anchor["tip_hash"] != dest_anchor["tip_hash"]
-                )
-            ):
-                raise MemIntegrityError(
-                    "cannot discard or downgrade a destination checkpoint"
-                )
+            if dest_anchor is not None:
+                seq = dest_anchor["tip_seq"]
+                # The same read transaction pins the chain verified above.
+                digest = _GENESIS if seq == 0 else None
+                if 0 < seq <= tip["tip_seq"]:
+                    digest = store.memory_get(conn, seq)["entry_hash"]
+                if digest != dest_anchor["tip_hash"]:
+                    raise MemIntegrityError(
+                        "backup source is not a continuation of destination checkpoint"
+                    )
+                if anchor is None or anchor["tip_seq"] < seq:
+                    raise MemIntegrityError(
+                        "cannot discard or downgrade a destination checkpoint"
+                    )
             with _atomic(target, name) as fd:
                 store.memory_snapshot(conn, fd)
             if anchor:
