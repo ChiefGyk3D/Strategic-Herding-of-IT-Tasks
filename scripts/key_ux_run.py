@@ -8,7 +8,6 @@ import argparse
 import json
 import os
 import secrets
-import shutil
 import stat
 import subprocess
 import sys
@@ -56,6 +55,11 @@ def parse_args(argv):
             for option in ("receipt", "sig", "allowed-signers", "replay-dir"):
                 command.add_argument("--" + option, type=Path, required=True)
             command.add_argument("--principal", required=True)
+            command.add_argument(
+                "--allow-software-key",
+                action="store_true",
+                help="Allow software signing keys for tests or fallback use",
+            )
     return parser.parse_args(argv)
 
 
@@ -63,21 +67,27 @@ def _trusted_ssh_keygen():
     for directory in ("/usr/local/bin", "/usr/bin", "/bin"):
         candidate = Path(directory) / "ssh-keygen"
         try:
-            resolved = candidate.resolve(strict=True)
-            info = os.lstat(resolved)
+            # Walk top down without resolving aliases through untrusted directories.
+            for parent in reversed(candidate.parents):
+                info = os.lstat(parent)
+                if (
+                    not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != 0
+                    or info.st_mode & 0o022
+                ):
+                    break
+            else:
+                info = os.lstat(candidate)
+                if (
+                    stat.S_ISREG(info.st_mode)
+                    and info.st_uid == 0
+                    and not info.st_mode & (stat.S_ISUID | stat.S_ISGID | 0o022)
+                    and info.st_mode & 0o111
+                ):
+                    return str(candidate)
         except OSError:
             continue
-        if (
-            stat.S_ISREG(info.st_mode)
-            and info.st_uid == 0
-            and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
-            and info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        ):
-            return str(resolved)
-    found = shutil.which("ssh-keygen", path="/usr/local/bin:/usr/bin:/bin")
-    if found is None:
-        raise ux.KeyUxError("ssh-keygen unavailable")
-    return str(Path(found).resolve(strict=True))
+    raise ux.KeyUxError("ssh-keygen-untrusted")
 
 
 def keygen(operation, raw, *options):
@@ -136,9 +146,8 @@ def verify(args):
     if not args.principal.strip():
         raise ValueError
     sig_bytes = read_bounded(args.sig, 16384, base=args.sig.absolute().parent)
-    signers_bytes = read_bounded(
-        args.allowed_signers, 65536, base=args.allowed_signers.absolute().parent
-    )
+    signers_bytes = ux.read_signers(args.allowed_signers)
+    ux.validate_signers(signers_bytes, allow_software_key=args.allow_software_key)
     with tempfile.TemporaryDirectory() as folder:
         # tempfile.TemporaryDirectory creates mode 0700 atomically via mkdtemp.
         pinned_sig = Path(folder) / "receipt.sig"

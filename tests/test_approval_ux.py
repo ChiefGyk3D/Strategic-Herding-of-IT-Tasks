@@ -1,6 +1,8 @@
 """Approval prompts, receipts and a software-key check of the OpenSSH transport."""
 
+import base64
 import json
+import os
 import shutil
 import stat
 import subprocess
@@ -11,9 +13,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
+from unittest.mock import patch
 
 import _bootstrap
 
+from scripts import key_ux_run as runner
 from shit import approval_ux as ux
 
 NOW = 1_800_000_000
@@ -205,6 +209,14 @@ class ReplayTests(unittest.TestCase):
                 ["accepted"] + ["receipt already used"] * 3,
             )
 
+    def test_writable_ancestor(self):
+        for mode in (0o770, 0o707):
+            with self.subTest(mode=mode):
+                self.root.chmod(mode)
+                with self.assertRaises(ux.KeyUxError):
+                    self.claim()
+                self.assertFalse(self.state.exists())
+
     def test_directory_mode(self):
         self.directory.chmod(0o755)
         with self.assertRaises(ux.KeyUxError):
@@ -232,6 +244,94 @@ class ReplayTests(unittest.TestCase):
         with self.assertRaises(ux.KeyUxError):
             self.claim("ef" * 16)
         self.assertEqual(other.read_bytes(), before)
+
+
+class TrustTests(unittest.TestCase):
+    def test_untrusted_keygen_has_no_fallback(self):
+        for unsafe in ("owner", "ancestor", "suid", "sgid", "writable"):
+            with self.subTest(unsafe=unsafe):
+                self.check_keygen(unsafe)
+
+    def check_keygen(self, unsafe):
+        def metadata(path):
+            binary = path.name == "ssh-keygen"
+            mode = (stat.S_IFREG if binary else stat.S_IFDIR) | 0o755
+            uid = 0
+            if binary:
+                uid = 1234 if unsafe == "owner" else 0
+                mode |= {
+                    "suid": stat.S_ISUID,
+                    "sgid": stat.S_ISGID,
+                    "writable": 0o020,
+                }.get(unsafe, 0)
+            elif unsafe == "ancestor":
+                mode |= 0o002
+            return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+        with (
+            patch("os.lstat", side_effect=metadata),
+            patch("shutil.which", return_value="/usr/bin/ssh-keygen") as fallback,
+            self.assertRaisesRegex(ux.KeyUxError, "ssh-keygen-untrusted"),
+        ):
+            runner._trusted_ssh_keygen()
+        fallback.assert_not_called()
+
+    def test_software_key_requires_opt_in(self):
+        blob = base64.b64encode(
+            b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(32)
+        )
+        key = b"user ssh-ed25519 " + blob
+        ux.validate_signers(key, allow_software_key=True)
+        for entry in (key, key + b" sk-ssh-ed25519@openssh.com"):
+            with self.assertRaises(ux.KeyUxError):
+                ux.validate_signers(entry)
+
+    def test_signer_policy(self):
+        for kind in (
+            b"sk-ssh-ed25519@openssh.com",
+            b"sk-ecdsa-sha2-nistp256@openssh.com",
+        ):
+            blob = base64.b64encode(len(kind).to_bytes(4, "big") + kind + b"payload")
+            key = kind + b" " + blob
+            ux.validate_signers(
+                b'# note\n\nuser,other namespaces="one,two" ' + key + b" comment"
+            )
+            for line in (
+                b"user cert-authority " + key,
+                b'user namespaces="one",cert-authority ' + key,
+                b"user unknown " + key,
+                b"user " + kind + b" AAAA",
+                b"user " + key + b"\nother ssh-ed25519 AAAA " + kind,
+            ):
+                with self.assertRaises(ux.KeyUxError):
+                    ux.validate_signers(line)
+
+    def test_signer_file_trust(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        tmp_path = Path(tmp.name)
+        parent = tmp_path / "policy"
+        parent.mkdir(mode=0o700)
+        allowed = parent / "allowed"
+        allowed.write_bytes(b"policy")
+        allowed.chmod(0o600)
+        assert ux.read_signers(allowed) == b"policy"
+        alias = tmp_path / "alias"
+        alias.symlink_to(allowed)
+        directory_link = tmp_path / "link"
+        directory_link.symlink_to(parent)
+        for path in (alias, directory_link / "allowed"):
+            with self.assertRaises(ux.KeyUxError):
+                ux.read_signers(path)
+        for path in (allowed, parent):
+            for mode in (0o770, 0o707):
+                path.chmod(mode)
+                with self.assertRaises(ux.KeyUxError):
+                    ux.read_signers(allowed)
+            path.chmod(0o700)
+        (tmp_path / "hardlink").hardlink_to(allowed)
+        with self.assertRaises(ux.KeyUxError):
+            ux.read_signers(allowed)
 
 
 def run_cli(*args):
@@ -273,7 +373,7 @@ def test_openssh_round_trip(tmp_path):
             timeout=10,
         )
         allowed = root / "allowed"
-        allowed.write_text("reviewer " + key.with_suffix(".pub").read_text())
+        allowed.touch(mode=0o600)
         receipt = root / "receipt"
         binding = ["--action", "deploy", "--digest", DIGEST, "--scope", "staging"]
         signed = run_cli(
@@ -298,6 +398,19 @@ def test_openssh_round_trip(tmp_path):
             "--json",
             "--principal",
         ]
+        public = key.with_suffix(".pub").read_text().strip()
+        for entry in (
+            public,
+            public + " sk-ssh-ed25519@openssh.com",
+            "cert-authority " + public,
+        ):
+            allowed.write_text("reviewer " + entry + "\n")
+            refusal = run_cli(*verify, "reviewer")
+            assert refusal.returncode == 2
+            assert json.loads(refusal.stderr)["error"] == "invalid allowed signers"
+        verify.insert(1, "--allow-software-key")
+        assert run_cli(*verify, "reviewer").returncode == 2
+        allowed.write_text("reviewer " + public + "\n")
         refused = run_cli(*verify, "other")
         assert refused.returncode == 2
         original = receipt.read_bytes()

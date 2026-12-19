@@ -1,5 +1,6 @@
 """Hardware-key prompt, signed payload format and local single-use ledger."""
 
+import base64
 import fcntl
 import json
 import os
@@ -8,6 +9,7 @@ import secrets
 import stat
 import time
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
@@ -189,23 +191,107 @@ def validate_receipt_bytes(
     return data
 
 
-def _open_directory(path):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    if ".." in path.parts:
-        raise KeyUxError("invalid replay directory")
-    fd = os.open(path.anchor or ".", flags)
+_HARDWARE_KEYS = {b"sk-ssh-ed25519@openssh.com", b"sk-ecdsa-sha2-nistp256@openssh.com"}
+_SOFTWARE_KEYS = {
+    b"ssh-ed25519",
+    b"ssh-rsa",
+    b"ecdsa-sha2-nistp256",
+    b"ecdsa-sha2-nistp384",
+    b"ecdsa-sha2-nistp521",
+}
+# Only quoted constraints are supported. Never authorize a CA, even in fallback mode.
+_OPTION = rb'(?i:namespaces|valid-after|valid-before)="[^"\\\x00-\x1f]+"'
+_SIGNER = re.compile(
+    rb"[^, \t]+(?:,[^, \t]+)*[ \t]+"
+    rb"(?:(?:" + _OPTION + rb")(?:," + _OPTION + rb")*[ \t]+)?"
+    rb"(?P<kind>[^ \t]+)[ \t]+(?P<blob>[^ \t]+)(?:[ \t]+.*)?"
+)
+
+
+def validate_signers(raw: bytes, *, allow_software_key: bool = False) -> None:
+    """Check every active line before OpenSSH verifies the key and constraints."""
+    allowed = _HARDWARE_KEYS | _SOFTWARE_KEYS if allow_software_key else _HARDWARE_KEYS
+    active = False
+    for line in raw.split(b"\n"):
+        line = line.removesuffix(b"\r").strip(b" \t")
+        if not line or line.startswith(b"#"):
+            continue
+        match = _SIGNER.fullmatch(line)
+        if not match or b"\0" in line or b"\r" in line or match["kind"] not in allowed:
+            raise KeyUxError("invalid allowed signers")
+        kind = match["kind"]
+        try:
+            blob = base64.b64decode(match["blob"], validate=True)
+        except ValueError:
+            raise KeyUxError("invalid allowed signers") from None
+        # The wire-format algorithm must agree with the exact key field.
+        if not blob.startswith(len(kind).to_bytes(4, "big") + kind):
+            raise KeyUxError("invalid allowed signers")
+        active = True
+    if not active:
+        raise KeyUxError("invalid allowed signers")
+
+
+_READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+_DIRECTORY = _READ | os.O_DIRECTORY
+
+
+@contextmanager
+def _trusted_parent(path):
+    if not path.name or ".." in path.parts:
+        raise KeyUxError("invalid policy path")
+    fd = os.open("/", _DIRECTORY)
     try:
-        parts = path.parts[1:] if path.anchor else path.parts
-        for index, part in enumerate(parts):
-            if index == len(parts) - 1:
-                try:
-                    os.mkdir(part, 0o700, dir_fd=fd)
-                    os.fsync(fd)
-                except FileExistsError:
-                    pass
-            child = os.open(part, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
+        for part in (None, *path.absolute().parent.parts[1:]):
+            if part is not None:
+                child = os.open(part, _DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            info = os.fstat(fd)
+            sticky = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
+            if info.st_uid not in (0, os.geteuid()) or (
+                info.st_mode & 0o022 and not sticky
+            ):
+                raise KeyUxError("unsafe policy directory")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_signers(path: Path) -> bytes:
+    """Bound the read and check metadata on the same descriptor used for copying."""
+    try:
+        with _trusted_parent(path) as parent:
+            source = os.open(path.name, _READ, dir_fd=parent)
+            try:
+                info = os.fstat(source)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or info.st_uid not in (0, os.geteuid())
+                    or info.st_mode & 0o022
+                ):
+                    raise KeyUxError("unsafe allowed signers")
+                with os.fdopen(source, "rb", closefd=False) as stream:
+                    raw = stream.read(65537)
+                if len(raw) > 65536:
+                    raise KeyUxError("invalid allowed signers")
+                return raw
+            finally:
+                os.close(source)
+    except (OSError, ValueError):
+        raise KeyUxError("unsafe allowed signers") from None
+
+
+def _open_directory(path):
+    with _trusted_parent(path) as parent:
+        try:
+            os.mkdir(path.name, 0o700, dir_fd=parent)
+            os.fsync(parent)
+        except FileExistsError:
+            pass
+        fd = os.open(path.name, _DIRECTORY, dir_fd=parent)
+    try:
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise KeyUxError("unsafe replay directory")

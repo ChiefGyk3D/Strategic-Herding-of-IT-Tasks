@@ -1,7 +1,11 @@
 # Hardware-key approvals
 
 Stage 1 adds a standalone receipt workflow for [#355](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/355).
-It leaves the existing [approval tier](approval.md) unchanged. Run the launcher from a trusted checkout with Python 3.11 or newer on a POSIX system with directory locks and a trusted OpenSSH installation on PATH.
+It leaves the existing [approval tier](approval.md) unchanged. Run the launcher from a trusted checkout with Python 3.11 or newer on a POSIX system with directory locks and a trusted OpenSSH installation.
+The launcher searches only `/usr/local/bin`, `/usr/bin` and `/bin`. It requires
+a regular executable without setuid or setgid bits. The binary and all parent
+directories must be root-owned, free of symlinks and protected against group
+and other writes.
 
 ## What the operator sees
 
@@ -35,8 +39,11 @@ These hints express a preference. Stage 1 performs no USB discovery or native
 CTAP transaction and cannot attest to a hardware display or touch. Both tiers
 require a signature through `ssh-keygen -Y` in namespace `shit-key-ux-v1`.
 Use a hardware-backed signing key and restrict the trusted allowed-signers file
-to the intended hardware keys and principals. Software keys also work when
-explicitly trusted, as in the integration test.
+to the intended hardware keys and principals. By default, every active
+line must use `sk-ssh-ed25519@openssh.com` or `sk-ecdsa-sha2-nistp256@openssh.com`.
+The verifier accepts quoted `namespaces`, `valid-after` and `valid-before`
+constraints. It rejects `cert-authority` even with `verify --allow-software-key`.
+Reserve that flag for tests or an operator-approved software fallback.
 
 ## Sign and consume a receipt
 
@@ -55,6 +62,15 @@ python3 scripts/key_ux_run.py sign --action deploy --scope staging \
 The verifier must independently determine the expected action, scope and digest
 from the operation it will perform. Configure `SIGNERS`, `PRINCIPAL` and
 `REPLAY_DIR` in trusted policy. Keep these inputs outside the receipt.
+The operator must fix `--replay-dir` outside agent control. Prevent the agent
+from choosing another path or modifying the ledger, signer policy or fallback flag.
+
+Both paths are checked from `/` without following symlinks. Each ancestor must
+belong to root or the verifier and deny group and other writes, except for
+root-owned sticky intermediate directories such as `/tmp`. The signer file
+must be a regular file with one link, owned by root or the verifier, with no
+group or other write access. The replay directory must belong to the verifier
+and have mode 0700.
 
 ```sh
 python3 scripts/key_ux_run.py verify --receipt receipt.json --sig receipt.json.sig \
