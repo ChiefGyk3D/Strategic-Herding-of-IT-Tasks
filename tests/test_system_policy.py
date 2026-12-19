@@ -167,6 +167,49 @@ class SystemPolicyTests(unittest.TestCase):
             stream.truncate(65537)
         self.assert_unsafe()
 
+    def test_policy_json_object_and_byte_limit(self):
+        data = {"rules": [{"enabled": True, "weight": 1.5}]}
+        raw = json.dumps(data).encode().ljust(65536)
+        self.managed.write_bytes(raw)
+        source, parsed = policy.read_policy_json(self.name, **self.dirs)
+        self.assertEqual((source.path, parsed), (self.managed, data))
+        self.managed.write_bytes(raw + b" ")
+        with self.assertRaises(policy.SystemPolicyError):
+            policy.read_policy_json(self.name, **self.dirs)
+
+    def assert_invalid_json(self, raw):
+        self.local.write_bytes(b"{}")
+        self.managed.write_bytes(raw)
+        with self.assertRaisesRegex(policy.SystemPolicyError, "^invalid policy JSON$"):
+            policy.read_policy_json(self.name, **self.dirs)
+
+    def test_policy_json_duplicate_keys(self):
+        self.assert_invalid_json(b'{"a":1,"a":2}')
+        self.assert_invalid_json(rb'{"nested":{"a":1,"\u0061":2}}')
+
+    def test_policy_json_nonfinite_numbers(self):
+        for number in (b"NaN", b"Infinity", b"-Infinity", b"1e999", b"-1e999"):
+            with self.subTest(number=number):
+                self.assert_invalid_json(b'{"values":[' + number + b"]}")
+
+    def test_policy_json_requires_object(self):
+        for raw in (b"[]", b"null", b"true", b"1", b'"text"'):
+            with self.subTest(raw=raw):
+                self.assert_invalid_json(raw)
+
+    def test_policy_json_malformed(self):
+        for raw in (b"", b'{"private":', b"{} {}", b'{"key":"\xff"}'):
+            with self.subTest(raw=raw):
+                self.assert_invalid_json(raw)
+
+    def test_policy_json_depth_limit(self):
+        def nested(count):
+            return b'{"data":' + b"[" * count + b"0" + b"]" * count + b"}"
+
+        self.managed.write_bytes(nested(63))
+        policy.read_policy_json(self.name, **self.dirs)
+        self.assert_invalid_json(nested(64))
+
     def test_change_during_read_is_rejected(self):
         original = os.read
         changed = False

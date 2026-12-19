@@ -37,6 +37,19 @@ and invalid arguments return `2`.
   permits group access for a user-private group. These checks inspect standard
   POSIX ownership and mode bits and do not evaluate extended POSIX ACLs.
 
+## Reading JSON policy
+
+Policy consumers must use `read_policy_json()` and validate the returned
+object against a closed schema before applying any settings. Reject unknown
+keys, missing required fields, incorrect types and out-of-range values.
+Use the returned `PolicySource` for provenance only. Never reopen its path.
+
+The reader accepts one UTF-8 JSON object up to 65,536 bytes and 64 levels
+deep, counting the outer object. It rejects duplicate keys at any depth,
+non-finite numbers (including exponent overflow) and malformed input.
+On `SystemPolicyError` or schema failure, stop without applying the policy
+or falling back to a user copy.
+
 ## Design tradeoffs
 
 - Confidentiality depends on keeping the user copy private. System policy

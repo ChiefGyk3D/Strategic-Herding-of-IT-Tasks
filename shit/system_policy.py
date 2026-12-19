@@ -1,5 +1,6 @@
 """Read policy from pinned system or private user directories without modifying either."""
 
+import math
 import os
 import re
 import stat
@@ -7,10 +8,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from .errors import ShitError
 from .highwater import _private_group
+from .records import parse_value
 
 DEFAULT_SYSTEM_DIR = Path("/etc/shit")
 _DEFAULT_LIMIT = 65536
+_MAX_JSON_DEPTH = 64
 try:
     _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     _FILE = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -186,6 +190,33 @@ def read_policy_bytes(
     if result is None:
         raise SystemPolicyError("policy file absent")
     return result
+
+
+def _check_finite(value: object) -> None:
+    # A valid exponent can overflow to infinity without invoking parse_constant.
+    if isinstance(value, dict):
+        for child in value.values():
+            _check_finite(child)
+    elif isinstance(value, list):
+        for child in value:
+            _check_finite(child)
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise SystemPolicyError("invalid policy JSON")
+
+
+def read_policy_json(
+    filename, *, user_dir, system_dir=DEFAULT_SYSTEM_DIR
+) -> tuple[PolicySource, dict[str, object]]:
+    """Read a strict JSON object. Consumers must validate their closed schema."""
+    source, raw = read_policy_bytes(filename, user_dir=user_dir, system_dir=system_dir)
+    try:
+        data = parse_value(raw, _DEFAULT_LIMIT, _MAX_JSON_DEPTH)
+    except ShitError:
+        raise SystemPolicyError("invalid policy JSON") from None
+    if not isinstance(data, dict):
+        raise SystemPolicyError("invalid policy JSON")
+    _check_finite(data)
+    return source, data
 
 
 def audit_system_dir(system_dir=DEFAULT_SYSTEM_DIR) -> dict[str, object]:
