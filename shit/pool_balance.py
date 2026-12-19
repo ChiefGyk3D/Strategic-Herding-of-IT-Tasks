@@ -69,6 +69,21 @@ def _valid_ts(val: object) -> float:
     return float(val)
 
 
+def _validate_name(name: object) -> None:
+    if type(name) is not str or not name.strip() or not name.isprintable():
+        raise PoolBalanceError("pool names must be non-empty printable strings")
+
+
+def _validate_snapshots(snapshots: Mapping[str, PoolSnapshot]) -> None:
+    for key, snapshot in snapshots.items():
+        _validate_name(key)
+        _validate_name(snapshot.name)
+
+
+def _display_name(name: str) -> str:
+    return name.encode("unicode_escape").decode("ascii")
+
+
 def validate_config(cfg: PoolBalanceConfig) -> PoolBalanceConfig:
     if not isinstance(cfg, PoolBalanceConfig):
         raise PoolBalanceError("expected PoolBalanceConfig")
@@ -80,9 +95,9 @@ def validate_config(cfg: PoolBalanceConfig) -> PoolBalanceConfig:
         raise PoolBalanceError(
             "pools must be a non-empty sequence of distinct non-empty names"
         )
-    if any(not isinstance(p, str) or not p.strip() for p in cfg.pools) or len(
-        set(cfg.pools)
-    ) != len(cfg.pools):
+    for name in cfg.pools:
+        _validate_name(name)
+    if len(set(cfg.pools)) != len(cfg.pools):
         raise PoolBalanceError(
             "pools must be a non-empty sequence of distinct non-empty names"
         )
@@ -134,13 +149,13 @@ def merge_monotonic_window(
     same_window = (
         prev_reset is not None
         and cand_reset is not None
-        and cand_reset <= prev_reset + max(jitter_s, 3600.0)
-    ) or (prev_reset is None and cand_reset is None)
+        and abs(cand_reset - prev_reset) <= jitter_s
+    )
     if same_window and cand_used < prev_used:
         return PoolWindow(
             used_percent=prev_used,
             captured_at=max(cand_cap, _valid_ts(previous.captured_at)),
-            resets_at=cand_reset if cand_reset is not None else prev_reset,
+            resets_at=cand_reset,
             stale=bool(previous.stale or candidate.stale),
         )
     return PoolWindow(cand_used, cand_cap, cand_reset, bool(candidate.stale))
@@ -174,15 +189,17 @@ def judge_pool(
     """Decide whether launching a worker on target_pool is balanced; validates config BEFORE exemptions."""
     validate_config(cfg)
     now = _valid_ts(now)
+    _validate_name(target_pool)
     if target_pool not in cfg.pools:
         return BalanceDecision(
-            False, cfg.pools[0], f"unknown target pool {target_pool!r}"
+            False, cfg.pools[0], f"unknown target pool {target_pool!a}"
         )
     if security_exempt:
         return BalanceDecision(
             True, target_pool, "security-tier balance exemption (config validated)"
         )
 
+    _validate_snapshots(snapshots)
     weekly_fresh: dict[str, float] = {}
     five_hour_fresh: dict[str, float] = {}
     for pool in cfg.pools:
@@ -210,12 +227,14 @@ def judge_pool(
         if cfg.fail_closed_on_missing:
             alt = _pick_replacement(cfg, weekly_fresh, five_hour_fresh)
             return BalanceDecision(
-                False, alt, f"missing or stale weekly telemetry for {target_pool}"
+                False,
+                alt,
+                f"missing or stale weekly telemetry for {_display_name(target_pool)}",
             )
         return BalanceDecision(
             True,
             target_pool,
-            f"missing or stale weekly telemetry for {target_pool} (fail-open)",
+            f"missing or stale weekly telemetry for {_display_name(target_pool)} (fail-open)",
         )
 
     # 5-hour headroom unlock: a pool with abundant short-window headroom stays eligible unless far hotter weekly.
@@ -249,7 +268,7 @@ def judge_pool(
     return BalanceDecision(
         False,
         replacement,
-        f"pool {target_pool} ({target_wk:.1f}%) exceeds coolest pool ({min_wk:.1f}%) by {spread:.1f}pp; route to {replacement}",
+        f"pool {_display_name(target_pool)} ({target_wk:.1f}%) exceeds coolest pool ({min_wk:.1f}%) by {spread:.1f}pp; route to {_display_name(replacement)}",
     )
 
 
@@ -292,6 +311,7 @@ def format_status_table(
     """Render a clean, portable ASCII pool table with weekly and 5h percentages."""
     validate_config(cfg)
     now = _valid_ts(now)
+    _validate_snapshots(snapshots)
     lines = ["pool                 weekly      5h"]
     for pool in cfg.pools:
         snap = snapshots.get(pool)
@@ -317,5 +337,5 @@ def format_status_table(
         )
         wk_s = f"{wk:5.1f}%" if wk is not None else "   n/a"
         fh_s = f"{fh:5.1f}%" if fh is not None else "   n/a"
-        lines.append(f"{pool:<20} {wk_s}  {fh_s}")
+        lines.append(f"{_display_name(pool):<20} {wk_s}  {fh_s}")
     return lines

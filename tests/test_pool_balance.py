@@ -13,6 +13,7 @@ from shit.pool_balance import (
     format_status_table,
     judge_pool,
     merge_monotonic_window,
+    validate_config,
 )
 
 NOW = 1_750_000_000.0
@@ -106,6 +107,72 @@ class PoolBalanceTests(unittest.TestCase):
         new_win = PoolWindow(2.0, NOW + 100, resets_at=NOW + 86400 * 7)
         reset = merge_monotonic_window(prev, new_win)
         self.assertEqual(reset.used_percent, 2.0)
+
+    def test_reset_jitter_is_symmetric_and_inclusive(self) -> None:
+        reset = NOW + 3600
+        prev = PoolWindow(80, NOW - 10, reset)
+        for jitter, delta, expected in (
+            (0, 0, 80),
+            (0, -1, 5),
+            (0, 1, 5),
+            (12, -13, 5),
+            (12, -12, 80),
+            (12, -1, 80),
+            (12, 1, 80),
+            (12, 12, 80),
+            (12, 13, 5),
+        ):
+            with self.subTest(jitter=jitter, delta=delta):
+                incoming = PoolWindow(5, NOW, reset + delta)
+                self.assertEqual(
+                    merge_monotonic_window(prev, incoming, jitter_s=jitter),
+                    PoolWindow(expected, NOW, reset + delta),
+                )
+
+    def test_unknown_reset_on_either_side_preserves_incoming_reading(self) -> None:
+        reset = NOW + 3600
+        for old, new in ((None, None), (None, reset), (reset, None)):
+            with self.subTest(old=old, new=new):
+                prev = PoolWindow(90, NOW - 10, old, stale=True)
+                incoming = PoolWindow(2, NOW, new)
+                self.assertEqual(merge_monotonic_window(prev, incoming), incoming)
+
+    def test_pool_names_reject_controls_at_every_input(self) -> None:
+        controls = (
+            *range(32),
+            *range(127, 160),
+            *range(0x2028, 0x202F),
+            *range(0x2066, 0x206A),
+            0x200B,
+            0xFEFF,
+        )
+        for code in controls:
+            bad = "pool" + chr(code) + "name"
+            with self.subTest(code=code):
+                cfg = _cfg(pools=(bad,))
+                with self.assertRaises(PoolBalanceError):
+                    validate_config(cfg)
+                with self.assertRaises(PoolBalanceError):
+                    format_status_table(cfg, {}, now=NOW)
+                with self.assertRaises(PoolBalanceError):
+                    judge_pool(bad, {}, _cfg(), now=NOW)
+                for snaps in ({bad: PoolSnapshot(bad)}, {"pool-a": PoolSnapshot(bad)}):
+                    with self.assertRaises(PoolBalanceError):
+                        judge_pool("pool-a", snaps, _cfg(), now=NOW)
+                    with self.assertRaises(PoolBalanceError):
+                        format_status_table(_cfg(), snaps, now=NOW)
+
+    def test_status_escapes_unicode_and_distinguishes_literal_escapes(self) -> None:
+        cfg = _cfg(pools=("café", r"caf\xe9"))
+        header, first, second = format_status_table(cfg, {}, now=NOW)
+        self.assertTrue(
+            all(
+                line.isascii() and line.isprintable()
+                for line in (header, first, second)
+            )
+        )
+        self.assertEqual(first.split()[0], r"caf\xe9")
+        self.assertEqual(second.split()[0], r"caf\\xe9")
 
     def test_status_table_formatting(self) -> None:
         snaps = {
