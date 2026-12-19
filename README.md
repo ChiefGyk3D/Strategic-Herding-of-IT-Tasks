@@ -81,4 +81,5 @@ The optional [merge watcher](docs/merge-watch.md) runs outside the package throu
 See the [gate workflow grammar design](docs/design/gate-workflow-grammar.md) and [setup-line attestation](docs/design/gate-workflow-grammar.md#setup-line-attestation-and-refusal).
 
 Install the optional [repository privacy hook](docs/hooks.md) with `shit init --hooks`, and wrap guard hooks under fail-open AI clients with the [fail-closed hook wrapper](docs/failclosed.md).
+Use the [pre-PR review gate](docs/review-gate.md) to check adversarial review evidence before opening a pull request.
 Check local readiness with [doctor](docs/doctor.md).
