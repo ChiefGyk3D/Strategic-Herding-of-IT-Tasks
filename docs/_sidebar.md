@@ -50,6 +50,7 @@
 
 - [Local models](local-models.md)
 - [Routing](routing.md)
+- [Multi-pool load balancing](pool-balance.md)
 - [Adapters](adapters.md)
 - [Reviewer tiers](reviewer-tiers.md)
 - [Model-output validation](model-output-validation.md)
@@ -63,6 +64,7 @@
 - [Hostile fixtures](hostile-fixtures.md)
 - [Hostile revert proofs](hostile-revert-proofs.md)
 - [Fail-closed hook wrapper](failclosed.md)
+- [Pre-PR review gate](review-gate.md)
 - [Podman isolation](podman-isolation.md)
 
 - [Pace guard](pace-guard.md)
