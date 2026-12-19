@@ -2,7 +2,9 @@
 
 Run the gate from the repository whose current branch will become the PR. Use a trusted installation outside the checkout under review. This optional local check needs Python 3.11 or later and a trusted system Git at `/usr/bin/git`. It never starts a review or contacts a remote.
 
-## Record and check a review
+## Single-user quickstart
+
+Run the launcher, recorder and verifier as the same user. Leave `SHIT_REVIEW_GATE_BROKER` unset, omit `--broker` and generate the hook with `broker=False`. This setup trusts the local user to maintain the evidence.
 
 Configure the review launcher to append a UTF-8 JSON object per line to a protected ledger. Each run needs one unique `finished` row. The following example shows the field types. Replace the sample values with the actual review results. The timestamp is Unix time in seconds at completion.
 
@@ -36,17 +38,25 @@ policy=(--base main --ledger "$STATE/runs.jsonl" --receipts-dir "$STATE/receipts
 "$GATE" --verify "${policy[@]}"
 ```
 
-Recording checks the run against HEAD, then atomically writes a mode 0600 receipt named by tree and the SHA-256 of the base name. The receipt has exactly the fields above except `event` and `exit`, plus `"schema": 1`. Its limit is 256 KiB. Re-recording preserves the original review time. Verification returns 0 on success and 2 on failure. If it fails, check the local base ref, file permissions, coverage, and run ID. Review the new tree again after changes.
+Recording checks the run against HEAD, then atomically writes a mode 0600 receipt named by commit, tree, resolved base commit and the SHA-256 of the base name. The receipt has exactly the fields above except `event` and `exit`, plus `"schema": 1`. Its limit is 256 KiB. Re-recording preserves the original review time. Verification returns 0 on success and 2 on failure. If it fails, check the local base ref, file permissions, coverage, and run ID. Review the new tree again after changes.
 
 Use the same options for all modes. Set `--review-class` to change the default security class. Repeat `--require CLASS` to replace the default coverage requirement (the review class). Set `--max-age SECONDS` to change the 86400 second lifetime. The allowed future skew is 60 seconds.
 
 Only regular 100644 Markdown under `docs/` and top-level README.md or CHANGELOG.md qualify for the exemption. Repeat `--docs GLOB` to narrow that set. Both sides of changes count, including deletions and mode changes. Empty diffs require evidence. The comparison uses the merge base of the local base and HEAD. Keep local refs current.
 
-The hook binds `--base-sha` to its configured `--base` (default `main`). It denies an explicit PR or MR target that differs from that name before checking the docs-only exemption or verifying a receipt.
+## Broker deployment
+
+`render_hook_config(..., broker=True)` is the default. It adds `--broker` for read-only verification. Setting `SHIT_REVIEW_GATE_BROKER=1` also enforces broker mode, even with `broker=False`. Both reject `--record`.
+
+A dedicated broker user, distinct from the agent UID, must own the ledger and receipts directory and write the receipts. The current verifier requires that broker to be root (UID 0). The ledger, review output, receipts and every ancestor directory must be root-owned and protected from group and other writes. Have the broker publish evidence from a trusted review process and give the verifier only the read and directory traversal access it needs. A non-root verifier cannot read root-owned mode 0600 receipts without a separate access grant. Keep the agent unprivileged.
+
+## Base policy
+
+The hook rejects explicit PR or MR targets that differ from `--base` (default `main`) before checking evidence or documentation exemptions whenever broker mode, `--base-sha` or `--strict-base` is active. Broker mode requires a trusted `--base-sha` for the documentation exemption. An unpinned local hook without `--strict-base` checks the explicitly requested branch when present.
 
 ## Hook integration
 
-Generate a snippet with `shit.review_gate.render_hook_config`. Use absolute paths and merge the result with existing chains. The [fail-closed wrapper](failclosed.md) has a built-in Antigravity profile. For Claude, supply a protected wrapper config such as this TOML file.
+Generate a snippet with `shit.review_gate.render_hook_config`. Use absolute paths and merge the result with existing chains. The [fail-closed wrapper](failclosed.md) has built-in Antigravity and Codex profiles. For Claude, supply a protected wrapper config such as this TOML file.
 
 ```toml
 schema_version = 1
@@ -69,11 +79,12 @@ snippet = render_hook_config(
     receipts_dir=state / "receipts",
     wrapper_config=state / "wrapper.toml",
     base="main",
-    extra_args=["--require", "security"],
+    broker=False,
+    extra_args=["--strict-base", "--require", "security"],
 )
 ```
 
-For `antigravity`, omit `wrapper_config`. Optional `session_start` and `stop` arguments take sequences of guard argument lists. Empty chains install no guards. Each command runs through the wrapper. PreToolUse checks Bash or run_command and returns a native JSON decision with exit 0. The wrapper handles startup and protocol failures.
+For `antigravity` or `codex`, omit `wrapper_config`. Optional `session_start` and `stop` arguments take sequences of guard argument lists. Empty chains install no guards. Each command runs through the wrapper. PreToolUse matches `Bash` for Claude and Codex and `run_command` for Antigravity. The runner returns JSON with exit 0. For Codex the wrapper passes through an allow and blocks a denial with exit 2 and a diagnostic on stderr. The wrapper handles startup and protocol failures.
 
 The detector recognizes literal PR and MR creation inside common wrappers. Add repeated `--pattern 'literal command'` for other commands. Use one creation per invocation with a literal `--base` or `-B`. Mentions inside opaque commands may trigger extra checks. Dynamically assembled commands, direct API calls, other checkouts, alternate heads, and commands that change HEAD after the hook runs are outside this local check. Use independent server enforcement where required.
 

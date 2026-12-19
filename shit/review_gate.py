@@ -1140,7 +1140,8 @@ def render_hook_config(
     extra_args: Sequence[str] = (),
     broker: bool = True,
 ) -> dict:
-    if client not in ("claude", "antigravity") or (
+    """Render a read-only broker hook by default. Use broker=False for local recording."""
+    if client not in ("claude", "antigravity", "codex") or (
         client == "claude" and not wrapper_config
     ):
         raise ValueError(
@@ -1163,7 +1164,7 @@ def render_hook_config(
         "--client",
         client,
         "--deny-protocol",
-        client + "_json",
+        "stderr" if client == "codex" else client + "_json",
     ]
     if wrapper_config:
         prefix.extend(["--config", str(wrapper_config)])
@@ -1199,6 +1200,6 @@ def render_hook_config(
             ]
         }
         if event == "PreToolUse":
-            group["matcher"] = "Bash" if client == "claude" else "run_command"
+            group["matcher"] = "run_command" if client == "antigravity" else "Bash"
         hooks[event] = [group] if chain else []
     return {"hooks": hooks}

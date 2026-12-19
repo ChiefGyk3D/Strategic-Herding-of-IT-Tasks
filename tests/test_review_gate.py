@@ -313,15 +313,14 @@ class ReviewGateTests(unittest.TestCase):
             repo = make_repo(Path(directory))
             invoke(repo, "--verify", expected=2)
             invoke(repo, "--record", "--run-id", "unknown", expected=2)
-            invoke(repo, "--record", "--run-id", "one")
+            self.record_and_verify(repo)
             assert next((repo / "receipts").iterdir()).stat().st_mode & 0o777 == 0o600
-            invoke(repo, "--verify")
             (repo / "code.py").write_text("changed")
             git(repo, "commit", "-qam", "new tree")
             invoke(repo, "--verify", expected=2)
 
     def test_hooks(self):
-        for client in ["claude", "antigravity"]:
+        for client in ["claude", "antigravity", "codex"]:
             with self.subTest(client=client), TemporaryDirectory() as directory:
                 self.check_hooks(make_repo(Path(directory)), client)
 
@@ -359,24 +358,41 @@ class ReviewGateTests(unittest.TestCase):
         )
         wrapped = shlex.split(hooks["PreToolUse"][0]["hooks"][0]["command"])
 
+        self.assertNotIn("--broker", wrapped)
+        self.assertEqual(
+            hooks["PreToolUse"][0]["matcher"],
+            "run_command" if client == "antigravity" else "Bash",
+        )
+
         def check(command, decision):
             tool, key = (
                 ("Bash", "command")
-                if client == "claude"
+                if client in ("claude", "codex")
                 else ("run_command", "CommandLine")
             )
             payload = json.dumps({"tool_name": tool, "tool_input": {key: command}})
             for argv in (None, wrapped):
-                result = json.loads(
-                    invoke(
-                        repo,
-                        "--hook",
-                        "--client",
-                        client,
-                        payload=payload,
-                        wrapped=argv,
-                    )
+                blocked = client == "codex" and argv is not None and decision == "deny"
+                output = invoke(
+                    repo,
+                    "--hook",
+                    "--client",
+                    client,
+                    payload=payload,
+                    wrapped=argv,
+                    expected=2 if blocked else 0,
                 )
+                if blocked:
+                    self.assertEqual(output, "")
+                    continue
+                result = json.loads(output)
+                if client != "antigravity":
+                    event = result["hookSpecificOutput"]
+                    self.assertEqual(event["hookEventName"], "PreToolUse")
+                    if decision == "allow" and command != "gh pr view":
+                        self.assertEqual(
+                            event["permissionDecisionReason"], "Review verified."
+                        )
                 actual = (
                     result["decision"]
                     if client == "antigravity"
@@ -388,13 +404,22 @@ class ReviewGateTests(unittest.TestCase):
         check("gh pr create", "deny")
         check("hub pull-request -b main", "deny")
         check("tea pulls create", "deny")
-        invoke(repo, "--record", "--run-id", "one")
+        self.record_and_verify(repo)
         check("hub pull-request -b main", "allow")
         check("tea pulls create", "allow")
         check("tea pull create -b missing", "deny")
         check("gh pr create", "allow")
         check("gh pr create --base missing", "deny")
         check("gh pr create --base main -B main", "deny")
+        (receipt,) = (repo / "receipts").iterdir()
+        receipt.unlink()
+        check("gh pr create", "deny")
+
+    def record_and_verify(self, repo, *options):
+        self.assertEqual(
+            invoke(repo, "--record", "--run-id", "one", *options), "Review verified.\n"
+        )
+        self.assertEqual(invoke(repo, "--verify", *options), "Review verified.\n")
 
     def temporary_root(self):
         directory = TemporaryDirectory()
@@ -407,7 +432,9 @@ class ReviewGateTests(unittest.TestCase):
         (repo / "README.md").write_text("intro")
         git(repo, "add", "README.md")
         git(repo, "commit", "-qm", "docs")
-        invoke(repo, "--verify", "--base", "before")
+        self.assertEqual(
+            invoke(repo, "--verify", "--base", "before"), "Documentation only.\n"
+        )
         git(repo, "update-index", "--chmod=+x", "README.md")
         git(repo, "commit", "-qm", "mode")
         invoke(repo, "--verify", "--base", "before", expected=2)
@@ -453,8 +480,7 @@ class ReviewGateTests(unittest.TestCase):
             "--require",
             "second",
         ]
-        invoke(repo, "--record", "--run-id", "one", *options)
-        invoke(repo, "--verify", *options)
+        self.record_and_verify(repo, *options)
         invoke(repo, "--verify", expected=2)
 
     def test_duplicate_receipt_key(self):
@@ -511,8 +537,7 @@ class ReviewGateTests(unittest.TestCase):
 
     def test_daybreak_r1_same_tree_new_commit_invalidates_receipt(self):
         repo = make_repo(self.temporary_root())
-        invoke(repo, "--record", "--run-id", "one")
-        invoke(repo, "--verify")
+        self.record_and_verify(repo)
         git(repo, "commit", "--allow-empty", "-qm", "same tree new commit")
         invoke(repo, "--verify", expected=2)
 
@@ -575,8 +600,7 @@ class ReviewGateTests(unittest.TestCase):
         repo = make_repo(self.temporary_root())
         base_sha = git(repo, "rev-parse", "main")
         git(repo, "update-ref", "refs/remotes/origin/main", base_sha)
-        invoke(repo, "--record", "--run-id", "one")
-        invoke(repo, "--verify")
+        self.record_and_verify(repo)
         head_sha = git(repo, "rev-parse", "HEAD")
         invoke(repo, "--verify", "--base-sha", head_sha, expected=2)
         git(repo, "branch", "-f", "main", "HEAD")
@@ -770,7 +794,10 @@ class ReviewGateTests(unittest.TestCase):
         git(repo, "add", "README.md")
         git(repo, "commit", "-qm", "docs")
         invoke(repo, "--verify", "--broker", expected=2)
-        invoke(repo, "--verify", "--broker", "--base-sha", base_sha)
+        self.assertEqual(
+            invoke(repo, "--verify", "--broker", "--base-sha", base_sha),
+            "Documentation only.\n",
+        )
 
     def check_decision(self, repo, command, expected, *args, **fields):
         payload = {
@@ -790,7 +817,7 @@ class ReviewGateTests(unittest.TestCase):
 
     def test_r21_top_level_cwd_mismatch(self):
         repo = make_repo(self.temporary_root())
-        invoke(repo, "--record", "--run-id", "one")
+        self.record_and_verify(repo)
         for cwd, expected in ((repo, "allow"), (repo.parent, "deny")):
             self.check_decision(repo, "gh pr create", expected, Cwd=str(cwd))
 
@@ -825,6 +852,39 @@ class ReviewGateTests(unittest.TestCase):
                     gate.classify_pr_command(f"bash -c '{command}'"), (False, None)
                 )
 
+    def test_unpinned_broker_rejects_other_base_before_evidence(self):
+        repo = make_repo(self.temporary_root())
+        git(repo, "branch", "feature", "main")
+        for options in (["--broker"], []):
+            with (
+                self.subTest(options=options),
+                patch.dict(os.environ, SHIT_REVIEW_GATE_BROKER="0" if options else "1"),
+            ):
+                payload = json.dumps(
+                    {
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "gh pr create --base feature"},
+                    }
+                )
+                result = json.loads(
+                    invoke(
+                        repo,
+                        "--hook",
+                        "--client",
+                        "codex",
+                        "--base",
+                        "main",
+                        *options,
+                        payload=payload,
+                    )
+                )
+                event = result["hookSpecificOutput"]
+                self.assertEqual(event["permissionDecision"], "deny")
+                self.assertEqual(
+                    event["permissionDecisionReason"],
+                    "PR target differs from the configured base.",
+                )
+
     def test_r22_hook_base_sha_docs(self):
         for target, decision in (("feature", "deny"), ("main", "allow")):
             with self.subTest(target=target):
@@ -853,7 +913,15 @@ class ReviewGateTests(unittest.TestCase):
         row = json.loads(ledger.read_text())
         row["base_ref"] = "feature"
         ledger.write_text(json.dumps(row) + "\n")
-        invoke(repo, "--record", "--run-id", "one", "--base", "feature")
+        self.record_and_verify(repo, "--base", "feature")
+        self.check_decision(
+            repo,
+            "gh pr create --base feature",
+            "deny",
+            "--base",
+            "main",
+            "--strict-base",
+        )
         for base, decision in (("feature", "allow"), ("main", "deny")):
             self.check_decision(
                 repo,

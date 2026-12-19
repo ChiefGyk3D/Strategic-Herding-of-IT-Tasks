@@ -160,10 +160,12 @@ def run(args):
             return gate.ReceiptVerdict(True, "No PR creation.")
     configured_base = gate.checked_base(args.base)
     base = gate.checked_base(target) if target is not None else configured_base
+    if base != configured_base and (
+        broker or args.strict_base or args.base_sha is not None
+    ):
+        return gate.ReceiptVerdict(False, "PR target differs from the configured base.")
     diff_base = base
-    if args.base_sha:
-        if target is not None and base != configured_base:
-            raise ValueError("target base does not match --base-sha")
+    if args.base_sha is not None:
         if not gate._SHA_RE.fullmatch(args.base_sha):
             raise ValueError("invalid base sha")
         diff_base = args.base_sha
@@ -224,11 +226,16 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     for mode in ("hook", "record", "verify"):
         modes.add_argument("--" + mode, action="store_true")
-    parser.add_argument("--client", choices=("antigravity", "claude"))
+    parser.add_argument("--client", choices=("antigravity", "claude", "codex"))
     parser.add_argument("--ledger", type=Path, required=True)
     parser.add_argument("--receipts-dir", type=Path, required=True)
     parser.add_argument("--base", default="main")
     parser.add_argument("--base-sha")
+    parser.add_argument(
+        "--strict-base",
+        action="store_true",
+        help="Require explicit targets to match --base (automatic with --broker or --base-sha).",
+    )
     parser.add_argument("--run-id")
     parser.add_argument("--review-class", default="security")
     parser.add_argument("--require", action="append")
@@ -258,7 +265,7 @@ def main():
         )
     if args.hook:
         decision = "allow" if verdict.ok else "deny"
-        if args.client == "claude":
+        if args.client in ("claude", "codex"):
             output = {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
