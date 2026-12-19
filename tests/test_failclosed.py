@@ -159,7 +159,8 @@ class ConfigValidationTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        cfg = failclosed.load_config(cfg_file)
+        cfg_file.chmod(0o600)
+        cfg = failclosed.load_config(cfg_file, allow_user_owned=True)
         self.assertEqual(cfg.default_timeout, 12.5)
         self.assertTrue(cfg.silent_allow)
         self.assertEqual(cfg.guard, ("/usr/bin/env", "true"))
@@ -197,7 +198,8 @@ class ConfigValidationTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
-        cfg = failclosed.load_config(cfg_file)
+        cfg_file.chmod(0o600)
+        cfg = failclosed.load_config(cfg_file, allow_user_owned=True)
         self.assertIsNone(cfg.default_timeout)
         self.assertEqual(cfg.clients["custom_stderr"].deny_exit, 3)
         self.assertEqual(cfg.clients["custom_stderr"].default_timeout, 15.0)
@@ -213,7 +215,7 @@ class ConfigValidationTests(unittest.TestCase):
             ("bad_silent_allow", {"silent_allow": "yes"}),
             ("empty_guard", {"guard": []}),
             ("empty_guard_exe", {"guard": [""]}),
-            ("guard_nul", {"guard": ["python3", "a\x00b"]}),
+            ("guard_nul", {"guard": ["/usr/bin/python3", "a\x00b"]}),
             ("guard_non_str", {"guard": [123]}),
             ("pass_env_not_list", {"pass_env": "FOO"}),
             ("pass_env_ld_preload", {"pass_env": ["LD_PRELOAD"]}),
@@ -523,57 +525,170 @@ class ConfigValidationTests(unittest.TestCase):
         with self.assertRaises(failclosed.Denied):
             failclosed.parse_config_bytes(b"\xff\xfe", "toml")
 
+    def test_system_policy_requires_root_ownership_throughout(self) -> None:
+        path = self.tmp / "guard.json"
+        path.write_text("{}")
+        original = os.fstat
+
+        def ownership(fd: int) -> os.stat_result:
+            info = original(fd)
+            fields = list(info)
+            fields[4] = 1 if foreign and os.path.samestat(info, foreign) else 0
+            fields[0] &= ~0o022
+            return os.stat_result(fields)
+
+        with mock.patch("os.fstat", ownership):
+            foreign = None
+            self.assertEqual(failclosed.read_config_bytes(path), (b"{}", "json"))
+            for target in (path, self.tmp, self.tmp.parent):
+                foreign = target.stat()
+                with (
+                    self.subTest(target=target.name),
+                    self.assertRaises(failclosed.Denied),
+                ):
+                    failclosed.read_config_bytes(path)
+
+    def test_private_policy_requires_opt_in_and_no_checkout_ancestor(self) -> None:
+        directory = self.tmp / "settings"
+        directory.mkdir(mode=0o700)
+        path = directory / "guard.json"
+        path.write_text("{}")
+        path.chmod(0o600)
+        with self.assertRaises(failclosed.Denied):
+            failclosed.read_config_bytes(path)
+        self.assertEqual(
+            failclosed.read_config_bytes(path, allow_user_owned=True), (b"{}", "json")
+        )
+        marker = self.tmp / ".git"
+        for kind in ("directory", "file", "symlink"):
+            if kind == "directory":
+                marker.mkdir()
+            elif kind == "file":
+                marker.write_text("gitdir: elsewhere")
+            else:
+                marker.symlink_to("missing")
+            with self.subTest(kind=kind), self.assertRaises(failclosed.Denied):
+                failclosed.read_config_bytes(path, allow_user_owned=True)
+            if kind == "directory":
+                marker.rmdir()
+            else:
+                marker.unlink()
+
+    def test_config_trust_chain(self) -> None:
+        parent = self.tmp / "repo"
+        directory = parent / "settings"
+        parent.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700)
+        path = directory / "guard.json"
+        path.write_text('{"silent_allow":true,"guard":["/bin/true"]}')
+        path.chmod(0o600)
+        self.assertTrue(
+            failclosed.load_config(path, allow_user_owned=True).silent_allow
+        )
+        for target in (path, directory, parent):
+            original = target.stat().st_mode & 0o777
+            for bit in (0o020, 0o002, 0o004) if target != parent else (0o020, 0o002):
+                with self.subTest(target=target.name, bit=bit):
+                    target.chmod(original | bit)
+                    try:
+                        with self.assertRaises(failclosed.Denied):
+                            failclosed.load_config(path, allow_user_owned=True)
+                    finally:
+                        target.chmod(original)
+        real_fstat = os.fstat
+
+        def foreign_owner(fd: int) -> os.stat_result:
+            info = real_fstat(fd)
+            if os.path.samestat(info, foreign):
+                fields = list(info)
+                fields[4] = os.geteuid() + 1
+                return os.stat_result(fields)
+            return info
+
+        for target in (path, directory, parent):
+            foreign = target.stat()
+            with (
+                self.subTest(foreign_owner=target.name),
+                mock.patch("os.fstat", foreign_owner),
+                self.assertRaises(failclosed.Denied),
+            ):
+                failclosed.load_config(path, allow_user_owned=True)
+        os.link(path, directory / "alias.json")
+        with self.assertRaises(failclosed.Denied):
+            failclosed.load_config(path, allow_user_owned=True)
+
+    def test_guard_requires_absolute_executable(self) -> None:
+        for exe in ("guard", "./guard", "bin/guard"):
+            with self.subTest(cli=exe), self.assertRaises(failclosed.Denied):
+                failclosed.parse_args(["--client", "codex", "--", exe])
+            with self.subTest(config=exe), self.assertRaises(failclosed.Denied):
+                failclosed.validate_config({"guard": [exe]})
+
+    def test_guard_ignores_inherited_path(self) -> None:
+        for extra in ((), ("PATH",)):
+            env = failclosed.build_guard_env({"PATH": "/tmp/attacker:."}, extra)
+            self.assertEqual(env["PATH"], "/usr/bin:/bin")
+
     def test_file_confinement_size_symlink_parent_fifo_and_extension(self) -> None:
         oversize = self.tmp / "big.toml"
         oversize.write_bytes(b"#" * (failclosed.MAX_CONFIG_BYTES + 1))
+        oversize.chmod(0o600)
         with self.assertRaises(failclosed.Denied):
-            failclosed.load_config(oversize)
+            failclosed.load_config(oversize, allow_user_owned=True)
 
         real_dir = self.tmp / "real_dir"
-        real_dir.mkdir()
+        real_dir.mkdir(mode=0o700)
         real = real_dir / "policy.toml"
         real.write_text("schema_version = 1\n", encoding="utf-8")
+
+        real.chmod(0o600)
 
         # Final symlink refused.
         link = self.tmp / "link.toml"
         os.symlink(real, link)
         with self.assertRaises(failclosed.Denied):
-            failclosed.load_config(link)
+            failclosed.load_config(link, allow_user_owned=True)
 
         # Ancestor directory symlink refused (both absolute and relative).
         dir_link = self.tmp / "config_link"
         os.symlink(real_dir, dir_link)
         with self.assertRaises(failclosed.Denied):
-            failclosed.load_config(dir_link / "policy.toml")
+            failclosed.load_config(dir_link / "policy.toml", allow_user_owned=True)
 
         prev_cwd = os.getcwd()
         try:
             os.chdir(self.tmp)
-            self.assertEqual(
-                failclosed.load_config(Path("real_dir/policy.toml")).clients["codex"],
-                failclosed.CODEX_PROFILE,
-            )
             with self.assertRaises(failclosed.Denied):
-                failclosed.load_config(Path("config_link/policy.toml"))
+                failclosed.load_config(
+                    Path("real_dir/policy.toml"), allow_user_owned=True
+                )
             with self.assertRaises(failclosed.Denied):
-                failclosed.load_config(Path("real_dir/../real_dir/policy.toml"))
+                failclosed.load_config(real, allow_user_owned=True)
+            with self.assertRaises(failclosed.Denied):
+                failclosed.load_config(
+                    Path("config_link/policy.toml"), allow_user_owned=True
+                )
+            with self.assertRaises(failclosed.Denied):
+                failclosed.load_config(
+                    Path("real_dir/../real_dir/policy.toml"), allow_user_owned=True
+                )
         finally:
             os.chdir(prev_cwd)
 
         fifo = self.tmp / "pipe.toml"
         os.mkfifo(fifo)
         with self.assertRaises(failclosed.Denied):
-            failclosed.load_config(fifo)
+            failclosed.load_config(fifo, allow_user_owned=True)
 
         bad_ext = self.tmp / "config.yaml"
         bad_ext.write_text("schema_version: 1\n", encoding="utf-8")
         with self.assertRaises(failclosed.Denied):
-            failclosed.load_config(bad_ext)
+            failclosed.load_config(bad_ext, allow_user_owned=True)
 
         directory = self.tmp / "dir.toml"
         directory.mkdir()
         with self.assertRaises(failclosed.Denied):
-            failclosed.load_config(directory)
+            failclosed.load_config(directory, allow_user_owned=True)
 
 
 class PureHelpersTests(unittest.TestCase):
@@ -583,9 +698,11 @@ class PureHelpersTests(unittest.TestCase):
         self.assertEqual(failclosed.CODEX_PROFILE.default_timeout, 25.0)
         self.assertEqual(failclosed.CODEX_PROFILE.timeout_ceiling, 570.0)
 
-        agy_parsed = failclosed.parse_args(["--client", "antigravity", "--", "true"])
+        agy_parsed = failclosed.parse_args(
+            ["--client", "antigravity", "--", "/bin/true"]
+        )
         self.assertEqual(agy_parsed.timeout, 10.0)
-        codex_parsed = failclosed.parse_args(["--client", "codex", "--", "true"])
+        codex_parsed = failclosed.parse_args(["--client", "codex", "--", "/bin/true"])
         self.assertEqual(codex_parsed.timeout, 25.0)
 
         cfg = failclosed.validate_config(
@@ -601,12 +718,14 @@ class PureHelpersTests(unittest.TestCase):
                 }
             }
         )
-        tight_parsed = failclosed.parse_args(["--client", "tight", "--", "true"], cfg)
+        tight_parsed = failclosed.parse_args(
+            ["--client", "tight", "--", "/bin/true"], cfg
+        )
         self.assertEqual(tight_parsed.timeout, 7.5)
 
         cfg_top = failclosed.validate_config({"default_timeout": 14.0})
         agy_with_top = failclosed.parse_args(
-            ["--client", "antigravity", "--", "true"], cfg_top
+            ["--client", "antigravity", "--", "/bin/true"], cfg_top
         )
         self.assertEqual(agy_with_top.timeout, 14.0)
 
@@ -736,12 +855,22 @@ class PureHelpersTests(unittest.TestCase):
             failclosed.extract_config_path(["--config"])
         with self.assertRaises(failclosed.Denied):
             failclosed.extract_config_path(["--config=a.toml"])
+        with self.assertRaises(failclosed.Denied):
+            failclosed.extract_config_source(
+                ["--config", "a.toml", "--user-config", "b.toml"]
+            )
+        self.assertEqual(
+            failclosed.extract_config_source(
+                ["--config", "a.toml", "--", "--user-config", "b.toml"]
+            ),
+            ("a.toml", False),
+        )
 
         cfg = failclosed.validate_config(
             {
                 "default_timeout": 10,
                 "silent_allow": True,
-                "guard": ["true"],
+                "guard": ["/bin/true"],
                 "clients": {
                     "custom_zero": {
                         "deny_exit": 0,
@@ -753,16 +882,23 @@ class PureHelpersTests(unittest.TestCase):
             }
         )
         parsed = failclosed.parse_args(["--client", "codex"], cfg)
-        self.assertEqual(parsed.guard, ("true",))
+        self.assertEqual(parsed.guard, ("/bin/true",))
         self.assertTrue(parsed.silent_allow)
         self.assertEqual(parsed.timeout, 10.0)
 
         # Custom exit-0 client requires matching --deny-protocol on CLI.
         with self.assertRaises(failclosed.Denied):
-            failclosed.parse_args(["--client", "custom_zero", "--", "true"], cfg)
+            failclosed.parse_args(["--client", "custom_zero", "--", "/bin/true"], cfg)
         with self.assertRaises(failclosed.Denied):
             failclosed.parse_args(
-                ["--client", "custom_zero", "--deny-protocol", "stderr", "--", "true"],
+                [
+                    "--client",
+                    "custom_zero",
+                    "--deny-protocol",
+                    "stderr",
+                    "--",
+                    "/bin/true",
+                ],
                 cfg,
             )
         custom_parsed = failclosed.parse_args(
@@ -772,7 +908,7 @@ class PureHelpersTests(unittest.TestCase):
                 "--deny-protocol",
                 "antigravity_json",
                 "--",
-                "true",
+                "/bin/true",
             ],
             cfg,
         )
@@ -789,19 +925,29 @@ class PureHelpersTests(unittest.TestCase):
                     "--deny-protocol",
                     "stderr",
                     "--",
-                    "true",
+                    "/bin/true",
                 ],
                 cfg,
             )
         with self.assertRaises(failclosed.Denied):
             failclosed.parse_args(
-                ["--client", "codex", "--deny-protocol", "bogus", "--", "true"], cfg
+                ["--client", "codex", "--deny-protocol", "bogus", "--", "/bin/true"],
+                cfg,
             )
         with self.assertRaises(failclosed.Denied):
             failclosed.parse_args(["--client", "codex", "--"], cfg)
         with self.assertRaises(failclosed.Denied):
             failclosed.parse_args(
-                ["--client", "codex", "--timeout", "1", "--timeout", "2", "--", "true"],
+                [
+                    "--client",
+                    "codex",
+                    "--timeout",
+                    "1",
+                    "--timeout",
+                    "2",
+                    "--",
+                    "/bin/true",
+                ],
                 cfg,
             )
 
@@ -941,10 +1087,12 @@ class PureHelpersTests(unittest.TestCase):
 
         env = failclosed.build_guard_env(
             {
-                "PATH": "/usr/bin",
+                "PATH": "/usr/bin:/bin",
                 "HOME": "/home/user",
                 "LC_ALL": "C",
+                "XDG_CONFIG_HOME": "/home/user/.config",
                 "SHIT_MODE": "strict",
+                "SAFO_API_KEY": "secret",
                 "UNALLOWLISTED_SECRET": "topsecret",
                 "PYTHONPATH": "/tmp/evil",
                 "LD_PRELOAD": "/tmp/evil.so",
@@ -956,10 +1104,10 @@ class PureHelpersTests(unittest.TestCase):
         self.assertEqual(
             env,
             {
-                "PATH": "/usr/bin",
+                "PATH": "/usr/bin:/bin",
                 "HOME": "/home/user",
                 "LC_ALL": "C",
-                "SHIT_MODE": "strict",
+                "XDG_CONFIG_HOME": "/home/user/.config",
                 "CUSTOM_OPT": "yes",
             },
         )
@@ -1323,9 +1471,10 @@ class SubprocessWrapperTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        cfg_file.chmod(0o600)
         # Custom exit-0 client WITHOUT --deny-protocol is denied in its configured exit-0 JSON format.
         done_missing_proto = self.wrap_raw(
-            ["--config", str(cfg_file), "--client", "claude_custom"]
+            ["--user-config", str(cfg_file), "--client", "claude_custom"]
         )
         self.assertEqual(done_missing_proto.returncode, 0, done_missing_proto.stderr)
         self.assertEqual(
@@ -1339,7 +1488,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         # Config-supplied guard + silent_allow without `--`, with matching --deny-protocol.
         done_allow = self.wrap_raw(
             [
-                "--config",
+                "--user-config",
                 str(cfg_file),
                 "--client",
                 "claude_custom",
@@ -1354,7 +1503,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         # Custom claude_json client denies with exit 0 + hookSpecificOutput deny JSON.
         done_deny = self.wrap_raw(
             [
-                "--config",
+                "--user-config",
                 str(cfg_file),
                 "--client",
                 "claude_custom",
@@ -1378,7 +1527,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         missing_cfg = self.tmp / "does_not_exist.toml"
         done_missing_agy = self.wrap_raw(
             [
-                "--config",
+                "--user-config",
                 str(missing_cfg),
                 "--client",
                 "corp_agy",
@@ -1395,7 +1544,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         corrupt_cfg.write_text("not valid = [toml\n", encoding="utf-8")
         done_corrupt_claude = self.wrap_raw(
             [
-                "--config",
+                "--user-config",
                 str(corrupt_cfg),
                 "--client",
                 "claude_custom",
@@ -1417,7 +1566,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         # CLI parse error after loading custom config uses custom client's exit-0 JSON protocol.
         done_bad_timeout = self.wrap_raw(
             [
-                "--config",
+                "--user-config",
                 str(cfg_file),
                 "--client",
                 "claude_custom",
@@ -1426,7 +1575,7 @@ class SubprocessWrapperTests(unittest.TestCase):
                 "--timeout",
                 "bad",
                 "--",
-                "true",
+                "/bin/true",
             ]
         )
         self.assertEqual(done_bad_timeout.returncode, 0, done_bad_timeout.stderr)
@@ -1440,7 +1589,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         # Custom stderr client with deny_exit = 3 and ceiling = 2.
         done_strict_over = self.wrap_raw(
             [
-                "--config",
+                "--user-config",
                 str(cfg_file),
                 "--client",
                 "strict_cli",
@@ -1459,7 +1608,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         bad_cfg.write_text("unknown_key = 1\n", encoding="utf-8")
         done_bad_cfg = self.wrap_raw(
             [
-                "--config",
+                "--user-config",
                 str(bad_cfg),
                 "--client",
                 "antigravity",
@@ -1662,7 +1811,7 @@ class SubprocessWrapperTests(unittest.TestCase):
             ],
             ["--unknown-flag", "--client", "antigravity"],
             ["--client=antigravity", "--", sys.executable, "-c", "pass"],
-            ["--client", "--deny-protocol", "antigravity_json", "--", "true"],
+            ["--client", "--deny-protocol", "antigravity_json", "--", "/bin/true"],
         ]
         for bad_argv in antigravity_bad:
             with self.subTest(bad_argv=bad_argv):
@@ -1949,10 +2098,12 @@ class SubprocessWrapperTests(unittest.TestCase):
         )
         cfg_file = self.tmp / "env_cfg.toml"
         cfg_file.write_text(
-            'schema_version = 1\npass_env = ["CUSTOM_GUARD_OPT"]\n', encoding="utf-8"
+            'schema_version = 1\npass_env = ["CUSTOM_GUARD_OPT", "SHIT_TEST_VAR"]\n', encoding="utf-8"
         )
+        cfg_file.chmod(0o600)
         extra_env = {
             "UNALLOWLISTED_SECRET": "1",
+            "SAFO_API_KEY": "secret",
             "PYTHONPATH": str(self.tmp),
             "LD_PRELOAD": "/nonexistent/evil.so",
             "SHIT_TEST_VAR": "visible",
@@ -1970,14 +2121,14 @@ class SubprocessWrapperTests(unittest.TestCase):
                 "secret": False,
                 "pypath": False,
                 "ld_preload": False,
-                "shit_var": "visible",
+                "shit_var": None,
                 "custom": None,
             },
         )
 
         done_pass = self.wrap_raw(
             [
-                "--config",
+                "--user-config",
                 str(cfg_file),
                 "--client",
                 "codex",
@@ -2036,7 +2187,7 @@ class SubprocessWrapperTests(unittest.TestCase):
         script_copy = broken_root / "scripts" / "failclosed_run.py"
 
         done_codex = subprocess.run(
-            [sys.executable, str(script_copy), "--client", "codex", "--", "true"],
+            [sys.executable, str(script_copy), "--client", "codex", "--", "/bin/true"],
             input=EVENT,
             capture_output=True,
             text=True,
@@ -2057,7 +2208,7 @@ class SubprocessWrapperTests(unittest.TestCase):
                 "--client",
                 "antigravity",
                 "--",
-                "true",
+                "/bin/true",
             ],
             input=EVENT,
             capture_output=True,
@@ -2069,7 +2220,14 @@ class SubprocessWrapperTests(unittest.TestCase):
         self.assert_denied(done_conflict, "codex")
 
         done_agy = subprocess.run(
-            [sys.executable, str(script_copy), "--client", "antigravity", "--", "true"],
+            [
+                sys.executable,
+                str(script_copy),
+                "--client",
+                "antigravity",
+                "--",
+                "/bin/true",
+            ],
             input=EVENT,
             capture_output=True,
             text=True,
@@ -2089,7 +2247,7 @@ class SubprocessWrapperTests(unittest.TestCase):
                 "--deny-protocol",
                 "claude_json",
                 "--",
-                "true",
+                "/bin/true",
             ],
             input=EVENT,
             capture_output=True,
@@ -2116,7 +2274,7 @@ class SubprocessWrapperTests(unittest.TestCase):
                     "--client",
                     "antigravity",
                     "--",
-                    "true",
+                    "/bin/true",
                 ],
                 input=EVENT.encode(),
                 stdout=w_fd,
@@ -2166,7 +2324,7 @@ class RunnerInternalHardeningTests(unittest.TestCase):
             mock.patch.object(os, "write", flaky_write),
         ):
             code, out, err = _capture_main_fds(
-                ["--client", "antigravity", "--", "true"]
+                ["--client", "antigravity", "--", "/bin/true"]
             )
         self.assertEqual(code, 2)
         self.assertEqual(out, '{"dec')
@@ -2198,7 +2356,7 @@ class RunnerInternalHardeningTests(unittest.TestCase):
             mock.patch.object(RUNNER, "write_bounded", write_then_sigterm),
         ):
             code, out, err = _capture_main_fds(
-                ["--client", "antigravity", "--", "true"]
+                ["--client", "antigravity", "--", "/bin/true"]
             )
         self.assertEqual(code, 2)
         # Exactly one valid JSON object (the allow), never a second appended deny JSON.
@@ -2276,10 +2434,10 @@ class RunnerInternalHardeningTests(unittest.TestCase):
 
         with mock.patch.object(RUNNER, "read_event", explode):
             code_agy, out_agy, err_agy = _capture_main_fds(
-                ["--client", "antigravity", "--", "true"]
+                ["--client", "antigravity", "--", "/bin/true"]
             )
             code_cdx, out_cdx, err_cdx = _capture_main_fds(
-                ["--client", "codex", "--", "true"]
+                ["--client", "codex", "--", "/bin/true"]
             )
 
         self.assertEqual(code_agy, 0)

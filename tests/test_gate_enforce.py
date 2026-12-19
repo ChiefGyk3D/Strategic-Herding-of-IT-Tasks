@@ -931,6 +931,97 @@ class FrozenAndOutcomeTests(GateBase):
             self.go("spend", {"amount": 101, "unit": "units"})
         self.assertEqual(policy.digest, digest)
 
+    def test_record_stat_uses_pin_and_detects_parent_swap(self):
+        directory = self.root.parent / "records"
+        directory.mkdir(mode=0o700)
+        path = directory / "decisions.log"
+        moved = directory.with_name("moved")
+        recorder = gate_enforce.FileRecorder(path)
+        self.addCleanup(recorder.close)
+        real_stat = os.stat
+        pins = []
+
+        def swap(name, *args, **kwargs):
+            info = real_stat(name, *args, **kwargs)
+            if name == path.name:
+                pins.append(kwargs.get("dir_fd"))
+                if info.st_size and not moved.exists():
+                    directory.rename(moved)
+                    directory.mkdir(mode=0o700)
+            return info
+
+        with (
+            mock.patch("os.stat", swap),
+            self.assertRaises(gate_enforce.GateRefused) as caught,
+        ):
+            self.go("spend", CASES["spend"][1], recorder=recorder)
+        self.assertGreaterEqual(len(pins), 2)
+        self.assertEqual(set(pins), {recorder._dir_fd})
+        self.assertTrue((moved / path.name).is_file())
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(caught.exception.reason, "record-failed")
+        self.assertEqual(self.effects.calls, [])
+
+    def test_record_directory_rechecked_after_target_validation(self):
+        directory = self.root.parent / "records"
+        directory.mkdir(mode=0o700)
+        recorder = gate_enforce.FileRecorder(directory / "decisions.log")
+        self.addCleanup(recorder.close)
+        gate = self.gate(recorder=recorder)
+        revalidate = gate._revalidate
+
+        def swap(*args):
+            revalidate(*args)
+            directory.rename(directory.with_name("moved"))
+            directory.symlink_to(self.root)
+
+        with (
+            mock.patch.object(gate, "_revalidate", swap),
+            self.assertRaises(gate_enforce.GateRefused) as caught,
+        ):
+            gate.run("guard-change", b'{"path": "docs/new.txt"}')
+        self.assertTrue(directory.is_symlink())
+        self.assertEqual(caught.exception.reason, "record-failed")
+        self.assertEqual(self.effects.calls, [])
+
+    def test_record_parent_swap_during_fsync_refuses_before_effect(self):
+        self._assert_record_swap_refused(swap_directory=True)
+
+    def test_record_file_swap_during_fsync_refuses_before_effect(self):
+        self._assert_record_swap_refused(swap_directory=False)
+
+    def _assert_record_swap_refused(self, *, swap_directory):
+        parent = self.root.parent / "records"
+        directory = parent / "logs"
+        directory.mkdir(mode=0o700, parents=True)
+        path = directory / "decisions.log"
+        recorder = gate_enforce.FileRecorder(path)
+        self.addCleanup(recorder.close)
+        real_fsync = os.fsync
+        moved = self.root.parent / "moved"
+
+        def swap(fd):
+            real_fsync(fd)
+            if fd != recorder._dir_fd or moved.exists():
+                return
+            if swap_directory:
+                parent.rename(moved)
+                directory.mkdir(mode=0o700, parents=True)
+                # Keep the same record inode to isolate the directory check.
+                os.link(moved / "logs" / path.name, path)
+            else:
+                path.rename(moved)
+                path.touch()
+
+        with (
+            mock.patch("os.fsync", swap),
+            self.assertRaises(gate_enforce.GateRefused) as caught,
+        ):
+            self.go("spend", CASES["spend"][1], recorder=recorder)
+        self.assertTrue(moved.exists())
+        self.assertEqual(caught.exception.reason, "record-failed")
+        self.assertEqual(self.effects.calls, [])
+
     def test_held_record_lock_refuses_with_record_failed_and_no_effect(self):
         path = self.root.parent / "gate-decisions.log"
         recorder = gate_enforce.FileRecorder(path, lock_timeout=0.1)
@@ -967,6 +1058,51 @@ class FileRecorderTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.path = Path(self._tmp.name).resolve() / "decisions.log"
         os.chmod(self._tmp.name, 0o700)
+
+    def test_private_directory_and_checkout_rechecked_on_append(self):
+        base = self.path.parent
+        logs = base / "logs"
+        logs.mkdir(mode=0o700)
+        path = logs / self.path.name
+        rec = gate_enforce.FileRecorder(path)
+        self.addCleanup(rec.close)
+        for kind in ("mode", "worktree", "repository", "symlink"):
+            marker = base / ".git"
+            if kind == "mode":
+                logs.chmod(0o750)
+            elif kind == "worktree":
+                marker.write_text("gitdir: elsewhere")
+            elif kind == "repository":
+                marker = logs / ".git"
+                marker.mkdir()
+            else:
+                marker.symlink_to("missing")
+            with self.subTest(kind=kind):
+                with self.assertRaises(gate_enforce.GateError):
+                    gate_enforce.FileRecorder(path)
+                with self.assertRaises(OSError):
+                    rec({"decision": "allow"})
+                self.assertFalse(path.exists())
+            if kind == "mode":
+                logs.chmod(0o700)
+            elif kind == "repository":
+                marker.rmdir()
+            else:
+                marker.unlink()
+
+    def test_swap_before_append_leaves_both_files_untouched(self):
+        rec = gate_enforce.FileRecorder(self.path)
+        self.addCleanup(rec.close)
+        moved = self.path.with_name("moved")
+
+        def swap():
+            self.path.rename(moved)
+            self.path.touch()
+
+        with mock.patch.object(rec, "_anchor", swap), self.assertRaises(OSError):
+            rec({"decision": "allow"})
+        self.assertEqual(moved.read_bytes(), b"")
+        self.assertEqual(self.path.read_bytes(), b"")
 
     def test_append_chain_and_refuse_symlink_and_tamper(self):
         rec = gate_enforce.FileRecorder(self.path)
@@ -1099,7 +1235,7 @@ class FileRecorderTests(unittest.TestCase):
 
     def test_symlinked_or_relative_record_directory_is_refused(self):
         real = Path(self._tmp.name).resolve() / "real"
-        real.mkdir()
+        real.mkdir(mode=0o700)
         link = Path(self._tmp.name).resolve() / "link-dir"
         link.symlink_to(real)
         for bad in (
@@ -1117,7 +1253,7 @@ class FileRecorderTests(unittest.TestCase):
         for index, swap in enumerate(("symlink", "directory")):
             home = base / f"rec{index}"
             elsewhere = base / f"elsewhere{index}"
-            home.mkdir()
+            home.mkdir(mode=0o700)
             elsewhere.mkdir()
             rec = gate_enforce.FileRecorder(home / "decisions.log")
             rec({"decision": "allow"})
@@ -1125,7 +1261,7 @@ class FileRecorderTests(unittest.TestCase):
             if swap == "symlink":
                 home.symlink_to(elsewhere)
             else:
-                home.mkdir()
+                home.mkdir(mode=0o700)
             with self.subTest(swap), self.assertRaises(OSError):
                 rec({"decision": "allow"})
             self.assertEqual(list(elsewhere.iterdir()), [])
