@@ -22,4 +22,6 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 
 The optional [pace guard](pace-guard.md) provides advisory dispatch warnings.
 
+[Multi-pool load balancing](pool-balance.md) uses weekly usage and five-hour headroom to recommend a worker pool.
+
 - [Approval tier record](approval.md)
