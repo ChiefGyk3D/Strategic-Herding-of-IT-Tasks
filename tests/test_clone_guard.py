@@ -4,17 +4,22 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.clone_guard_run import (
     _capture,
+    _load_config,
     build_scanner_argv,
     check_command,
+    main,
     verify_executable,
 )
 from shit.clone_guard import (
@@ -40,10 +45,133 @@ def _cfg(**kw: object) -> CloneGuardConfig:
 
 
 class CloneGuardTests(unittest.TestCase):
+    def test_transport_overrides(self):
+        url = "https://github.com/acme-org/app"
+        clone = "git clone " + url
+
+        def allowed(command, env=None):
+            return check_command(
+                command, _cfg(), environ=env or {}, check_insteadof=False
+            ).allow
+
+        self.assertTrue(allowed(clone))
+        for key in (
+            "GIT_SSL_NO_VERIFY",
+            "GIT_SSL_CAINFO",
+            "GIT_SSL_CAPATH",
+            "GIT_SSH",
+            "GIT_SSH_COMMAND",
+        ):
+            with self.subTest(key=key):
+                self.assertFalse(allowed(f"{key}=1 {clone}"))
+                self.assertFalse(allowed(f"export {key}=1 && {clone}"))
+                self.assertFalse(allowed(clone, {key: "1"}))
+        for key in (
+            "http.sslVerify",
+            "http.https://github.com/.sslVerify",
+            "http.sslCAInfo",
+            "http.sslCAPath",
+            "core.sshCommand",
+        ):
+            with self.subTest(key=key):
+                self.assertFalse(allowed(f"git -c {key}=false clone {url}"))
+                self.assertFalse(allowed(f"git clone -c {key}=false {url}"))
+        for target in (
+            "git@github.com:acme-org/app",
+            "github.com:acme-org/app",
+            "ssh://git@github.com:22/acme-org/app",
+            "ssh://github.com/acme-org/app",
+        ):
+            with self.subTest(target=target):
+                self.assertFalse(allowed("git clone " + target))
+                with self.assertRaises(CloneGuardError):
+                    build_scanner_argv(_cfg(scanner_path="/usr/bin/true"), target)
+
+    def test_no_scan_grant_or_parse_fallback(self):
+        url = "https://github.com/acme-org/app"
+        other = "https://github.com/other/app"
+        for command in (
+            f"bouncer scan {other} && git clone {other}",
+            f"bouncer scan {url} && git clone {url}",
+            f"git clone '{url}",
+            'echo "unfinished',
+            "echo " + chr(92),
+            f"((git clone {other}))",
+            f"(git clone {url}",
+            f"git clone {url})",
+            'bash -c "echo \'"',
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(
+                    check_command(
+                        command, _cfg(), environ={}, check_insteadof=False
+                    ).allow
+                )
+
+    def test_scanner_owner_opt_in(self):
+        url = "https://github.com/acme-org/app"
+        for enabled in (False, True):
+            cfg = parse_config(
+                (
+                    '[clone_guard]\nscanner_path="/opt/bouncer"\nallow_user_owned_binary='
+                    + str(enabled).lower()
+                ).encode()
+            )
+            self.assertFalse(cfg.allow_user_owned_binaries)
+            with patch(
+                "scripts.clone_guard_run.verify_executable", return_value="/opt/bouncer"
+            ) as verify:
+                build_scanner_argv(cfg, url)
+                verify.assert_called_once_with("/opt/bouncer", allow_user_owned=enabled)
+        with self.assertRaises(CloneGuardError):
+            parse_config(b'[clone_guard]\nallow_user_owned_binary="false"')
+
+    def test_scanner_credentials(self):
+        url = "https://github.com/acme-org/app"
+        for enabled in (False, True):
+            cfg = _cfg(scanner_path="/usr/bin/true", snyk=enabled)
+            for bad in (
+                "https://user:pass@github.com/acme-org/app",
+                "https://token@github.com/acme-org/app",
+                url + "?token=secret",
+            ):
+                with self.subTest(bad=bad), self.assertRaises(CloneGuardError):
+                    build_scanner_argv(cfg, bad)
+            with self.assertRaises(CloneGuardError):
+                build_scanner_argv(cfg, url, ref="SNYK_TOKEN=secret")
+            with patch.dict("os.environ", {"SNYK_TOKEN": "private-token"}):
+                with self.assertRaises(CloneGuardError):
+                    build_scanner_argv(cfg, url, ref="release/private-token")
+                self.assertNotIn(
+                    "private-token", " ".join(build_scanner_argv(cfg, url))
+                )
+
+    def test_scanner_launch_boundary(self):
+        url = "https://github.com/acme-org/app"
+        for enabled in (False, True):
+            cfg = _cfg(scanner_path="/usr/bin/true", snyk=enabled)
+            with (
+                self.subTest(snyk=enabled),
+                patch.dict("os.environ", {"SNYK_TOKEN": "private-token"}),
+                patch("scripts.clone_guard_run._load_config", return_value=cfg),
+                patch(
+                    "scripts.clone_guard_run._capture", return_value=(1, b"")
+                ) as capture,
+                patch("sys.stderr"),
+            ):
+                self.assertEqual(main(["--config", "guard.toml", "--scan", url]), 2)
+                capture.assert_called_once()
+                argv, env, _ = capture.call_args.args
+                self.assertNotIn("private-token", " ".join(argv))
+                self.assertEqual("--snyk" in argv, enabled)
+                self.assertEqual(
+                    env.get("SNYK_TOKEN"), "private-token" if enabled else None
+                )
+
     def test_trusted_vs_untrusted_urls(self) -> None:
         cfg = _cfg()
         self.assertTrue(is_trusted_url("https://github.com/acme-org/app.git", cfg))
-        self.assertTrue(is_trusted_url("git@github.com:acme-org/app.git", cfg))
+        self.assertFalse(is_trusted_url("git@github.com:acme-org/app.git", cfg))
         self.assertFalse(is_trusted_url("https://github.com/other-org/app.git", cfg))
         self.assertFalse(
             is_trusted_url("https://evil@github.com/acme-org/app.git", cfg)
@@ -828,8 +956,7 @@ class CloneGuardTests(unittest.TestCase):
         )
 
     def test_authority_and_path(self):
-        for prefix in ("https://github.com:443/", "ssh://git@github.com:22/"):
-            self.assertTrue(is_trusted_url(prefix + "acme-org/app", _cfg()))
+        self.assertTrue(is_trusted_url("https://github.com:443/acme-org/app", _cfg()))
         for url in (
             "https://github.com:22/acme-org/app",
             "ssh://git@github.com:443/acme-org/app",
@@ -920,6 +1047,42 @@ class CloneGuardTests(unittest.TestCase):
                 limit=100,
             )
 
+    def test_config_trust_chain(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        config = root / "guard.toml"
+        config.write_text(
+            '[clone_guard]\ntrusted_hosts=["github.com"]\ntrusted_owners=["acme-org"]\n'
+        )
+        config.chmod(0o600)
+        # Model a broker-owned tree without requiring chown or a privileged test.
+        uid = os.geteuid()
+        broker = uid + 1
+        directory = SimpleNamespace(st_uid=broker, st_mode=stat.S_IFDIR | 0o755)
+        with (
+            patch.object(Path, "lstat", return_value=directory),
+            patch("scripts.clone_guard_run.os.access", return_value=False) as access,
+        ):
+            # Ownership alone must deny even when the file appears unwritable.
+            with self.assertRaises(CloneGuardError):
+                _load_config(config)
+            with patch("scripts.clone_guard_run.os.geteuid", return_value=broker + 1):
+                self.assertEqual(_load_config(config).trusted_owners, ("acme-org",))
+                for writable in (*config.parents, config):
+                    with self.subTest(writable=writable):
+                        access.side_effect = lambda path, *a, target=writable, **kw: (
+                            path == target
+                        )
+                        with self.assertRaises(CloneGuardError):
+                            _load_config(config)
+                access.side_effect = None
+                directory.st_mode |= 0o020
+                with self.assertRaises(CloneGuardError):
+                    _load_config(config)
+                directory.st_mode &= ~0o020
+                directory.st_uid = broker + 1
+                with self.assertRaises(CloneGuardError):
+                    _load_config(config)
+
     def test_cli(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = root / "guard.toml"
@@ -929,7 +1092,7 @@ class CloneGuardTests(unittest.TestCase):
         config.chmod(0o600)
         script = Path(__file__).resolve().parents[1] / "scripts" / "clone_guard_run.py"
 
-        def run(*args):
+        def run(*args, data=None, local=True):
             return subprocess.run(
                 [
                     sys.executable,
@@ -938,10 +1101,12 @@ class CloneGuardTests(unittest.TestCase):
                     str(script),
                     "--config",
                     str(config),
+                    *(["--allow-user-owned-config"] if local else []),
                     *args,
                 ],
                 check=False,
                 cwd=root,
+                input=data,
                 env={"HOME": str(root), "PATH": "/usr/bin"},
                 capture_output=True,
                 timeout=10,
@@ -949,17 +1114,57 @@ class CloneGuardTests(unittest.TestCase):
 
         url = "https://github.com/acme-org/app"
         command = ("--command", "git clone " + url)
+        event = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": str(root.resolve()),
+            "tool_input": {"command": command[1]},
+        }
+        payload = json.dumps(event).encode()
+        denied = run("--hook", data=payload, local=False)
+        self.assertEqual(denied.returncode, 2)
+        self.assertIn(b"configuration or execution failed", denied.stderr)
         self.assertEqual(run(*command).returncode, 0)
+        result = run("--hook", data=payload)
+        self.assertEqual((result.returncode, result.stdout), (0, b""))
+        for mode in (0o400, 0o644, 0o664, 0o666):
+            with self.subTest(mode=oct(mode)):
+                config.chmod(mode)
+                self.assertEqual(run("--hook", data=payload).returncode, 2)
+        config.chmod(0o600)
+        target = config.rename(root / "target.toml")
+        config.symlink_to(target)
+        self.assertEqual(run("--hook", data=payload).returncode, 2)
+        target.replace(config)
+        for data in (
+            b"{",
+            b"{}",
+            json.dumps({**event, "cwd": "/"}).encode(),
+            json.dumps(
+                {
+                    **event,
+                    "tool_input": {"command": "git clone https://github.com/other/app"},
+                }
+            ).encode(),
+        ):
+            self.assertEqual(run("--hook", data=data).returncode, 2)
         self.assertEqual(run("--scan", url).returncode, 2)
         self.assertEqual(
             run("--command", "git clone https://github.com/other/app").returncode, 2
         )
+        for section, key in (
+            ("http", "sslVerify"),
+            ('http "https://github.com/"', "sslVerify"),
+            ("http", "sslCAInfo"),
+            ("http", "sslCAPath"),
+            ("core", "sshCommand"),
+        ):
+            with self.subTest(section=section, key=key):
+                (root / ".gitconfig").write_text(f"[{section}]\n {key} = false\n")
+                self.assertEqual(run(*command).returncode, 2)
         (root / ".gitconfig").write_text(
             '[url "https://example.org/"]\n insteadOf = https://github.com/\n'
         )
         self.assertEqual(run(*command).returncode, 2)
-        config.chmod(0o666)
-        self.assertEqual(run("--command", "git status").returncode, 2)
-        config.chmod(0o600)
         config.write_text('[clone_guard]\nsnyk="false"\n')
         self.assertEqual(run("--command", "git status").returncode, 2)

@@ -32,13 +32,9 @@ _SAFE_REPO = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 _SAFE_HOST = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
-_URL = re.compile(
-    r"(?P<scheme>https|ssh)://(?P<user>git@)?(?P<host>[A-Za-z0-9.-]+)"
-    r"(?::(?P<port>[0-9]+))?/(?P<path>[^?#]+)"
-)
-_SCP_RE = re.compile(r"^(?:git@)?([A-Za-z0-9.-]+):([^/].*)$")
+_URL = re.compile(r"https://([A-Za-z0-9.-]+)(?::443)?/([^?#]+)")
 _OVERRIDE_ENV = re.compile(
-    r"^(?:GIT_(?:CONFIG\w*|SSH\w*|ASKPASS|PROXY\w*|ALLOW_PROTOCOL|PROTOCOL_FROM_USER|"
+    r"^(?:GIT_(?:CONFIG\w*|SSH\w*|SSL_NO_VERIFY|SSL_CAINFO|SSL_CAPATH|ASKPASS|PROXY\w*|ALLOW_PROTOCOL|PROTOCOL_FROM_USER|"
     r"TEMPLATE_DIR|DIR|WORK_TREE|COMMON_DIR|EXEC_PATH|PAGER|EDITOR|SEQUENCE_EDITOR|"
     r"EXTERNAL_DIFF|DIFF_OPTS|CREDENTIAL_HELPER)|"
     r"LD_(?:PRELOAD|AUDIT|LIBRARY_PATH|DYNAMIC_WEAK|ORIGIN_PATH)|DYLD_\w+|"
@@ -88,9 +84,7 @@ _INDIRECT_LAUNCHERS = frozenset(
 _INTERPRETER_RE = re.compile(
     r"^(?:python|pypy|ruby|perl|node|nodejs|lua|php|pwsh|sh|bash|zsh|dash|ksh|ash|fish|csh|tcsh)(?:\d+(?:\.\d+)*)?$"
 )
-_SAFE_CHAIN_PREFIX = frozenset(
-    {"git", "gh", "cd", "pushd", "popd", "pwd", "true", "bouncer"}
-)
+_SAFE_CHAIN_PREFIX = frozenset({"git", "gh", "cd", "pushd", "popd", "pwd", "true"})
 _SAFE_GH_SUBCOMMANDS = frozenset(
     {
         "api",
@@ -312,6 +306,7 @@ class CloneGuardConfig:
         "!/usr/bin/gh auth git-credential",
         "!/usr/local/bin/gh auth git-credential",
     )
+    allow_user_owned_binary: bool = False
 
 
 @dataclass(frozen=True)
@@ -326,7 +321,12 @@ def validate_config(cfg: CloneGuardConfig) -> CloneGuardConfig:
         raise CloneGuardError("expected CloneGuardConfig")
     if any(
         type(value) is not bool
-        for value in (cfg.snyk, cfg.allow_local_paths, cfg.allow_user_owned_binaries)
+        for value in (
+            cfg.snyk,
+            cfg.allow_local_paths,
+            cfg.allow_user_owned_binaries,
+            cfg.allow_user_owned_binary,
+        )
     ):
         raise CloneGuardError("expected boolean configuration flags")
     if any(
@@ -432,22 +432,11 @@ def _valid_host(host: str) -> bool:
 
 
 def canonical_target(url: str) -> str:
-    """Parse only the supported Git transports and return the scanner display name."""
-    if not isinstance(url, str):
+    """Require HTTPS with no userinfo and no nonstandard port."""
+    match = _URL.fullmatch(url) if isinstance(url, str) else None
+    if not match:
         raise CloneGuardError("invalid repository URL")
-    match = _URL.fullmatch(url)
-    if match:
-        scheme, user, host, port, path = match.groups()
-        if (user and scheme != "ssh") or port not in (
-            None,
-            "443" if scheme == "https" else "22",
-        ):
-            raise CloneGuardError("invalid repository authority")
-    else:
-        scp = _SCP_RE.fullmatch(url)
-        if not scp:
-            raise CloneGuardError("invalid repository URL")
-        host, path = scp.groups()
+    host, path = match.groups()
     owner, _, repo = path.partition("/")
     if (
         not _valid_host(host)
@@ -547,6 +536,8 @@ def _strip_shell_comments(text: str) -> str:
             at_word_start = False
             i += 1
             continue
+        if ch in "()":
+            raise CloneGuardError("unsupported shell nesting")
         if ch == "#" and at_word_start:
             while i < n and text[i] != "\n":
                 i += 1
@@ -573,7 +564,7 @@ def _split_shell_statements(command: str) -> tuple[list[list[str]], bool, bool]:
     saw_redir = False
     saw_pipe = False
     for tok in lex:
-        if tok in _STMT_OPS or tok in ("(", ")"):
+        if tok in _STMT_OPS:
             if "|" in tok:
                 saw_pipe = True
             if stmts[-1]:
@@ -581,7 +572,7 @@ def _split_shell_statements(command: str) -> tuple[list[list[str]], bool, bool]:
         elif any(ch in _REDIR_CHARS for ch in tok):
             saw_redir = True
             stmts[-1].append(tok)
-        elif all(ch in ";&|" for ch in tok):
+        elif tok and all(ch in ";&|\n" for ch in tok):
             if "|" in tok:
                 saw_pipe = True
             if stmts[-1]:
@@ -713,13 +704,11 @@ def check_command(
     env = environ
     try:
         stmts, saw_redir, saw_pipe = _split_shell_statements(command)
-    except (ValueError, CloneGuardError):
+    except (ValueError, RecursionError):
         return CloneDecision(False, "unparseable shell command; precheck required")
 
     chain_override = (
-        saw_redir
-        or unsafe_path
-        or any(_OVERRIDE_ENV.match(k) and v for k, v in env.items())
+        saw_redir or unsafe_path or any(_OVERRIDE_ENV.fullmatch(k) for k in env)
     )
     has_expansion = _has_shell_expansion(command)
     if has_expansion and _ACQUISITION_TEXT.search(command):
@@ -1074,18 +1063,7 @@ def check_command(
                     False,
                     f"implicit remote {verb} requires explicit verified remote URL",
                 )
-            repo_operand = operands[0]
-            if (
-                "://" in repo_operand
-                or _SCP_RE.fullmatch(repo_operand)
-                or repo_operand.startswith("ext::")
-            ):
-                targets.append((repo_operand, eff_cwd))
-            else:
-                return CloneDecision(
-                    False,
-                    f"implicit remote {verb} requires explicit verified remote URL",
-                )
+            targets.append((operands[0], eff_cwd))
             continue
 
         if verb == "archive":
@@ -1125,7 +1103,7 @@ def check_command(
         if not is_trusted_url(url, cfg):
             return CloneDecision(
                 False,
-                "untrusted repository URL; run configured pre-clone scanner (e.g. bouncer scan --runtime podman) first",
+                "untrusted repository URL; scanner results do not grant clone access",
                 target_urls,
             )
     return CloneDecision(
@@ -1150,8 +1128,27 @@ def parse_config(data: bytes) -> CloneGuardConfig:
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj = dict(pairs)
     if len(obj) != len(pairs):
-        raise CloneGuardError("duplicate scanner field")
+        raise CloneGuardError("duplicate JSON field")
     return obj
+
+
+def hook_command(data: bytes, cwd: Path) -> str:
+    """Accept only a Bash PreToolUse event for the runner's working directory."""
+    event = json.loads(
+        data.decode("utf-8"),
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_constant,
+    )
+    if (
+        not isinstance(event, dict)
+        or event.get("hook_event_name") != "PreToolUse"
+        or event.get("tool_name") != "Bash"
+        or event.get("cwd") != str(cwd)
+        or not isinstance(event.get("tool_input"), dict)
+        or not isinstance(event["tool_input"].get("command"), str)
+    ):
+        raise CloneGuardError("invalid hook event")
+    return event["tool_input"]["command"]
 
 
 def scanner_passed(data: bytes, url: str, ref: str | None = None) -> bool:
