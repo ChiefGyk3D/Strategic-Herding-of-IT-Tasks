@@ -26,7 +26,9 @@ Options before `--`:
 | `--silent-allow` | Accept exit 0 with truly empty stdout (`""`) as an allow. Without it, empty stdout is denied. Whitespace is never silence. |
 | `-- <guard argv...>` | Guard command and arguments. Overrides any `guard` configured in `--config`. |
 
-Everything after the first `--` is passed verbatim to the guard and never parsed by the wrapper.
+The first argument after `--` must be an absolute executable path. The same
+rule applies to the configured `guard`. The wrapper never searches `PATH`
+for the guard. It passes the remaining arguments verbatim.
 
 ## Built-in client profiles
 
@@ -42,6 +44,10 @@ Everything after the first `--` is passed verbatim to the guard and never parsed
 ## Configuration file
 
 Pass `--config PATH` with a `.toml` or `.json` file to add custom clients, override built-in client profiles, or set a default `default_timeout`, `silent_allow`, or `guard` command. Unknown keys, duplicate JSON keys, non-finite numbers (`NaN`, `Infinity`), lone UTF-8 surrogates, deep nesting (over 32 levels), `..` path components, symlinked parent directories, final symlinks, FIFOs, and files over 65,536 bytes are rejected fail-closed.
+
+The loader walks from `/` with `O_NOFOLLOW`, opening each child relative
+to its parent's descriptor. It checks ownership and permissions with
+`fstat` and reads the configuration from the same descriptor it validated.
 
 ### Policy ownership
 
@@ -69,10 +75,18 @@ change the directory during the walk. Use system policy for that threat.
 
 `FileRecorder` requires an absolute path in a 0700 directory owned by the
 verifier's effective UID. Symlink components and any `.git` entry in the
-directory or its ancestors cause refusal. The recorder checks the pinned
-directory and active file against their names before and after appending,
-creates new files exclusively, and syncs the file and new directory entries.
-A detected mismatch stops the operation and may leave an entry on disk.
+directory or its ancestors cause refusal. The recorder pins the directory
+with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and verifies its
+type, owner and mode with `fstat`. It opens, creates, checks and rotates
+records relative to that descriptor. It creates new files exclusively,
+syncs the record and syncs directory changes through the pinned descriptor.
+
+Before and after appending, the recorder checks the active name against the
+open file and walks the configured path again to compare its device and
+inode with the pinned directory. The gate repeats the directory check just
+before execution, after any target revalidation. A mismatch before execution denies the action and may
+leave an entry on disk. A failure recording the outcome after execution
+raises `ExecutedUnrecorded`.
 
 These checks detect changes at the time of inspection. A same-UID worker
 can still swap names after the final check or rewrite the chain. For strict
@@ -102,8 +116,8 @@ Top-level keys (all optional):
 - `schema_version`: integer `1`.
 - `default_timeout`: positive finite number up to `3600` seconds. When unset, the selected client profile's `default_timeout` applies (or `25` if the profile omits it). Must also fit within the selected client's `timeout_ceiling` unless `--timeout` overrides it.
 - `silent_allow`: boolean (default `false`).
-- `guard`: non-empty list of up to 128 UTF-8 argument strings with no NUL bytes and a non-empty executable in element 0.
-- `pass_env`: optional list of up to 64 unique environment variable names (matching `[A-Za-z_][A-Za-z0-9_]{0,63}`) to forward to the guard subprocess in addition to the built-in allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TERM`, `TZ`, `TMPDIR`, and prefixes `LC_`, `XDG_`, `SHIT_`, `SAFO_`). Names starting with `LD_`, `DYLD_`, or `PYTHON` (case-insensitive) are rejected.
+- `guard`: non-empty list of up to 128 UTF-8 argument strings with no NUL bytes and an absolute executable path in element 0.
+- `pass_env`: optional list of up to 64 unique environment variable names (matching `[A-Za-z_][A-Za-z0-9_]{0,63}`) to forward to the guard subprocess in addition to the [guard environment](#guard-environment). Names starting with `LD_`, `DYLD_`, or `PYTHON` (case-insensitive) are rejected.
 - `clients`: table of up to 64 client profiles merged onto the built-in defaults. Client names match `[a-z0-9][a-z0-9_-]{0,63}`.
 
 Per-client keys under `[clients.<name>]`:
@@ -115,11 +129,25 @@ Per-client keys under `[clients.<name>]`:
 - `default_timeout` (optional): positive finite number up to `timeout_ceiling`.
 - `silent_allow` (optional): boolean override for this client (`--silent-allow` on the CLI always enables silent allow).
 
+## Guard environment
+
+The wrapper pins `PATH=/usr/bin:/bin` for helpers started by the guard.
+Even listing `PATH` in `pass_env` cannot override it.
+
+By default the wrapper forwards only these variables when present.
+
+- `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TERM`, `TZ` and `TMPDIR`
+- All names starting with `LC_`
+- Exactly `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` and `XDG_RUNTIME_DIR`
+
+List any additional names individually in `pass_env`, including other
+`XDG_` names and any `SHIT_` or `SAFO_` variables. The wrapper always
+strips names starting with `LD_`, `DYLD_` or `PYTHON` regardless of case.
+
 ## Verdict rules and hardening
 
 - **Allow**: guard exited 0 after reading the event on stdin, with an explicit protocol-valid allow decision in valid UTF-8 JSON: either `hookSpecificOutput.permissionDecision == "allow"` (using only `hookSpecificOutput` and `systemMessage`, and only supported `hookSpecificOutput` keys, with `systemMessage`, `hookEventName`, `permissionDecisionReason`, and `additionalContext` as strings and `updatedInput` as an object), or exact `{"decision": "allow"}` when `allow_format` is `"antigravity_json"`. Empty objects `{}`, `{"hookSpecificOutput": {}}`, and `{"systemMessage": "..."}` without an explicit allow decision are denied. Truly empty stdout (`""`) is allowed only when `silent_allow` is active. Duplicate keys, `NaN`/`Infinity`, lone surrogates, deep nesting, malformed optional field types, and unsupported keys (`continue`, `stopReason`, `suppressOutput`) are denied.
 - **Deny**: everything else (guard exit 2 or deny JSON, any other non-zero exit, signal death, timeout, guard closing stdin before reading the full event, unreadable or oversize stdin/stdout/stderr, invalid JSON, bad arguments, broken config, `SIGTERM`, or an unexpected wrapper exception).
-- **Guard environment allowlist**: the guard subprocess receives only `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `TERM`, `TZ`, `TMPDIR`, variables starting with `LC_`, `XDG_`, `SHIT_`, or `SAFO_`, and names explicitly configured in `pass_env`. Unallowlisted secrets and `LD_*`, `DYLD_*`, and `PYTHON*` variables are stripped.
 - **Stderr hygiene**: the guard's stderr is forwarded only on the guard's own exit 2, stripped of non-printable characters and capped at 500 characters. Crash tracebacks and arbitrary guard text never leak into denial reasons.
 - **Stdout delivery guarantee**: for `antigravity_json` and `claude_json` clients with `deny_exit = 0`, the wrapper verifies the complete deny JSON was written to stdout before returning `0`. If stdout is closed, full, already received a partial allow write, or already delivered an allow before a late `SIGTERM`, the wrapper writes the diagnostic line to stderr, never appends a second JSON object to stdout, and exits `2`.
 - **First-flag fallback binding**: on CLI parse, config-load, or pre-import errors, the fallback denial protocol binds to the first `--client` or `--deny-protocol` before `--`. A later injected `--client antigravity` or `--deny-protocol antigravity_json` cannot flip a Codex installation into exiting 0.

@@ -931,6 +931,59 @@ class FrozenAndOutcomeTests(GateBase):
             self.go("spend", {"amount": 101, "unit": "units"})
         self.assertEqual(policy.digest, digest)
 
+    def test_record_stat_uses_pin_and_detects_parent_swap(self):
+        directory = self.root.parent / "records"
+        directory.mkdir(mode=0o700)
+        path = directory / "decisions.log"
+        moved = directory.with_name("moved")
+        recorder = gate_enforce.FileRecorder(path)
+        self.addCleanup(recorder.close)
+        real_stat = os.stat
+        pins = []
+
+        def swap(name, *args, **kwargs):
+            info = real_stat(name, *args, **kwargs)
+            if name == path.name:
+                pins.append(kwargs.get("dir_fd"))
+                if info.st_size and not moved.exists():
+                    directory.rename(moved)
+                    directory.mkdir(mode=0o700)
+            return info
+
+        with (
+            mock.patch("os.stat", swap),
+            self.assertRaises(gate_enforce.GateRefused) as caught,
+        ):
+            self.go("spend", CASES["spend"][1], recorder=recorder)
+        self.assertGreaterEqual(len(pins), 2)
+        self.assertEqual(set(pins), {recorder._dir_fd})
+        self.assertTrue((moved / path.name).is_file())
+        self.assertEqual(list(directory.iterdir()), [])
+        self.assertEqual(caught.exception.reason, "record-failed")
+        self.assertEqual(self.effects.calls, [])
+
+    def test_record_directory_rechecked_after_target_validation(self):
+        directory = self.root.parent / "records"
+        directory.mkdir(mode=0o700)
+        recorder = gate_enforce.FileRecorder(directory / "decisions.log")
+        self.addCleanup(recorder.close)
+        gate = self.gate(recorder=recorder)
+        revalidate = gate._revalidate
+
+        def swap(*args):
+            revalidate(*args)
+            directory.rename(directory.with_name("moved"))
+            directory.symlink_to(self.root)
+
+        with (
+            mock.patch.object(gate, "_revalidate", swap),
+            self.assertRaises(gate_enforce.GateRefused) as caught,
+        ):
+            gate.run("guard-change", b'{"path": "docs/new.txt"}')
+        self.assertTrue(directory.is_symlink())
+        self.assertEqual(caught.exception.reason, "record-failed")
+        self.assertEqual(self.effects.calls, [])
+
     def test_record_parent_swap_during_fsync_refuses_before_effect(self):
         self._assert_record_swap_refused(swap_directory=True)
 
