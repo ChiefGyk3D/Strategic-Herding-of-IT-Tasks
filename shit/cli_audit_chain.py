@@ -21,11 +21,29 @@ def _parser():
         command.add_argument(
             "--json", action="store_true", help="print a JSON object or export array"
         )
+        if name in ("verify", "export"):
+            command.add_argument(
+                "--anchor-seq",
+                type=int,
+                metavar="N",
+                help="trusted sequence (requires --anchor-hash)",
+            )
+            command.add_argument(
+                "--anchor-hash",
+                metavar="HEX",
+                help="trusted lowercase SHA-256 digest (requires --anchor-seq)",
+            )
         if name == "append":
             command.add_argument("--event", required=True)
             command.add_argument("--actor", required=True)
             command.add_argument("--detail", help="event details as a JSON object")
         elif name == "export":
+            command.add_argument(
+                "--limit",
+                type=int,
+                default=1000,
+                help="maximum records (1 to 10000, default 1000)",
+            )
             command.add_argument(
                 "--after-seq",
                 type=int,
@@ -42,10 +60,18 @@ def _execute(args):
         )
         return audit_chain.append(args.ledger, args.event, args.actor, detail)
     if args.action == "export":
-        return audit_chain.export_since(args.ledger, args.after_seq)
+        return audit_chain.export_since(
+            args.ledger,
+            args.after_seq,
+            limit=args.limit,
+            anchor_seq=args.anchor_seq,
+            anchor_hash=args.anchor_hash,
+        )
     if args.action == "checkpoint":
         return audit_chain.checkpoint(args.ledger)
-    return audit_chain.verify(args.ledger)
+    return audit_chain.verify(
+        args.ledger, anchor_seq=args.anchor_seq, anchor_hash=args.anchor_hash
+    )
 
 
 def main(argv=None, out=None, err=None):

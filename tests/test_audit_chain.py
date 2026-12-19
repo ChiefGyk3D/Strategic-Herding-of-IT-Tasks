@@ -42,6 +42,88 @@ class AuditChain(unittest.TestCase):
         self.assertEqual(chain.export_since(self.ledger, after_seq=1), rows[1:])
         self.assertEqual(chain.export_since(self.ledger, after_seq=3), [])
 
+    def test_cli_anchor_detects_replacement_and_rollback_of_both_files(self):
+        self.append(1)
+        trusted = self.append(2)
+        flags = ("--anchor-seq", "2", "--anchor-hash", trusted["entry_hash"])
+        for action in ("verify", "export"):
+            code, _, err = self.command(action, *flags)
+            self.assertEqual(code, 0, err)
+            for partial in (flags[:2], flags[2:]):
+                self.assertEqual(self.command(action, *partial)[:2], (2, ""))
+
+        self.append(3)
+        self.assertEqual(self.command("verify", *flags)[0], 0)
+        other = self.ledger.with_name("other.jsonl")
+        for number in (3, 4):
+            chain.append(other, "review", "worker", {"number": number})
+            for suffix in ("", ".checkpoint.json"):
+                Path(str(self.ledger) + suffix).write_bytes(
+                    Path(str(other) + suffix).read_bytes()
+                )
+            self.assertEqual(chain.verify(self.ledger)["seq"], number - 2)
+            for action in ("verify", "export"):
+                self.assertEqual(self.command(action, *flags)[:2], (2, ""))
+
+    def test_anchor_beyond_tip_or_export_page(self):
+        first, second = self.append(1), self.append(2)
+        for action in (chain.verify, chain.export_since):
+            with self.assertRaises(chain.AuditChainError):
+                action(self.ledger, anchor_seq=3, anchor_hash=second["entry_hash"])
+        anchor = {"anchor_seq": 2, "anchor_hash": second["entry_hash"]}
+        self.assertEqual(chain.export_since(self.ledger, limit=1, **anchor), [first])
+        with self.assertRaises(chain.AuditChainError):
+            chain.export_since(
+                self.ledger, limit=1, anchor_seq=2, anchor_hash=first["entry_hash"]
+            )
+        self.append(3)
+        self.ledger.write_bytes(
+            self.ledger.read_bytes().replace(b'"number":3', b'"number":4')
+        )
+        self.assertEqual(self.command("export", "--limit", "1")[:2], (2, ""))
+
+    def test_invalid_anchor(self):
+        digest = self.append(1)["entry_hash"]
+        for seq, value in (
+            (True, digest),
+            (1.0, digest),
+            (0, digest),
+            (None, digest),
+            (1, None),
+            (1, 1),
+            (1, "A" * 64),
+            (1, "g" * 64),
+            (1, digest[:-1]),
+        ):
+            with (
+                self.subTest(seq=seq, value=value),
+                self.assertRaisesRegex(chain.AuditChainError, "invalid audit anchor"),
+            ):
+                chain.verify(self.ledger, anchor_seq=seq, anchor_hash=value)
+
+    def test_export_cursor_ahead(self):
+        for i in range(7):
+            self.append(i)
+        with self.assertRaisesRegex(
+            chain.AuditChainError, "export cursor ahead of ledger tip"
+        ):
+            chain.export_since(self.ledger, 10)
+
+    def test_cli_export_pages_and_limits(self):
+        rows = [self.append(i) for i in range(5)]
+        for cursor in (0, 2, 4, 5):
+            code, out, err = self.command(
+                "export", "--after-seq", str(cursor), "--limit", "2"
+            )
+            self.assertEqual(code, 0, err)
+            self.assertEqual(json.loads(out), rows[cursor : cursor + 2])
+        self.assertEqual(chain.export_since(self.ledger, limit=10_000), rows)
+        for value in (0, -1, 10_001, True, 1.0, "1", None):
+            with self.subTest(limit=value), self.assertRaises(chain.AuditChainError):
+                chain.export_since(self.ledger, limit=value)
+        for value in ("0", "-1", "10001", "1.5"):
+            self.assertEqual(self.command("export", "--limit", value)[:2], (2, ""))
+
     def assert_corrupt(self, data):
         self.ledger.write_bytes(data)
         for action in (chain.verify, chain.checkpoint, chain.export_since):

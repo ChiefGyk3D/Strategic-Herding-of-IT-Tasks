@@ -1,8 +1,9 @@
-"""Local append-only JSON lines with an independently published SHA-256 tip."""
+"""Local append-only JSON lines with a sibling SHA-256 checkpoint and optional external anchor verification."""
 
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import time
@@ -114,7 +115,14 @@ def _open(directory, name, flags):
         raise
 
 
-def _scan(stream, after_seq):
+def _scan(stream, after_seq, limit, anchor_seq, anchor_hash):
+    if (anchor_seq is not None or anchor_hash is not None) and (
+        type(anchor_seq) is not int
+        or anchor_seq < 1
+        or type(anchor_hash) is not str
+        or not re.fullmatch("[0-9a-f]{64}", anchor_hash)
+    ):
+        raise AuditChainError("invalid audit anchor")
     seq, previous = 0, _ZERO
     records = []
     while line := stream.readline(_LIMIT + 1):
@@ -135,10 +143,16 @@ def _scan(stream, after_seq):
             raise AuditChainError("invalid audit chain")
         _validate_fields(row)
         previous = row["entry_hash"]
-        if after_seq is not None and seq > after_seq:
+        if seq == anchor_seq and previous != anchor_hash:
+            raise AuditChainError("audit anchor mismatch")
+        if after_seq is not None and seq > after_seq and len(records) < limit:
             records.append(row)
     if not seq:
         raise AuditChainError("empty audit ledger")
+    if anchor_seq is not None and anchor_seq > seq:
+        raise AuditChainError("audit anchor ahead of ledger tip")
+    if after_seq is not None and after_seq > seq:
+        raise AuditChainError("export cursor ahead of ledger tip")
     return {"seq": seq, "entry_hash": previous}, records
 
 
@@ -151,7 +165,15 @@ class _Ledger(NamedTuple):
 
 
 @contextmanager
-def _verified(ledger_path, *, writing=False, after_seq=None):
+def _verified(
+    ledger_path,
+    *,
+    writing=False,
+    after_seq=None,
+    limit=0,
+    anchor_seq=None,
+    anchor_hash=None,
+):
     """Hold the parent lock through verification, append and tip publication."""
     with _errors():
         path = Path(ledger_path)
@@ -175,7 +197,7 @@ def _verified(ledger_path, *, writing=False, after_seq=None):
                 raise AuditChainError("ledger missing behind checkpoint") from None
 
             with os.fdopen(fd, "rb") as stream:
-                tip, records = _scan(stream, after_seq)
+                tip, records = _scan(stream, after_seq, limit, anchor_seq, anchor_hash)
                 with os.fdopen(_open(directory, anchor, os.O_RDONLY), "rb") as check:
                     if check.read(_LIMIT + 1) != _encode(tip) + b"\n":
                         raise AuditChainError("audit checkpoint mismatch")
@@ -261,9 +283,11 @@ def append(ledger_path, event, actor, detail=None):
         return row
 
 
-def verify(ledger_path):
+def verify(ledger_path, *, anchor_seq=None, anchor_hash=None):
     """Return the verified sequence and entry hash."""
-    with _verified(ledger_path) as ledger:
+    with _verified(
+        ledger_path, anchor_seq=anchor_seq, anchor_hash=anchor_hash
+    ) as ledger:
         return ledger.tip
 
 
@@ -274,9 +298,19 @@ def checkpoint(ledger_path):
         return ledger.tip
 
 
-def export_since(ledger_path, after_seq=0):
-    """Return the requested suffix only after verifying the entire ledger."""
+def export_since(
+    ledger_path, after_seq=0, *, limit=1000, anchor_seq=None, anchor_hash=None
+):
+    """Return one page after the cursor only after verifying the entire ledger."""
     if type(after_seq) is not int or after_seq < 0:
         raise AuditChainError("invalid export sequence")
-    with _verified(ledger_path, after_seq=after_seq) as ledger:
+    if type(limit) is not int or not 1 <= limit <= 10_000:
+        raise AuditChainError("invalid export limit")
+    with _verified(
+        ledger_path,
+        after_seq=after_seq,
+        limit=limit,
+        anchor_seq=anchor_seq,
+        anchor_hash=anchor_hash,
+    ) as ledger:
         return ledger.records
