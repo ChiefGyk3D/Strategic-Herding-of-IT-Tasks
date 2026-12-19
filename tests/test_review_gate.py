@@ -325,7 +325,7 @@ class ReviewGateTests(unittest.TestCase):
                 self.check_hooks(make_repo(Path(directory)), client)
 
     def check_hooks(self, repo, client):
-        config = repo / "profile.json"
+        config = self.temporary_root() / "profile.json"
         config.write_text(
             json.dumps(
                 {
@@ -357,6 +357,12 @@ class ReviewGateTests(unittest.TestCase):
             for event in ("SessionStart", "PreToolUse", "Stop")
         )
         wrapped = shlex.split(hooks["PreToolUse"][0]["hooks"][0]["command"])
+        if client == "claude":
+            # The renderer targets a root-owned profile. Run the private fixture
+            # outside the checkout under the wrapper's user-owned policy.
+            option = wrapped.index("--config")
+            self.assertEqual(wrapped[option + 1], str(config))
+            wrapped[option] = "--user-config"
 
         self.assertNotIn("--broker", wrapped)
         self.assertEqual(
