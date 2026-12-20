@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import _bootstrap  # noqa: F401
 
-from shit.highwater import clamp
+from shit.highwater import _locked_parent, clamp
 
 
 class HighWater(unittest.TestCase):
@@ -120,6 +120,17 @@ class HighWater(unittest.TestCase):
         start = time.monotonic()
         self.assertEqual(self.update(6), 6)
         self.assertLess(time.monotonic() - start, 1)
+
+    def test_explicit_lock_timeout_retries_past_snapshot_deadline(self):
+        with (
+            patch("shit.highwater.time.monotonic", side_effect=[0, 0.5, 10]),
+            patch("shit.highwater.time.sleep") as sleep,
+            patch("shit.highwater.fcntl.flock", side_effect=BlockingIOError),
+            self.assertRaises(BlockingIOError),
+            _locked_parent(self.path, True, timeout=10),
+        ):
+            self.fail("busy directory lock was acquired")
+        sleep.assert_called_once()
 
     def test_failed_writes_clean_up(self):
         with patch("shit.highwater.os.link", side_effect=OSError):

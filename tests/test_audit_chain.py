@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 import _bootstrap  # noqa: F401
 
@@ -21,6 +22,79 @@ class AuditChain(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.ledger = Path(directory.name) / "audit.jsonl"
+        chain.init_ledger(self.ledger)
+
+    def test_explicit_init_and_reset(self):
+        checkpoint = Path(str(self.ledger) + ".checkpoint.json")
+        self.assertEqual(chain.verify(self.ledger), {"seq": 0, "entry_hash": "0" * 64})
+        trusted = self.append(1)
+        with self.assertRaises(chain.AuditChainError):
+            chain.init_ledger(self.ledger)
+        self.assertEqual(chain.verify(self.ledger)["seq"], 1)
+        self.ledger.unlink()
+        with self.assertRaises(chain.AuditChainError):
+            chain.init_ledger(self.ledger)
+        self.assertFalse(self.ledger.exists())
+        checkpoint.unlink()
+        with self.assertRaises(chain.AuditChainError):
+            self.append(2)
+        self.assertEqual(
+            self.command("append", "--event", "review", "--actor", "worker")[:2],
+            (2, ""),
+        )
+        self.assertFalse(self.ledger.exists())
+        self.assertFalse(checkpoint.exists())
+        code, out, err = self.command("init")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), chain.verify(self.ledger))
+        self.append(2)
+        with self.assertRaisesRegex(chain.AuditChainError, "anchor mismatch"):
+            chain.verify(self.ledger, anchor_seq=1, anchor_hash=trusted["entry_hash"])
+        checkpoint.unlink()
+        self.assertEqual(self.command("init")[:2], (2, ""))
+        self.assertFalse(checkpoint.exists())
+
+    def test_append_limits_before_serialization(self):
+        deep = []
+        for _ in range(40):
+            deep = [deep]
+        for value in (
+            "a" * 16385,
+            ["é" * 1024] * 9,
+            {str(i): i for i in range(1025)},
+            deep,
+            [None] * 20000,
+            1 << 100000,
+        ):
+            with (
+                mock.patch.object(chain, "_encode", side_effect=AssertionError),
+                self.assertRaises(chain.AuditChainError),
+            ):
+                chain.append(self.ledger, "review", "worker", {"v": value})
+        self.assertEqual(chain.verify(self.ledger)["seq"], 0)
+
+    def test_ledger_byte_budget(self):
+        self.append(1)
+        before = self.ledger.read_bytes()
+        with mock.patch.object(chain, "MAX_LEDGER_BYTES", len(before)):
+            self.assertEqual(chain.verify(self.ledger)["seq"], 1)
+            with self.assertRaises(chain.AuditChainError):
+                self.append(2)
+            self.assertEqual(self.ledger.read_bytes(), before)
+        with mock.patch.object(chain, "MAX_LEDGER_BYTES", len(before) - 1):
+            self.assert_corrupt(before)
+            self.assertEqual(self.command("export")[:2], (2, ""))
+
+    def test_export_byte_budget(self):
+        first = self.append(1)
+        size = self.ledger.stat().st_size
+        self.append(2)
+        with mock.patch.object(chain, "MAX_EXPORT_BYTES", size):
+            self.assertEqual(chain.export_since(self.ledger, limit=1), [first])
+            with self.assertRaises(chain.AuditChainError):
+                chain.export_since(self.ledger)
+            self.assertEqual(self.command("export")[:2], (2, ""))
+            self.assertEqual(chain.verify(self.ledger)["seq"], 2)
 
     def append(self, number):
         return chain.append(self.ledger, "review", "worker", {"number": number})
@@ -55,6 +129,7 @@ class AuditChain(unittest.TestCase):
         self.append(3)
         self.assertEqual(self.command("verify", *flags)[0], 0)
         other = self.ledger.with_name("other.jsonl")
+        chain.init_ledger(other)
         for number in (3, 4):
             chain.append(other, "review", "worker", {"number": number})
             for suffix in ("", ".checkpoint.json"):
@@ -259,7 +334,7 @@ class AuditChain(unittest.TestCase):
         self.assertTrue(err)
         self.assertNotIn("invalid-record", err)
 
-    def test_nested_invalid_detail_never_creates_a_ledger(self):
+    def test_nested_invalid_detail_never_changes_ledger(self):
         for value in (
             {"API_Key": 1},
             {"private-key": 1},
@@ -272,7 +347,7 @@ class AuditChain(unittest.TestCase):
         ):
             with self.assertRaises(chain.AuditChainError):
                 chain.append(self.ledger, "event", "actor", {"nested": [value]})
-        self.assertFalse(self.ledger.exists())
+        self.assertEqual(chain.verify(self.ledger)["seq"], 0)
 
     def test_checkpoint_mode_symlink_and_removal(self):
         self.append(1)

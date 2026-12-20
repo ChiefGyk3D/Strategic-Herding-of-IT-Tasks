@@ -11,6 +11,7 @@ def _parser():
     parser = _cli.SafeParser(prog="shit audit-chain", allow_abbrev=False)
     actions = parser.add_subparsers(dest="action", required=True)
     for name, help_text in (
+        ("init", "create a new empty ledger and checkpoint"),
         ("append", "add an event to the verified ledger"),
         ("verify", "check the full ledger and report its head"),
         ("checkpoint", "republish the verified checkpoint"),
@@ -54,6 +55,8 @@ def _parser():
 
 
 def _execute(args):
+    if args.action == "init":
+        return audit_chain.init_ledger(args.ledger)
     if args.action == "append":
         detail = (
             audit_chain.parse_detail(args.detail) if args.detail is not None else None
@@ -79,7 +82,12 @@ def main(argv=None, out=None, err=None):
         args = _parser().parse_args(argv)
         result = _execute(args)
         if args.json:
-            print(json.dumps(result, sort_keys=True), file=out)
+            print(
+                json.dumps(
+                    result, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+                ),
+                file=out,
+            )
         elif args.action == "export":
             for record in result:
                 print(
