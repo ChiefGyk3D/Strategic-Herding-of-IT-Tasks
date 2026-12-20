@@ -142,20 +142,14 @@ def _decode(raw, limit):
     raise KeyUxError("invalid data")
 
 
-def build_receipt_bytes(
-    request: ApprovalRequest, capability: KeyCapability, *, issued_at: int
-) -> bytes:
+def build_receipt_bytes(request: ApprovalRequest, *, issued_at: int) -> bytes:
     request.validate()
-    if (
-        not _timestamp(issued_at)
-        or not _timestamp(issued_at + request.ttl_seconds)
-        or capability.backend not in (_SSH, _PREVIEW)
-    ):
+    if not _timestamp(issued_at) or not _timestamp(issued_at + request.ttl_seconds):
         raise KeyUxError("invalid receipt")
     return _encode(
         dict(
             asdict(request),
-            backend=capability.backend,
+            backend=_SSH,
             issued_at=issued_at,
             expires_at=issued_at + request.ttl_seconds,
         )
@@ -173,7 +167,7 @@ def validate_receipt_bytes(
     request = ApprovalRequest(**{name: data[name] for name in names})
     request.validate()
     if (
-        data["backend"] not in (_SSH, _PREVIEW)
+        data["backend"] != _SSH
         or not _timestamp(data["issued_at"])
         or not _timestamp(data["expires_at"])
         or data["expires_at"] != data["issued_at"] + request.ttl_seconds
@@ -192,14 +186,7 @@ def validate_receipt_bytes(
 
 
 _HARDWARE_KEYS = {b"sk-ssh-ed25519@openssh.com", b"sk-ecdsa-sha2-nistp256@openssh.com"}
-_SOFTWARE_KEYS = {
-    b"ssh-ed25519",
-    b"ssh-rsa",
-    b"ecdsa-sha2-nistp256",
-    b"ecdsa-sha2-nistp384",
-    b"ecdsa-sha2-nistp521",
-}
-# Only quoted constraints are supported. Never authorize a CA, even in fallback mode.
+# Only quoted constraints are supported. Never authorize a CA.
 _OPTION = rb'(?i:namespaces|valid-after|valid-before)="[^"\\\x00-\x1f]+"'
 _SIGNER = re.compile(
     rb"[^, \t]+(?:,[^, \t]+)*[ \t]+"
@@ -208,25 +195,33 @@ _SIGNER = re.compile(
 )
 
 
-def validate_signers(raw: bytes, *, allow_software_key: bool = False) -> None:
+def hardware_key_blob(kind: bytes, encoded: bytes) -> bytes:
+    """Validate one OpenSSH public key and return its wire representation."""
+    if kind not in _HARDWARE_KEYS:
+        raise KeyUxError("invalid signing key")
+    try:
+        blob = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise KeyUxError("invalid signing key") from None
+    if not blob.startswith(len(kind).to_bytes(4, "big") + kind):
+        raise KeyUxError("invalid signing key")
+    return blob
+
+
+def validate_signers(raw: bytes) -> None:
     """Check every active line before OpenSSH verifies the key and constraints."""
-    allowed = _HARDWARE_KEYS | _SOFTWARE_KEYS if allow_software_key else _HARDWARE_KEYS
     active = False
     for line in raw.split(b"\n"):
         line = line.removesuffix(b"\r").strip(b" \t")
         if not line or line.startswith(b"#"):
             continue
         match = _SIGNER.fullmatch(line)
-        if not match or b"\0" in line or b"\r" in line or match["kind"] not in allowed:
+        if not match or b"\0" in line or b"\r" in line:
             raise KeyUxError("invalid allowed signers")
-        kind = match["kind"]
         try:
-            blob = base64.b64decode(match["blob"], validate=True)
-        except ValueError:
+            hardware_key_blob(match["kind"], match["blob"])
+        except KeyUxError:
             raise KeyUxError("invalid allowed signers") from None
-        # The wire-format algorithm must agree with the exact key field.
-        if not blob.startswith(len(kind).to_bytes(4, "big") + kind):
-            raise KeyUxError("invalid allowed signers")
         active = True
     if not active:
         raise KeyUxError("invalid allowed signers")

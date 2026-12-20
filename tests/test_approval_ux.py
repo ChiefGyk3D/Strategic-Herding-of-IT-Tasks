@@ -1,6 +1,7 @@
 """Approval prompts, receipts and a software-key check of the OpenSSH transport."""
 
 import base64
+import io
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
@@ -93,9 +95,7 @@ class PromptTests(unittest.TestCase):
 
 class ReceiptTests(unittest.TestCase):
     def setUp(self):
-        self.raw = ux.build_receipt_bytes(
-            request(), ux.select_backend("5.7.0"), issued_at=NOW
-        )
+        self.raw = ux.build_receipt_bytes(request(), issued_at=NOW)
 
     def validate(self, raw, **changes):
         args = {
@@ -125,6 +125,7 @@ class ReceiptTests(unittest.TestCase):
     def test_schema(self):
         for changes in (
             {"backend": "unsigned"},
+            {"backend": "ctap23_preview"},
             {"extra": 1},
             {"expires_at": NOW + 61},
             {"ttl_seconds": True},
@@ -276,12 +277,11 @@ class TrustTests(unittest.TestCase):
             runner._trusted_ssh_keygen()
         fallback.assert_not_called()
 
-    def test_software_key_requires_opt_in(self):
+    def test_software_key_refused(self):
         blob = base64.b64encode(
             b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20" + bytes(32)
         )
         key = b"user ssh-ed25519 " + blob
-        ux.validate_signers(key, allow_software_key=True)
         for entry in (key, key + b" sk-ssh-ed25519@openssh.com"):
             with self.assertRaises(ux.KeyUxError):
                 ux.validate_signers(entry)
@@ -345,16 +345,116 @@ def run_cli(*args):
     )
 
 
-def test_detect_json():
-    result = run_cli("detect", "--firmware", "5.8", "--json")
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["backend"] == "ctap23_preview"
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.receipt = self.root / "receipt"
+        binding = ["--action", "deploy", "--digest", DIGEST, "--scope", "staging"]
+        self.sign = [
+            "sign",
+            *binding,
+            "--target",
+            "release-12",
+            "--key",
+            str(self.root / "key"),
+            "--out",
+            str(self.receipt),
+            "--firmware",
+            "5.8",
+        ]
+        self.verify = [
+            "verify",
+            *binding,
+            "--receipt",
+            str(self.receipt),
+            "--sig",
+            str(self.receipt.with_suffix(".sig")),
+            "--allowed-signers",
+            str(self.root / "allowed"),
+            "--replay-dir",
+            str(self.root / "state"),
+            "--json",
+            "--principal",
+        ]
 
+    def test_detect_json(self):
+        result = run_cli("detect", "--firmware", "5.8", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["backend"], "ctap23_preview")
 
-@unittest.skipUnless(shutil.which("ssh-keygen"), "requires ssh-keygen")
-def test_openssh_round_trip(tmp_path):
-    with tempfile.TemporaryDirectory(dir=tmp_path) as directory:
-        root = Path(directory)
+    def test_no_software_flag(self):
+        result = run_cli(*self.verify, "reviewer", "--allow-software-key")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, "Invalid arguments. See --help.\n")
+
+    def test_software_key_refused_before_signing(self):
+        public = b"ssh-ed25519 " + base64.b64encode(
+            b"\0\0\0\x0bssh-ed25519" + bytes(36)
+        )
+        with (
+            patch.object(runner, "keygen", return_value=public) as keygen,
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(runner.main(self.sign), 2)
+        keygen.assert_called_once_with("public", b"", "-f", self.root / "key")
+        self.assertFalse(self.receipt.exists())
+        self.assertFalse(self.receipt.with_suffix(".sig").exists())
+
+    def test_verify_refuses_software_policy_before_keygen(self):
+        blob = base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(32))
+        self.receipt.write_bytes(ux.build_receipt_bytes(request(), issued_at=NOW))
+        self.receipt.with_suffix(".sig").write_bytes(b"signature")
+        with (
+            patch.object(runner.time, "time", return_value=NOW),
+            patch.object(
+                ux, "read_signers", return_value=b"reviewer ssh-ed25519 " + blob
+            ),
+            patch.object(runner, "keygen") as keygen,
+            redirect_stderr(io.StringIO()) as err,
+        ):
+            self.assertEqual(runner.main([*self.verify, "reviewer"]), 2)
+        self.assertEqual(json.loads(err.getvalue())["error"], "invalid allowed signers")
+        keygen.assert_not_called()
+        self.assertFalse((self.root / "state").exists())
+
+    def test_sign_uses_openssh_despite_preview_hint(self):
+        kind = b"sk-ssh-ed25519@openssh.com"
+        blob = len(kind).to_bytes(4, "big") + kind + b"payload"
+        public = kind + b" " + base64.b64encode(blob)
+        header = b"SSHSIG\0\0\0\1" + len(blob).to_bytes(4, "big")
+        for returned in (blob, bytes(len(blob))):
+            signature = (
+                b"-----BEGIN SSH SIGNATURE-----\n"
+                + base64.b64encode(header + returned)
+                + b"\n-----END SSH SIGNATURE-----\n"
+            )
+            with (
+                patch.object(
+                    runner, "keygen", side_effect=[public, signature]
+                ) as keygen,
+                redirect_stdout(io.StringIO()) as output,
+                redirect_stderr(io.StringIO()),
+            ):
+                code = runner.main(self.sign)
+            if returned == blob:
+                self.assertEqual(code, 0)
+                raw = self.receipt.read_bytes()
+                self.assertEqual(json.loads(raw)["backend"], "fido2_ssh_keygen")
+                self.assertEqual(keygen.call_args.args[:2], ("sign", raw))
+                self.assertIn("FIDO2 ssh-keygen", output.getvalue())
+                self.receipt.unlink()
+                self.receipt.with_suffix(".sig").unlink()
+            else:
+                self.assertEqual(code, 2)
+                self.assertFalse(self.receipt.exists())
+                self.assertFalse(self.receipt.with_suffix(".sig").exists())
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "requires ssh-keygen")
+    def test_openssh_round_trip(self):
+        root = self.root
         key = root / "key"
         subprocess.run(
             [
@@ -374,30 +474,32 @@ def test_openssh_round_trip(tmp_path):
         )
         allowed = root / "allowed"
         allowed.touch(mode=0o600)
-        receipt = root / "receipt"
-        binding = ["--action", "deploy", "--digest", DIGEST, "--scope", "staging"]
-        signed = run_cli(
-            "sign", *binding, "--target", "release-12", "--key", key, "--out", receipt
-        )
+        receipt = self.receipt
+        refusal = run_cli(*self.sign)
+        self.assertEqual(refusal.returncode, 2)
+        self.assertIn("invalid signing key", refusal.stderr)
+        self.assertFalse(receipt.exists())
+        self.assertFalse(receipt.with_suffix(".sig").exists())
+
+        # Exercise real OpenSSH without a security key only inside this test.
+        def transport(*args):
+            with (
+                patch.object(ux, "_HARDWARE_KEYS", {b"ssh-ed25519"}),
+                redirect_stdout(io.StringIO()) as out,
+                redirect_stderr(io.StringIO()) as err,
+            ):
+                code = runner.main(args)
+            return subprocess.CompletedProcess(
+                args, code, out.getvalue(), err.getvalue()
+            )
+
+        signed = transport(*self.sign)
         assert signed.returncode == 0, signed.stderr
         assert len(signed.stdout.splitlines()) == 2
         signature = receipt.with_suffix(".sig")
         for path in (receipt, signature):
             assert stat.S_IMODE(path.stat().st_mode) == 0o600
-        verify = [
-            "verify",
-            *binding,
-            "--receipt",
-            receipt,
-            "--sig",
-            signature,
-            "--allowed-signers",
-            allowed,
-            "--replay-dir",
-            root / "state",
-            "--json",
-            "--principal",
-        ]
+        verify = self.verify
         public = key.with_suffix(".pub").read_text().strip()
         for entry in (
             public,
@@ -408,19 +510,18 @@ def test_openssh_round_trip(tmp_path):
             refusal = run_cli(*verify, "reviewer")
             assert refusal.returncode == 2
             assert json.loads(refusal.stderr)["error"] == "invalid allowed signers"
-        verify.insert(1, "--allow-software-key")
-        assert run_cli(*verify, "reviewer").returncode == 2
+        assert transport(*verify, "reviewer").returncode == 2
         allowed.write_text("reviewer " + public + "\n")
-        refused = run_cli(*verify, "other")
+        refused = transport(*verify, "other")
         assert refused.returncode == 2
         original = receipt.read_bytes()
         receipt.write_bytes(original.replace(b"release-12", b"release-13"))
-        assert run_cli(*verify, "reviewer").returncode == 2
+        assert transport(*verify, "reviewer").returncode == 2
         receipt.write_bytes(original)
-        accepted = run_cli(*verify, "reviewer")
+        accepted = transport(*verify, "reviewer")
         assert accepted.returncode == 0, accepted.stderr
         assert json.loads(accepted.stdout)["verified"] is True
         assert stat.S_IMODE((root / "state").stat().st_mode) == 0o700
-        replay = run_cli(*verify, "reviewer")
+        replay = transport(*verify, "reviewer")
         assert replay.returncode == 2
         assert json.loads(replay.stderr)["error"] == "receipt already used"

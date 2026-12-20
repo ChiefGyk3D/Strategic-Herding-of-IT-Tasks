@@ -5,6 +5,7 @@ Firmware is an operator hint. Only the OpenSSH signature is verified here.
 """
 
 import argparse
+import base64
 import json
 import os
 import secrets
@@ -55,11 +56,6 @@ def parse_args(argv):
             for option in ("receipt", "sig", "allowed-signers", "replay-dir"):
                 command.add_argument("--" + option, type=Path, required=True)
             command.add_argument("--principal", required=True)
-            command.add_argument(
-                "--allow-software-key",
-                action="store_true",
-                help="Allow software signing keys for tests or fallback use",
-            )
     return parser.parse_args(argv)
 
 
@@ -91,13 +87,18 @@ def _trusted_ssh_keygen():
 
 
 def keygen(operation, raw, *options):
+    args = (
+        ["-y", *options]
+        if operation == "public"
+        else ["-Y", operation, *options, "-n", NAMESPACE]
+    )
     # Supply the exact bytes via stdin. OpenSSH handles PIN entry on the terminal.
     binary = _trusted_ssh_keygen()
     # Verified system ssh-keygen binary, explicit argv list, shell=False, fixed minimal env.
     return subprocess.run(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-        [binary, "-Y", operation, *options, "-n", NAMESPACE],
+        [binary, *args],
         input=raw,
-        stdout=subprocess.PIPE if operation == "sign" else subprocess.DEVNULL,
+        stdout=subprocess.PIPE if operation != "verify" else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         env={"LC_ALL": "C"},
         timeout=TIMEOUT,
@@ -118,15 +119,30 @@ def new_output(path):
         raise
 
 
-def sign(args, request, capability):
-    raw = ux.build_receipt_bytes(request, capability, issued_at=int(time.time()))
+def sign(args, request):
+    raw = ux.build_receipt_bytes(request, issued_at=int(time.time()))
+    public = keygen("public", b"", "-f", args.key)
+    parts = public.split(maxsplit=2)
+    if len(public.splitlines()) != 1 or len(parts) < 2:
+        raise ux.KeyUxError("invalid signing key")
+    blob = ux.hardware_key_blob(parts[0], parts[1])
     with (
         new_output(args.out) as receipt,
         new_output(Path(str(args.out) + ".sig")) as signature,
     ):
         signed = keygen("sign", raw, "-f", args.key)
-        if not signed:
-            raise ValueError
+        # Bind the returned SSHSIG v1 public key to the checked key even if
+        # the signing path changed between OpenSSH invocations.
+        lines = signed.splitlines()
+        if (
+            len(lines) < 3
+            or lines[0] != b"-----BEGIN SSH SIGNATURE-----"
+            or lines[-1] != b"-----END SSH SIGNATURE-----"
+            or not base64.b64decode(b"".join(lines[1:-1]), validate=True).startswith(
+                b"SSHSIG\x00\x00\x00\x01" + len(blob).to_bytes(4, "big") + blob
+            )
+        ):
+            raise ux.KeyUxError("unexpected signing key")
         receipt.write(raw)
         receipt.flush()
         signature.write(signed)
@@ -147,7 +163,7 @@ def verify(args):
         raise ValueError
     sig_bytes = read_bounded(args.sig, 16384, base=args.sig.absolute().parent)
     signers_bytes = ux.read_signers(args.allowed_signers)
-    ux.validate_signers(signers_bytes, allow_software_key=args.allow_software_key)
+    ux.validate_signers(signers_bytes)
     with tempfile.TemporaryDirectory() as folder:
         # tempfile.TemporaryDirectory creates mode 0700 atomically via mkdtemp.
         pinned_sig = Path(folder) / "receipt.sig"
@@ -180,7 +196,9 @@ def main(argv=None):
         if args.command == "verify":
             verify(args)
             return 0
-        capability = ux.select_backend(args.firmware)
+        capability = ux.select_backend(
+            args.firmware, prefer_ctap23=args.command != "sign"
+        )
         if args.command == "detect":
             print(
                 json.dumps(asdict(capability), sort_keys=True)
@@ -202,7 +220,7 @@ def main(argv=None):
             flush=True,
         )
         if args.command == "sign":
-            sign(args, request, capability)
+            sign(args, request)
         return 0
     except ux.KeyUxError as exc:
         reason = exc.reason
