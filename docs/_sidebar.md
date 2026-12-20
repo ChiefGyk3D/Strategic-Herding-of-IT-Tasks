@@ -32,6 +32,7 @@
 - [Review threads](threads.md)
 - [Yardstick](yardstick.md)
 - [Configuration](config.md)
+- [System policy](system-policy.md)
 - [Secrets backends](secrets-backends.md)
 - [Exit codes](exit-codes.md)
 
@@ -82,3 +83,4 @@
 
 
 - [Approval tier record](approval.md)
+- [Key approval UX](key-approval-ux.md)
