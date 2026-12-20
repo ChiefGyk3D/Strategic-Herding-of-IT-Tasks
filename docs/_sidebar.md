@@ -68,6 +68,7 @@
 - [Fail-closed hook wrapper](failclosed.md)
 - [Pre-PR review gate](review-gate.md)
 - [Podman isolation](podman-isolation.md)
+- [Pre-clone guard](clone-guard.md)
 
 - [Pace guard](pace-guard.md)
 
