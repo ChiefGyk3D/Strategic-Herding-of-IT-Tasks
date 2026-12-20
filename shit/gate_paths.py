@@ -44,7 +44,7 @@ def root_identity(root):
         os.close(fd)
 
 
-def open_directory(absolute):
+def open_directory(absolute, *, outside_checkout=False):
     """Open an absolute directory path component by component with no symlink anywhere on it."""
     if type(absolute) is not str or not absolute.startswith("/"):
         raise PathError("bad-directory")
@@ -53,7 +53,16 @@ def open_directory(absolute):
         raise PathError("bad-directory")
     cur = os.open("/", _DIR & ~os.O_NOFOLLOW)
     try:
-        for part in names:
+        for part in [*names, None]:
+            if outside_checkout:
+                try:
+                    os.stat(".git", dir_fd=cur, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise OSError("record path inside checkout")
+            if part is None:
+                break
             nxt = os.open(part, _DIR, dir_fd=cur)
             os.close(cur)
             cur = nxt

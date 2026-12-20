@@ -10,7 +10,10 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 from unittest import mock
 
-import _bootstrap  # noqa: F401
+if __package__:
+    from . import _bootstrap
+else:
+    import _bootstrap  # noqa: F401
 
 from shit import cli
 from shit import system_policy as policy

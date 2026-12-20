@@ -40,6 +40,7 @@
 
 - [Store](store.md)
 - [Persisted data](persisted-data.md)
+- [Memory](memory.md)
 - [Task lifecycle](lifecycle.md)
 - [Schemas](schemas.md)
 - [Queue](queue.md)
@@ -50,6 +51,7 @@
 
 - [Local models](local-models.md)
 - [Routing](routing.md)
+- [Multi-pool load balancing](pool-balance.md)
 - [Adapters](adapters.md)
 - [Reviewer tiers](reviewer-tiers.md)
 - [Model-output validation](model-output-validation.md)
@@ -57,11 +59,14 @@
 
 **Security**
 
+- [Multi-framework review](multi-framework-review.md)
 - [Threat model](threat-model.md)
 - [Threat model diagrams](threat-model-diagram.md)
 - [Hostile fixtures](hostile-fixtures.md)
 - [Hostile revert proofs](hostile-revert-proofs.md)
 - [Fail-closed hook wrapper](failclosed.md)
+- [Pre-PR review gate](review-gate.md)
+- [Podman isolation](podman-isolation.md)
 
 - [Pace guard](pace-guard.md)
 
