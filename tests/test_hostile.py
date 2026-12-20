@@ -1337,6 +1337,7 @@ class NetworkDenial(unittest.TestCase):
             "failclosed_run.py": "runs a configured guard hook fail-closed",
             "review_gate_run.py": "runs the pre-PR adversarial review gate hook",
             "podman_run.py": "runs a Tier-2 worker inside a verified rootless Podman container",
+            "key_ux_run.py": "signs and verifies approval receipts with ssh-keygen",
         }
         for path in sorted((ROOT / "scripts").glob("*.py")):
             if process_launch_uses(path.read_text()):
