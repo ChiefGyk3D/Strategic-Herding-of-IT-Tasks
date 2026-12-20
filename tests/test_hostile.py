@@ -1335,6 +1335,8 @@ class NetworkDenial(unittest.TestCase):
             "merge_watch.py": "runs a configured forge adapter",
             "gh_adapter.py": "runs the GitHub CLI for the merge watcher",
             "failclosed_run.py": "runs a configured guard hook fail-closed",
+            "review_gate_run.py": "runs the pre-PR adversarial review gate hook",
+            "podman_run.py": "runs a Tier-2 worker inside a verified rootless Podman container",
         }
         for path in sorted((ROOT / "scripts").glob("*.py")):
             if process_launch_uses(path.read_text()):

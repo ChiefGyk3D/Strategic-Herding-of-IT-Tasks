@@ -17,8 +17,12 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [FAQ](faq.md): common questions and errors.
 - [Task lifecycle](lifecycle.md): states and the legal moves between them.
 - [Exit codes](exit-codes.md): what each code means.
+- [Multi-framework review](multi-framework-review.md) explains which frameworks apply to a change and how to document coverage.
 - [Threat model](threat-model.md): boundaries and residual risks.
+- [Pre-PR review gate](review-gate.md): enforce adversarial review evidence before PR creation.
 
 The optional [pace guard](pace-guard.md) provides advisory dispatch warnings.
+
+[Multi-pool load balancing](pool-balance.md) uses weekly usage and five-hour headroom to recommend a worker pool.
 
 - [Approval tier record](approval.md)
