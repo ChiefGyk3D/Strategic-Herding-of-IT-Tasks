@@ -56,7 +56,13 @@ The [`run` command](docs/run.md) exports an adapter plan for a launcher you cont
 
 ## Reviewer providers and tiers
 
+The [multi-framework review guide](docs/multi-framework-review.md) explains how changed paths determine which security frameworks apply and how reviewers document coverage.
+
 The proposed provider-neutral reviewer policy, required cyber-program tier for security review, availability probes, adversarial quorum and fail-closed reporting are described in [docs/reviewer-tiers.md](docs/reviewer-tiers.md). This is a design note. Tier confinement and refusal in the routing resolver exist today; the quorum, probes and report table are not implemented.
+
+## Worker pools
+
+See [multi-pool load balancing](docs/pool-balance.md) for how to configure weekly usage thresholds and five-hour headroom.
 
 ## Wiki
 
@@ -81,4 +87,5 @@ The optional [merge watcher](docs/merge-watch.md) runs outside the package throu
 See the [gate workflow grammar design](docs/design/gate-workflow-grammar.md) and [setup-line attestation](docs/design/gate-workflow-grammar.md#setup-line-attestation-and-refusal).
 
 Install the optional [repository privacy hook](docs/hooks.md) with `shit init --hooks`, and wrap guard hooks under fail-open AI clients with the [fail-closed hook wrapper](docs/failclosed.md).
+Use the [pre-PR review gate](docs/review-gate.md) to check adversarial review evidence before opening a pull request.
 Check local readiness with [doctor](docs/doctor.md).

@@ -9,7 +9,7 @@ and strict fail-closed verdicts for built-in and user-configured client protocol
 Usage:
     python3 scripts/failclosed_run.py --client codex [--timeout SECONDS] [--silent-allow] -- <guard argv...>
     python3 scripts/failclosed_run.py --client antigravity [--timeout SECONDS] [--silent-allow] -- <guard argv...>
-    python3 scripts/failclosed_run.py --config failclosed.toml --client <name> [--deny-protocol PROTO] [-- <guard argv...>]
+    python3 scripts/failclosed_run.py --config /etc/shit/failclosed.toml --client <name> [--deny-protocol PROTO] [-- <guard argv...>]
 """
 
 from __future__ import annotations
@@ -83,7 +83,7 @@ def _emergency_detect_protocol(argv: list[str]) -> str:
             i += 1
             continue
         if (
-            word in ("--config", "--timeout")
+            word in ("--config", "--user-config", "--timeout")
             and i + 1 < limit
             and not argv[i + 1].startswith("-")
         ):
@@ -447,9 +447,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             sigterm_installed = True
         except ValueError:
             sigterm_installed = False
-        config_path = failclosed.extract_config_path(raw_argv)
+        config_path, user_owned = failclosed.extract_config_source(raw_argv)
         if config_path is not None:
-            cfg = failclosed.load_config(config_path)
+            cfg = failclosed.load_config(config_path, allow_user_owned=user_owned)
             profile = failclosed.detect_client_profile(raw_argv, cfg.clients)
         else:
             cfg = failclosed.default_config()
