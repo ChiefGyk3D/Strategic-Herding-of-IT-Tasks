@@ -2,9 +2,12 @@
 
 import json
 import sys
+from contextlib import suppress
 
 from . import _cli, mem
 from .errors import OK, USAGE, ShitError
+
+PUBLISHED_UNCERTAIN = 3
 
 
 def build_parser():
@@ -80,17 +83,42 @@ def _render(result, as_json):
     return "\n".join(lines)
 
 
-def main(argv=None):
+def _emit(message, stream):
     try:
-        args = build_parser().parse_args(argv)
-        print(_render(_dispatch(args), args.json))
-        return OK
-    except SystemExit as exc:  # --help
-        return exc.code
-    except ShitError:
-        print("shit mem: usage error. See 'shit mem --help'.", file=sys.stderr)
-    except mem.MemIntegrityError:
-        print("shit mem: cannot verify memory integrity", file=sys.stderr)
-    except (ValueError, OSError, OverflowError):
-        print("shit mem: memory operation failed", file=sys.stderr)
-    return USAGE
+        print(message, file=stream, flush=True)
+    except OSError:
+        # A second failed flush at interpreter shutdown overrides the exit code.
+        if stream is sys.__stdout__ or stream is sys.__stderr__:
+            with suppress(OSError):
+                stream.close()
+        raise
+
+
+def main(argv=None):
+    with mem.track_publication() as publication:
+        try:
+            args = build_parser().parse_args(argv)
+            _emit(_render(_dispatch(args), args.json), sys.stdout)
+            return OK
+        except BaseException as exc:
+            # Even an interrupt during close or output can follow a visible write.
+            if publication.published:
+                with suppress(BaseException):
+                    _emit(
+                        "shit mem: change published, output or durability uncertain. Please do not retry.",
+                        sys.stderr,
+                    )
+                return PUBLISHED_UNCERTAIN
+            if isinstance(exc, SystemExit):  # --help
+                return exc.code
+            if isinstance(exc, ShitError):
+                message = "shit mem: usage error. See 'shit mem --help'."
+            elif isinstance(exc, mem.MemIntegrityError):
+                message = "shit mem: cannot verify memory integrity"
+            elif isinstance(exc, (ValueError, OSError, OverflowError)):
+                message = "shit mem: memory operation failed"
+            else:
+                raise
+        with suppress(OSError, ValueError):
+            _emit(message, sys.stderr)
+        return USAGE
