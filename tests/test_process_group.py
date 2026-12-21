@@ -25,6 +25,21 @@ class ProcessGroupTests(unittest.TestCase):
         group.wait_unreaped(proc, 2)
         return proc
 
+    def unreserved_exited_child(self):
+        proc = subprocess.Popen(["/bin/false"], start_new_session=True)
+        deadline = time.monotonic() + 2
+        while (
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None
+        ):
+            if time.monotonic() >= deadline:
+                proc.kill()
+                proc.wait(timeout=2)
+                self.fail("child did not exit in time")
+            time.sleep(0.01)
+        group.manage(proc)
+        self.addCleanup(group.kill_and_reap, proc)
+        return proc
+
     def test_managed_process_rejects_direct_wait_poll_and_communicate(self):
         proc = group.manage(
             subprocess.Popen(
@@ -43,22 +58,98 @@ class ProcessGroupTests(unittest.TestCase):
         self.assertEqual(proc.poll(), proc.returncode)
         self.assertEqual(proc.wait(timeout=1), proc.returncode)
 
+    def test_unbound_internal_poll_and_wait_blocked_by_managed_lock(self):
+        proc = self.unreserved_exited_child()
+        with ThreadPoolExecutor(1) as pool:
+            with self.assertRaises(RuntimeError):
+                pool.submit(subprocess.Popen._internal_poll, proc).result(2)
+            with self.assertRaises(RuntimeError):
+                pool.submit(subprocess.Popen._wait, proc, 0.05).result(2)
+            with self.assertRaises(RuntimeError):
+                pool.submit(subprocess.Popen.poll, proc).result(2)
+            with self.assertRaises(RuntimeError):
+                pool.submit(subprocess.Popen.wait, proc, timeout=0.05).result(2)
+        self.assertIsNone(proc.returncode)
+        with patch("os.killpg", wraps=os.killpg) as killpg:
+            group.kill_and_reap(proc, timeout=2)
+            killpg.assert_called_once_with(proc.pid, signal.SIGKILL)
+        self.assertEqual(proc.returncode, 1)
+
+    def test_wait_unreaped_holds_reservation_through_kill_and_reap(self):
+        proc = subprocess.Popen(["/bin/false"], start_new_session=True)
+        raw_lock = proc._waitpid_lock
+        group.manage(proc)
+        self.addCleanup(group.kill_and_reap, proc)
+
+        group.wait_unreaped(proc, 2)
+        # Reservation stays continuously held after wait_unreaped() returns.
+        self.assertTrue(raw_lock.locked())
+
+        # Even if a caller bypassed _ManagedWaitLock using the raw lock during
+        # the gap before kill_and_reap(), unbound _internal_poll/_wait cannot reap.
+        managed_lock = proc._waitpid_lock
+        proc._waitpid_lock = raw_lock
+        try:
+            with ThreadPoolExecutor(1) as pool:
+                self.assertIsNone(
+                    pool.submit(subprocess.Popen._internal_poll, proc).result(2)
+                )
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    pool.submit(subprocess.Popen._wait, proc, 0.05).result(2)
+            self.assertIsNone(proc.returncode)
+        finally:
+            proc._waitpid_lock = managed_lock
+
+        observed_locked = []
+        real_killpg = os.killpg
+
+        def check_still_reserved(pid, sig):
+            observed_locked.append(raw_lock.locked())
+            return real_killpg(pid, sig)
+
+        with patch("os.killpg", side_effect=check_still_reserved) as killpg:
+            group.kill_and_reap(proc, timeout=2)
+            killpg.assert_called_once_with(proc.pid, signal.SIGKILL)
+        self.assertEqual(observed_locked, [True])
+        self.assertFalse(raw_lock.locked())
+        self.assertEqual(proc.returncode, 1)
+
+    def test_already_reaped_process_fails_closed(self):
+        reaped = subprocess.Popen(["/bin/true"], start_new_session=True)
+        reaped.wait(timeout=2)
+        with self.assertRaises(RuntimeError):
+            group.manage(reaped)
+        with patch("os.killpg") as killpg, self.assertRaises(RuntimeError):
+            group.kill_and_reap(reaped)
+            killpg.assert_not_called()
+
+        # If returncode is forced non-None after manage() without cleanup,
+        # kill_and_reap() must fail closed instead of silently succeeding.
+        proc = self.unreserved_exited_child()
+        os.waitpid(proc.pid, 0)
+        proc.returncode = 0
+        with patch("os.killpg") as killpg, self.assertRaises(RuntimeError):
+            group.kill_and_reap(proc, timeout=2)
+        killpg.assert_not_called()
+        self.assertEqual(proc.returncode, 1)
+        # Mark missing so addCleanup does not re-raise on the synthetic tamper.
+        proc._process_group_state.leader_missing = True
+
     def test_unbound_wait_and_poll_cannot_reap_during_signal(self):
         for fallback in (False, True):
             with self.subTest(fallback=fallback), ThreadPoolExecutor(1) as pool:
                 proc = self.exited_child()
+                raw_lock = proc._process_group_state.raw_waitpid_lock
 
-                def check_reserved(*args, proc=proc):
+                def check_reserved(*args, proc=proc, raw_lock=raw_lock):
+                    self.assertTrue(raw_lock.locked())
                     with self.assertRaises(RuntimeError):
                         pool.submit(subprocess.Popen.poll, proc).result(2)
                     with self.assertRaises(RuntimeError):
                         pool.submit(subprocess.Popen.wait, proc, timeout=0.05).result(2)
-                    # Defense in depth: even raw Popen private methods cannot
-                    # reap while _waitpid_lock is reserved for signaling.
-                    self.assertIsNone(
+                    with self.assertRaises(RuntimeError):
                         pool.submit(subprocess.Popen._internal_poll, proc).result(2)
-                    )
-                    with self.assertRaises(subprocess.TimeoutExpired):
+                    with self.assertRaises(RuntimeError):
                         pool.submit(subprocess.Popen._wait, proc, 0.05).result(2)
 
                 with (
@@ -79,11 +170,12 @@ class ProcessGroupTests(unittest.TestCase):
     def test_transient_waitpid_lock_contention_does_not_fail_wait_or_leader_check(
         self,
     ):
-        proc = self.exited_child()
+        proc = self.unreserved_exited_child()
+        raw_lock = proc._process_group_state.raw_waitpid_lock
         locked = threading.Event()
 
         def hold_briefly():
-            with proc._waitpid_lock:
+            with raw_lock:
                 locked.set()
                 time.sleep(0.05)
 
@@ -99,22 +191,34 @@ class ProcessGroupTests(unittest.TestCase):
             self.assertTrue(locked.wait(2))
             group.wait_unreaped(proc, timeout=1.0)
             holder.result(2)
-
-        locked.clear()
-        with ThreadPoolExecutor(1) as pool:
-            holder = pool.submit(hold_briefly)
-            self.assertTrue(locked.wait(2))
-            group.kill_and_reap(proc, timeout=1.0)
-            holder.result(2)
+        self.assertTrue(raw_lock.locked())
+        group.kill_and_reap(proc, timeout=1.0)
         self.assertEqual(proc.returncode, 1)
 
+        proc2 = self.unreserved_exited_child()
+        raw_lock2 = proc2._process_group_state.raw_waitpid_lock
+        locked.clear()
+
+        def hold_briefly_2():
+            with raw_lock2:
+                locked.set()
+                time.sleep(0.05)
+
+        with ThreadPoolExecutor(1) as pool:
+            holder = pool.submit(hold_briefly_2)
+            self.assertTrue(locked.wait(2))
+            group.kill_and_reap(proc2, timeout=1.0)
+            holder.result(2)
+        self.assertEqual(proc2.returncode, 1)
+
     def test_sustained_waitpid_lock_contention_times_out_without_signaling(self):
-        proc = self.exited_child()
+        proc = self.unreserved_exited_child()
+        raw_lock = proc._process_group_state.raw_waitpid_lock
         locked = threading.Event()
         release = threading.Event()
 
         def hold_until_released():
-            with proc._waitpid_lock:
+            with raw_lock:
                 locked.set()
                 self.assertTrue(release.wait(3))
 
@@ -136,7 +240,7 @@ class ProcessGroupTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
 
     def test_wait_unreaped_serializes_check_with_cleanup(self):
-        proc = self.exited_child()
+        proc = self.unreserved_exited_child()
         entered = threading.Event()
         release = threading.Event()
         started = threading.Event()
@@ -233,6 +337,10 @@ class ProcessGroupTests(unittest.TestCase):
             (-0.01, ValueError),
             (float("nan"), ValueError),
             (float("inf"), ValueError),
+            (10**1000, ValueError),
+            (-(10**1000), ValueError),
+            (1e308, ValueError),
+            (threading.TIMEOUT_MAX + 1.0, ValueError),
             (True, TypeError),
             ("1", TypeError),
         ):

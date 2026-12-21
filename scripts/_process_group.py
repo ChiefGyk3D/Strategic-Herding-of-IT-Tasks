@@ -18,12 +18,59 @@ _DIRECT_WAIT_MSG = (
 
 
 class _GroupState:
-    __slots__ = ("lock", "reap_tid", "signaling_tid")
+    __slots__ = (
+        "cleanup_done",
+        "leader_missing",
+        "lock",
+        "raw_waitpid_lock",
+        "reap_tid",
+        "reserved",
+        "signaling_tid",
+    )
 
-    def __init__(self) -> None:
+    def __init__(self, raw_waitpid_lock) -> None:
         self.lock = threading.Lock()
+        self.raw_waitpid_lock = raw_waitpid_lock
+        self.reserved = False
+        self.cleanup_done = False
+        self.leader_missing = False
         self.reap_tid: int | None = None
         self.signaling_tid: int | None = None
+
+
+class _ManagedWaitLock:
+    """Proxy for Popen._waitpid_lock that blocks unbound Popen._internal_poll/_wait."""
+
+    __slots__ = ("_proc", "_raw", "_state")
+
+    def __init__(self, proc, raw, state: _GroupState) -> None:
+        self._proc = proc
+        self._raw = raw
+        self._state = state
+
+    def _check_access(self) -> None:
+        if (
+            self._proc.returncode is None
+            and self._state.reap_tid != threading.get_ident()
+        ):
+            raise RuntimeError(_DIRECT_WAIT_MSG)
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        self._check_access()
+        return self._raw.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._raw.release()
+
+    def locked(self) -> bool:
+        return self._raw.locked()
+
+    def __enter__(self) -> bool:
+        self._check_access()
+        return self._raw.__enter__()
+
+    def __exit__(self, *args) -> None:
+        self._raw.__exit__(*args)
 
 
 def prepare_sigchld() -> None:
@@ -48,9 +95,18 @@ def prepare_sigchld() -> None:
 def _validate_timeout(timeout: float) -> float:
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
         raise TypeError("timeout must be a finite non-negative number")
-    if not math.isfinite(timeout) or timeout < 0:
+    try:
+        value = float(timeout)
+    except OverflowError:
+        raise ValueError("timeout must be a finite non-negative number") from None
+    if (
+        not math.isfinite(value)
+        or value < 0
+        or value > threading.TIMEOUT_MAX
+        or not math.isfinite(time.monotonic() + value)
+    ):
         raise ValueError("timeout must be a finite non-negative number")
-    return float(timeout)
+    return value
 
 
 def _valid_pid(proc) -> int:
@@ -73,8 +129,14 @@ def manage(proc):
         state = getattr(proc, "_process_group_state", None)
         if state is not None:
             return proc
-        state = _GroupState()
+        if proc.returncode is not None:
+            raise RuntimeError("cannot manage an already-reaped process")
+        raw_lock = getattr(proc, "_waitpid_lock", None)
+        if raw_lock is None:
+            raise RuntimeError("process does not expose _waitpid_lock")
+        state = _GroupState(raw_lock)
         proc._process_group_state = state
+        proc._waitpid_lock = _ManagedWaitLock(proc, raw_lock, state)
 
         raw_wait = getattr(proc, "wait", None)
         if callable(raw_wait):
@@ -143,32 +205,16 @@ def _state(proc) -> _GroupState:
 
 
 @contextmanager
-def _reserve(proc, timeout: float):
-    # Share Popen's POSIX waitpid lock until signaling is complete so even an
-    # unbound Popen.wait/poll cannot reap the leader before killpg().
-    lock = getattr(proc, "_waitpid_lock", None)
-    if lock is None:
-        raise RuntimeError("process does not expose _waitpid_lock")
-    if not lock.acquire(timeout=timeout):
+def _reserve_raw(state: _GroupState, timeout: float):
+    if not state.raw_waitpid_lock.acquire(timeout=timeout):
         raise TimeoutError("child wait lock is busy")
     try:
         yield
     finally:
-        lock.release()
+        state.raw_waitpid_lock.release()
 
 
-@contextmanager
-def _lock_both(proc, state: _GroupState, deadline: float):
-    if not state.lock.acquire(timeout=_remaining(deadline)):
-        raise TimeoutError("process group lock is busy")
-    try:
-        with _reserve(proc, _remaining(deadline)):
-            yield
-    finally:
-        state.lock.release()
-
-
-def _leader_exited(proc) -> bool:
+def _leader_exited(proc, state: _GroupState) -> bool:
     if proc.returncode is not None:
         return True
     pid = _valid_pid(proc)
@@ -179,6 +225,7 @@ def _leader_exited(proc) -> bool:
         # No PID reservation or reliable status remains. Never signal or
         # let a later Popen.wait() turn the missing status into success.
         proc.returncode = 1
+        state.leader_missing = True
         return True
 
 
@@ -187,19 +234,44 @@ def leader_exited(proc, timeout: float = 1.0) -> bool:
     timeout = _validate_timeout(timeout)
     state = _state(proc)
     deadline = time.monotonic() + timeout
-    with _lock_both(proc, state, deadline):
-        return _leader_exited(proc)
+    if not state.lock.acquire(timeout=_remaining(deadline)):
+        raise TimeoutError("process group lock is busy")
+    try:
+        if state.reserved:
+            return _leader_exited(proc, state)
+        with _reserve_raw(state, _remaining(deadline)):
+            return _leader_exited(proc, state)
+    finally:
+        state.lock.release()
 
 
 def wait_unreaped(proc, timeout: float) -> None:
-    """Leave the leader's PID reserved until the caller has signaled its group."""
+    """Hold the leader's wait reservation until kill_and_reap() signals its group."""
     timeout = _validate_timeout(timeout)
     state = _state(proc)
     deadline = time.monotonic() + timeout
     while True:
-        with _lock_both(proc, state, deadline):
-            if _leader_exited(proc):
-                return
+        if not state.lock.acquire(timeout=_remaining(deadline)):
+            raise TimeoutError("process group lock is busy")
+        try:
+            if state.reserved:
+                if _leader_exited(proc, state):
+                    return
+            else:
+                if not state.raw_waitpid_lock.acquire(timeout=_remaining(deadline)):
+                    raise TimeoutError("child wait lock is busy")
+                keep_reserved = False
+                try:
+                    if _leader_exited(proc, state):
+                        if proc.returncode is None:
+                            state.reserved = True
+                            keep_reserved = True
+                        return
+                finally:
+                    if not keep_reserved:
+                        state.raw_waitpid_lock.release()
+        finally:
+            state.lock.release()
         left = deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError("timed out waiting for process leader to exit")
@@ -216,12 +288,23 @@ def kill_and_reap(proc, timeout: float = 5) -> None:
     try:
         should_reap = False
         try:
-            with _reserve(proc, _remaining(deadline)):
-                _leader_exited(proc)
+            if not state.reserved and not state.raw_waitpid_lock.acquire(
+                timeout=_remaining(deadline)
+            ):
+                raise TimeoutError("child wait lock is busy")
+            try:
+                if proc.returncode is not None:
+                    if state.cleanup_done or state.leader_missing:
+                        return
+                    if proc.returncode == 0:
+                        proc.returncode = 1
+                    raise RuntimeError("leader was reaped before process-group cleanup")
+                _leader_exited(proc, state)
                 if proc.returncode is not None:
                     return
                 pid = _valid_pid(proc)
                 should_reap = True
+                state.cleanup_done = True
                 try:
                     os.killpg(pid, signal.SIGKILL)
                 except ProcessLookupError:
@@ -233,6 +316,9 @@ def kill_and_reap(proc, timeout: float = 5) -> None:
                     finally:
                         state.signaling_tid = None
                     raise
+            finally:
+                state.reserved = False
+                state.raw_waitpid_lock.release()
         finally:
             # Popen.wait reacquires its non-recursive lock. Keep our outer
             # lock across this handoff so no other cleanup can signal again.
