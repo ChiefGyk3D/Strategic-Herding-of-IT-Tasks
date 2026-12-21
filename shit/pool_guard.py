@@ -21,17 +21,34 @@ or exception messages.
 
 from __future__ import annotations
 
+import ast
 import json
 import math
 import re
 import time
 import tomllib
 import unicodedata
+import warnings
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
 from . import config, dispatch_check
+from .pool_balance import (
+    DEFAULT_LOCAL_WORKER,
+    DEFAULT_SHORT_WINDOW_HOT_PCT,
+    DEFAULT_STALE_AFTER_S,
+    DEFAULT_WINDOW_SECONDS,
+    READINESS_REASONS,
+    LocalWorker,
+    PacePolicy,
+    PaceReading,
+    PoolBalanceError,
+    PoolReadiness,
+    judge_pace,
+    primary_pace_unavailable,
+    readiness_status,
+)
 
 ALLOW_EXIT = 0
 DENY_EXIT = 2
@@ -40,6 +57,8 @@ MODES = ("block", "warn", "off")
 ROLES = ("lead", "worker", "security")
 MAX_CONFIG_BYTES = 65536
 MAX_SNAPSHOT_BYTES = 1048576
+MAX_SCRIPT_BYTES = 65536
+MAX_SCRIPT_NODES = 8192
 MAX_EVENT_BYTES = 1048576
 MAX_POOLS = 32
 MAX_SNAPSHOT_POOLS = 256
@@ -54,12 +73,37 @@ DEFAULT_SECURITY_FLAGS = (
     "--class security-review",
 )
 AGENT_TOOLS = frozenset({"Agent", "Task", "invoke_subagent"})
+ORCHESTRATION_TOOLS = frozenset({"SwarmModel", "swarm", "run_workflow"})
 SHELL_TOOLS = frozenset({"Bash", "run_command"})
 _TOOL_NAME_KEYS = ("tool_name", "toolName", "tool")
 _TOOL_INPUT_KEYS = ("tool_input", "toolInput", "input", "arguments", "args")
 _COMMAND_KEYS = ("command", "CommandLine", "commandLine", "cmd")
 _SUBAGENT_KEYS = ("subagent_type", "subagentType", "agent", "agent_type")
 _MODEL_KEYS = ("model", "Model")
+_WORKFLOW_CALLS = frozenset(
+    {"agent", "parallel", "pipeline", "phase", "call_tool", "invoke_subagent", "swarm"}
+)
+_WORKFLOW_DISPATCH_CALLS = frozenset({"agent", "invoke_subagent", "swarm"})
+_SWARM_NON_DISPATCH_ACTIONS = frozenset({"status", "models", "title", "kill"})
+_BLOCKED_WORKFLOW_NAMES = frozenset(
+    {
+        "eval",
+        "exec",
+        "compile",
+        "getattr",
+        "setattr",
+        "delattr",
+        "globals",
+        "locals",
+        "vars",
+        "open",
+        "builtins",
+        "importlib",
+        "subprocess",
+        "os",
+        "sys",
+    }
+)
 # Structured task-class fields. Free-form prompt and description text is never read for security flags.
 _TASK_CLASS_KEYS = ("task_class", "taskClass", "class")
 
@@ -75,17 +119,34 @@ _POLICY_KEYS = frozenset(
         "lockdown_pct",
         "stale_seconds",
         "fail_closed_on_missing",
+        "readiness_enabled",
+        "readiness_stale_after_s",
+        "readiness_fail_closed",
         "snapshot_path",
         "highwater_path",
         "highwater_jitter_seconds",
         "pools",
         "default_pool",
+        "primary_pool",
+        "spillover_pools",
+        "primary_pace_limit",
+        "window_seconds",
         "exempt_subagents",
         "security_exempt_flags",
     }
 )
 _POOL_KEYS = frozenset(
-    {"role", "priority", "command_hint", "match_models", "match_commands"}
+    {
+        "role",
+        "priority",
+        "command_hint",
+        "match_clients",
+        "match_models",
+        "match_commands",
+        "enabled",
+        "executable",
+        "config_path",
+    }
 )
 _BAD_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 _PUNCT = ";&|()<>"
@@ -128,10 +189,12 @@ class Pool:
     command_hint: str
     match_models: tuple[str, ...]
     match_commands: tuple[str, ...]
+    local: LocalWorker = DEFAULT_LOCAL_WORKER
+    match_clients: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
-class Policy:
+class Policy(PacePolicy):
     """Validated pool-balance policy."""
 
     mode: str
@@ -149,6 +212,9 @@ class Policy:
     security_exempt_flags: tuple[str, ...]
     highwater_path: str | None = None
     highwater_jitter_seconds: float = 60.0
+    readiness_enabled: bool = False
+    readiness_stale_after_s: float = 300.0
+    readiness_fail_closed: bool = True
 
 
 @dataclass(frozen=True)
@@ -160,6 +226,8 @@ class Reading:
     as_of: float | None
     weekly_resets_at: float | None = None
     short_resets_at: float | None = None
+    readiness: PoolReadiness | None = None
+    weekly_captured_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -300,8 +368,23 @@ def _validate_pool(name, raw) -> Pool:
     hint = raw.get("command_hint", "")
     if hint != "":
         hint = _line(hint, "command_hint", 200)
+    enabled = raw.get("enabled", True)
+    if type(enabled) is not bool:
+        raise PolicyError("pool_guard: enabled must be true or false")
+    paths = {}
+    for key in ("executable", "config_path"):
+        if key in raw:
+            path = _line(raw[key], key, 4096)
+            if not Path(path).is_absolute():
+                raise PolicyError(f"pool_guard: {key} must be an absolute path")
+            paths[key] = path
+    clients = _string_list(raw.get("match_clients", []), "match_clients", 16, 64)
+    if any(not _POOL_NAME.fullmatch(client) for client in clients):
+        raise PolicyError("pool_guard: match_clients must contain lowercase slugs")
     return Pool(
+        match_clients=clients,
         name=name,
+        local=LocalWorker(enabled=enabled, **paths),
         role=role,
         priority=priority,
         command_hint=hint,
@@ -355,7 +438,10 @@ def validate_policy(raw: object) -> Policy:
         raw.get("spread_pct", 8.0), "spread_pct", 0.0, 100.0, open_low=True
     )
     hot = _number(
-        raw.get("short_window_hot_pct", 80.0), "short_window_hot_pct", 0.0, 100.0
+        raw.get("short_window_hot_pct", DEFAULT_SHORT_WINDOW_HOT_PCT),
+        "short_window_hot_pct",
+        0.0,
+        100.0,
     )
     cool = _number(
         raw.get("short_window_cool_pct", 50.0), "short_window_cool_pct", 0.0, 100.0
@@ -365,7 +451,7 @@ def validate_policy(raw: object) -> Policy:
         raw.get("lockdown_pct", 95.0), "lockdown_pct", 0.0, 100.0, open_low=True
     )
     stale = _number(
-        raw.get("stale_seconds", 1800),
+        raw.get("stale_seconds", DEFAULT_STALE_AFTER_S),
         "stale_seconds",
         0.0,
         10_000_000.0,
@@ -378,6 +464,17 @@ def validate_policy(raw: object) -> Policy:
     closed = raw.get("fail_closed_on_missing", False)
     if type(closed) is not bool:
         raise PolicyError("pool_guard: fail_closed_on_missing must be true or false")
+    enabled = raw.get("readiness_enabled", False)
+    readiness_closed = raw.get("readiness_fail_closed", True)
+    if type(enabled) is not bool or type(readiness_closed) is not bool:
+        raise PolicyError("pool_guard: readiness flags must be true or false")
+    readiness_stale = _number(
+        raw.get("readiness_stale_after_s", 300.0),
+        "readiness_stale_after_s",
+        0.0,
+        10_000_000.0,
+        open_low=True,
+    )
     snapshot_path = raw.get("snapshot_path")
     if snapshot_path is not None:
         snapshot_path = _line(snapshot_path, "snapshot_path", 4096)
@@ -397,21 +494,25 @@ def validate_policy(raw: object) -> Policy:
     if type(raw_pools) is not dict or len(raw_pools) > MAX_POOLS:
         raise PolicyError("pool_guard: pools must be a table of at most 32 pools")
     pools = tuple(_validate_pool(name, spec) for name, spec in raw_pools.items())
-    for label, entries, multi_word in (
-        ("match_models", (p.match_models for p in pools), False),
-        ("match_commands", (p.match_commands for p in pools), True),
+    for label, get_entries, scoped, multi_word in (
+        ("match_models", lambda p: p.match_models, True, False),
+        ("match_commands", lambda p: p.match_commands, False, True),
     ):
-        seen: list[str] = []
-        for group in entries:
-            for entry in group:
+        seen: list[tuple[str, frozenset[str]]] = []
+        for pool in pools:
+            # Commands are global. Model patterns compete only at equal specificity
+            # and only if the same verified client could select both pools.
+            clients = frozenset(pool.match_clients if scoped else ())
+            for entry in get_entries(pool):
                 key = entry.casefold()
-                if any(
-                    _patterns_overlap(key, prev, multi_word=multi_word) for prev in seen
-                ):
-                    raise PolicyError(
-                        f"pool_guard: {label} entries must be unique and non-overlapping"
-                    )
-                seen.append(key)
+                for prev, scope in seen:
+                    if (clients or scope) and clients.isdisjoint(scope):
+                        continue
+                    if _patterns_overlap(key, prev, multi_word=multi_word):
+                        raise PolicyError(
+                            f"pool_guard: {label} entries must be unique and non-overlapping"
+                        )
+                seen.append((key, clients))
     default_pool = raw.get("default_pool")
     if default_pool is not None and (
         type(default_pool) is not str or default_pool not in raw_pools
@@ -424,7 +525,13 @@ def validate_policy(raw: object) -> Policy:
         16,
         100,
     )
-    return Policy(
+    policy = Policy(
+        primary_pool=raw.get("primary_pool"),
+        spillover_pools=_string_list(
+            raw.get("spillover_pools", []), "spillover_pools", MAX_POOLS, 64
+        ),
+        primary_pace_limit=raw.get("primary_pace_limit", 1.0),
+        window_seconds=raw.get("window_seconds", DEFAULT_WINDOW_SECONDS),
         mode=mode,
         spread_pct=spread,
         short_window_hot_pct=hot,
@@ -433,6 +540,9 @@ def validate_policy(raw: object) -> Policy:
         lockdown_pct=lockdown,
         stale_seconds=stale,
         fail_closed_on_missing=closed,
+        readiness_enabled=enabled,
+        readiness_stale_after_s=readiness_stale,
+        readiness_fail_closed=readiness_closed,
         snapshot_path=snapshot_path,
         pools=pools,
         default_pool=default_pool,
@@ -441,11 +551,19 @@ def validate_policy(raw: object) -> Policy:
         highwater_path=highwater_path,
         highwater_jitter_seconds=jitter,
     )
+    try:
+        policy.validate_pace(tuple(p.name for p in pools if p.role == "worker"))
+    except PoolBalanceError as exc:
+        raise PolicyError(f"pool_guard: {exc}") from None
+    return policy
 
 
 def policy_to_dict(policy: Policy) -> dict:
     """Plain-dict form of a validated policy (for config.parse and status output)."""
     out = {
+        "primary_pace_limit": policy.primary_pace_limit,
+        "window_seconds": policy.window_seconds,
+        "spillover_pools": list(policy.spillover_pools),
         "mode": policy.mode,
         "spread_pct": policy.spread_pct,
         "short_window_hot_pct": policy.short_window_hot_pct,
@@ -454,12 +572,25 @@ def policy_to_dict(policy: Policy) -> dict:
         "lockdown_pct": policy.lockdown_pct,
         "stale_seconds": policy.stale_seconds,
         "fail_closed_on_missing": policy.fail_closed_on_missing,
+        "readiness_enabled": policy.readiness_enabled,
+        "readiness_stale_after_s": policy.readiness_stale_after_s,
+        "readiness_fail_closed": policy.readiness_fail_closed,
         "highwater_jitter_seconds": policy.highwater_jitter_seconds,
         "pools": {
             p.name: {
                 "role": p.role,
+                "enabled": p.local.enabled,
+                **{
+                    key: value
+                    for key, value in (
+                        ("executable", p.local.executable),
+                        ("config_path", p.local.config_path),
+                    )
+                    if value is not None
+                },
                 "priority": p.priority,
                 "command_hint": p.command_hint,
+                "match_clients": list(p.match_clients),
                 "match_models": list(p.match_models),
                 "match_commands": list(p.match_commands),
             }
@@ -468,6 +599,8 @@ def policy_to_dict(policy: Policy) -> dict:
         "exempt_subagents": list(policy.exempt_subagents),
         "security_exempt_flags": list(policy.security_exempt_flags),
     }
+    if policy.primary_pool is not None:
+        out["primary_pool"] = policy.primary_pool
     if policy.snapshot_path is not None:
         out["snapshot_path"] = policy.snapshot_path
     if policy.highwater_path is not None:
@@ -566,7 +699,7 @@ def _stamp(value):
     return None
 
 
-def _generic_pools(table, top_as_of) -> dict:
+def _generic_pools(table, top_as_of, window_seconds) -> dict:
     readings = {}
     for name, entry in table.items():
         if type(name) is not str or type(entry) is not dict:
@@ -576,7 +709,7 @@ def _generic_pools(table, top_as_of) -> dict:
             _percent(entry.get("weekly_used_pct")),
             _percent(entry.get("short_used_pct")),
             stamp,
-            _stamp(entry.get("weekly_resets_at")),
+            _reset_at(entry, stamp, "weekly_resets_at", "resets_in_s", window_seconds),
             _stamp(entry.get("short_resets_at")),
         )
     return readings
@@ -599,12 +732,16 @@ def _window_entry(windows, labels):
     return found[0] if len(found) == 1 else None
 
 
-def _reset_at(item, anchor, absolute, relative):
+def _reset_at(item, anchor, absolute, relative, window_seconds):
     """Resolve a reset against the captured snapshot, never against the reader's clock."""
     if absolute in item:
         return _stamp(item[absolute])
     seconds = item.get(relative)
-    if anchor is None or type(seconds) not in (int, float) or seconds < 0:
+    if (
+        anchor is None
+        or type(seconds) not in (int, float)
+        or not 0 < seconds <= window_seconds
+    ):
         return None
     try:
         return _stamp(anchor + seconds)
@@ -612,19 +749,25 @@ def _reset_at(item, anchor, absolute, relative):
         return None
 
 
-def _window_reading(windows, labels, anchor):
-    """Return percent and reset time from the same fresh, unambiguous window."""
+def _window_reading(windows, labels, anchor, now, max_age_s, window_seconds):
+    """Keep capture time for reset math and the oldest checked time for freshness."""
     item = _window_entry(windows, labels)
-    if item is None or ("stale" in item and not _is_not_stale(item.get("stale"))):
-        return None, None
+    if item is None or ("stale" in item and not _is_not_stale(item["stale"])):
+        return None, None, None, None
+    stamps = [_stamp(item[key]) for key in ("captured_at", "as_of") if key in item]
+    if not stamps:
+        stamps = [anchor]
+    if any(t is None or not 0 <= now - t <= max_age_s for t in stamps):
+        return None, None, None, None
+    captured = stamps[0]
     percent = _percent(item.get("used_percent", item.get("used_pct")))
     absolute = "resets_at" if "resets_at" in item else "reset_time"
-    captured = _stamp(item.get("as_of", item.get("captured_at")))
-    return percent, _reset_at(item, captured or anchor, absolute, "resets_in_s")
+    reset = _reset_at(item, captured, absolute, "resets_in_s", window_seconds)
+    return percent, reset, captured, min(stamps)
 
 
-def _fafo_stamp(entry: dict, taken, windows=None):
-    """Anchor timestamp for a FAFO pool entry: entry `as_of`, `taken - age_s`, or per-window `captured_at`."""
+def _fafo_stamp(entry: dict, taken):
+    """Pool-level capture time, independent of individual windows."""
     if "as_of" in entry:
         return _stamp(entry.get("as_of"))
     age = entry.get("age_s")
@@ -635,21 +778,10 @@ def _fafo_stamp(entry: dict, taken, windows=None):
         and age >= 0
     ):
         return taken - float(age)
-    if type(windows) is list:
-        stamps = []
-        for item in windows:
-            if type(item) is not dict:
-                continue
-            raw_ts = item.get("captured_at", item.get("as_of"))
-            ts = _stamp(raw_ts)
-            if ts is not None:
-                stamps.append(ts)
-        if stamps:
-            return min(stamps)
     return None
 
 
-def _fafo_pools(table, taken) -> dict:
+def _fafo_pools(table, taken, now, max_age_s, window_seconds) -> dict:
     """FAFO `quota` readings. Accepts both `windows`-list entries and flat Codex rows (`5h`/`wk`).
 
     `age_s` is anchored to the snapshot's own `taken` time, never to now. Without a valid `as_of`,
@@ -664,16 +796,30 @@ def _fafo_pools(table, taken) -> dict:
             continue
         windows = entry.get("windows")
         if type(windows) is list:
-            if "stale" not in entry and all(
-                type(w) is not dict or "captured_at" not in w for w in windows
-            ):
-                readings[name] = Reading(None, None, None)
-                continue
-            stamp = _fafo_stamp(entry, taken, windows)
-            anchor = stamp if stamp is not None else taken
-            weekly, weekly_reset = _window_reading(windows, _WEEKLY_LABELS, anchor)
-            short, short_reset = _window_reading(windows, _SHORT_LABELS, anchor)
-            readings[name] = Reading(weekly, short, stamp, weekly_reset, short_reset)
+            anchor = _fafo_stamp(entry, taken)
+            # An age alone cannot certify a window without an explicit fresh flag.
+            fallback = anchor if "stale" in entry or "as_of" in entry else None
+            weekly, weekly_reset, weekly_at, weekly_oldest = _window_reading(
+                windows, _WEEKLY_LABELS, fallback, now, max_age_s, window_seconds
+            )
+            short, short_reset, _, short_oldest = _window_reading(
+                windows, _SHORT_LABELS, fallback, now, max_age_s, 5 * 3600
+            )
+            # Recheck the oldest timestamp when usage is evaluated later.
+            stamp = min(
+                (t for t in (anchor, weekly_oldest, short_oldest) if t is not None),
+                default=None,
+            )
+            if "as_of" in entry and anchor is None:
+                stamp = None
+            readings[name] = Reading(
+                weekly,
+                short,
+                stamp,
+                weekly_reset,
+                short_reset,
+                weekly_captured_at=weekly_at if weekly_at != stamp else None,
+            )
             continue
         if "windows" in entry:
             readings[name] = Reading(None, None, None)
@@ -697,13 +843,37 @@ def _fafo_pools(table, taken) -> dict:
             weekly,
             short,
             stamp,
-            _reset_at(entry, anchor, "weekly_resets_at", "wk_resets_in_s"),
-            _reset_at(entry, anchor, "short_resets_at", "5h_resets_in_s"),
+            _reset_at(
+                entry,
+                anchor,
+                "weekly_resets_at",
+                "wk_resets_in_s" if "wk_resets_in_s" in entry else "resets_in_s",
+                window_seconds,
+            ),
+            _reset_at(entry, anchor, "short_resets_at", "5h_resets_in_s", 5 * 3600),
         )
     return readings
 
 
-def parse_snapshot(raw: bytes, now: float) -> dict:
+def _parse_readiness(raw: object) -> PoolReadiness | None:
+    """Drop invalid observations without losing independent quota data."""
+    if type(raw) is not dict:
+        return None
+    runnable = raw.get("runnable")
+    observed = raw.get("observed_at")
+    reason = raw.get("reason", "unknown")
+    if (
+        type(runnable) is not bool
+        or type(observed) not in (int, float)
+        or type(reason) is not str
+        or reason not in READINESS_REASONS
+    ):
+        return None
+    stamp = _stamp(observed)
+    return None if stamp is None else PoolReadiness(runnable, stamp, reason)
+
+
+def parse_snapshot(raw: bytes, now: float, *, policy: Policy | None = None) -> dict:
     """Parse snapshot bytes in the generic `pools` schema or the FAFO `quota` schema.
 
     Raises SnapshotError for corrupt documents (bad JSON, duplicate keys, NaN, neither or both
@@ -723,10 +893,33 @@ def parse_snapshot(raw: bytes, now: float) -> dict:
     table = doc["pools"] if has_pools else doc["quota"]
     if type(table) is not dict or len(table) > MAX_SNAPSHOT_POOLS:
         raise SnapshotError("snapshot pool table is invalid")
+    window_seconds = policy.window_seconds if policy else DEFAULT_WINDOW_SECONDS
+    max_age_s = policy.stale_seconds if policy else DEFAULT_STALE_AFTER_S
     if has_pools:
         top = _stamp(doc.get("as_of")) if "as_of" in doc else None
-        return _generic_pools(table, top)
-    return _fafo_pools(table, _stamp(doc.get("taken")))
+        readings = _generic_pools(table, top, window_seconds)
+    else:
+        readings = _fafo_pools(
+            table, _stamp(doc.get("taken")), now, max_age_s, window_seconds
+        )
+
+    # Accept a per-pool observation or a separate name-keyed readiness table.
+    # Conflicting sources cannot certify readiness.
+    observations = doc.get("readiness", {})
+    if type(observations) is not dict or len(observations) > MAX_SNAPSHOT_POOLS:
+        observations = {}
+    for name in dict.fromkeys((*readings, *observations)):
+        entry = table.get(name)
+        nested = type(entry) is dict and "readiness" in entry
+        if nested and name in observations:
+            continue
+        observation = _parse_readiness(
+            entry["readiness"] if nested else observations.get(name)
+        )
+        if observation is not None:
+            reading = readings.get(name) or Reading(None, None, None)
+            readings[name] = replace(reading, readiness=observation)
+    return readings
 
 
 def apply_highwater(
@@ -787,7 +980,7 @@ def load_usage(
         raw = dispatch_check.read_regular_bounded(
             path, MAX_SNAPSHOT_BYTES, label="snapshot", cwd=cwd
         )
-        usage = Usage(parse_snapshot(raw, now))
+        usage = Usage(parse_snapshot(raw, now, policy=policy))
         if policy is None:
             return usage
         return apply_highwater(
@@ -1314,19 +1507,19 @@ def _shell_script(args: list[_Tok]) -> _Tok | None:
     return None
 
 
-def _shell_reads_stdin(args: list[_Tok]) -> bool:
-    """True when a shell without `-c` takes its commands from standard input.
+def _shell_input_unverifiable(args: list[_Tok], managed: bool) -> bool:
+    """Refuse stdin and, for managed commands, scripts that can change after inspection.
 
-    That is `-s` (alone or in a short cluster) before the first operand, or no script operand at all.
+    Stdin means `-s` (alone or in a short cluster) before the first operand, or no script operand at all.
     A `-c` option means the script is its own argument, so that is not stdin.
     """
     j = 0
     while j < len(args):
         tok = args[j][0]
         if tok in ("--", "-"):
-            return j + 1 >= len(args)
+            return managed or j + 1 >= len(args)
         if not tok.startswith(("-", "+")):
-            return False
+            return managed
         if tok.startswith("--"):
             j += 2 if tok in ("--rcfile", "--init-file") else 1
             continue
@@ -1340,14 +1533,15 @@ def _shell_reads_stdin(args: list[_Tok]) -> bool:
 
 
 def _inspect_segment(
-    seg: list[_Tok], prev_op: str = "", next_op: str = ""
+    cfg: Policy, seg: list[_Tok], prev_op: str = "", next_op: str = ""
 ) -> tuple[bool, str | None]:
     """(unverifiable, payload) for one unwrapped, non-empty command segment.
 
     `unverifiable` is true when the command name is built by the shell (an unescaped `$` or backtick
     outside single quotes), when `eval` or a shell `-c` is given such text, when a shell reads its
     commands from a pipe, a `<` redirection, `-s` or no script at all, or when `source` / `.` is given
-    a built or process-substituted operand. `prev_op` and `next_op` are the operators around the
+    a built or process-substituted operand. With managed commands, script files are also unverifiable.
+    `prev_op` and `next_op` are the operators around the
     segment. `payload` is the static command text that `eval` or a shell `-c` will run, which the
     caller inspects in turn.
     """
@@ -1372,7 +1566,9 @@ def _inspect_segment(
                 prev_op in ("|", "|&")
                 or next_op.startswith("<")
                 or any(arg[2] for arg in before_sep)
-                or _shell_reads_stdin(seg[1:])
+                or _shell_input_unverifiable(
+                    seg[1:], any(pool.match_commands for pool in cfg.pools)
+                )
             ):
                 return True, None
             return False, None
@@ -1380,7 +1576,11 @@ def _inspect_segment(
             return True, None
         return False, script[0]
     if base in ("source", ".") and (
-        next_op.startswith("<(") or (len(seg) > 1 and seg[1][2])
+        next_op.startswith("<(")
+        or (
+            len(seg) > 1
+            and (seg[1][2] or any(pool.match_commands for pool in cfg.pools))
+        )
     ):
         return True, None
     return False, None
@@ -1400,7 +1600,7 @@ def _body_unsafe(cfg: Policy, text: str, depth: int) -> bool:
             continue
         if _segment_target(cfg, seg)[0] is not None:
             return True
-        unverifiable, payload = _inspect_segment(seg, prev_op, next_op)
+        unverifiable, payload = _inspect_segment(cfg, seg, prev_op, next_op)
         if unverifiable or (
             payload is not None and _body_unsafe(cfg, payload, depth + 1)
         ):
@@ -1431,7 +1631,7 @@ def _refuse(cfg: Policy, reason: str) -> Result:
 _SUBST_REASON = (
     "pool_guard: command substitution invoking a managed pool command is not allowed"
 )
-_DYNAMIC_REASON = "pool_guard: a dynamically built command name, eval, or shell reading commands from input cannot be checked against pool policy"
+_DYNAMIC_REASON = "pool_guard: a dynamically built command name, eval, script file, or shell reading commands from input cannot be checked against pool policy"
 _DEPTH_REASON = "pool_guard: command nesting is too deep to check"
 
 
@@ -1442,10 +1642,37 @@ def _pool_by_name(policy: Policy, name: str):
     return None
 
 
-def _default_target(policy: Policy):
-    if policy.default_pool is not None:
-        return _pool_by_name(policy, policy.default_pool)
-    leads = [p for p in policy.pools if p.role == "lead"]
+def normalize_host_client(value: str) -> str:
+    """Only the trusted hook invocation supplies identity, never the event."""
+    if (
+        type(value) is not str
+        or not value.isascii()
+        or not _POOL_NAME.fullmatch(value.lower())
+    ):
+        raise EventError("invalid host client")
+    return value.lower()
+
+
+def _model_target(
+    policy: Policy, model: str | None, host_client: str | None
+) -> Pool | None:
+    generic = None
+    leads = []
+    fallback = policy.default_pool or policy.primary_pool
+    default = None
+    for pool in policy.pools:
+        if pool.match_clients and host_client not in pool.match_clients:
+            continue
+        if pool.name == fallback:
+            default = pool
+        if pool.role == "lead":
+            leads.append(pool)
+        if model and any(_model_matches(model, entry) for entry in pool.match_models):
+            if pool.match_clients:
+                return pool
+            generic = pool
+    if generic or fallback:
+        return generic or default
     return leads[0] if len(leads) == 1 else None
 
 
@@ -1457,7 +1684,7 @@ def _event_parts(event: object):
     if type(tool) is not str or not tool:
         raise EventError("event has no tool name")
     tool_input = _first(event, _TOOL_INPUT_KEYS)
-    if tool in AGENT_TOOLS or tool in SHELL_TOOLS:
+    if tool in AGENT_TOOLS or tool in ORCHESTRATION_TOOLS or tool in SHELL_TOOLS:
         if type(tool_input) is not dict:
             raise EventError("event tool input is not an object")
         return tool, tool_input
@@ -1496,8 +1723,8 @@ def _violation(policy: Policy, target: Pool, text: str, other: Pool) -> Result:
     return Result(False, "deny", reason, target.name, other.name)
 
 
-def _lockdown(policy: Policy, target: Pool, text: str, other) -> Result:
-    """Deny (or warn) because the target itself is at lockdown, with a route only if one exists."""
+def _target_violation(policy: Policy, target: Pool, text: str, other) -> Result:
+    """Deny or warn about the target itself, with a route only if one exists."""
     if other is not None:
         return _violation(policy, target, text, other)
     reason = sanitize(f"pool balance: {text}; no other worker pool can take the work")
@@ -1506,31 +1733,102 @@ def _lockdown(policy: Policy, target: Pool, text: str, other) -> Result:
     return Result(False, "deny", reason, target.name)
 
 
-def _balance(policy: Policy, target: Pool, usage: Usage, now: float, exempt: bool):
+def _readiness(policy: Policy, pool: Pool, reading: Reading | None, now: float) -> str:
+    return readiness_status(
+        reading.readiness if reading else None,
+        now=now,
+        stale_after_s=policy.readiness_stale_after_s,
+        local=pool.local,
+        require_observation=policy.readiness_enabled,
+    )
+
+
+def _balance(
+    policy: Policy,
+    target: Pool,
+    usage: Usage,
+    now: float,
+    exempt: bool,
+    statuses: dict[str, str],
+):
     """Compare `target` with the eligible worker pools; return a Result."""
     own = _usable(usage.readings.get(target.name), policy, now)
     t_week = None if own is None else own.weekly
     t_short = None if own is None else own.short
     locked_week = t_week is not None and t_week >= policy.lockdown_pct
     locked_short = t_short is not None and t_short >= policy.lockdown_pct
-    if exempt and not locked_week and not locked_short:
-        return Result(True, "allow", "", target.name)
-    if t_week is None and not locked_short:
-        why = usage.problem or "no fresh weekly reading for this pool"
-        return _missing(policy, target, why)
-
+    decision = None
+    target_incomplete = False
+    if policy.primary_pool is not None:
+        readings = {
+            name: PaceReading(
+                _percent(r.weekly),
+                _percent(r.short),
+                r.weekly_resets_at,
+                r.weekly_captured_at or r.as_of,
+            )
+            for name in statuses
+            if (r := _usable(usage.readings.get(name), policy, now)) is not None
+        }
+        if not primary_pace_unavailable(
+            policy,
+            readings,
+            statuses,
+            now=now,
+            lockdown=policy.lockdown_pct,
+            strict=policy.fail_closed_on_missing,
+            readiness_fail_closed=policy.readiness_fail_closed,
+        ):
+            decision = judge_pace(
+                target.name,
+                policy,
+                readings,
+                statuses,
+                now=now,
+                lockdown=policy.lockdown_pct,
+                short_hot=policy.short_window_hot_pct,
+                strict=policy.fail_closed_on_missing,
+                readiness_fail_closed=policy.readiness_fail_closed,
+            )
+            if target.role == "worker" and not exempt:
+                if decision.allow:
+                    return Result(True, "allow", "", target.name)
+                return _target_violation(
+                    policy,
+                    target,
+                    decision.reason,
+                    _pool_by_name(policy, decision.recommended_pool),
+                )
+            sample = readings.get(target.name)
+            target_incomplete = (
+                sample is None or sample.pace(now, policy.window_seconds) is None
+            )
     eligible = []
     alternatives_unknown = False
     for pool in policy.pools:
         if pool.role != "worker" or pool.name == target.name:
             continue
+        # A lead or exempt target must never be redirected to a rejected worker.
+        if decision is not None and pool.name != decision.recommended_pool:
+            continue
+        pool_status = statuses.get(pool.name, "ready")
+        if pool_status != "ready" and (
+            policy.primary_pool is None
+            or pool_status != "unknown"
+            or policy.readiness_fail_closed
+        ):
+            continue
         reading = _usable(usage.readings.get(pool.name), policy, now)
+        if (
+            reading is not None
+            and reading.short is not None
+            and reading.short >= min(policy.short_window_hot_pct, policy.lockdown_pct)
+        ):
+            continue
         if reading is None or reading.weekly is None:
             alternatives_unknown = True
             continue
-        if reading.weekly < policy.lockdown_pct and (
-            reading.short is None or reading.short < policy.lockdown_pct
-        ):
+        if reading.weekly < policy.lockdown_pct:
             eligible.append((pool, reading))
     eligible.sort(key=lambda pr: (pr[1].weekly, pr[0].priority, pr[0].name))
 
@@ -1544,13 +1842,37 @@ def _balance(policy: Policy, target: Pool, usage: Usage, now: float, exempt: boo
             if cool is not None
             else ""
         )
-        return _lockdown(
+        return _target_violation(
             policy,
             target,
             f"{name} {window} {_fmt(used)}% is at or above lockdown "
             f"{_fmt(policy.lockdown_pct)}%{tail}",
             None if cool is None else cool[0],
         )
+
+    status = statuses.get(name, "ready")
+    if status != "ready" and (status != "unknown" or policy.readiness_fail_closed):
+        return _target_violation(
+            policy,
+            target,
+            f"{name} readiness: {status}",
+            eligible[0][0] if eligible else None,
+        )
+    if target.role == "lead":
+        workers = [p for p in policy.pools if p.role == "worker"]
+        if workers and all(statuses.get(p.name, "ready") != "ready" for p in workers):
+            return replace(
+                _refuse(policy, "pool balance: all worker pools unavailable"),
+                target=name,
+            )
+    if target_incomplete and policy.fail_closed_on_missing:
+        return _missing(policy, target, "incomplete pace telemetry")
+    # Ordinary subagent exemptions waive quota balancing only.
+    if exempt:
+        return Result(True, "allow", "", name)
+    if t_week is None:
+        why = usage.problem or "no fresh weekly reading for this pool"
+        return _missing(policy, target, why)
 
     if not eligible:
         if alternatives_unknown:
@@ -1624,25 +1946,231 @@ def check_pool(
     """Balance verdict for a call that would spend from `target`."""
     if policy.mode == "off" or security or target.role == "security":
         return Result(True, "allow", "", target.name)
-    return _balance(policy, target, usage, now, exempt)
+    statuses = {
+        pool.name: _readiness(policy, pool, usage.readings.get(pool.name), now)
+        for pool in policy.pools
+        if pool.role == "worker" or pool.name == target.name
+    }
+    result = _balance(policy, target, usage, now, exempt, statuses)
+    skipped = [
+        f"{name} ({status})"
+        for name, status in statuses.items()
+        if name != target.name
+        and status != "ready"
+        and (
+            policy.primary_pool is None
+            or status != "unknown"
+            or policy.readiness_fail_closed
+        )
+    ]
+    if skipped:
+        notice = "skipped " + ", ".join(skipped)
+        return replace(
+            result,
+            kind="notice" if result.kind == "allow" else result.kind,
+            reason=sanitize("; ".join(filter(None, (result.reason, notice)))),
+        )
+    return result
+
+
+def _model_text(value: object) -> str:
+    if (
+        type(value) is not str
+        or not value.strip()
+        or any(unicodedata.category(ch) in _BAD_TEXT_CATEGORIES for ch in value)
+    ):
+        raise EventError("invalid model name")
+    return value
+
+
+def _call_has_model(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg in _MODEL_KEYS:
+            return True
+        if kw.arg is None and isinstance(kw.value, ast.Dict):
+            for key in kw.value.keys:
+                if isinstance(key, ast.Constant) and key.value in _MODEL_KEYS:
+                    return True
+    return False
+
+
+def _swarm_call_is_non_dispatch(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg == "action" and isinstance(kw.value, ast.Constant):
+            return kw.value.value in _SWARM_NON_DISPATCH_ACTIONS
+        if kw.arg is None and isinstance(kw.value, ast.Dict):
+            for key, value in zip(kw.value.keys, kw.value.values, strict=True):
+                if (
+                    isinstance(key, ast.Constant)
+                    and key.value == "action"
+                    and isinstance(value, ast.Constant)
+                ):
+                    return value.value in _SWARM_NON_DISPATCH_ACTIONS
+    return False
+
+
+def _workflow_models(data: dict) -> list[str | None]:
+    """Inspect a bounded subset of inline Python. Never load paths or evaluate expressions."""
+    script = data.get("Script")
+    if (
+        "ScriptPath" in data
+        or type(script) is not str
+        or not script.strip()
+        or len(script.encode("utf-8")) > MAX_SCRIPT_BYTES
+    ):
+        raise EventError("workflow requires a bounded inline Script")
+    try:
+        # Parser warnings can include fragments of the untrusted source.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", SyntaxWarning)
+            warnings.simplefilter("error", DeprecationWarning)
+            tree = ast.parse(script)
+    except (
+        SyntaxError,
+        SyntaxWarning,
+        DeprecationWarning,
+        ValueError,
+        RecursionError,
+        OverflowError,
+    ):
+        raise EventError("invalid workflow syntax") from None
+
+    models = []
+
+    def record(value):
+        if not isinstance(value, ast.Constant):
+            raise EventError("workflow model must be literal text")
+        models.append(_model_text(value.value))
+
+    callees = {call.func for call in ast.walk(tree) if isinstance(call, ast.Call)}
+    unpack_dicts = {
+        kw.value
+        for kw in ast.walk(tree)
+        if isinstance(kw, ast.keyword)
+        and kw.arg is None
+        and isinstance(kw.value, ast.Dict)
+    }
+    # Accept simple bindings and literal containers. Only direct call keywords
+    # and top-level ** unpack dicts supply dispatch models; nested/data dicts
+    # must not be mistaken for dispatch model arguments.
+    for count, node in enumerate(ast.walk(tree), 1):
+        if count > MAX_SCRIPT_NODES:
+            raise EventError("workflow too complex")
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if not isinstance(target, ast.Name):
+                    raise EventError("unsupported workflow assignment")
+                if target.id in _MODEL_KEYS:
+                    record(node.value)
+        elif isinstance(node, ast.keyword):
+            if node.arg is None and not isinstance(node.value, ast.Dict):
+                raise EventError("dynamic workflow arguments")
+            if node.arg in _MODEL_KEYS:
+                record(node.value)
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                if not isinstance(key, ast.Constant):
+                    raise EventError("dynamic workflow key")
+                if node in unpack_dicts and key.value in _MODEL_KEYS:
+                    record(value)
+        elif isinstance(node, ast.Call):
+            if (
+                not isinstance(node.func, ast.Name)
+                or node.func.id not in _WORKFLOW_CALLS
+            ):
+                raise EventError("unsupported workflow call")
+            if (
+                node.func.id in _WORKFLOW_DISPATCH_CALLS
+                and not _call_has_model(node)
+                and (node.func.id != "swarm" or not _swarm_call_is_non_dispatch(node))
+            ):
+                models.append(None)
+        elif isinstance(node, ast.Await):
+            # The call itself is checked by the same walk.
+            if not isinstance(node.value, ast.Call):
+                raise EventError("unsupported workflow await")
+        elif isinstance(node, ast.Name):
+            if (
+                node.id.startswith("__")
+                or node.id in _BLOCKED_WORKFLOW_NAMES
+                or (node.id in _WORKFLOW_CALLS and node not in callees)
+            ):
+                raise EventError("unsupported workflow name")
+        elif not isinstance(
+            node,
+            (
+                ast.Module,
+                ast.Pass,
+                ast.Expr,
+                ast.Load,
+                ast.Store,
+                ast.Constant,
+                ast.List,
+                ast.Tuple,
+            ),
+        ):
+            raise EventError("unsupported workflow expression")
+    return models
+
+
+def _event_models(tool: str, data: dict) -> list[str | None]:
+    if tool == "run_workflow":
+        return _workflow_models(data) or [None]
+    if tool == "swarm":
+        action = data.get("action")
+        if type(action) is not str or action not in (
+            "add",
+            "model",
+            "status",
+            "models",
+            "title",
+            "kill",
+        ):
+            raise EventError("invalid swarm action")
+        if action not in ("add", "model"):
+            return []
+    models: list[str | None] = [
+        _model_text(data[key]) for key in _MODEL_KEYS if key in data
+    ]
+    if not models:
+        models.append(None)
+    extra = data.get("extra_models", [])
+    if type(extra) is not list:
+        raise EventError("invalid extra_models list")
+    models.extend(_model_text(value) for value in extra)
+    return models
 
 
 def evaluate_pool_event(
-    event: object, cfg: Policy, usage: Usage, now: float | None = None
+    event: object,
+    cfg: Policy,
+    usage: Usage,
+    now: float | None = None,
+    *,
+    host_client: str | None = None,
 ) -> Result:
     """Evaluate one PreToolUse event. Never raises: any error is a deny.
 
-    Handles `Agent` / `Task` / `invoke_subagent` and `Bash` / `run_command` payloads. Any other tool
-    is allowed immediately and silently.
+    Only the caller can supply host_client. Unknown tools are allowed silently.
     """
     try:
+        if host_client is not None:
+            host_client = normalize_host_client(host_client)
         if now is None:
             now = time.time()
         if cfg.mode == "off":
             return Result(True, "allow")
         tool, tool_input = _event_parts(event)
-        if tool in AGENT_TOOLS:
-            return _evaluate_agent(cfg, usage, now, tool_input)
+        if tool in AGENT_TOOLS or tool in ORCHESTRATION_TOOLS:
+            models = _event_models(tool, tool_input)
+            return _evaluate_agent(
+                cfg,
+                usage,
+                now,
+                tool_input if tool in AGENT_TOOLS else {},
+                models,
+                host_client,
+            )
         if tool in SHELL_TOOLS:
             return _evaluate_shell(cfg, usage, now, tool_input)
         return Result(True, "allow")
@@ -1656,29 +2184,45 @@ def evaluate_pool_event(
         )
 
 
-def _evaluate_agent(cfg: Policy, usage: Usage, now: float, tool_input: dict) -> Result:
+judge_event = evaluate_pool_event
+
+
+def _evaluate_agent(
+    cfg: Policy,
+    usage: Usage,
+    now: float,
+    tool_input: dict,
+    models: list[str | None],
+    host_client: str | None,
+) -> Result:
     subagent = _optional_text(tool_input, _SUBAGENT_KEYS, "subagent type")
-    model = _optional_text(tool_input, _MODEL_KEYS, "model")
     # Only a dedicated structured field can mark security work. Free-form prompt, description and
     # subagent text is never scanned for flags: anyone can type a flag into a prompt.
     task_class = _optional_text(tool_input, _TASK_CLASS_KEYS, "task class")
     security = task_class is not None and _class_is_security(cfg, task_class)
-    target = None
-    if model is not None and model.strip():
-        for pool in cfg.pools:
-            if any(_model_matches(model, entry) for entry in pool.match_models):
-                target = pool
-                break
-    if target is None:
-        target = _default_target(cfg)
-    if target is None:
-        return Result(
-            True, "notice", "pool guard: no configured pool matches this subagent"
-        )
     exempt = subagent is not None and any(
         _fold(subagent) == _fold(entry) for entry in cfg.exempt_subagents
     )
-    return check_pool(cfg, target, usage, now=now, exempt=exempt, security=security)
+    severity = {"allow": 0, "notice": 1, "warn": 2, "deny": 3}
+    results = {}
+    for model in dict.fromkeys(models):
+        target = _model_target(cfg, model, host_client)
+        if target is None:
+            reason = "pool guard: no configured pool matches this subagent model and no default target exists"
+            results[None] = (
+                Result(False, "deny", reason)
+                if cfg.mode == "block"
+                else Result(True, "notice", reason)
+            )
+        elif target.name not in results:
+            results[target.name] = check_pool(
+                cfg, target, usage, now=now, exempt=exempt, security=security
+            )
+    return max(
+        results.values(),
+        key=lambda result: severity[result.kind],
+        default=Result(True, "allow"),
+    )
 
 
 def _evaluate_shell(cfg: Policy, usage: Usage, now: float, tool_input: dict) -> Result:
@@ -1705,7 +2249,7 @@ def _check_text(cfg: Policy, usage: Usage, now: float, text: str, depth: int = 0
         seg = _unwrap(raw_seg)
         if not seg:
             continue
-        unverifiable, payload = _inspect_segment(seg, prev_op, next_op)
+        unverifiable, payload = _inspect_segment(cfg, seg, prev_op, next_op)
         if unverifiable:
             res = _refuse(cfg, _DYNAMIC_REASON)
         elif payload is not None:
@@ -1782,4 +2326,6 @@ def describe(policy: Policy, usage: Usage, now: float) -> list[dict]:
                 "state": state,
             }
         )
+        if policy.readiness_enabled or pool.local != DEFAULT_LOCAL_WORKER:
+            rows[-1]["readiness"] = _readiness(policy, pool, raw, now)
     return rows

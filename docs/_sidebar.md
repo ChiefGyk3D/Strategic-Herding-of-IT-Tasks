@@ -28,10 +28,12 @@
 - [privacy-scan](privacy-scan.md)
 - [assets](assets.md)
 - [Audit export](audit-export.md)
+- [Audit chain](audit-chain.md)
 - [Idle policy](idle-policy.md)
 - [Review threads](threads.md)
 - [Yardstick](yardstick.md)
 - [Configuration](config.md)
+- [System policy](system-policy.md)
 - [Secrets backends](secrets-backends.md)
 - [Exit codes](exit-codes.md)
 
@@ -49,6 +51,7 @@
 **Models and routing**
 
 - [Local models](local-models.md)
+- [Optional overflow provider](overflow.md)
 - [Routing](routing.md)
 - [Multi-pool load balancing](pool-balance.md)
 - [Adapters](adapters.md)
@@ -66,8 +69,11 @@
 - [Fail-closed hook wrapper](failclosed.md)
 - [Pre-PR review gate](review-gate.md)
 - [Podman isolation](podman-isolation.md)
+- [Pre-clone guard](clone-guard.md)
 
 - [Pace guard](pace-guard.md)
+
+- [Context pressure and handoff](context-rot.md)
 
 - [Text guard](text-guard.md)
 
@@ -81,3 +87,4 @@
 
 
 - [Approval tier record](approval.md)
+- [Key approval UX](key-approval-ux.md)

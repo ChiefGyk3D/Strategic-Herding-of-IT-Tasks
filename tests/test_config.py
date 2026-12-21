@@ -63,87 +63,270 @@ required_checks = ["CI green"]
 """
 
 
+class TextGuardConfigTests(unittest.TestCase):
+    def test_allowed_reasons_are_bounded_ascii_words(self):
+        prefix = GOOD + "\n[text_guard]\nallowed_reasons = "
+        words = ["a" * 32] + [f"word{i}" for i in range(31)]
+        parsed = config.parse(prefix + repr(words))
+        self.assertEqual(parsed["text_guard"]["allowed_reasons"], words)
+        for value in ([], [1], [""], ["\u017fecurity"], ["a" * 33], words + ["extra"]):
+            with self.subTest(value=value), self.assertRaises(ContractError):
+                config.parse(prefix + repr(value))
+
+
 class MergeWatchTests(unittest.TestCase):
     def test_valid_and_defaults(self):
         watch = config.parse(GOOD + WATCH)["merge_watch"]
         self.assertEqual((watch["threads"], watch["wait_seconds"]), ("refuse", 60))
-        self.assertEqual(config.parse(GOOD + WATCH + 'env_pass = ["TOKEN"]\n')["merge_watch"]["env_pass"], ["TOKEN"])
+        self.assertEqual(
+            config.parse(GOOD + WATCH + 'env_pass = ["TOKEN"]\n')["merge_watch"][
+                "env_pass"
+            ],
+            ["TOKEN"],
+        )
 
     def test_protected_path_validation(self):
         self.assertEqual(config.parse(GOOD + WATCH)["merge_watch"]["protect_paths"], [])
-        self.assertEqual(config.parse(GOOD + WATCH + 'protect_paths = ["a/b", "dir/"]\n')["merge_watch"]["protect_paths"], ["a/b", "dir/"])
-        values = ['1', '[1]', '[""]', '["/a"]', '["a//b"]', '["a/../b"]',
-                  '["é"]', '["a\\u0000b"]', '["' + 'x' * 201 + '"]',
-                  '["a", "a"]', '[' + ','.join('"x' + str(i) + '"' for i in range(65)) + ']']
+        self.assertEqual(
+            config.parse(GOOD + WATCH + 'protect_paths = ["a/b", "dir/"]\n')[
+                "merge_watch"
+            ]["protect_paths"],
+            ["a/b", "dir/"],
+        )
+        values = [
+            "1",
+            "[1]",
+            '[""]',
+            '["/a"]',
+            '["a//b"]',
+            '["a/../b"]',
+            '["é"]',
+            '["a\\u0000b"]',
+            '["' + "x" * 201 + '"]',
+            '["a", "a"]',
+            "[" + ",".join('"x' + str(i) + '"' for i in range(65)) + "]",
+        ]
         for value in values:
             with self.subTest(value=value), self.assertRaises(ContractError):
-                config.parse(GOOD + WATCH + 'protect_paths = ' + value + '\n')
+                config.parse(GOOD + WATCH + "protect_paths = " + value + "\n")
 
     def test_grammar_defaults_and_coverage(self):
         off = config.parse(GOOD + WATCH)["merge_watch"]
         self.assertEqual(off["gate_files"], [])
         self.assertNotIn("grammar_interpreters", off)
-        for key in ("grammar_flags", "grammar_setup_installers", "grammar_max_bytes", "grammar_max_lines"):
+        for key in (
+            "grammar_flags",
+            "grammar_setup_installers",
+            "grammar_max_bytes",
+            "grammar_max_lines",
+        ):
             self.assertNotIn(key, off)
         for protected in ("a/b.yml", "a/", "a/./b.yml", "./"):
-            watch = config.parse(GOOD + WATCH + f'protect_paths = ["{protected}"]\ngate_files = ["a/b.yml"]\n')["merge_watch"]
+            watch = config.parse(
+                GOOD
+                + WATCH
+                + f'protect_paths = ["{protected}"]\ngate_files = ["a/b.yml"]\n'
+            )["merge_watch"]
             self.assertEqual(watch["grammar_interpreters"], ["python3", "bash"])
             self.assertEqual(watch["grammar_flags"], ["-e"])
             self.assertEqual(watch["grammar_setup_installers"], [])
-            self.assertEqual((watch["grammar_max_bytes"], watch["grammar_max_lines"]), (65536, 2000))
-        for protected in ("", 'protect_paths = ["ab/"]\n', 'protect_paths = ["config.toml", "scripts/merge_watch.py"]\n'):
-            with self.subTest(protected=protected), self.assertRaises(ContractError) as error:
+            self.assertEqual(
+                (watch["grammar_max_bytes"], watch["grammar_max_lines"]), (65536, 2000)
+            )
+        for protected in (
+            "",
+            'protect_paths = ["ab/"]\n',
+            'protect_paths = ["config.toml", "scripts/merge_watch.py"]\n',
+        ):
+            with (
+                self.subTest(protected=protected),
+                self.assertRaises(ContractError) as error,
+            ):
                 config.parse(GOOD + WATCH + protected + 'gate_files = ["a/b.yml"]\n')
-            self.assertEqual(str(error.exception), str(error.exception).replace("a/b.yml", ""))
+            self.assertEqual(
+                str(error.exception), str(error.exception).replace("a/b.yml", "")
+            )
 
     def test_grammar_lists(self):
         cases = {
-            "gate_files": [1, [1], [""], ["/a"], ["a//b"], ["a/../b"], ["a/"], ["."], ["a/."], ["./"], ["é"], ["a\x00b"], ["x" * 201], ["a", "a"], [str(i) for i in range(17)]],
-            "grammar_interpreters": [1, [1], ["Bad"], ["a_b"], ["x" * 65], ["a", "a"], [str(i) for i in range(17)]],
-            "grammar_flags": [1, [1], ["e"], ["-"], ["--"], ["-a_b"], ["-" + "a" * 64], ["-e", "-e"], ["-" + str(i) for i in range(17)], *[[flag] for flag in ("-ex", "-mfoo", "-cpass", "--foo=bar", "--Upper", "-W", "-X", "-O", "-p", "-c", "-m", "-s", "-i", "--command", "--module", "--rcfile", "--init-file")]],
-            "grammar_setup_installers": [1, [1], ["Bad"], ["a_b"], ["x" * 65], ["a", "a"], [str(i) for i in range(9)]],
+            "gate_files": [
+                1,
+                [1],
+                [""],
+                ["/a"],
+                ["a//b"],
+                ["a/../b"],
+                ["a/"],
+                ["."],
+                ["a/."],
+                ["./"],
+                ["é"],
+                ["a\x00b"],
+                ["x" * 201],
+                ["a", "a"],
+                [str(i) for i in range(17)],
+            ],
+            "grammar_interpreters": [
+                1,
+                [1],
+                ["Bad"],
+                ["a_b"],
+                ["x" * 65],
+                ["a", "a"],
+                [str(i) for i in range(17)],
+            ],
+            "grammar_flags": [
+                1,
+                [1],
+                ["e"],
+                ["-"],
+                ["--"],
+                ["-a_b"],
+                ["-" + "a" * 64],
+                ["-e", "-e"],
+                ["-" + str(i) for i in range(17)],
+                *[
+                    [flag]
+                    for flag in (
+                        "-ex",
+                        "-mfoo",
+                        "-cpass",
+                        "--foo=bar",
+                        "--Upper",
+                        "-W",
+                        "-X",
+                        "-O",
+                        "-p",
+                        "-c",
+                        "-m",
+                        "-s",
+                        "-i",
+                        "--command",
+                        "--module",
+                        "--rcfile",
+                        "--init-file",
+                    )
+                ],
+            ],
+            "grammar_setup_installers": [
+                1,
+                [1],
+                ["Bad"],
+                ["a_b"],
+                ["x" * 65],
+                ["a", "a"],
+                [str(i) for i in range(9)],
+            ],
         }
         for kind, values in cases.items():
             for value in values:
                 with self.subTest(kind=kind, value=value):
                     self.assertEqual(code_of(config._check_value, kind, value), 3)
-        for kind, value in (("gate_files", ["a/b"]), ("grammar_interpreters", ["python3"]),
-                            ("grammar_flags", ["-e", "-x", "-u", "-9", "--quiet", "--no-cache"]), ("grammar_setup_installers", ["apt-get"])):
+        for kind, value in (
+            ("gate_files", ["a/b"]),
+            ("grammar_interpreters", ["python3"]),
+            ("grammar_flags", ["-e", "-x", "-u", "-9", "--quiet", "--no-cache"]),
+            ("grammar_setup_installers", ["apt-get"]),
+        ):
             self.assertEqual(config._check_value(kind, value), value)
         with self.assertRaises(ContractError):
-            config.parse(GOOD + WATCH + 'grammar_unknown = []\n')
+            config.parse(GOOD + WATCH + "grammar_unknown = []\n")
 
     def test_setup_installer_closed_set(self):
         allowed = ("apt", "apt-get", "aptitude", "dnf", "yum", "zypper", "apk")
         for name in allowed:
-            self.assertEqual(config._check_value("grammar_setup_installers", [name]), [name])
+            self.assertEqual(
+                config._check_value("grammar_setup_installers", [name]), [name]
+            )
         for name in ("python3", "bash", "env", "/usr/bin/apt-get", "sudo", "", "pip"):
             with self.subTest(name=name), self.assertRaises(ContractError) as error:
                 config._check_value("grammar_setup_installers", [name])
             self.assertIn("apt-get", str(error.exception))
 
     def test_grammar_denied_entries_and_allowed_defaults(self):
-        flags = ("-c", "-m", "-s", "-i", "-W", "-X", "-O", "-p", "--command", "--module", "--rcfile", "--init-file",
-                 "-n", "-h", "-V", "--help", "--version", "--check", "--dry-run", "--noexec", "--syntax-only",
-                 "--compile", "--list", "-l", "-t", "-D", "-d")
-        interpreters = ("true", "false", "echo", "cat", "test", "printf", "exit", ":", "read", "type", "command",
-                        "builtin", "env", "sudo", "time", "nice", "nohup", "xargs", "timeout", "eval", "exec",
-                        "source", ".", "sh/bash", "python3.11")
-        for kind, entries in (("grammar_flags", flags), ("grammar_interpreters", interpreters)):
+        flags = (
+            "-c",
+            "-m",
+            "-s",
+            "-i",
+            "-W",
+            "-X",
+            "-O",
+            "-p",
+            "--command",
+            "--module",
+            "--rcfile",
+            "--init-file",
+            "-n",
+            "-h",
+            "-V",
+            "--help",
+            "--version",
+            "--check",
+            "--dry-run",
+            "--noexec",
+            "--syntax-only",
+            "--compile",
+            "--list",
+            "-l",
+            "-t",
+            "-D",
+            "-d",
+        )
+        interpreters = (
+            "true",
+            "false",
+            "echo",
+            "cat",
+            "test",
+            "printf",
+            "exit",
+            ":",
+            "read",
+            "type",
+            "command",
+            "builtin",
+            "env",
+            "sudo",
+            "time",
+            "nice",
+            "nohup",
+            "xargs",
+            "timeout",
+            "eval",
+            "exec",
+            "source",
+            ".",
+            "sh/bash",
+            "python3.11",
+        )
+        for kind, entries in (
+            ("grammar_flags", flags),
+            ("grammar_interpreters", interpreters),
+        ):
             for entry in entries:
                 with self.subTest(kind=kind, entry=entry):
-                    self.assertEqual(code_of(config._check_value, kind, [entry]), 3, entry)
-        for kind, entries in (("grammar_flags", ["-e", "-x", "-u", "-v", "--quiet"]),
-                              ("grammar_interpreters", ["python3", "bash", "perl"])):
+                    self.assertEqual(
+                        code_of(config._check_value, kind, [entry]), 3, entry
+                    )
+        for kind, entries in (
+            ("grammar_flags", ["-e", "-x", "-u", "-v", "--quiet"]),
+            ("grammar_interpreters", ["python3", "bash", "perl"]),
+        ):
             for entry in entries:
                 with self.subTest(kind=kind, entry=entry):
                     self.assertEqual(config._check_value(kind, [entry]), [entry])
-        watch = config.parse(GOOD + WATCH + 'protect_paths = ["a/"]\ngate_files = ["a/b.yml"]\n')["merge_watch"]
+        watch = config.parse(
+            GOOD + WATCH + 'protect_paths = ["a/"]\ngate_files = ["a/b.yml"]\n'
+        )["merge_watch"]
         for kind in ("grammar_flags", "grammar_interpreters"):
             self.assertEqual(config._check_value(kind, watch[kind]), watch[kind])
 
     def test_grammar_limits(self):
-        for kind, low, high in (("grammar_max_bytes", 1024, 262144), ("grammar_max_lines", 10, 20000)):
+        for kind, low, high in (
+            ("grammar_max_bytes", 1024, 262144),
+            ("grammar_max_lines", 10, 20000),
+        ):
             for value in (True, False, 1.5, "1000", low - 1, high + 1):
                 with self.subTest(kind=kind, value=value):
                     self.assertEqual(code_of(config._check_value, kind, value), 3)
@@ -158,32 +341,58 @@ class MergeWatchTests(unittest.TestCase):
     def test_invalid_settings(self):
         cases = []
         for line in WATCH.splitlines()[2:]:
-            cases.append(("missing " + line.split(" =")[0], WATCH.replace(line + "\n", "")))
+            cases.append(
+                ("missing " + line.split(" =")[0], WATCH.replace(line + "\n", ""))
+            )
         for key, values in {
-            "gate": ['1', '"bad!"', '"other"', '"' + 'a' * 101 + '"'],
-            "method": ['1', '"invalid"'],
-            "forge_cli": ['1', '"Bad"', '"a' + 'b' * 64 + '"'],
-            "required_checks": ['1', '[]', '["CI green", "CI green"]',
-                                '["CI green",' + ','.join(f'"x{i}"' for i in range(64)) + ']',
-                                '["CI green", "bad!"]', '["CI green", 1]'],
+            "gate": ["1", '"bad!"', '"other"', '"' + "a" * 101 + '"'],
+            "method": ["1", '"invalid"'],
+            "forge_cli": ["1", '"Bad"', '"a' + "b" * 64 + '"'],
+            "required_checks": [
+                "1",
+                "[]",
+                '["CI green", "CI green"]',
+                '["CI green",' + ",".join(f'"x{i}"' for i in range(64)) + "]",
+                '["CI green", "bad!"]',
+                '["CI green", 1]',
+            ],
         }.items():
-            line = next(line for line in WATCH.splitlines() if line.startswith(key + " ="))
+            line = next(
+                line for line in WATCH.splitlines() if line.startswith(key + " =")
+            )
             for value in values:
-                cases.append((key + " " + value, WATCH.replace(line, key + " = " + value)))
+                cases.append(
+                    (key + " " + value, WATCH.replace(line, key + " = " + value))
+                )
         for key, values in {
-            "wait_seconds": ['0', '3601', '1.5', 'true'],
-            "threads": ['1', '"invalid"'],
-            "env_pass": ['1', '["LD_PRELOAD"]', '["PYTHONPATH"]', '["PATH"]', '["HOME"]',
-                         '["lower"]', '["1BAD"]', '["BAD-NAME"]', '["' + 'A' * 65 + '"]', '[1]',
-                         '["TOKEN", "TOKEN"]', '[' + ','.join(f'"X{i}"' for i in range(33)) + ']'],
-            "unknown": ['true'],
+            "wait_seconds": ["0", "3601", "1.5", "true"],
+            "threads": ["1", '"invalid"'],
+            "env_pass": [
+                "1",
+                '["LD_PRELOAD"]',
+                '["PYTHONPATH"]',
+                '["PATH"]',
+                '["HOME"]',
+                '["lower"]',
+                '["1BAD"]',
+                '["BAD-NAME"]',
+                '["' + "A" * 65 + '"]',
+                "[1]",
+                '["TOKEN", "TOKEN"]',
+                "[" + ",".join(f'"X{i}"' for i in range(33)) + "]",
+            ],
+            "unknown": ["true"],
         }.items():
             for value in values:
                 cases.append((key + " " + value, WATCH + key + " = " + value + "\n"))
         cases.append(("repository", WATCH))
         for label, watch in cases:
             with self.subTest(label=label):
-                base = GOOD.replace('example-owner/example-repo', '-bad/repo') if label == "repository" else GOOD
+                base = (
+                    GOOD.replace("example-owner/example-repo", "-bad/repo")
+                    if label == "repository"
+                    else GOOD
+                )
                 self.assertEqual(code_of(config.parse, base + watch), 3)
 
 
@@ -205,10 +414,21 @@ class ConfigValidTests(unittest.TestCase):
     def test_repository_component_rules(self):
         for name in ("-repo", ".", ".."):
             with self.subTest(name=name):
-                self.assertEqual(code_of(config.parse, GOOD.replace("example-owner/example-repo", "owner/" + name)), 3)
+                self.assertEqual(
+                    code_of(
+                        config.parse,
+                        GOOD.replace("example-owner/example-repo", "owner/" + name),
+                    ),
+                    3,
+                )
         for name in (".github", "my.repo", "a_b"):
             with self.subTest(name=name):
-                self.assertEqual(config.parse(GOOD.replace("example-owner/example-repo", "owner/" + name))["tracker"]["repository"], "owner/" + name)
+                self.assertEqual(
+                    config.parse(
+                        GOOD.replace("example-owner/example-repo", "owner/" + name)
+                    )["tracker"]["repository"],
+                    "owner/" + name,
+                )
 
     def test_64k_is_the_only_opt_in_window(self):
         self.assertEqual(
@@ -244,7 +464,7 @@ class ConfigValidTests(unittest.TestCase):
     def test_model_output_settings_are_configurable(self):
         parsed = config.parse(
             GOOD
-            + '\n[model_output]\nmax_bytes = 4096\nmax_depth = 8\n'
+            + "\n[model_output]\nmax_bytes = 4096\nmax_depth = 8\n"
             + 'allow_links = true\nallow_markup = true\non_reject = "flag"\n'
         )
         self.assertEqual(parsed["model_output"]["max_bytes"], 4096)
