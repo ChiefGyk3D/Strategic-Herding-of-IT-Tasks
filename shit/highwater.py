@@ -39,7 +39,7 @@ def _private_group(gid):
 
 
 @contextmanager
-def _locked_parent(path, create):
+def _locked_parent(path, create, *, timeout=0.25):
     """Lock the directory inode, which stays stable across state replacements."""
     if not path.name or ".." in path.parts:
         raise ValueError("invalid state path")
@@ -68,7 +68,7 @@ def _locked_parent(path, create):
             or (mode & 0o070 and not _private_group(info.st_gid))
         ):
             raise ValueError("unsafe state directory")
-        deadline = time.monotonic() + 0.25
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
