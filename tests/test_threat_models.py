@@ -98,7 +98,12 @@ def _check_finite(value: object) -> None:
 
 def _read_bounded_bytes(path: Path, limit: int = MAX_MODEL_BYTES) -> bytes:
     """Read at most limit + 1 raw bytes from a regular file without following symlinks."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        raise OSError("bounded file read requires POSIX O_NOFOLLOW and O_NONBLOCK")
+    entry = os.lstat(path)
+    if not stat.S_ISREG(entry.st_mode):
+        raise ValueError("threat model path must be a regular file")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     fd = os.open(path, flags)
     try:
         handle = os.fdopen(fd, "rb")
@@ -106,8 +111,12 @@ def _read_bounded_bytes(path: Path, limit: int = MAX_MODEL_BYTES) -> bytes:
         os.close(fd)
         raise
     with handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-            raise ValueError("threat model path must be a regular file")
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (
+            entry.st_dev,
+            entry.st_ino,
+        ):
+            raise ValueError("threat model path must be an unchanged regular file")
         data = handle.read(limit + 1)
     if len(data) > limit:
         raise ShitError(INPUT_LIMIT)
@@ -528,11 +537,22 @@ class PodmanThreatModelTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             load_model("[]")
         with tempfile.TemporaryDirectory() as tmpdir:
-            oversized = Path(tmpdir) / "oversized.json"
+            tmp = Path(tmpdir)
+            oversized = tmp / "oversized.json"
             oversized.write_bytes(b" " * (MAX_MODEL_BYTES + 16))
             with self.assertRaises(ShitError) as cm:
                 load_model(path=oversized)
             self.assertEqual(cm.exception.code, INPUT_LIMIT)
+
+            symlink = tmp / "link.json"
+            symlink.symlink_to(MODEL)
+            with self.assertRaises(ValueError):
+                load_model(path=symlink)
+
+            fifo = tmp / "pipe.json"
+            os.mkfifo(fifo, 0o600)
+            with self.assertRaises(ValueError):
+                load_model(path=fifo)
 
     def test_companion_markdown_matches_json_model_and_existing_tests(self) -> None:
         model = load_model()
