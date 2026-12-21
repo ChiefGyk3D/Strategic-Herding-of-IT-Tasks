@@ -158,6 +158,29 @@ class TextGuard(unittest.TestCase):
             "allow",
         )
 
+    def test_direct_model_evidence_requires_a_successful_result(self):
+        tmp_path = self.tmp()
+        names = set(cfg()["local_commands"])
+        for command, metadata, accepted in (
+            ('ollama run llama3.2 "draft issue"', {}, True),
+            ("llm-local --wait 60 < prompt.txt", {}, True),
+            ("/usr/local/bin/llm-local draft", {"exit_code": 0}, True),
+            ("ollama run llama3.2", {"is_error": True}, False),
+            ("ollama run llama3.2", {"exit_code": 1}, False),
+            ("ollama run llama3.2", {"metadata": {"exitCode": 2}}, False),
+            ("false && ollama run llama3.2", {}, False),
+            ("ollama run llama3.2; gh issue list", {}, False),
+        ):
+            with self.subTest(command=command, metadata=metadata):
+                response = result()
+                response["message"]["content"][0].update(metadata)
+                events = human(), run_event(command), response
+                path = transcript(tmp_path, *events)
+                self.assertIs(text_guard.local_run_this_turn(path, "", names), accepted)
+                verdict = judge(create(LONG), tmp_path, *events)
+                self.assertEqual(verdict["decision"], "allow" if accepted else "deny")
+        self.assertTrue(text_guard.invokes_local(["ollama", "run", "model"], names))
+
     def test_local_run_earlier_in_the_turn_is_evidence(self):
         tmp_path = self.tmp()
         events = (
@@ -173,6 +196,32 @@ class TextGuard(unittest.TestCase):
         tmp_path = self.tmp()
         events = (human(), run_event("ollama run m 'draft'"), result(), human("next"))
         self.assertEqual(judge(create(LONG), tmp_path, *events)["decision"], "deny")
+
+    def test_current_command_is_never_execution_evidence(self):
+        tmp_path = self.tmp()
+        for prefix in (
+            "false && ollama run m;",
+            "if false; then ollama run m; fi;",
+            "ollama run m;",
+            "ollama run m &&",
+        ):
+            with self.subTest(prefix=prefix):
+                command = prefix + " " + create(LONG)
+                self.assertEqual(judge(command, tmp_path, human())["decision"], "deny")
+
+    def test_only_completed_local_invocations_count(self):
+        tmp_path = self.tmp()
+        for events in (
+            (run_event("ollama run m"),),
+            (run_event("ollama run m"), result("other")),
+            (run_event("ollama run m", None), result(None)),
+            (run_event("false && ollama run m; true"), result()),
+            (run_event("if false; then ollama run m; fi"), result()),
+        ):
+            with self.subTest(events=events):
+                self.assertEqual(
+                    judge(create(LONG), tmp_path, human(), *events)["decision"], "deny"
+                )
 
     def test_failed_local_run_is_not_evidence(self):
         tmp_path = self.tmp()
@@ -222,10 +271,60 @@ class TextGuard(unittest.TestCase):
         command = '# local-llm: n/a - code change\ngh pr create --title t --body "$(cat notes.md)"'
         self.assertEqual(judge(command, tmp_path, human())["decision"], "deny")
 
-    def test_marker_with_an_allowed_reason_is_honored(self):
+    def test_reason_must_start_with_an_exact_category(self):
+        prefix = "local-llm: n/a - "
+        for reason in (
+            "because security might matter",
+            "securityish",
+            "\u017fecurity",
+            "security\u00e9",
+            "security\u0661",
+            "security\u0301",
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    text_guard.marker_state(prefix + reason, "local-llm", ["security"]),
+                    "bad-reason",
+                )
+        for reason in (
+            "security",
+            "security: reason",
+            "security - reason",
+            "security (reason)",
+        ):
+            self.assertEqual(
+                text_guard.marker_state(prefix + reason, "local-llm", ["security"]),
+                "ok",
+            )
+        self.assertEqual(
+            text_guard.marker_state(prefix + "anything", "local-llm", []), "bad-reason"
+        )
+        self.assertIsNone(text_guard.marker_state("ordinary body", "local-llm", []))
+
+    def test_only_body_text_supplies_markers(self):
         tmp_path = self.tmp()
-        command = "# local-llm: n/a - implementation text\n" + create(LONG)
-        self.assertEqual(judge(command, tmp_path, human())["decision"], "allow")
+        marker = "local-llm: n/a - security: reason"
+        body = marker + "\n" + LONG
+        path = tmp_path / "body.md"
+        file_command = "gh issue create --body-file body.md"
+        path.write_text(LONG)
+        for prefix in ("# " + marker, "echo '" + marker + "'"):
+            self.assertEqual(
+                judge(prefix + "\n" + file_command, tmp_path, human())["decision"],
+                "deny",
+            )
+        path.write_text(body)
+        for command in (
+            create(body),
+            "echo verbatim; " + file_command,
+            f"gh pr create -b '{body}'",
+            f"gh api issues -f 'body={body}'",
+            f"cat > draft.md <<'EOF'\n{body}\nEOF\ngh issue create -F draft.md",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(
+                    judge(command, tmp_path, human())["evidence"], "marker"
+                )
 
     def test_marker_with_other_reason_or_in_prose_or_fence_is_not(self):
         tmp_path = self.tmp()
@@ -234,14 +333,14 @@ class TextGuard(unittest.TestCase):
             "I wrote local-llm: n/a - code but only in prose",
             "```\nlocal-llm: n/a - code\n```",
         ):
-            command = create(LONG) + "\n" + text
+            command = create(LONG + "\n" + text)
             self.assertEqual(
                 judge(command, tmp_path, human())["decision"], "deny", text
             )
 
     def test_allowlist_and_marker_word_are_settings(self):
         tmp_path = self.tmp()
-        command = "# no-llm: n/a - convenience\n" + create(LONG)
+        command = create("no-llm: n/a - convenience\n" + LONG)
         custom = cfg(allowed_reasons=["convenience"], marker="no-llm")
         self.assertEqual(
             judge(command, tmp_path, human(), config_=custom)["decision"], "allow"
@@ -251,12 +350,10 @@ class TextGuard(unittest.TestCase):
     def test_verbatim_reason_needs_the_text_in_a_human_message(self):
         tmp_path = self.tmp()
         quote = "this exact sentence came from the owner and runs to well past forty characters"
-        command = (
-            "# local-llm: n/a - verbatim owner text\n"
-            + f"gh issue comment 1 --body '{quote}{LONG}'"
-        )
+        body = f"local-llm: n/a - verbatim owner text\n{quote}{LONG}"
+        command = f"gh issue comment 1 --body '{body}'"
         self.assertEqual(judge(command, tmp_path, human("hello"))["decision"], "deny")
-        said = human(f"please post: {quote}{LONG}")
+        said = human(f"please post: {body}")
         self.assertEqual(judge(command, tmp_path, said)["decision"], "allow")
 
     def test_body_file_is_measured_from_the_file(self):
@@ -270,6 +367,101 @@ class TextGuard(unittest.TestCase):
             judge("gh pr create --title t -F s.md", tmp_path, human())["decision"],
             "allow",
         )
+
+    def test_pending_file_writes_take_precedence_over_disk_markers(self):
+        tmp_path = self.tmp()
+        path = tmp_path / "body.md"
+        path.write_text("local-llm: n/a - security\n" + LONG)
+        gh = "gh issue create --body-file body.md"
+        self.assertEqual(judge(gh, tmp_path, human())["evidence"], "marker")
+        self.assertEqual(
+            judge("echo ok > other.md; " + gh, tmp_path, human())["evidence"], "marker"
+        )
+        (tmp_path / "alias.md").symlink_to(path)
+        (tmp_path / "linked.md").hardlink_to(path)
+        for writer in (
+            "echo new >linked.md",
+            "echo new >alias.md",
+            "cp other body.md >log",
+            "printf 'x%.0s' {1..400} > body.md",
+            "echo extra >> body.md",
+            "cat other>|./body.md",
+            "exec <>body.md",
+            f"tee '{path}'",
+            "mv other body.md",
+            "cp other body.md",
+            "dd if=other of=body.md",
+            "install other body.md",
+            """python -c "open('body.md', 'w').write('data')" """,
+            "cat <<'EOF' >> body.md\nshort\nEOF\ntrue",
+            "cat <<'EOF' > body.md\nshort\nEOF\necho more >>body.md",
+        ):
+            with self.subTest(writer=writer):
+                verdict = judge(writer + "; " + gh, tmp_path, human())
+                self.assertEqual(verdict["decision"], "deny")
+                self.assertIn("could not be measured", verdict["reason"])
+        marked = create("local-llm: n/a - security\n" + LONG)
+        mixed = f"{marked}; echo more >> body.md; {gh}"
+        self.assertEqual(judge(mixed, tmp_path, human())["decision"], "deny")
+        for consumer in (
+            gh,
+            "gh api issues --input body.md",
+            "gh api issues -F body=@body.md",
+        ):
+            for body in (LONG, "short"):
+                with self.subTest(consumer=consumer, length=len(body)):
+                    command = f"cat <<'EOF' > ./body.md\n{body}\nEOF\n{consumer}"
+                    verdict = judge(command, tmp_path, human())
+                    self.assertEqual(verdict["body_len"], len(body) + 1)
+                    self.assertEqual(
+                        verdict["decision"], "deny" if body == LONG else "allow"
+                    )
+
+    def test_body_file_uses_only_writes_before_each_read(self):
+        tmp_path = self.tmp()
+        path = tmp_path / "body.txt"
+        path.write_text(LONG)
+        gh = "gh issue create --body-file body.txt"
+        write = f"cat > body.txt <<'EOF'\nlocal-llm: n/a - security\n{LONG}\nEOF\n"
+        verdict = judge(f"{gh}\n{write}", tmp_path, human())
+        self.assertEqual(verdict["decision"], "deny")
+        self.assertEqual(verdict["body_len"], len(LONG))
+        # A second read of the marked file must not excuse the first read.
+        self.assertEqual(
+            judge(f"{gh}\n{write}{gh}", tmp_path, human())["decision"], "deny"
+        )
+        for prefix in ("", "true; ", "true && "):
+            with self.subTest(prefix=prefix):
+                verdict = judge(prefix + write + gh, tmp_path, human())
+                self.assertEqual(verdict["decision"], "allow")
+                self.assertEqual(verdict["evidence"], "marker")
+        path.write_text("short")
+        self.assertEqual(
+            judge(f"{gh}; echo new > body.txt", tmp_path, human())["decision"], "allow"
+        )
+        self.assertEqual(
+            judge(f"{gh}; echo new > body.txt; {gh}", tmp_path, human())["decision"],
+            "deny",
+        )
+
+    def test_uncertain_heredoc_never_uses_marker_or_stale_disk(self):
+        tmp_path = self.tmp()
+        (tmp_path / "body.txt").write_text("local-llm: n/a - security\n" + LONG)
+        gh = "gh issue create --body-file body.txt"
+        write = f"cat > body.txt <<'EOF'\nlocal-llm: n/a - security\n{LONG}\nEOF\n"
+        for command in (
+            "false && " + write,
+            "true || " + write,
+            "if false; then " + write + "fi\n",
+            "if false; then\n" + write + "fi\n",
+            "while false; do\n" + write + "done\n",
+            "(" + write + ")\n",
+            "echo data | " + write,
+        ):
+            with self.subTest(command=command):
+                verdict = judge(command + gh, tmp_path, human())
+                self.assertEqual(verdict["decision"], "deny")
+                self.assertIn("could not be measured", verdict["reason"])
 
     def test_heredoc_body_file_is_measured_from_the_body_never_the_command(self):
         tmp_path = self.tmp()
@@ -373,16 +565,61 @@ class TextGuard(unittest.TestCase):
             "allow",
         )
 
-    def test_unreadable_transcript_allows_and_says_why(self):
+    def test_unreadable_transcript_follows_mode(self):
         tmp_path = self.tmp()
-        event = {
-            "tool_name": "Bash",
-            "tool_input": {"command": create(LONG)},
-            "cwd": str(tmp_path),
-        }
-        verdict = text_guard.evaluate(event, cfg())
-        self.assertEqual(verdict["decision"], "allow")
-        self.assertEqual(verdict["evidence"], "transcript-unreadable")
+        for mode, decision in (("block", "deny"), ("warn", "warn")):
+            for path in ("", str(tmp_path / "missing"), str(tmp_path)):
+                with self.subTest(mode=mode, path=path):
+                    event = {
+                        "tool_name": "Bash",
+                        "tool_input": {"command": create(LONG)},
+                        "transcript_path": path,
+                    }
+                    verdict = text_guard.evaluate(event, cfg(mode=mode))
+                    self.assertEqual(verdict["decision"], decision)
+                    self.assertEqual(verdict["evidence"], "transcript-unreadable")
+                    self.assertIn(mode, verdict["reason"])
+
+    def test_hook_evaluation_failure_follows_mode(self):
+        event = {"tool_name": "Bash", "tool_input": {"command": create(LONG)}}
+        for mode in ("block", "warn"):
+            tmp_path = self.tmp()
+            make_project(tmp_path, f'\n[text_guard]\nenabled = true\nmode = "{mode}"\n')
+            with mock.patch.object(
+                text_guard, "evaluate", side_effect=RuntimeError(LONG)
+            ):
+                status, out = hook(tmp_path, event)
+            self.assertEqual(status, 0)
+            self.assertNotIn(LONG, out)
+            if mode == "block":
+                self.assertEqual(
+                    json.loads(out)["hookSpecificOutput"]["permissionDecision"], "deny"
+                )
+            else:
+                self.assertIn("systemMessage", json.loads(out))
+
+    def test_hook_rejects_invalid_config_for_gh_only(self):
+        tmp_path = self.tmp()
+        make_project(tmp_path, "\n[text_guard]\nallowed_reasons = []\n")
+        event = {"tool_name": "Bash", "tool_input": {"command": create(LONG)}}
+        status, out = hook(tmp_path, event)
+        self.assertEqual(status, 0)
+        decision = json.loads(out)["hookSpecificOutput"]
+        self.assertEqual(decision["hookEventName"], "PreToolUse")
+        self.assertEqual(decision["permissionDecision"], "deny")
+        self.assertEqual(hook(tmp_path, dict(event, tool_name="Read")), (0, ""))
+        self.assertEqual(
+            hook(tmp_path, dict(event, tool_input={"command": "ls"})), (0, "")
+        )
+        with mock.patch.object(config, "read_in", side_effect=OSError):
+            self.assertEqual(
+                json.loads(hook(tmp_path, event)[1])["hookSpecificOutput"][
+                    "permissionDecision"
+                ],
+                "deny",
+            )
+        with mock.patch.object(config, "read_in", return_value=None):
+            self.assertEqual(hook(tmp_path, event), (0, ""))
 
     def test_non_bash_and_non_gh_commands_are_ignored(self):
         tmp_path = self.tmp()
@@ -470,7 +707,7 @@ class TextGuard(unittest.TestCase):
         event["tool_input"]["command"] = "echo a\n" * 200000
         self.assertEqual(hook(tmp_path, event), (0, ""))
 
-    def test_hook_is_silent_when_disabled_and_fails_open(self):
+    def test_hook_is_silent_when_disabled_or_input_is_malformed(self):
         tmp_path = self.tmp()
         make_project(tmp_path)
         event = {

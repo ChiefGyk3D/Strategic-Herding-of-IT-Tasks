@@ -3,8 +3,9 @@
 A tool-call hook for the Bash tool of an AI coding tool. It reads one JSON event from stdin and, when a command
 runs `gh issue|pr create|comment|edit` (or a `gh api` write) with a body over `max_chars`, asks for one of:
 
-1. a run of a configured local-model command (`local_commands`) earlier in the same turn of the transcript, or
-2. a `local-llm: n/a - REASON` line (the word is `marker`) whose reason names one of `allowed_reasons`.
+1. a direct Bash invocation of a configured local-model command (`local_commands`) with a matching successful
+   tool result earlier in the same turn of the transcript, or
+2. a `local-llm: n/a - REASON` line in the body whose reason starts with one of `allowed_reasons`.
 
 The turn runs back to the last human message. Task notices, peer messages and meta events are also user events in
 the transcript but are not a person speaking, so they do not end the turn. A body that cannot be measured (it is
@@ -18,8 +19,9 @@ or file it measured, the length and why a body could not be measured.
 
 Limits: this reads shell text statically. It catches accidents and shortcuts, not a model that edits the transcript or
 hides a command from a static reader. It does not read scripts a command runs. Only the `gh` command is recognized.
-Any internal error allows the call and exits 0. The decision log keeps counts and labels, never text. Mode `warn`
-(the default) reports and allows; `block` denies with the reason, in the PreToolUse output format of Claude Code.
+Invalid configuration denies Bash events mentioning gh. The decision log keeps counts and labels, never text.
+Mode `warn` (the default) reports and allows. Mode `block` denies with a PreToolUse reason when evidence
+cannot be verified.
 """
 
 import json
@@ -285,13 +287,24 @@ def read_file(name, cwd):
 # ---- shell scanning ---------------------------------------------------------
 
 
-def _heredoc_skip(t, i, delim, dash):
+class _Redirect(str):
+    """A shell operator, distinguishable from a quoted argument with the same text."""
+
+    body = None
+    standalone = False
+
+
+def _heredoc_skip(t, i, delim, dash, operator, quoted):
+    start = i
     n = len(t)
     while i < n:
         j = t.find("\n", i)
         j = n if j < 0 else j
         line = t[i:j]
         if (line.lstrip("\t") if dash else line) == delim:
+            body = t[start:i]
+            if quoted or not re.search(r"[$`\\]", body):
+                operator.body = re.sub(r"(?m)^\t+", "", body) if dash else body
             return min(j + 1, n)
         i = j + 1
     return n
@@ -311,11 +324,48 @@ def _scan(t, i, sub, out, depth=0):
         cur.clear()
         has = False
 
-    def endcmd():
+    # Preserve control flow before strip_prefix removes shell keywords.
+    blocks = []
+    conditional = False
+    terminators = {
+        "if": "fi",
+        "case": "esac",
+        "{": "}",
+        "for": "done",
+        "while": "done",
+        "until": "done",
+        "select": "done",
+    }
+
+    def endcmd(separator=""):
+        nonlocal conditional
         endword()
-        if words:
-            out.append(list(words))
-            words.clear()
+        if not words:
+            return  # A newline after && or || continues the same list.
+        head = words[0]
+        if blocks and head == blocks[-1]:
+            blocks.pop()
+        for token in words:
+            if token in terminators:
+                blocks.append(terminators[token])
+            if token not in ("then", "else", "do", "!", "if", "elif", "{"):
+                break
+        if (
+            not depth
+            and not blocks
+            and not conditional
+            and os.path.basename(head) == "cat"
+            and separator in ("", "\n", ";", "&&")
+        ):
+            for word in words:
+                if isinstance(word, _Redirect) and word.endswith("<<"):
+                    word.standalone = True
+        # Only known successful commands guarantee the RHS of && runs.
+        conditional = separator in ("|", "||", "|&") or (
+            separator == "&&" and (conditional or words not in (["true"], [":"]))
+        )
+        out.append(list(words))
+        words.clear()
 
     while i < n:
         c = t[i]
@@ -323,19 +373,24 @@ def _scan(t, i, sub, out, depth=0):
             endword()
             i += 1
         elif c == "\n":
-            endcmd()
+            endcmd(c)
             i += 1
-            for delim, dash in pend:
-                i = _heredoc_skip(t, i, delim, dash)
+            for spec in pend:
+                i = _heredoc_skip(t, i, *spec)
             pend.clear()
-        elif c in ";&|(":
-            endcmd()
-            i += 1
-        elif c == ")":
-            endcmd()
-            i += 1
-            if sub:
-                return i
+        elif c in ";&|()":
+            separator = t[i : i + 2]
+            if separator not in ("&&", "||", "|&"):
+                separator = c
+            endcmd(separator)
+            i += len(separator)
+            if c == "(":
+                blocks.append(")")
+            elif c == ")":
+                if blocks and blocks[-1] == ")":
+                    blocks.pop()
+                elif sub and not blocks:
+                    return i
         elif c == "\\":
             if i + 1 < n and t[i + 1] != "\n":
                 cur.append(t[i + 1])
@@ -362,6 +417,7 @@ def _scan(t, i, sub, out, depth=0):
             i += 1 if dash else 0
             while i < n and t[i] in " \t":
                 i += 1
+            delimiter_start = i
             delim = []
             while i < n and t[i] not in " \t\r\n;&|()<>":
                 if t[i] in "'\"":
@@ -378,8 +434,17 @@ def _scan(t, i, sub, out, depth=0):
                 cur.clear()
                 has = False
             endword()
-            words.append(fd + "<<")
-            pend.append(("".join(delim), dash))
+            operator = _Redirect(fd + "<<")
+            words.append(operator)
+            quoted = t[delimiter_start:i].startswith(("'", '"'))
+            pend.append(("".join(delim), dash, operator, quoted))
+        elif c == ">" or t.startswith("<>", i):
+            endword()
+            op = t[i : i + 2]
+            if op not in (">>", ">|", "<>", ">&"):
+                op = ">"
+            words.append(_Redirect(op))
+            i += len(op)
         else:
             cur.append(c)
             has = True
@@ -475,7 +540,7 @@ def parse_only(w):
 def iter_commands(command, depth=0):
     """Executed commands (prefix-stripped), including substitutions and `bash -c` scripts."""
     out = []
-    _scan(command, 0, False, out)
+    _scan(command, 0, False, out, depth)
     for words in out:
         w = strip_prefix(words)
         if not w:
@@ -506,17 +571,21 @@ def iter_commands(command, depth=0):
 
 
 def invokes_local(command, names):
-    """True when a configured local-model command is really executed (not merely mentioned in a string)."""
-    if not any(name in command for name in names):
+    """A successful shell result only establishes execution for a direct invocation."""
+    if isinstance(command, str):
+        commands = []
+        _scan(command, 0, False, commands)
+        if len(commands) != 1:
+            return False
+        command = commands[0]
+    elif not isinstance(command, (list, tuple)) or any(
+        not isinstance(word, str) or word in (";", "&&", "||", "|", "&")
+        for word in command
+    ):
         return False
-    for w in iter_commands(command):
-        if os.path.basename(w[0]) in names:
-            return True
-        if os.path.basename(w[0]) in SHELLS and not parse_only(w):
-            rest = [a for a in w[1:] if not a.startswith("-")]
-            if rest and os.path.basename(rest[0]) in names:
-                return True
-    return False
+    words = iter(command)
+    program = next((word for word in words if not ENV_ASSIGN.match(word)), "")
+    return os.path.basename(program) in names
 
 
 # ---- transcript -------------------------------------------------------------
@@ -541,10 +610,26 @@ def is_human_turn_start(ev):
     return False
 
 
+def result_failed(block):
+    if block.get("is_error", False) is not False:
+        return True
+    for source in (block, block.get("metadata")):
+        if isinstance(source, dict):
+            for key in (
+                "exit_code",
+                "exitCode",
+                "exit_status",
+                "returncode",
+                "return_code",
+            ):
+                if key in source and str(source[key]) != "0":
+                    return True
+    return False
+
+
 def local_run_this_turn(path, current, names):
     """True/False, or None when the transcript cannot be read or scanned within the bounds."""
-    if invokes_local(current, names):
-        return True
+    # The pending command has no execution result and cannot supply evidence.
     if (
         not path
         or "\0" in path
@@ -601,19 +686,23 @@ def local_run_this_turn(path, current, names):
                 if ev.get("type") == "user" and isinstance(content, list):
                     for b in content:
                         if isinstance(b, dict) and b.get("type") == "tool_result":
-                            answered.add(str(b.get("tool_use_id")))
-                            if b.get("is_error"):
-                                failed.add(str(b.get("tool_use_id")))
+                            ident = b.get("tool_use_id")
+                            if not isinstance(ident, str) or not ident:
+                                continue
+                            answered.add(ident)
+                            if result_failed(b):
+                                failed.add(ident)
                 if ev.get("type") == "assistant" and isinstance(content, list):
                     for b in content:
                         if (
                             isinstance(b, dict)
                             and b.get("type") == "tool_use"
                             and b.get("name") == "Bash"
-                            and str(b.get("id")) in answered
-                            and str(b.get("id")) not in failed
+                            and isinstance(b.get("id"), str)
+                            and b["id"] in answered
+                            and b["id"] not in failed
                             and invokes_local(
-                                str((b.get("input") or {}).get("command") or ""), names
+                                (b.get("input") or {}).get("command") or "", names
                             )
                         ):
                             return True
@@ -689,45 +778,109 @@ def gh_options(tokens):
         i += 1
 
 
-def heredoc_body_for(name, command):
-    """Text of a here-document this command redirects into `name`, or None."""
-    quoted = r"['\"]?" + re.escape(name) + r"['\"]?"
-    delim = r"<<-?\s*(['\"]?)(\w+)['\"]?"
-    found = {}
-    for pattern in (
-        r"(?m)^[^\n]*>>?\s*" + quoted + r"[^\n<]*" + delim + r"[^\n]*\n",
-        r"(?m)^[^\n]*" + delim + r"[^\n]*?>>?\s*" + quoted + r"(?=\s|$)[^\n]*\n",
-    ):
-        for m in re.finditer(pattern, command):
-            end = re.search(
-                r"(?m)^[ \t]*" + re.escape(m.group(2)) + r"[ \t]*$", command[m.end() :]
+def pending_file_writes(name, cwd, prior):
+    """Yield a literal body for each plain cat overwrite, None for other possible writes."""
+    target = os.path.realpath(os.path.join(cwd, name))
+
+    changes_directory = any(
+        os.path.basename(w[0]) in ("cd", "pushd", "popd") for w in prior
+    )
+
+    def dynamic(path):
+        return (
+            not path
+            or re.search(r"[$`*?{\[]", path)
+            or path.startswith("~")
+            or (changes_directory and not os.path.isabs(path))
+        )
+
+    def matches(path):
+        if dynamic(path):
+            return True
+        candidate = os.path.join(cwd, path)
+        if os.path.realpath(candidate) == target:
+            return True
+        try:
+            current = os.stat(candidate)
+            original = os.stat(target)
+            return (current.st_dev, current.st_ino) == (
+                original.st_dev,
+                original.st_ino,
             )
-            if end:
-                found.setdefault(
-                    m.start(), (m.group(1), command[m.end() : m.end() + end.start()])
+        except OSError:
+            return False
+
+    for words in prior:
+        program = os.path.basename(words[0])
+        for index, word in enumerate(words):
+            if not isinstance(word, _Redirect) or word.endswith("<<"):
+                continue
+            if index + 1 >= len(words) or not matches(words[index + 1]):
+                continue
+            # Only a direct cat with exactly one stdin document and one stdout
+            # overwrite copies the document unchanged.
+            if (
+                program == "cat"
+                and len(words) == 4
+                and word in (">", ">|")
+                and not dynamic(words[index + 1])
+            ):
+                doc = words[3] if index == 1 else words[1]
+                if isinstance(doc, _Redirect) and doc in ("<<", "0<<"):
+                    yield doc.body if doc.standalone else None
+                    continue
+            yield None
+
+        # Redirections following a utility are not its destination arguments.
+        args = []
+        tokens = iter(words[1:])
+        for token in tokens:
+            if isinstance(token, _Redirect):
+                if not token.endswith("<<"):
+                    next(tokens, None)
+            else:
+                args.append(token)
+        if program == "tee":
+            if any(matches(arg) for arg in args if not arg.startswith("-")):
+                yield None
+        elif program in ("cp", "mv", "install", "ln") and args:
+            if (
+                any(arg.startswith(("-t", "--target-directory")) for arg in args)
+                or matches(args[-1])
+                or any(
+                    matches(os.path.join(args[-1], os.path.basename(arg)))
+                    for arg in args[:-1]
+                    if not arg.startswith("-")
                 )
-    # Several writes to one file: the final contents depend on shell order, so they are unresolved.
-    if len(found) != 1:
-        return None
-    quote, body = next(iter(found.values()))
-    # An unquoted delimiter lets the shell expand the body before the command reads it.
-    if not quote and re.search(r"[$`\\]", body):
-        return None
-    return body  # keeps the newline before the delimiter: the shell writes it
+            ):
+                yield None
+        elif program == "dd":
+            if any(arg.startswith("of=") and matches(arg[3:]) for arg in args):
+                yield None
+        elif program.startswith("python") or program in (
+            "perl",
+            "ruby",
+            "node",
+            "eval",
+        ):
+            # Interpreter code can construct the target path dynamically.
+            yield None
+        elif program in ("sed", "truncate", "rm", "touch", "patch") and any(
+            matches(arg) for arg in args if not arg.startswith("-")
+        ):
+            yield None
 
 
-def shell_dependent_path(name, command):
+def shell_dependent_path(name, prior):
     """True when the shell can turn `name` into another path before the command runs (expansion, or a cd)."""
     if name.startswith("~") or re.search(r"[*?\[{]", name):
         return True
     if os.path.isabs(name):
         return False
-    return any(
-        os.path.basename(w[0]) in ("cd", "pushd") for w in iter_commands(command) if w
-    )
+    return any(os.path.basename(w[0]) in ("cd", "pushd", "popd") for w in prior)
 
 
-def analyse_invocation(tokens, cwd, command, limit, measured):
+def analyse_invocation(tokens, cwd, prior, limit, measured):
     """tokens start at `gh`. Returns (kind, body_len or None, extra_text) or None. `measured` collects
     (length, source) pairs for the block message."""
     i = 1
@@ -737,36 +890,33 @@ def analyse_invocation(tokens, cwd, command, limit, measured):
         return None
     rest = tokens[i:]
     lens, extra, kind = [], [], None
-    state = {"unreadable": False, "oversize": False}
+    state = {"oversize": False}
     unwritten = []
 
     def add_file(name, flag):
         txt = None
-        if name != "-" and not shell_dependent_path(name, command):
-            txt = read_file(name, cwd)
+        source = f"{flag} {name}"
+        if name != "-" and not shell_dependent_path(name, prior):
+            try:
+                writes = list(pending_file_writes(name, cwd, prior))
+            except (OSError, ValueError, RecursionError):
+                writes = [None]
+            if not writes:
+                txt = read_file(name, cwd)
+            elif len(writes) == 1:
+                txt = writes[0]
+                source += " (a here-document in this command writes it)"
         if txt is OVERSIZE:
             state["oversize"] = True
             measured.append(
                 (MAX_BODY_FILE + 1, f"{flag} {name} (file over {MAX_BODY_FILE} bytes)")
             )
         elif txt is None:
-            hd = heredoc_body_for(name, command)
-            if hd is not None:
-                lens.append(len(hd))
-                extra.append(hd)
-                measured.append(
-                    (
-                        len(hd),
-                        f"{flag} {name} (a here-document in this command writes it)",
-                    )
-                )
-            else:
-                state["unreadable"] = True
-                unwritten.append(f"{flag} {name}")
+            unwritten.append(f"{flag} {name}")
         else:
             lens.append(len(txt))
             extra.append(txt)
-            measured.append((len(txt), f"{flag} {name}"))
+            measured.append((len(txt), source))
 
     if len(rest) >= 2 and (rest[0], rest[1]) in GH_VERBS:
         kind = f"gh {rest[0]} {rest[1]}"
@@ -814,8 +964,6 @@ def analyse_invocation(tokens, cwd, command, limit, measured):
         return None
     if state["oversize"]:
         return kind, MAX_BODY_FILE + 1, ""
-    if lens:
-        return kind, max(lens), "\n".join(extra)
     if unwritten:
         measured.append(
             (
@@ -824,6 +972,8 @@ def analyse_invocation(tokens, cwd, command, limit, measured):
             )
         )
         return kind, limit + 1, ""
+    if lens:
+        return kind, max(lens), "\n".join(extra)
     return None
 
 
@@ -946,17 +1096,32 @@ def unresolved_reason(command, limit):
     return ""
 
 
-def find_body(command, cwd, limit, measured):
-    """Longest body across the gh invocations in a command: (kind, len, extra) or None."""
-    best = None
-    for w in iter_commands(command):
+def find_body(command, cwd, cfg, transcript):
+    """Return the first over-limit body without valid evidence, else the longest."""
+    limit = cfg["max_chars"]
+    best = None, None, []
+    commands = list(iter_commands(command))
+    for gh_idx, w in enumerate(commands):
         if os.path.basename(w[0]) != "gh":
             continue
-        r = analyse_invocation(w, cwd, command, limit, measured)
-        if r and (
-            best is None or r[1] is None or (best[1] is not None and r[1] > best[1])
-        ):
-            best = r
+        measured = []
+        body = analyse_invocation(w, cwd, commands[:gh_idx], limit, measured)
+        if not body:
+            continue
+        _, length, extra = body
+        marker = None
+        if length is not None and length > limit:
+            marker = marker_state(extra, cfg["marker"], cfg["allowed_reasons"])
+            if (
+                marker == "ok"
+                and re.search(r"(?i)\bverbatim\b", extra)
+                and not verbatim_verified(extra, transcript)
+            ):
+                marker = "bad-reason"
+            if marker != "ok":
+                return body, marker, measured
+        if best[0] is None or (length or 0) > (best[0][1] or 0):
+            best = body, marker, measured
     return best
 
 
@@ -971,11 +1136,12 @@ def marker_state(text, marker, reasons):
         + re.escape(marker)
         + r":[ \t]*n/a(?P<rest>.*)$"
     )
-    allowed = re.compile(
-        r"(?i)\b(?:"
-        + "|".join(re.escape(r).replace(r"\-", "[- ]") for r in reasons)
-        + r")\w*\b"
-    )
+    allowed = None
+    if reasons:
+        categories = "|".join(re.escape(r).replace(r"\-", "[- ]") for r in reasons)
+        allowed = re.compile(
+            rf"(?:{categories})(?=$|[ \t\r:;,.()\[\]{{}}-])", re.ASCII | re.IGNORECASE
+        )
     found, fence = None, None
     for line in text.split("\n"):
         f = FENCE.match(line)
@@ -994,9 +1160,10 @@ def marker_state(text, marker, reasons):
         m = line_re.match(line)
         if not m:
             continue
-        rest = re.sub(r"^\s*[-–—:]*\s*", "", m.group("rest"))
-        rest = re.split(r"[\"'`]", rest)[0]
-        if allowed.search(rest):
+        if allowed is None:
+            return "bad-reason"
+        rest = m.group("rest").lstrip(" \t\r-:")
+        if allowed.match(rest):
             return "ok"
         found = "bad-reason"
     return found
@@ -1027,8 +1194,10 @@ def evaluate(event, cfg):
         command = command[:65536] + "\n" + command[-65536:]
     elif not mentions_gh(command):
         return verdict
-    measured = []
-    found = None if too_large else find_body(command, cwd, limit, measured)
+    transcript = str(event.get("transcript_path") or "")
+    found, marker, measured = (
+        (None, None, []) if too_large else find_body(command, cwd, cfg, transcript)
+    )
     reason = unresolved_reason(command, limit)
     body_oversize = bool(found and found[1] == MAX_BODY_FILE + 1)
     unresolved = too_large or body_oversize or bool(reason)
@@ -1043,21 +1212,12 @@ def evaluate(event, cfg):
         found = (found[0] if found else "gh unknown", limit + 1, "")
     if not found or found[1] is None:
         return verdict
-    kind, body_len, extra = found
+    kind, body_len, _ = found
     verdict.update(kind=kind, body_len=body_len, evidence="short")
     if body_len <= limit:
         return verdict
-    marker = (
-        None
-        if unresolved
-        else marker_state(command + "\n" + extra, cfg["marker"], cfg["allowed_reasons"])
-    )
-    transcript = str(event.get("transcript_path") or "")
-    verbatim = marker == "ok" and bool(
-        re.search(r"(?i)\bverbatim\b", command + "\n" + extra)
-    )
-    if verbatim and not verbatim_verified(extra, transcript):
-        marker = "bad-reason"
+    if unresolved:
+        marker = None
     allowlist = ", ".join(r.replace("-", " ") for r in cfg["allowed_reasons"])
     if marker == "ok":
         verdict["evidence"] = "marker"
@@ -1066,8 +1226,12 @@ def evaluate(event, cfg):
     if used:
         verdict["evidence"] = "local-run"
         return verdict
+    verdict["decision"] = "deny" if cfg["mode"] == "block" else "warn"
     if used is None:
-        verdict["evidence"] = "transcript-unreadable"  # cannot prove either way: allow
+        verdict["evidence"] = "transcript-unreadable"
+        verdict["reason"] = (
+            f"text guard: could not verify transcript evidence in {cfg['mode']} mode"
+        )
         return verdict
     verdict["evidence"] = "none"
     if marker == "bad-reason":
@@ -1078,7 +1242,7 @@ def evaluate(event, cfg):
         if unresolved:
             what = f"{kind} body could not be measured ({why}; {limit + 1} is a placeholder, not a length)"
         else:
-            best = max(measured, key=lambda m: m[0] or 0, default=None)
+            best = max(measured, key=lambda m: (m[0] is None, m[0]), default=None)
             what = f"{kind} body is {body_len} characters (over {limit}; measured from {best[1] if best else 'the gh arguments'})"
             if best and best[0] is None:
                 what = f"{kind} body could not be measured (from {best[1]})"
@@ -1087,7 +1251,6 @@ def evaluate(event, cfg):
             "(the turn runs back to the last human message; task notices and meta messages do not end it) and no "
             f"`{cfg['marker']}: n/a - <reason>` line (allowlist: {allowlist})"
         )
-    verdict["decision"] = "deny" if cfg["mode"] == "block" else "warn"
     verdict["reason"] = "text guard: " + problem
     return verdict
 
@@ -1124,7 +1287,8 @@ def emit(verdict):
 
 
 def main(argv=None):
-    # The hook must allow on malformed input, missing state and every operational failure.
+    mode = None
+    event = None
     try:
         if argv:
             return 0
@@ -1149,9 +1313,10 @@ def main(argv=None):
         proj = project.Project.open(root, identity)
         try:
             settings = config.read_in(proj)
-            cfg = settings["text_guard"] if settings else defaults()
+            cfg = settings["text_guard"] if settings is not None else defaults()
             if not cfg["enabled"]:
                 return 0
+            mode = cfg["mode"]
             verdict = evaluate(event, cfg)
             if (
                 verdict["body_len"] is not None
@@ -1169,8 +1334,19 @@ def main(argv=None):
                     pass
         finally:
             proj.close()
-        if verdict["decision"] != "allow":
-            emit(verdict)
-    except Exception:  # noqa: BLE001 - a hook must never deny on an unexpected error
-        return 0
+    except Exception:  # noqa: BLE001 - keep hook errors private and enforce the configured mode
+        if mode is None:
+            if not isinstance(event, dict) or event.get("tool_name") != "Bash":
+                return 0
+            inputs = event.get("tool_input")
+            if not isinstance(inputs, dict) or not mentions_gh(
+                str(inputs.get("command", ""))
+            ):
+                return 0
+            reason = "text guard: could not load or validate project configuration"
+        else:
+            reason = f"text guard: could not evaluate the command in {mode} mode"
+        verdict = {"decision": "warn" if mode == "warn" else "deny", "reason": reason}
+    if verdict["decision"] != "allow":
+        emit(verdict)
     return 0
