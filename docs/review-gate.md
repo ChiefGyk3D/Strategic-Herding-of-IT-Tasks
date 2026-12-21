@@ -52,7 +52,7 @@ A dedicated broker user, distinct from the agent UID, must own the ledger and re
 
 ## Base policy
 
-The hook rejects explicit PR or MR targets that differ from `--base` (default `main`) before checking evidence or documentation exemptions whenever broker mode, `--base-sha` or `--strict-base` is active. Broker mode requires a trusted `--base-sha` for the documentation exemption. An unpinned local hook without `--strict-base` checks the explicitly requested branch when present.
+The hook rejects explicit PR or MR targets that differ from `--base` (default `main` when `refs/remotes/origin/HEAD` points to `main` or no `origin` remote exists; otherwise `--base` must be set explicitly) before checking evidence or documentation exemptions whenever broker mode, `--base-sha` or `--strict-base` is active. Broker mode requires a trusted `--base-sha` for the documentation exemption. An unpinned local hook without `--strict-base` checks the explicitly requested branch when present.
 
 ## Hook integration
 
@@ -86,7 +86,7 @@ snippet = render_hook_config(
 
 For `antigravity` or `codex`, omit `wrapper_config`. Optional `session_start` and `stop` arguments take sequences of guard argument lists. Empty chains install no guards. Each command runs through the wrapper. PreToolUse matches `Bash` for Claude and Codex and `run_command` for Antigravity. The runner returns JSON with exit 0. For Codex the wrapper passes through an allow and blocks a denial with exit 2 and a diagnostic on stderr. The wrapper handles startup and protocol failures.
 
-The detector recognizes literal PR and MR creation inside common wrappers. Add repeated `--pattern 'literal command'` for other commands. Use one creation per invocation with a literal `--base` or `-B`. Mentions inside opaque commands may trigger extra checks. Dynamically assembled commands, direct API calls, other checkouts, alternate heads, and commands that change HEAD after the hook runs are outside this local check. Use independent server enforcement where required.
+The detector recognizes literal PR and MR creation inside common wrappers. Add repeated `--pattern 'literal command'` for other commands. Use one creation per invocation with a literal `--base` or `-B`. For `gh pr create`, literal `--head`/`-H` is accepted only when it matches the checked-out branch (never detached `HEAD`), and literal `--repo`/`-R` is accepted only when it matches the verified `origin` remote URL. Mentions inside opaque commands may trigger extra checks. Dynamically assembled commands, direct API calls, other checkouts, alternate heads, and commands that change HEAD after the hook runs are outside this local check. Use independent server enforcement where required.
 
 ## Design limits
 
