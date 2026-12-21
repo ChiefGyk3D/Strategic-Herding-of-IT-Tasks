@@ -213,6 +213,22 @@ Optional advisory hook; see [pace-guard.md](pace-guard.md).
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
 | `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |
 
+## `[overflow]`
+
+Optional prepaid chat-completion overflow policy; see [Optional overflow provider](overflow.md). Off by default. Operator grants (`SHIT_OVERFLOW_*` environment variables) are required alongside this table and can only narrow limits.
+
+| Key | Default | Effect |
+|---|---|---|
+| `enabled` | `false` | Project opt-in; operator must also set `SHIT_OVERFLOW_ENABLED=1`. |
+| `allowed_sensitivity` | `["public"]` | Allowed prompt sensitivity labels. Only `public` is accepted; any other label fails validation. |
+| `require_approval` | `true` | Must remain `true`; every call requires an explicit approval verifier returning `True`. |
+| `prepaid_only` | `true` | Must remain `true`; every call requires atomic prepaid budget reservation. |
+| `max_request_cost_microunits` | `0` | Maximum cost per request in integer microunits (`0` to `2^63 - 1`); the lower of project and operator caps applies. |
+| `max_prompt_bytes` | `16384` | Maximum UTF-8 prompt size in bytes (`1` to `1048576`). |
+| `max_response_bytes` | `262144` | Maximum response body size in bytes (`1` to `1048576`). |
+| `max_output_tokens` | `1024` | Maximum completion output tokens (`1` to `65536`). |
+| `timeout_seconds` | `15` | Per-request wall-clock deadline in seconds (`1` to `300`). |
+
 ## `[text_guard]`
 
 Optional hook for long issue and pull request text; see [text-guard.md](text-guard.md). Off by default.
