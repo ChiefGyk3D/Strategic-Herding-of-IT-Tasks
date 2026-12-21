@@ -569,13 +569,10 @@ def parse_remote_repo(url: str) -> str:
             raise ValueError("invalid remote authority")
         if ":" in hostport:
             host, port = hostport.rsplit(":", 1)
-            if not port.isdigit():
-                raise ValueError("invalid remote port")
-            port_num = int(port)
-            if sp.scheme == "https" and port_num != 443:
-                raise ValueError("non-standard HTTPS remote port")
-            if sp.scheme == "ssh" and not 1 <= port_num <= 65535:
-                raise ValueError("invalid SSH remote port")
+            if (sp.scheme == "https" and port != "443") or (
+                sp.scheme == "ssh" and port != "22"
+            ):
+                raise ValueError("non-standard remote port")
         else:
             host = hostport
         if not sp.path.startswith("/") or sp.path.startswith("//"):
@@ -941,43 +938,32 @@ _EMPTY_TABLE_SENTINEL_RE = re.compile(
     r"^(?:None|No\s+(?:open\s+)?findings)\.?$",
     re.IGNORECASE,
 )
-_BENIGN_PROSE_HEADING_RE = re.compile(
-    r"^(?:#{1,6}\s+)?"
-    r"(?:(?:Fix(?:es)?\s+)?verification|"
-    r"Class\s+coverage|"
-    r"Coverage(?:\s+(?:notes?|summary|details?))?|"
-    r"Review\s+(?:notes?|summary))"
-    r"\s*(?::\s*(.*))?$",
-    re.IGNORECASE,
+_EMPTY_ROW_SENTINEL_CELLS = frozenset(
+    {
+        "none",
+        "none.",
+        "no findings",
+        "no findings.",
+        "no open findings",
+        "no open findings.",
+    }
 )
-_PROSE_FINDING_BYPASS_RE = re.compile(
-    r"\b(?:unresolved|unfixed|unmitigated|reopened|"
-    r"notfixed|notresolved|notclosed|stillopen|remainsopen|"
-    r"open(?:critical|high|medium|low|info|informational|findings?)|"
-    r"reproduced(?:-static)?|"
-    r"stop\s+rule)\b|"
-    r"\bnot[\s-]+(?:yet[\s-]+)?(?:fixed|resolved|closed|mitigated|addressed|covered)\b|"
-    r"\b(?:still|remains?)\s+open\b|"
-    r"(?<!\bno\s)(?<!\bzero\s)(?<!\b0\s)\b(?:open|new|remaining|active)\s+"
-    r"(?:findings?|issues?|defects?|bugs?|vulnerabilit(?:y|ies)|items?)\b|"
-    r"\bopen\s+findings?\s*[:=]|"
-    r"\bfindings?\s*[:=#]|"
-    r"\bfinding\s+[a-z0-9_-]+\b|"
-    r"\b(?:[1-9]\d*|one|two|three|four|five|six|seven|eight|nine|ten)\s+"
-    r"(?:open\s+|new\s+|unresolved\s+|remaining\s+)?"
-    r"(?:findings?|issues?|defects?|bugs?|vulnerabilit(?:y|ies))\b|"
-    r"\bdisposition\s*:\s*fix\b|"
-    r"\b(?:not\s+covered|incomplete\s+coverage|missing\s+coverage)\b|"
-    r"\b[A-Z]1\s*[:=-]?\s*(?:found|fail(?:ed|s|ing)?)\b|"
-    r"\b(?:failed|failing)\s+(?:test|check|input|case|guard|assert)\b",
-    re.IGNORECASE,
+_EMPTY_ROW_ALLOWED_CELLS = _EMPTY_ROW_SENTINEL_CELLS | frozenset(
+    {"", "-", "--", "---", "n/a"}
 )
-_PROSE_PROTOCOL_FAIL_RE = re.compile(r"\b(?:FOUND|FAIL|FAILED|CONTINUE)\b")
 _CLEAN_SUMMARY_RE = re.compile(
     r"^(?:(?:open\s+findings?\s*:\s*)?(?:no|zero|0)\s+(?:open\s+)?(?:(?:critical|high|medium|low)(?:\s*(?:,|or|and)\s*(?:(?:no|zero|0)\s+)?(?:critical|high|medium|low))*\s+)?(?:findings?|issues?)?\.?|"
     r"open_(?:critical|high|medium|low)\s*[:=]\s*0(?:\s*,\s*open_(?:critical|high|medium|low)\s*[:=]\s*0)*\.?)$",
     re.IGNORECASE,
 )
+
+
+def _is_empty_placeholder_row(cells: Sequence[str]) -> bool:
+    return (
+        bool(cells)
+        and all(cell in _EMPTY_ROW_ALLOWED_CELLS for cell in cells)
+        and any(cell in _EMPTY_ROW_SENTINEL_CELLS for cell in cells)
+    )
 
 
 def _normalize_md_line(raw: str) -> str:
@@ -1026,20 +1012,15 @@ def validate_review_artifact(
     table_closed = False
     table_rows = 0
     empty_sentinel_seen = False
-    post_table_prose_seen = False
-    # 0 = outside prose section, 1 = bare heading awaiting body, 2 = active body
-    section_state = 0
-    raw_lines = [raw.strip() for raw in text.splitlines()]
+    clean_summary_seen = False
+    raw_lines = [
+        unicodedata.normalize("NFKC", raw).strip() for raw in text.splitlines()
+    ]
     norm_lines = [_normalize_md_line(raw) for raw in raw_lines]
     sev_pat = (
         r"\b(?:critical|high|medium|low|info|informational)\b"
         if expected_stop_rule == "S1"
         else r"\b(?:critical|high)\b"
-    )
-    prose_sev_pat = (
-        r"\b(?:critical|high|medium|low|info|informational|severity)\b"
-        if expected_stop_rule == "S1"
-        else r"\b(?:critical|high)\b|\bseverity\s*:"
     )
     for idx, line in enumerate(norm_lines):
         raw_line = raw_lines[idx]
@@ -1054,8 +1035,6 @@ def validate_review_artifact(
         if not line:
             if table_separated:
                 table_closed = True
-            if section_state == 2:
-                section_state = 0
             continue
         if re.match(r"(?i)^(?:Reviewed-)?(?:Commit|Tree)\s*:", line):
             bm = _BIND_RE.fullmatch(line)
@@ -1077,7 +1056,6 @@ def validate_review_artifact(
                 raise ValueError("duplicate stop rule in artifact")
             stop_rule = sm.group(1).upper()
             metadata_footer_seen = True
-            section_state = 0
             if table_separated:
                 table_closed = True
             continue
@@ -1092,7 +1070,6 @@ def validate_review_artifact(
                 raise ValueError("artifact metadata line contains forbidden severity")
             covered_text = val
             metadata_footer_seen = True
-            section_state = 0
             if table_separated:
                 table_closed = True
             continue
@@ -1104,7 +1081,6 @@ def validate_review_artifact(
                 raise ValueError("artifact metadata line contains forbidden severity")
             not_covered_seen = True
             metadata_footer_seen = True
-            section_state = 0
             if table_separated:
                 table_closed = True
             val = ncm.group(1).strip().rstrip(".").lower()
@@ -1112,8 +1088,10 @@ def validate_review_artifact(
                 raise ValueError("incomplete coverage in artifact")
             continue
         if "|" in line:
-            if metadata_footer_seen:
-                raise ValueError("unexpected table after coverage or stop rule")
+            if metadata_footer_seen or clean_summary_seen:
+                raise ValueError(
+                    "unexpected table after summary, coverage, or stop rule"
+                )
             if _TABLE_SEP_RE.fullmatch(line):
                 sep_cells = [c.strip() for c in line.strip("|").split("|")]
                 if (
@@ -1149,6 +1127,12 @@ def validate_review_artifact(
                 or len(cells) != table_header_cols
             ):
                 raise ValueError("unexpected or malformed findings table row")
+            if _is_empty_placeholder_row(cells):
+                if table_rows > 0:
+                    raise ValueError("empty-table placeholder row after finding row")
+                empty_sentinel_seen = True
+                table_closed = True
+                continue
             if expected_stop_rule == "S1":
                 raise ValueError("S1 artifact cannot contain findings table rows")
             if any(re.search(sev_pat, c) for c in cells):
@@ -1159,52 +1143,22 @@ def validate_review_artifact(
             table_separated
             and table_rows == 0
             and not empty_sentinel_seen
-            and not post_table_prose_seen
             and not metadata_footer_seen
-            and section_state == 0
             and _EMPTY_TABLE_SENTINEL_RE.fullmatch(line)
         ):
             empty_sentinel_seen = True
             table_closed = True
             continue
-        if _CLEAN_SUMMARY_RE.fullmatch(line) and not metadata_footer_seen:
-            if table_separated:
-                table_closed = True
-            section_state = 0
+        if (
+            not table_separated
+            and table_header_cols is None
+            and not metadata_footer_seen
+            and _CLEAN_SUMMARY_RE.fullmatch(line)
+        ):
+            clean_summary_seen = True
             continue
-        if table_separated and not metadata_footer_seen:
-            table_closed = True
-            heading = _BENIGN_PROSE_HEADING_RE.fullmatch(line)
-            if heading:
-                post_table_prose_seen = True
-                body = (heading.group(1) or "").strip()
-                if not body:
-                    section_state = 1
-                    continue
-                if (
-                    re.search(prose_sev_pat, body, re.IGNORECASE)
-                    or _PROSE_FINDING_BYPASS_RE.search(body)
-                    or _PROSE_PROTOCOL_FAIL_RE.search(body)
-                ):
-                    raise ValueError(
-                        "artifact contains open finding or severity pattern in post-table prose"
-                    )
-                section_state = 2
-                continue
-            if section_state in (1, 2):
-                post_table_prose_seen = True
-                if (
-                    re.search(prose_sev_pat, line, re.IGNORECASE)
-                    or _PROSE_FINDING_BYPASS_RE.search(line)
-                    or _PROSE_PROTOCOL_FAIL_RE.search(line)
-                ):
-                    raise ValueError(
-                        "artifact contains open finding or severity pattern in post-table prose"
-                    )
-                section_state = 2
-                continue
         raise ValueError(
-            "artifact permits only structural metadata, findings table, empty-table sentinel, or benign post-table verification prose"
+            "artifact permits only structural metadata, findings table, and exact empty-table sentinel"
         )
     if bound_commit is None or bound_tree is None:
         raise ValueError("missing commit or tree binding in artifact")

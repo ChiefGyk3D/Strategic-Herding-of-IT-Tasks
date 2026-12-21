@@ -1054,10 +1054,6 @@ class ReviewGateTests(unittest.TestCase):
             ("https://github.com:443/Owner/Repo.git", "github.com/Owner/Repo"),
             ("ssh://git@github.com/Owner/Repo.git", "github.com/Owner/Repo"),
             ("ssh://git@github.com:22/Owner/Repo.git", "github.com/Owner/Repo"),
-            (
-                "ssh://git@git.corp.example:2222/Org/Proj.git",
-                "git.corp.example/Org/Proj",
-            ),
             ("git@github.com:Owner/Repo.git", "github.com/Owner/Repo"),
             ("git@Git.Corp.Example:Org/Proj", "git.corp.example/Org/Proj"),
         ]:
@@ -1077,6 +1073,10 @@ class ReviewGateTests(unittest.TestCase):
             "https://github.com//Owner/Repo.git",
             "https://github.com/../Owner/Repo.git",
             "https://github.com:8443/Owner/Repo.git",
+            "https://github.com:0443/Owner/Repo.git",
+            "ssh://git@github.com:2222/Owner/Repo.git",
+            "ssh://git@git.corp.example:2222/Org/Proj.git",
+            "ssh://git@github.com:022/Owner/Repo.git",
             "https://github.com/-owner/Repo.git",
             "https://github.com/Owner/-repo.git",
             "https://github.com/Owner/Repo.git.git",
@@ -1255,7 +1255,7 @@ class ReviewGateTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.check_decision(repo, command, decision)
 
-        # Mismatched pushurl fails closed on --repo.
+        # Invalid or mismatched origin fails closed on BOTH --repo AND --head (R1-2).
         git(
             repo,
             "remote",
@@ -1265,6 +1265,7 @@ class ReviewGateTests(unittest.TestCase):
             "https://github.com/Other/Repo.git",
         )
         self.check_decision(repo, "gh pr create --repo Org/Repo", "deny")
+        self.check_decision(repo, "gh pr create --head topic", "deny")
         git(
             repo,
             "remote",
@@ -1274,8 +1275,9 @@ class ReviewGateTests(unittest.TestCase):
             "https://github.com/Org/Repo.git",
         )
         self.check_decision(repo, "gh pr create --repo Org/Repo", "allow")
+        self.check_decision(repo, "gh pr create --head topic", "allow")
 
-        # Multiple push URLs fail closed on --repo.
+        # Multiple push URLs fail closed on --repo and --head.
         git(
             repo,
             "remote",
@@ -1286,6 +1288,7 @@ class ReviewGateTests(unittest.TestCase):
             "https://github.com/Other/Repo.git",
         )
         self.check_decision(repo, "gh pr create --repo Org/Repo", "deny")
+        self.check_decision(repo, "gh pr create --head topic", "deny")
         git(
             repo,
             "remote",
@@ -1297,11 +1300,12 @@ class ReviewGateTests(unittest.TestCase):
         )
         self.check_decision(repo, "gh pr create --repo Org/Repo", "allow")
 
-        # Detached HEAD fails closed on --head.
+        # Detached HEAD fails closed on BOTH --head AND --repo (R1-2).
         git(repo, "checkout", "-q", "--detach", "HEAD")
         self.check_decision(repo, "gh pr create --head topic", "deny")
+        self.check_decision(repo, "gh pr create --repo Org/Repo", "deny")
 
-    def test_issue_404_s1_empty_table_sentinel_and_benign_prose(self):
+    def test_issue_404_s1_empty_table_sentinels_and_placeholder_rows(self):
         root = self.temporary_root()
         header = (
             f"Reviewed-Commit: {COMMIT}\n"
@@ -1311,58 +1315,32 @@ class ReviewGateTests(unittest.TestCase):
         )
         footer = "COVERED: security\nNOT COVERED: None\nStop rule: S1\n"
 
-        # Real Daybreak S1 report shape: empty table + None + Fix verification + Class coverage.
-        real_s1 = (
-            header
-            + "None\n\n"
-            + "**Fix verification:** R2-1 now describes the ownership and read access. "
-            + "The supplied R2\u2192R3 delta shows no fix-induced documentation defect.\n\n"
-            + "**Class coverage:** F1, S1, O1, L1, P1, B1, E1, K1, and X1 retain their Round 2 CLEAR status; "
-            + "T1 retains the supplied 6/6 passing test result; D1 is closed; G1 is N/A.\n\n"
-            + footer
-        )
-        self.check_artifact(root, real_s1, "S1", accepted=True)
-
-        # All approved empty-table sentinels and empty table with no sentinel.
+        # Empty table with no sentinel, exact closed-set empty-table sentinels, or placeholder rows.
         for sentinel in (
             "",
             "None\n",
             "None.\n",
             "No findings.\n",
             "No open findings.\n",
+            "| No findings. | | | | | | | |\n",
+            "| None | - | - | - | - | - | - | - |\n",
+            "| - | None | - | - | - | - | n/a | - |\n",
+            "| **None** | - | - | - | - | - | - | - |\n",
         ):
             with self.subTest(sentinel=sentinel):
                 self.check_artifact(
                     root, header + sentinel + footer, "S1", accepted=True
                 )
 
-        # Bare heading + bulleted verification/coverage list.
-        bulleted = (
+        # S2 with empty placeholder row is also valid when 0 finding rows were parsed.
+        self.check_artifact(
+            root,
             header
-            + "None\n\n"
-            + "## Fix verification\n\n"
-            + "- R1-1 verified in review_gate.py.\n"
-            + "- No new defects introduced.\n\n"
-            + "**Class coverage:**\n"
-            + "- F1: CLEAR\n"
-            + "- S1: CLEAR\n\n"
-            + footer
+            + "| None | - | - | - | - | - | - | - |\n"
+            + "COVERED: security\nNOT COVERED: None\nStop rule: S2\n",
+            "S2",
+            accepted=True,
         )
-        self.check_artifact(root, bulleted, "S1", accepted=True)
-
-        # S2 with Medium row + benign post-table prose.
-        s2_with_prose = (
-            f"Reviewed-Commit: {COMMIT}\n"
-            f"Reviewed-Tree: {TREE}\n"
-            "| ID | Severity | Finding |\n"
-            "|---|---|---|\n"
-            "| F1 | Medium | minor note |\n\n"
-            "**Class coverage:** All classes reviewed; minor note recorded in the table.\n"
-            "COVERED: security\n"
-            "NOT COVERED: None\n"
-            "Stop rule: S2\n"
-        )
-        self.check_artifact(root, s2_with_prose, "S2", accepted=True)
 
     def test_issue_404_hostile_artifact_prose_and_sentinel_bypasses(self):
         root = self.temporary_root()
@@ -1381,143 +1359,83 @@ class ReviewGateTests(unittest.TestCase):
                 "S1",
                 f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNone\n{s1_footer}",
             ),
-            # Duplicate sentinel
+            # Duplicate sentinel or placeholder row
             ("S1", header + "None\nNone\n" + s1_footer),
-            # Table row after sentinel
+            (
+                "S1",
+                header + "| None | - | - |\n| None | - | - |\n" + s1_footer,
+            ),
+            ("S1", header + "| None | - | - |\nNone\n" + s1_footer),
+            # Placeholder row without an explicit None/No findings token
+            ("S1", header + "| - | - | - |\n" + s1_footer),
+            # Placeholder row mixed with finding text or severity
+            ("S1", header + "| None | High | - |\n" + s1_footer),
+            ("S1", header + "| None | - | RCE |\n" + s1_footer),
+            # Table row after sentinel or placeholder row
             ("S2", header + "None\n| F1 | Medium | sneaky |\n" + s2_footer),
-            # Sentinel after table row
+            (
+                "S2",
+                header + "| None | - | - |\n| F1 | Medium | sneaky |\n" + s2_footer,
+            ),
+            # Sentinel or placeholder row after a real finding row
             ("S2", header + "| F1 | Medium | note |\nNone\n" + s2_footer),
-            # Sentinel after post-table prose
+            (
+                "S2",
+                header + "| F1 | Medium | note |\n| None | - | - |\n" + s2_footer,
+            ),
+            # Free-form prose BEFORE the findings table (refused in both S1 and S2)
             (
                 "S1",
-                header + "**Fix verification:** R1-1 checked.\n\nNone\n" + s1_footer,
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nPre-table summary prose.\n"
+                "| ID | Severity | Finding |\n| --- | --- | --- |\nNone\n" + s1_footer,
             ),
-            # Unlabelled post-table prose
+            (
+                "S2",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nPre-table finding: High RCE\n"
+                "| ID | Severity | Finding |\n| --- | --- | --- |\n| F1 | Medium | note |\n"
+                + s2_footer,
+            ),
+            # Free-form prose AFTER the findings table (Option A refuses all free-form prose)
             ("S1", header + "None\n\nUnlabelled random text.\n" + s1_footer),
-            # Unlabelled paragraph after blank line following valid section
+            (
+                "S1",
+                header + "None\n\n**Fix verification:** R1-1 checked.\n" + s1_footer,
+            ),
+            (
+                "S1",
+                header + "None\n\n**Class coverage:** F1, S1, O1 CLEAR.\n" + s1_footer,
+            ),
+            # R1-1 fullwidth-paren Markdown link bypass attempt
             (
                 "S1",
                 header
-                + "None\n\n**Fix verification:** R1-1 checked.\n\nStray follow-up paragraph.\n"
+                + "None\n**Fix verification:** [verified]\uff08Open findings: 1\uff09\n"
                 + s1_footer,
             ),
-            # Verification prose without a findings table
             (
-                "S1",
-                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n**Fix verification:** R1-1 checked.\n{s1_footer}",
-            ),
-            # Verification prose after footer
-            (
-                "S1",
-                header + "None\n" + s1_footer + "**Fix verification:** R1-1 checked.\n",
-            ),
-            # Open-finding and severity bypasses smuggled inside post-table verification prose
-            (
-                "S1",
-                header + "None\n**Fix verification:** Open findings: 1\n" + s1_footer,
-            ),
-            (
-                "S1",
-                header + "None\n**Fix verification:** Open findings: one\n" + s1_footer,
-            ),
-            (
-                "S1",
+                "S2",
                 header
-                + "None\n**Fix verification:** 1 open finding remains.\n"
-                + s1_footer,
+                + "| F1 | Medium | note |\n**Fix verification:** [verified]\uff08Open findings: 1\uff09\n"
+                + s2_footer,
             ),
+            # Fullwidth inline HTML bypass attempt
+            (
+                "S2",
+                header + "| F1 | H\uff1cb\uff1eigh | open |\n" + s2_footer,
+            ),
+            # Prose after footer
             (
                 "S1",
-                header
-                + "None\n**Fix verification:** Finding 1: auth bypass.\n"
-                + s1_footer,
+                header + "None\n" + s1_footer + "Trailing text.\n",
             ),
+            # Clean summary followed by table with finding row
             (
-                "S1",
-                header
-                + "None\n**Fix verification:** R2-1 is still unresolved.\n"
-                + s1_footer,
+                "S2",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNo findings.\n"
+                "| ID | Severity | Finding |\n| --- | --- | --- |\n| F1 | Medium | note |\n"
+                + s2_footer,
             ),
-            (
-                "S1",
-                header
-                + "None\n**Fix verification:** R2-1 is not yet fixed.\n"
-                + s1_footer,
-            ),
-            (
-                "S1",
-                header + "None\n**Fix verification:** R2-1 is not-fixed.\n" + s1_footer,
-            ),
-            (
-                "S1",
-                header + "None\n**Fix verification:** R2-1 remains open.\n" + s1_footer,
-            ),
-            (
-                "S1",
-                header
-                + "None\n**Fix verification:** Medium bug in parser.\n"
-                + s1_footer,
-            ),
-            (
-                "S1",
-                header + "None\n**Fix verification:** Low severity note.\n" + s1_footer,
-            ),
-            (
-                "S1",
-                header
-                + "None\n**Fix verification:** H*i*g*h issue in auth.\n"
-                + s1_footer,
-            ),
-            (
-                "S1",
-                header + "None\n**Fix verification:** open_high: 1.\n" + s1_footer,
-            ),
-            (
-                "S1",
-                header
-                + "None\n**Fix verification:** REPRODUCED-STATIC: bad input.\n"
-                + s1_footer,
-            ),
-            (
-                "S1",
-                header + "None\n**Class coverage:** F1: FOUND.\n" + s1_footer,
-            ),
-            (
-                "S1",
-                header + "None\n**Class coverage:** F1 failed check.\n" + s1_footer,
-            ),
-            (
-                "S1",
-                header
-                + "None\n**Fix verification:** Stop rule: CONTINUE\n"
-                + s1_footer,
-            ),
-            (
-                "S1",
-                header + "None\n**Fix verification:** disposition: FIX\n" + s1_footer,
-            ),
-            (
-                "S1",
-                header + "None\n**Class coverage:** S1 not covered.\n" + s1_footer,
-            ),
-            (
-                "S1",
-                header
-                + "None\n**Fix verification:** | F1 | High | RCE |\n"
-                + s1_footer,
-            ),
-            (
-                "S1",
-                header
-                + "None\n**Fix verification:** \uff28\uff49\uff47\uff48 issue in auth.\n"
-                + s1_footer,
-            ),
-            (
-                "S1",
-                header
-                + "None\n**Fix verification:** \ufb01nding 1: auth bypass.\n"
-                + s1_footer,
-            ),
+            # Post-table prose in S2 refused
             (
                 "S2",
                 header
@@ -1527,7 +1445,7 @@ class ReviewGateTests(unittest.TestCase):
             (
                 "S2",
                 header
-                + "| F1 | Medium | note |\n\n**Fix verification:** Open findings: 1\n"
+                + "| F1 | Medium | note |\n\n**Class coverage:** All classes reviewed.\n"
                 + s2_footer,
             ),
         ]

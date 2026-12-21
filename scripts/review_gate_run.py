@@ -126,6 +126,8 @@ def worktree_identity():
                 expected_repo = fetch_repo
         except ValueError:
             expected_repo = None
+    if expected_head is None or expected_repo is None:
+        return None, None
     return expected_head, expected_repo
 
 
@@ -259,9 +261,7 @@ def run(args):
     tree = git("rev-parse", "--verify", "HEAD^{tree}").decode().strip()
     if verified_head is not None or verified_repo is not None:
         current_head, current_repo = worktree_identity()
-        if (verified_head is not None and current_head != verified_head) or (
-            verified_repo is not None and current_repo != verified_repo
-        ):
+        if (current_head, current_repo) != (verified_head, verified_repo):
             raise ValueError("worktree identity changed")
     if not args.record and (args.base_sha or not broker):
         diff = git(
