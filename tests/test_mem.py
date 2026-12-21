@@ -922,3 +922,90 @@ finally:
             )
         with self.assertRaises(mem.MemIntegrityError):
             mem.verify(self.root, "alpha")
+
+    def test_first_add_post_commit_interrupt_preserves_new_zone(self):
+        real_connection = mem.store.memory_connection
+
+        def interrupt_first_on_commit(*args, on_commit=None, **kwargs):
+            interrupted = False
+
+            def wrapped():
+                nonlocal interrupted
+                if not interrupted:
+                    interrupted = True
+                    raise KeyboardInterrupt("injected failure")
+                if on_commit is not None:
+                    on_commit()
+
+            return real_connection(*args, on_commit=wrapped, **kwargs)
+
+        with patch.object(
+            mem.store, "memory_connection", side_effect=interrupt_first_on_commit
+        ):
+            try:
+                output = self.command(
+                    "add",
+                    "--zone",
+                    "fresh",
+                    "--title",
+                    "notes",
+                    "--body",
+                    "build",
+                    "--source-ref",
+                    "issue/12",
+                    expected=3,
+                    warning="change published, output or durability uncertain. Please do not retry.",
+                )
+            except KeyboardInterrupt:
+                self.fail("interrupt escaped after committing a new zone")
+        self.assertEqual(output, "")
+        self.assertTrue((self.root / "fresh.db").exists())
+        self.assertEqual(mem.verify(self.root, "fresh")["entry_count"], 1)
+        self.assertEqual(mem.get(self.root, "fresh", 1)["body"], "build")
+
+        class CommitInterrupt(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if sql == "COMMIT":
+                    if mode == "committed":
+                        super().execute(sql, *args)
+                    raise KeyboardInterrupt("injected failure")
+                return super().execute(sql, *args)
+
+        connect = partial(sqlite3.connect, factory=CommitInterrupt)
+        mode = "committed"
+        with patch.object(sqlite3, "connect", connect):
+            output = self.command(
+                "add",
+                "--zone",
+                "fresh-ambiguous",
+                "--title",
+                "notes",
+                "--body",
+                "build",
+                "--source-ref",
+                "issue/12",
+                expected=3,
+                warning="change published, output or durability uncertain. Please do not retry.",
+            )
+        self.assertEqual(output, "")
+        self.assertTrue((self.root / "fresh-ambiguous.db").exists())
+        self.assertEqual(mem.verify(self.root, "fresh-ambiguous")["entry_count"], 1)
+        self.assertEqual(mem.get(self.root, "fresh-ambiguous", 1)["body"], "build")
+
+        mode = "rolled-back"
+        with (
+            patch.object(sqlite3, "connect", connect),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.command(
+                "add",
+                "--zone",
+                "fresh-rolled-back",
+                "--title",
+                "notes",
+                "--body",
+                "build",
+                "--source-ref",
+                "issue/12",
+            )
+        self.assertFalse((self.root / "fresh-rolled-back.db").exists())

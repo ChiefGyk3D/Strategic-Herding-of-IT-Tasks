@@ -4982,24 +4982,29 @@ def memory_connection(fd, *, write=False, create=False, on_commit=None):
                     "CREATE TABLE mem_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 )
             yield conn
+            committed = False
+            notified = False
             try:
                 conn.execute("COMMIT")
+                committed = True
+                # Closing can still fail after the write is visible.
+                if write and on_commit is not None:
+                    on_commit()
+                    notified = True
             except BaseException as exc:
                 # Only a confirmed rollback rules out publication after a failed COMMIT.
                 rolled_back = False
-                with contextlib.suppress(BaseException):
-                    if conn.in_transaction is True:
-                        conn.execute("ROLLBACK")
-                        rolled_back = conn.in_transaction is False
-                if write and not rolled_back and on_commit is not None:
+                if not committed:
+                    with contextlib.suppress(BaseException):
+                        if conn.in_transaction is True:
+                            conn.execute("ROLLBACK")
+                            rolled_back = conn.in_transaction is False
+                if write and not rolled_back and not notified and on_commit is not None:
                     on_commit()
                 # Preserve interrupts unless a write may already be visible.
                 if not isinstance(exc, Exception) and (rolled_back or not write):
                     raise
                 raise MemIntegrityError("cannot commit memory transaction") from exc
-            # Closing can still fail after the write is visible.
-            if write and on_commit is not None:
-                on_commit()
     except sqlite3.Error as exc:
         raise MemIntegrityError("cannot access memory database or FTS5 index") from exc
 
