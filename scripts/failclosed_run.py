@@ -188,29 +188,19 @@ try:
     from collections.abc import Mapping, Sequence
     from typing import IO, Any, cast
 
+    from scripts._process_group import (
+        kill_and_reap,
+        manage,
+        prepare_sigchld,
+        wait_unreaped,
+    )
     from shit import failclosed
 except BaseException:  # noqa: BLE001
     sys.exit(_emergency_deny(sys.argv[1:]))
 
 
 def kill_group(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        with contextlib.suppress(OSError):
-            proc.kill()
-
-
-def _wait_unreaped(pid: int, deadline: float) -> None:
-    """Wait for `pid` to exit without reaping it so its process group can be killed before PID reuse."""
-    wait_deadline = max(deadline, time.monotonic() + 0.05)
-    while True:
-        if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
-            return
-        left = wait_deadline - time.monotonic()
-        if left <= 0:
-            raise failclosed.Denied("the guard timed out")
-        time.sleep(min(left, 0.01))
+    kill_and_reap(proc, timeout=2)
 
 
 def run_guard(
@@ -223,13 +213,19 @@ def run_guard(
     """Run the guard with `event` on stdin; raise Denied on start failure, early stdin close, timeout, or oversize output."""
     guard_env = failclosed.build_guard_env(os.environ) if env is None else dict(env)
     try:
-        proc = subprocess.Popen(  # explicit argv vector, never a shell
-            list(argv),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=guard_env,
-            start_new_session=True,
+        prepare_sigchld()
+    except RuntimeError:
+        raise failclosed.Denied("the guard could not be started") from None
+    try:
+        proc = manage(
+            subprocess.Popen(  # explicit argv vector, never a shell
+                list(argv),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=guard_env,
+                start_new_session=True,
+            )
         )
     except (OSError, ValueError):
         raise failclosed.Denied("the guard could not be started") from None
@@ -279,28 +275,26 @@ def run_guard(
                 out[stream].extend(chunk)
                 if len(out[stream]) > failclosed.MAX_OUTPUT_BYTES:
                     raise failclosed.Denied("the guard wrote too much output")
-        _wait_unreaped(proc.pid, deadline)
-        # Leader exited and is still unreaped, so its PID cannot be reused while we kill surviving grandchildren.
-        kill_group(proc)
         try:
-            code = proc.wait(timeout=max(deadline - time.monotonic(), 0.05))
-        except subprocess.TimeoutExpired:
+            wait_unreaped(proc, max(deadline - time.monotonic(), 0.05))
+            kill_group(proc)
+        except (TimeoutError, subprocess.TimeoutExpired):
             raise failclosed.Denied("the guard timed out") from None
-    except BaseException:
-        if proc.returncode is None:
-            kill_group(proc)
-        raise
+        code = proc.returncode
+        if code is None:
+            raise failclosed.Denied("the guard status is unavailable")
     finally:
-        if selector is not None:
-            selector.close()
-        for pipe in (proc.stdin, proc.stdout, proc.stderr):
-            if pipe is not None:
-                with contextlib.suppress(OSError):
-                    pipe.close()
-        if proc.returncode is None:
-            kill_group(proc)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=2)
+        try:
+            if proc.returncode is None:
+                with contextlib.suppress(subprocess.TimeoutExpired, TimeoutError):
+                    kill_group(proc)
+        finally:
+            if selector is not None:
+                selector.close()
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    with contextlib.suppress(OSError):
+                        pipe.close()
     return code, bytes(out[proc.stdout]), bytes(out[proc.stderr])
 
 
