@@ -154,7 +154,7 @@ class OverflowLedger:
     """Durable, hash-chained local JSONL ledger for overflow counts, spend, and outcomes."""
 
     def __init__(self, path, *, create=True):
-        if not isinstance(path, (str, os.PathLike)) or not os.fspath(path):
+        if not isinstance(path, (str, Path)) or not str(path):
             raise OverflowError("ledger unavailable")
         self.path = Path(path)
         self._create = bool(create)
@@ -489,7 +489,7 @@ def _prepare_ledger(ledger):
     if isinstance(ledger, OverflowLedger):
         ledger.verify()
         return ledger.record
-    if isinstance(ledger, (str, os.PathLike)):
+    if isinstance(ledger, (str, Path)):
         wrapped = OverflowLedger(ledger)
         wrapped.verify()
         return wrapped.record
