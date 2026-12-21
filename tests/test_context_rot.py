@@ -219,6 +219,24 @@ suggest_score = 0.8
         self.assertEqual(file.read_bytes(), before)
         self.assertIn("systemMessage", self.check(cfg, stop_id="next"))
 
+    def test_repeated_observations_without_stop_id_advance_hits(self):
+        cfg = settings(consecutive_hits=2)
+        event = {k: v for k, v in self.event.items() if k != "stop_id"}
+        first = rot.check(event, cfg, state_dir=self.state, now=42)
+        self.assertEqual(first["status"], "ok")
+        self.assertNotIn("systemMessage", first)
+        second = rot.check(event, cfg, state_dir=self.state, now=43)
+        self.assertEqual(second["status"], "ok")
+        self.assertIn("systemMessage", second)
+
+    def test_state_directory_cap_evicts_oldest_sessions(self):
+        cfg = settings(consecutive_hits=1)
+        for idx in range(rot._MAX_STATE_FILES + 10):
+            res = self.check(cfg, session_id=f"session-{idx}", stop_id=f"stop-{idx}")
+            self.assertEqual(res["status"], "ok")
+        files = list(self.state.iterdir())
+        self.assertEqual(len(files), rot._MAX_STATE_FILES)
+
     def test_unsafe_state(self):
         self.state.mkdir(mode=0o700)
         self.state.chmod(0o755)

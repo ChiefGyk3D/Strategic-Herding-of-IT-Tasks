@@ -31,6 +31,8 @@ _STDIN_TIMEOUT = 0.5
 _STDIN_LIMIT = 1024 * 1024
 _LINE_LIMIT = 256 * 1024
 _CHUNK_SIZE = 64 * 1024
+_MAX_STATE_FILES = 64
+_STATE_FILE_RE = re.compile(r"^[0-9a-f]{64}\.json$")
 _POLICIES = ("split", "compact")
 _TRANSCRIPT_COUNTS = ("turns", "compactions")
 _LIMITS = {
@@ -363,7 +365,7 @@ def _load(directory, name):
     seen = state["seen"]
     if (
         not isinstance(seen, list)
-        or not 1 <= len(seen) <= 32
+        or not 0 <= len(seen) <= 32
         or not all(re.fullmatch("[0-9a-f]{64}", item) for item in seen)
     ):
         raise ValueError
@@ -393,6 +395,35 @@ def check(event, cfg, *, state_dir, now):
     return _run(event, cfg, state_dir=state_dir, now=now, health=False)
 
 
+def _enforce_state_cap(directory, incoming_name):
+    """Bound persisted state files in directory by evicting oldest session files first."""
+    entries = os.listdir(directory)
+    state_files = []
+    other_count = 0
+    for entry in entries:
+        if entry == incoming_name:
+            continue
+        if _STATE_FILE_RE.fullmatch(entry):
+            try:
+                info = os.lstat(entry, dir_fd=directory)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                state_files.append((info.st_mtime_ns, entry))
+            else:
+                other_count += 1
+        elif not entry.startswith("."):
+            other_count += 1
+    if other_count >= _MAX_STATE_FILES:
+        raise ValueError
+    limit = _MAX_STATE_FILES - 1 - other_count
+    if len(state_files) > limit:
+        state_files.sort()
+        for _mtime, stale in state_files[: len(state_files) - limit]:
+            with suppress(FileNotFoundError):
+                os.unlink(stale, dir_fd=directory)
+
+
 def _run(event, cfg, *, state_dir, now, health):
     if not cfg["enabled"]:
         return {"status": "disabled"}
@@ -412,14 +443,16 @@ def _run(event, cfg, *, state_dir, now, health):
             if health:
                 return result
             stop = event.get("stop_id", event.get("event_id", event.get("turn_id")))
-            if stop is None:
-                stop = json.dumps(obs, sort_keys=True)
-            stamp = _digest(stop)
             seen = state.get("seen", [])
-            if stamp in seen:
+            stamp = _digest(stop) if stop is not None else None
+            if stamp is not None and stamp in seen:
                 return result if degraded else {"status": "duplicate"}
             action, updated = evaluate(scores, state, cfg, now=now)
-            updated["seen"] = [*seen[-31:], stamp]
+            updated["seen"] = (
+                [*seen[-31:], stamp] if stamp is not None else list(seen[-32:])
+            )
+            if original is None:
+                _enforce_state_cap(directory, name)
             _publish(directory, name, updated, original)
             if action:
                 result["systemMessage"] = _MESSAGES[action]
