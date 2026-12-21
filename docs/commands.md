@@ -30,6 +30,7 @@
 | `shit close` | close an approved task | [close.md](close.md) |
 | `shit check` | verify the records in .shit/ are complete and valid | [audit-export.md](audit-export.md) |
 | `shit audit` | export and verify the hash-chained audit record | [audit-export.md](audit-export.md) |
+| `shit audit-chain` | initialize, append, verify, checkpoint or export a local audit chain | [audit-chain.md](audit-chain.md) |
 | `shit ready` | print the ready task ids | [idle-policy.md](idle-policy.md) |
 | `shit pace-guard` | advise on dispatch pace | [pace-guard.md](pace-guard.md) |
 | `shit pool-guard` | deny work aimed at a quota pool far hotter than the coolest worker pool | [pool-guard.md](pool-guard.md) |
