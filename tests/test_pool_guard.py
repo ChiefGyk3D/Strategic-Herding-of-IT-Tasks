@@ -19,7 +19,11 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import chdir
+from dataclasses import replace
 from pathlib import Path
+from typing import ClassVar
+from unittest.mock import patch
 
 import _bootstrap  # noqa: F401  (puts the repository root on sys.path)
 
@@ -141,6 +145,9 @@ class PolicyValidation(Workdir):
         self.assertIsNone(pol.highwater_path)
         self.assertEqual(pol.highwater_jitter_seconds, 60)
         self.assertFalse(pol.fail_closed_on_missing)
+        self.assertIs(pol.readiness_enabled, False)
+        self.assertIs(pol.readiness_fail_closed, True)
+        self.assertEqual(pol.readiness_stale_after_s, 300)
         self.assertEqual(pol.pools, ())
         self.assertEqual(
             pol.security_exempt_flags,
@@ -173,6 +180,11 @@ class PolicyValidation(Workdir):
             {"stale_seconds": 0},
             {"stale_seconds": -5},
             {"fail_closed_on_missing": "yes"},
+            {"readiness_enabled": 1},
+            {"readiness_fail_closed": "false"},
+            {"readiness_stale_after_s": True},
+            {"readiness_stale_after_s": 0},
+            {"readiness_stale_after_s": "300"},
             {"snapshot_path": ""},
             {"snapshot_path": 5},
             {"highwater_path": ""},
@@ -613,7 +625,494 @@ class HighWaterLoading(Workdir):
                 self.assertEqual(self.read(lower, pol), (10, 15))
 
 
+class Readiness(unittest.TestCase):
+    def setUp(self):
+        self.pol = policy(readiness_enabled=True)
+        self.doc = snapshot(lead=(20, 5), worker_a=(1, 5), worker_b=(6, 5))
+        self.pools = self.doc["pools"]
+        for row in self.pools.values():
+            row["readiness"] = {"runnable": True, "observed_at": NOW}
+
+    def test_readiness_policy_round_trip(self):
+        configured = policy(
+            readiness_enabled=True,
+            readiness_fail_closed=False,
+            readiness_stale_after_s=15,
+        )
+        serialized = pool_guard.policy_to_dict(configured)
+        self.assertEqual(pool_guard.validate_policy(serialized), configured)
+
+    def test_quota_schema_and_conflicting_observations(self):
+        ready = {"runnable": True, "observed_at": NOW}
+        doc = {
+            "quota": {
+                "lead": {"wk": 30, "as_of": NOW, "readiness": ready},
+                "worker-a": {"wk": 1, "as_of": NOW},
+            },
+            "readiness": {"worker-a": ready},
+        }
+        self.assertEqual(verdict(agent(), doc, self.pol).suggestion, "worker-a")
+        doc["quota"]["worker-a"]["readiness"] = dict(ready, runnable=False)
+        result = verdict(agent(), doc, self.pol)
+        self.assertFalse(result.allowed)
+        self.assertEqual(result.kind, "deny")
+        self.assertIn("worker-a (unknown)", result.reason)
+
+    def test_ready_lead_requires_at_least_one_available_worker(self):
+        self.pools["worker-a"]["readiness"].update(runnable=False, reason="capacity")
+        self.pools["worker-b"]["readiness"]["runnable"] = False
+        for event in (agent(), agent(subagent="research")):
+            result = verdict(event, self.doc, self.pol)
+            self.assertFalse(result.allowed)
+            self.assertEqual(result.kind, "deny")
+            self.assertIn("all worker pools unavailable", result.reason)
+            self.assertIn("worker-a (capacity)", result.reason)
+            self.assertIn("worker-b (unavailable)", result.reason)
+        warn = policy(readiness_enabled=True, mode="warn")
+        self.assertEqual(verdict(agent(), self.doc, warn).kind, "warn")
+
+    def test_local_disable_applies_without_snapshot_readiness(self):
+        pools = {"lead": POLICY["pools"]["lead"]}
+        self.assertTrue(verdict(agent(), self.doc, policy(pools=pools)).allowed)
+        pools["worker-a"] = {**POLICY["pools"]["worker-a"], "enabled": False}
+        result = verdict(agent(), self.doc, policy(pools=pools))
+        self.assertFalse(result.allowed)
+        self.assertIn("worker-a (disabled)", result.reason)
+
+    def test_local_worker_constraints_override_ready_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = str(Path(directory) / "missing")
+            for options, reason in (
+                ({"enabled": False}, "disabled"),
+                ({"executable": missing}, "executable unavailable"),
+                ({"config_path": missing}, "config unavailable"),
+            ):
+                with self.subTest(options=options):
+                    pools = dict(POLICY["pools"])
+                    pools["worker-a"] = {**pools["worker-a"], **options}
+                    pol = policy(
+                        pools=pools, readiness_enabled=True, readiness_fail_closed=False
+                    )
+                    self.assertEqual(
+                        pool_guard.validate_policy(pool_guard.policy_to_dict(pol)), pol
+                    )
+                    result = verdict(agent("a-model"), self.doc, pol)
+                    self.assertFalse(result.allowed)
+                    self.assertIn(reason, result.reason)
+                    self.assertNotIn(directory, result.reason)
+                    self.assertEqual(result.suggestion, "worker-b")
+                    self.assertTrue(verdict(agent("b-model"), self.doc, pol).allowed)
+                    self.assertEqual(
+                        verdict(agent(), self.doc, pol).suggestion, "worker-b"
+                    )
+
+    def test_unavailable_target_without_quota_only_routes_to_ready_workers(self):
+        self.pools["lead"] = {
+            "readiness": {"runnable": False, "observed_at": NOW, "reason": "disabled"}
+        }
+        self.pools["worker-a"]["short_used_pct"] = 80
+        for event in (agent(), agent(subagent="research")):
+            result = verdict(event, self.doc, self.pol)
+            self.assertFalse(result.allowed)
+            self.assertIn("disabled", result.reason)
+            self.assertEqual(result.suggestion, "worker-b")
+        self.pools["worker-b"]["readiness"]["runnable"] = False
+        result = verdict(agent(), self.doc, self.pol)
+        self.assertFalse(result.allowed)
+        self.assertFalse(result.suggestion)
+
+    def test_only_fresh_runnable_workers_compete_on_quota(self):
+        worker = self.pools["worker-a"]
+        worker["readiness"]["observed_at"] = NOW - 300
+        self.assertEqual(verdict(agent(), self.doc, self.pol).suggestion, "worker-a")
+        shorter = policy(readiness_enabled=True, readiness_stale_after_s=299)
+        self.assertEqual(verdict(agent(), self.doc, shorter).suggestion, "worker-b")
+        for reading in (
+            {"runnable": False, "observed_at": NOW},
+            {"runnable": True, "observed_at": NOW - 301},
+            {"runnable": True, "observed_at": NOW + 5000},
+            {"runnable": 1, "observed_at": NOW},
+            {"runnable": True, "observed_at": str(NOW)},
+            {"runnable": True},
+            None,
+        ):
+            with self.subTest(reading=reading):
+                worker["readiness"] = reading
+                result = verdict(agent(), self.doc, self.pol)
+                self.assertFalse(result.allowed)
+                self.assertEqual(result.suggestion, "worker-b")
+
+    def test_unavailable_and_unknown_workers_do_not_require_quota(self):
+        strict = policy(readiness_enabled=True, fail_closed_on_missing=True)
+        self.pools["lead"]["weekly_used_pct"] = 7
+        self.pools["worker-a"]["weekly_used_pct"] = None
+        self.assertFalse(verdict(agent(), self.doc, strict).allowed)
+        self.pools["worker-a"]["readiness"]["runnable"] = False
+        self.assertTrue(verdict(agent(), self.doc, strict).allowed)
+        del self.pools["worker-a"]
+        self.assertTrue(verdict(agent(), self.doc, strict).allowed)
+
+    def test_target_unknown_is_independent_of_quota_failure_policy(self):
+        self.pools["lead"]["weekly_used_pct"] = 2
+        del self.pools["lead"]["readiness"]
+        self.assertFalse(verdict(agent(), self.doc, self.pol).allowed)
+        warn = policy(readiness_enabled=True, mode="warn")
+        self.assertEqual(verdict(agent(), self.doc, warn).kind, "warn")
+        permissive = policy(readiness_enabled=True, readiness_fail_closed=False)
+        self.assertTrue(verdict(agent(), self.doc, permissive).allowed)
+        self.pools["lead"]["readiness"] = {"runnable": False, "observed_at": NOW}
+        self.assertFalse(verdict(agent(), self.doc, permissive).allowed)
+
+    def test_lockdown_and_security_survive_missing_readiness(self):
+        doc = snapshot(lead=(95, 5), worker_a=(1, 5))
+        result = verdict(agent(subagent="research"), doc, self.pol)
+        self.assertFalse(result.allowed)
+        self.assertIn("lockdown", result.reason)
+        self.assertFalse(result.suggestion)
+        self.assertTrue(verdict(agent("sec-model"), doc, self.pol).allowed)
+        self.assertTrue(
+            verdict(shell("worker-a-cli --class security"), doc, self.pol).allowed
+        )
+
+
+class PrimaryPacing(unittest.TestCase):
+    WEEK = 604800
+    SETTINGS: ClassVar[dict] = {
+        "primary_pool": "worker-a",
+        "spillover_pools": ["worker-b"],
+        "primary_pace_limit": 1,
+        "window_seconds": WEEK,
+    }
+
+    def setUp(self):
+        self.pol = policy(**self.SETTINGS)
+        self.doc = snapshot(worker_a=(40, 5), worker_b=(5, 5))
+        self.primary = self.doc["pools"]["worker-a"]
+        self.spill = self.doc["pools"]["worker-b"]
+        for row in self.doc["pools"].values():
+            row["resets_in_s"] = self.WEEK // 2 + 60
+
+    def test_policy_round_trip_and_invalid_settings(self):
+        settings = {**self.SETTINGS, "primary_pace_limit": 0.9, "window_seconds": 86400}
+        configured = policy(**settings)
+        serialized = pool_guard.policy_to_dict(configured)
+        for key, value in settings.items():
+            self.assertEqual(serialized[key], value)
+        self.assertEqual(pool_guard.validate_policy(serialized), configured)
+        for change in (
+            {"primary_pool": "ghost"},
+            {"primary_pool": "lead"},
+            {"primary_pool": "spill"},  # security pool
+            {"spillover_pools": ["worker-a"]},
+            {"spillover_pools": ["worker-b", "worker-b"]},
+            {"spillover_pools": ["ghost"]},
+            {"spillover_pools": ["lead"]},
+            {"spillover_pools": ["spill"]},
+            {"spillover_pools": "worker-b"},
+            {"primary_pace_limit": 0},
+            {"primary_pace_limit": True},
+            {"primary_pace_limit": float("inf")},
+            {"window_seconds": 0},
+            {"window_seconds": True},
+        ):
+            with self.subTest(change=change), self.assertRaises(pool_guard.PolicyError):
+                policy(**{**self.SETTINGS, **change})
+
+    def assert_route(self, preferred, pol=None):
+        for model, name in (("a-model", "worker-a"), ("b-model", "worker-b")):
+            result = verdict(agent(model), self.doc, pol or self.pol)
+            self.assertEqual(result.allowed, name == preferred, result)
+            if name != preferred:
+                self.assertEqual(result.suggestion, preferred, result)
+
+    def test_primary_preference_overrides_spread_only_when_enabled(self):
+        self.assert_route("worker-b", policy())
+        self.assert_route("worker-a")
+
+    def test_spill_at_limit_and_return_below_it(self):
+        # Half a week elapsed. Keep both workers within the ordinary spread.
+        self.spill["weekly_used_pct"] = 48
+        for used, preferred in ((50, "worker-b"), (51, "worker-b"), (49, "worker-a")):
+            with self.subTest(used=used):
+                self.primary["weekly_used_pct"] = used
+                self.assert_route(preferred)
+
+    def test_spillover_without_reset_is_available_only_in_permissive_mode(self):
+        self.primary["weekly_used_pct"] = 50
+        del self.spill["resets_in_s"]
+        self.assert_route("worker-b")
+        strict = policy(**self.SETTINGS, fail_closed_on_missing=True)
+        self.assertFalse(verdict(agent("b-model"), self.doc, strict).allowed)
+
+    def test_window_as_of_expires_after_parsing(self):
+        pol = policy(stale_seconds=100)
+        for label in ("wk", "5h"):
+            with self.subTest(label=label):
+                windows = [
+                    {"label": "wk", "used_pct": 10, "captured_at": 1000},
+                    {"label": "5h", "used_pct": 5, "captured_at": 1000},
+                ]
+                next(w for w in windows if w["label"] == label)["as_of"] = 901
+                doc = {"quota": {"lead": {"as_of": 1000, "windows": windows}}}
+                raw = json.dumps(doc).encode()
+                reading = pool_guard.parse_snapshot(raw, now=1000, policy=pol)["lead"]
+                self.assertIs(pool_guard._usable(reading, pol, now=1001), reading)
+                self.assertIsNone(pool_guard._usable(reading, pol, now=1002))
+                self.assertEqual(reading.as_of, 901)
+                self.assertEqual(reading.weekly_captured_at, 1000)
+
+    def test_pool_timestamp_cannot_refresh_individual_windows(self):
+        strict = policy(**self.SETTINGS, fail_closed_on_missing=True)
+        for label in ("wk", "5h"):
+            windows = [
+                {"label": "wk", "used_pct": 10, "resets_in_s": self.WEEK // 2},
+                {"label": "5h", "used_pct": 5},
+            ]
+            row = {"as_of": NOW, "stale": False, "windows": windows}
+            doc = {"quota": {"worker-a": row}}
+            item = next(w for w in windows if w["label"] == label)
+            item["as_of"] = NOW
+            for stamp in (NOW - 1801, NOW + 1, "bad", None, True):
+                with self.subTest(label=label, stamp=stamp):
+                    item["captured_at"] = stamp
+                    self.assertFalse(verdict(agent("a-model"), doc, strict).allowed)
+            item["captured_at"] = NOW - 1800
+            self.assertTrue(verdict(agent("a-model"), doc, strict).allowed)
+            tighter = replace(strict, stale_seconds=1799)
+            self.assertFalse(verdict(agent("a-model"), doc, tighter).allowed)
+
+    def test_overlong_reset_rejected_before_aging(self):
+        stamp = NOW - 1000
+        seconds = self.WEEK + 500
+        self.primary.update(as_of=stamp, resets_in_s=seconds)
+        flat = {"as_of": stamp, "wk": 1, "5h": 5, "wk_resets_in_s": seconds}
+        windows = [
+            {
+                "label": "wk",
+                "used_pct": 1,
+                "captured_at": stamp,
+                "resets_in_s": seconds,
+            },
+            {"label": "5h", "used_pct": 5, "captured_at": NOW},
+        ]
+        for doc in (
+            self.doc,
+            {"quota": {"worker-a": flat}},
+            {"quota": {"worker-a": {"windows": windows}}},
+        ):
+            with self.subTest(doc=doc):
+                self.assertIsNone(usage_of(doc).readings["worker-a"].weekly_resets_at)
+        custom = replace(self.pol, window_seconds=86400)
+        self.primary.update(resets_in_s=86900)
+        self.spill.update(resets_in_s=43200)
+        self.assert_route("worker-b", custom)
+        raw = json.dumps(self.doc).encode()
+        rows = pool_guard.parse_snapshot(raw, NOW, policy=custom)
+        self.assertIsNone(rows["worker-a"].weekly_resets_at)
+        self.assertEqual(rows["worker-b"].weekly_resets_at, NOW - 60 + 43200)
+
+    def test_window_clocks_are_independent_and_use_configured_limits(self):
+        weekly = {
+            "label": "wk",
+            "used_pct": 10,
+            "as_of": NOW - 2000,
+            "resets_in_s": 700000,
+        }
+        short = {"label": "5h", "used_pct": 5}
+        doc = {"quota": {"worker-a": {"windows": [weekly, short]}}}
+        configured = replace(self.pol, stale_seconds=2000, window_seconds=700000)
+        raw = json.dumps(doc).encode()
+        reading = pool_guard.parse_snapshot(raw, NOW, policy=configured)["worker-a"]
+        self.assertEqual(reading.weekly, 10)
+        self.assertEqual(reading.weekly_resets_at, NOW - 2000 + 700000)
+        self.assertIsNone(reading.short)
+        self.assertIsNone(usage_of(doc).readings["worker-a"].weekly)
+
+    def test_relative_reset_uses_capture_time_and_first_hour_has_grace(self):
+        self.primary["weekly_used_pct"] = 1
+        self.primary["resets_in_s"] = self.WEEK - 3599 + 60
+        reading = usage_of(self.doc).readings["worker-a"]
+        self.assertEqual(reading.weekly_resets_at, NOW + self.WEEK - 3599)
+        self.assert_route("worker-a")
+        self.primary["resets_in_s"] -= 1
+        self.assert_route("worker-b")
+
+    def test_lockdown_overrides_grace(self):
+        self.primary.update(resets_in_s=self.WEEK - 600, short_used_pct=95)
+        result = verdict(agent("a-model"), self.doc, self.pol)
+        self.assertFalse(result.allowed)
+        self.assertIn("lockdown", result.reason)
+        self.assertEqual(result.suggestion, "worker-b")
+
+    def test_unready_primary_is_skipped_even_below_pace(self):
+        self.primary["readiness"] = {"runnable": False, "observed_at": NOW}
+        self.spill["readiness"] = {"runnable": True, "observed_at": NOW}
+        self.assert_route("worker-b", policy(**self.SETTINGS, readiness_enabled=True))
+
+    def test_strict_target_needs_both_windows_and_a_valid_weekly_reset(self):
+        strict = policy(**self.SETTINGS, fail_closed_on_missing=True)
+        self.assert_route("worker-a", strict)
+        for field, value in (
+            ("weekly_used_pct", None),
+            ("short_used_pct", None),
+            ("resets_in_s", None),
+            ("resets_in_s", True),
+            ("resets_in_s", 0),
+            ("resets_in_s", -1),
+            ("resets_in_s", 60),  # already expired
+            ("resets_in_s", self.WEEK + 120),
+        ):
+            with self.subTest(field=field, value=value):
+                changed = {**self.primary, field: value}
+                doc = {"pools": {**self.doc["pools"], "worker-a": changed}}
+                self.assertFalse(verdict(agent("a-model"), doc, strict).allowed)
+
+    def test_lead_redirect_respects_pace_and_exemptions_keep_strict_checks(self):
+        self.doc["pools"]["lead"] = snapshot(lead=(96, 5))["pools"]["lead"]
+        self.assertEqual(verdict(agent(), self.doc, self.pol).suggestion, "worker-a")
+        strict = policy(**self.SETTINGS, fail_closed_on_missing=True)
+        del self.primary["short_used_pct"]
+        self.assertFalse(
+            verdict(agent("a-model", "research"), self.doc, strict).allowed
+        )
+
+
+def client_pools():
+    pools = json.loads(json.dumps(POLICY["pools"]))
+    pools["worker-a"].update(match_clients=["client-a"], match_models=["lead-model"])
+    pools["worker-b"].update(match_clients=["client_b"], match_models=["lead-model"])
+    return pools
+
+
+class ClientRouting(unittest.TestCase):
+    def test_specific_match_precedes_generic_in_either_order(self):
+        usage = usage_of(snapshot(lead=(96, 5), worker_a=(2, 5), worker_b=(3, 5)))
+        pools = client_pools()
+        for order in (pools, dict(reversed(pools.items()))):
+            pol = policy(pools=order)
+            self.assertEqual(
+                pool_guard.validate_policy(pool_guard.policy_to_dict(pol)), pol
+            )
+            for client, target in (
+                ("Client-A", "worker-a"),
+                ("CLIENT_B", "worker-b"),
+                ("other", "lead"),
+                (None, "lead"),
+            ):
+                with self.subTest(client=client, order=list(order)):
+                    result = pool_guard.evaluate_pool_event(
+                        agent("LEAD-MODEL"), pol, usage, now=NOW, host_client=client
+                    )
+                    self.assertEqual(result.target, target)
+                    self.assertEqual(result.allowed, target != "lead")
+
+    def test_client_filters_must_be_lists_of_lowercase_slugs(self):
+        too_many = [f"client-{i}" for i in range(17)]
+        for clients in ("a", [1], ["A"], [""], ["-a"], ["a*"], ["a" * 65], too_many):
+            with (
+                self.subTest(clients=clients),
+                self.assertRaises(pool_guard.PolicyError),
+            ):
+                policy(pools={"a": {"match_models": ["m"], "match_clients": clients}})
+
+    def test_shared_client_and_overlapping_model_patterns_are_ambiguous(self):
+        pools = client_pools()
+        pools["worker-b"].update(
+            match_clients=["client_b", "client-a"], match_models=["lead-*"]
+        )
+        with self.assertRaises(pool_guard.PolicyError):
+            policy(pools=pools)
+
+    def test_host_filter_applies_to_default_pool_too(self):
+        pol = policy(pools=client_pools(), default_pool="worker-a")
+        usage = usage_of(snapshot(lead=(96, 5), worker_a=(2, 5), worker_b=(3, 5)))
+        for client in (None, "client_b", "client-a"):
+            with self.subTest(client=client):
+                result = pool_guard.evaluate_pool_event(
+                    agent("unmapped"), pol, usage, now=NOW, host_client=client
+                )
+                self.assertEqual(result.allowed, client == "client-a")
+
+
+class SwarmRouting(unittest.TestCase):
+    def setUp(self):
+        self.doc = snapshot(lead=(96, 5), worker_a=(2, 5), worker_b=(3, 5))
+
+    def test_dispatch_checks_default_and_selected_models(self):
+        for tool, fields in (
+            ("swarm", {"action": "add"}),
+            ("swarm", {"action": "model"}),
+            ("SwarmModel", {}),
+        ):
+            for model, target in (({}, "lead"), ({"model": "a-model"}, "worker-a")):
+                with self.subTest(tool=tool, fields=fields, model=model):
+                    event = {"tool_name": tool, "tool_input": {**fields, **model}}
+                    result = verdict(event, self.doc)
+                    self.assertEqual(result.target, target)
+                    self.assertEqual(result.allowed, target == "worker-a")
+
+    def test_management_actions_do_not_dispatch(self):
+        for action in ("status", "models", "title", "kill"):
+            with self.subTest(action=action):
+                event = {"tool_name": "swarm", "tool_input": {"action": action}}
+                self.assertEqual(
+                    verdict(event, self.doc), pool_guard.Result(True, "allow")
+                )
+
+    def test_missing_unknown_or_malformed_action_is_denied_even_with_cool_default(self):
+        for fields in (
+            None,
+            {},
+            {"action": ""},
+            {"action": 1},
+            {"action": []},
+            {"action": "unknown"},
+            {"action": "add", "model": 1},
+        ):
+            with self.subTest(fields=fields):
+                event = {"tool_name": "swarm", "tool_input": fields}
+                result = verdict(event, self.doc, policy(default_pool="worker-a"))
+                self.assertFalse(result.allowed)
+                self.assertNotIn("failed closed", result.reason)
+
+    def test_extra_models_keep_worst_verdict_regardless_of_order(self):
+        for tool in ("Agent", "Task", "invoke_subagent"):
+            for models in (
+                ["lead-model", "a-model", "b-model"],
+                ["a-model", "lead-model", "b-model"],
+                ["a-model", "b-model", "lead-model"],
+            ):
+                with self.subTest(tool=tool, models=models):
+                    event = agent(models[0], extra_models=models[1:])
+                    event["tool_name"] = tool
+                    for mode, kind in (("block", "deny"), ("warn", "warn")):
+                        result = verdict(event, self.doc, policy(mode=mode))
+                        self.assertEqual(result.kind, kind)
+                        self.assertEqual(result.target, "lead")
+        self.assertTrue(
+            verdict(agent("a-model", extra_models=["b-model"]), self.doc).allowed
+        )
+
+    def test_extra_models_do_not_replace_implicit_default(self):
+        event = {"tool_name": "Agent", "tool_input": {"extra_models": ["a-model"]}}
+        result = verdict(event, self.doc)
+        self.assertEqual((result.kind, result.target), ("deny", "lead"))
+
+    def test_malformed_extra_models_are_denied(self):
+        for extra in (None, "a-model", {}, [1], [""], ["  "], ["b-model", None]):
+            with self.subTest(extra=extra):
+                result = verdict(agent("a-model", extra_models=extra), self.doc)
+                self.assertFalse(result.allowed)
+                self.assertNotIn("failed closed", result.reason)
+
+
 class Enforcement(unittest.TestCase):
+    def test_hot_short_window_excludes_worker_even_without_readiness_checks(self):
+        doc = snapshot(lead=(20, 5), worker_a=(1, 80), worker_b=(6, 5))
+        self.assertEqual(verdict(agent(), doc).suggestion, "worker-b")
+        doc["pools"]["worker-a"]["short_used_pct"] = 79
+        self.assertEqual(verdict(agent(), doc).suggestion, "worker-a")
+
     def test_lead_hot_denies_and_recommends_the_coolest_worker(self):
         doc = snapshot(lead=(17, 10), worker_a=(2, 5), worker_b=(6, 5))
         res = verdict(agent(), doc)
@@ -870,19 +1369,18 @@ class Enforcement(unittest.TestCase):
             verdict({"tool_name": "Agent", "tool_input": {"prompt": "x"}}, doc).allowed
         )
 
-    def test_unmatched_model_notices_instead_of_guessing(self):
-        res = verdict(
-            agent(model="mystery"),
-            snapshot(lead=(99, 5), worker_a=(1, 5)),
-            pol=policy(
-                default_pool=None,
-                pools={
-                    **POLICY["pools"],
-                    "lead": {"role": "worker", "match_models": ["x"]},
-                },
-            ),
-        )
-        self.assertTrue(res.allowed)
+    def test_unmapped_agent_without_default_fails_closed(self):
+        pools = {"worker-a": POLICY["pools"]["worker-a"]}
+        doc = snapshot(worker_a=(1, 5))
+        for event in (agent("mystery"), {"tool_name": "Agent", "tool_input": {}}):
+            with self.subTest(event=event):
+                result = verdict(event, doc, policy(pools=pools))
+                self.assertFalse(result.allowed)
+                self.assertEqual(result.kind, "deny")
+                self.assertIn("no configured pool", result.reason)
+                warn = verdict(event, doc, policy(pools=pools, mode="warn"))
+                self.assertTrue(warn.allowed)
+                self.assertEqual(warn.kind, "notice")
 
     def test_default_pool_is_used_when_no_model_matches(self):
         pol = policy(default_pool="worker-a")
@@ -1075,7 +1573,6 @@ class Enforcement(unittest.TestCase):
             "eval 'echo hi'",
             "bash -c 'echo hi'",
             "bash -c 'worker-a-cli --class security'",
-            "bash script.sh",
             "bash -c",
             "echo eval $x",
             "echo \"$(eval 'echo hi')\"",
@@ -1134,6 +1631,37 @@ class Enforcement(unittest.TestCase):
             verdict(shell("worker-a-cli --class security -- go"), hot).allowed
         )
 
+    def test_script_files_are_unverifiable(self):
+        hot = snapshot(lead=(5, 5), worker_a=(40, 5), worker_b=(1, 5))
+        with tempfile.TemporaryDirectory() as directory, chdir(directory):
+            job = Path("job.sh")
+            job.write_text("worker-a-cli go\n", encoding="utf-8")
+            Path("link.sh").symlink_to(job)
+            Path("unreadable.sh").touch(mode=0)
+            for wrapper in ("bash", "sh", "zsh", "dash", "ksh", "source", "."):
+                for name in ("job.sh", "link.sh", "unreadable.sh", "missing.sh"):
+                    command = f"{wrapper} ./{name}"
+                    with self.subTest(command=command):
+                        self.assertFalse(verdict(shell(command), hot).allowed)
+            for command in (
+                "bash script.sh",
+                "bash scripts/build.sh",
+                "sh tools/check.sh 2>&1",
+                "bash -e scripts/build.sh",
+                "source ./env.sh",
+                ". ./env.sh",
+                "bash -- ./job.sh",
+                "echo $(source ./job.sh)",
+            ):
+                with self.subTest(command=command):
+                    self.assertFalse(verdict(shell(command), hot).allowed)
+            event = shell("bash ./job.sh")
+            self.assertEqual(verdict(event, hot, policy(mode="warn")).kind, "warn")
+            pools = json.loads(json.dumps(POLICY["pools"]))
+            for pool in pools.values():
+                pool.pop("match_commands", None)
+            self.assertTrue(verdict(event, hot, policy(pools=pools)).allowed)
+
     def test_builtin_and_stdin_shells_cannot_hide_a_pool_command(self):
         hot = snapshot(lead=(5, 5), worker_a=(40, 5), worker_b=(1, 5))
         for command in (
@@ -1168,12 +1696,7 @@ class Enforcement(unittest.TestCase):
         for command in (
             "builtin eval 'worker-a-cli --class security'",
             "builtin echo hello",
-            "bash scripts/build.sh",
-            "sh tools/check.sh 2>&1",
-            "bash -e scripts/build.sh",
             "echo hi | cat",
-            "source ./env.sh",
-            ". ./env.sh",
             "[ -f README.md ]",
             "ls *.py",
             "echo {1..3}",
@@ -1323,6 +1846,20 @@ class Enforcement(unittest.TestCase):
 
 
 class Cli(Workdir):
+    def test_pace_routing_on_launcher_path(self):
+        self.config_file(**PrimaryPacing.SETTINGS, fail_closed_on_missing=True)
+        doc = snapshot(worker_a=(30, 5, NOW), worker_b=(35, 5, NOW))
+        for row in doc["pools"].values():
+            row["resets_in_s"] = 483840
+        self.snapshot_file(doc)
+        args = self.base + ["--json", "--target-pool"]
+        code, out, _ = self.run_cli([*args, "worker-a"])
+        self.assertEqual((code, json.loads(out)["suggested_pool"]), (2, "worker-b"))
+        self.assertEqual(self.run_cli([*args, "worker-b"])[0], 0)
+        doc["pools"]["worker-a"]["resets_in_s"] = 302400
+        self.snapshot_file(doc)
+        self.assertEqual(self.run_cli([*args, "worker-a"])[0], 0)
+
     def run_cli(self, argv, stdin=b"", cwd=None):
         out, err = io.StringIO(), io.StringIO()
         code = cli_pool_guard.main(
@@ -1372,9 +1909,42 @@ class Cli(Workdir):
             self.base + ["--bogus"],
             self.base + ["--stat"],
             self.base + ["--target-pool"],
+            self.base + ["--status", "--host-client", "client-a"],
+            self.base + ["--target-pool", "worker-a", "--host-client=client-a"],
         ):
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_cli(argv, self.event(shell("ls")))[0], 2)
+
+    def test_only_host_client_flag_can_select_client_specific_pool(self):
+        self.config_file(pools=client_pools())
+        argv = [*self.base, "--hook"]
+        event = self.event({**agent(host_client="client-a"), "host_client": "client-a"})
+        env = {"SHIT_HOST_CLIENT": "client-a", "HOST_CLIENT": "client-a"}
+        with patch.dict(os.environ, env):
+            for flags in ([], ["--host-client=other"]):
+                with self.subTest(flags=flags):
+                    self.assertEqual(self.run_cli(argv + flags, event)[0], 2)
+        for flags in (["--host-client", "Client-A"], ["--host-client=client_b"]):
+            with self.subTest(flags=flags):
+                self.assertEqual(
+                    self.run_cli(argv + flags, self.event(agent())), (0, "", "")
+                )
+
+    def test_malformed_or_duplicate_host_client_is_rejected_before_dispatch(self):
+        for flags in (
+            ["--host-client"],
+            ["--host-client="],
+            ["--host-client", "bad client"],
+            ["--host-client=K"],
+            ["--host-client=" + "a" * 65],
+            ["--host-client=one", "--host-client", "two"],
+        ):
+            with self.subTest(flags=flags):
+                code, out, err = self.run_cli(
+                    [*self.base, "--hook", *flags], self.event(shell("ls"))
+                )
+                self.assertEqual((code, out), (2, ""))
+                self.assertTrue(err)
 
     def test_hook_deny_exits_two_with_a_stderr_reason_and_empty_stdout(self):
         code, out, err = self.run_cli(self.base + ["--hook"], self.event(agent()))
@@ -1501,6 +2071,39 @@ class Cli(Workdir):
         self.assertEqual(code, 0)
         self.assertIn("weekly=unknown", out)
         self.assertIn("state=stale", out)
+
+    def test_status_separates_readiness_from_quota_only_when_enabled(self):
+        args = self.base + ["--status"]
+        doc = snapshot(lead=(17, 10), worker_a=(2, 5), worker_b=(6, 5))
+        doc["pools"]["lead"]["readiness"] = {"runnable": True, "observed_at": NOW}
+        doc["pools"]["worker-a"]["readiness"] = {
+            "runnable": False,
+            "observed_at": NOW,
+            "reason": "capacity",
+        }
+        doc["pools"]["worker-b"]["readiness"] = {
+            "runnable": True,
+            "observed_at": NOW,
+            "reason": "private diagnostic",
+        }
+        self.snapshot_file(doc)
+        self.assertNotIn("readiness", self.run_cli(args + ["--json"])[1])
+        self.config_file(readiness_enabled=True)
+        code, out, err = self.run_cli(args + ["--json"])
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("private diagnostic", out + err)
+        rows = {row["pool"]: row for row in json.loads(out)["pools"]}
+        for name, status in (
+            ("lead", "ready"),
+            ("worker-a", "capacity"),
+            ("worker-b", "unknown"),
+        ):
+            self.assertEqual(rows[name]["state"], "ok")
+            self.assertEqual(rows[name]["readiness"], status)
+        code, out, err = self.run_cli(args)
+        self.assertEqual(code, 0, err)
+        self.assertIn("readiness=capacity", out)
+        self.assertNotIn("private diagnostic", out + err)
 
     def test_status_persists_policy_highwater_for_gate_until_rollover(self):
         state = self.tmp / "state.json"
@@ -1811,6 +2414,156 @@ class RevertProof(unittest.TestCase):
         self.assertNotEqual(
             res.suggestion, "worker-b", "a stale zero would wrongly win"
         )
+
+
+class WorkflowRouting(unittest.TestCase):
+    def setUp(self):
+        self.usage = usage_of(snapshot(worker_a=(2, 5), worker_b=(98, 5)))
+
+    def workflow(self, script, pol=None, client=None, **extra):
+        return pool_guard.judge_event(
+            {"tool_name": "run_workflow", "tool_input": {"Script": script, **extra}},
+            pol or policy(default_pool="worker-a"),
+            self.usage,
+            now=NOW,
+            host_client=client,
+        )
+
+    def test_literal_models_and_default(self):
+        for script in (
+            "agent(model='a-model')",
+            "steps = [{'Model': 'a-model'}]",
+            "Model = 'a-model'",
+            "agent(prompt='model is not a field here')",
+        ):
+            with self.subTest(script=script):
+                result = self.workflow(script)
+                self.assertEqual((result.kind, result.target), ("allow", "worker-a"))
+        default = self.workflow("agent()", policy(default_pool="worker-b"))
+        self.assertEqual((default.kind, default.target), ("deny", "worker-b"))
+
+    def test_only_direct_workflow_calls_are_allowed(self):
+        for script in (
+            """f = eval; await f('swarm(model="hot")')""",
+            """f = eval; f('swarm(model="hot")')""",
+            'agents = [{"model": "cool"}]; agents[0].update(dict([("model", "hot")]))',
+            'g = swarm; g(model="hot")',
+            "g = swarm",
+            "agent = other",
+            "f = other; f()",
+            "dispatch()",
+            "dict(model='a-model')",
+            "opts.update()",
+            "method = opts.setdefault",
+            "await result",
+            "await f()",
+            "f = __builtins__",
+            "f = exec",
+            "f = os",
+        ):
+            with self.subTest(script=script):
+                result = self.workflow(script)
+                self.assertEqual(result.kind, "deny")
+                self.assertIn("unsupported workflow", result.reason)
+
+    def test_literal_workflow_calls_account_for_all_pools(self):
+        for name in (
+            "agent",
+            "parallel",
+            "pipeline",
+            "phase",
+            "call_tool",
+            "invoke_subagent",
+            "swarm",
+        ):
+            with self.subTest(name=name):
+                script = f"await {name}(model='a-model')"
+                result = self.workflow(script)
+                self.assertEqual((result.kind, result.target), ("allow", "worker-a"))
+                result = self.workflow(script + "\nawait swarm(model='b-model')")
+                self.assertEqual((result.kind, result.target), ("deny", "worker-b"))
+
+    def test_primary_fallback_for_native_dispatch(self):
+        pol = policy(primary_pool="worker-b")
+        for tool, data in (
+            ("run_workflow", {"Script": "agent()"}),
+            ("swarm", {"action": "add"}),
+        ):
+            with self.subTest(tool=tool):
+                result = pool_guard.judge_event(
+                    {"tool_name": tool, "tool_input": data}, pol, self.usage, now=NOW
+                )
+                self.assertEqual((result.kind, result.target), ("deny", "worker-b"))
+
+    def test_client_routing_for_native_tools(self):
+        pol = policy(pools=client_pools())
+        for tool, data in (
+            ("run_workflow", {"Script": "agent(Model='lead-model')"}),
+            ("swarm", {"action": "model", "model": "lead-model"}),
+            ("SwarmModel", {"model": "lead-model"}),
+        ):
+            with self.subTest(tool=tool):
+                result = pool_guard.judge_event(
+                    {"tool_name": tool, "tool_input": data},
+                    pol,
+                    self.usage,
+                    now=NOW,
+                    host_client="CLIENT_B",
+                )
+                self.assertEqual((result.kind, result.target), ("deny", "worker-b"))
+
+    def test_worst_verdict_across_keyword_and_dict_models(self):
+        cool = "agent(model='a-model')"
+        missing = "agent({'model': 'lead-model'})"
+        hot = "agent([{'Model': 'b-model'}])"
+        for lines in ([cool, missing], [missing, cool]):
+            with self.subTest(lines=lines):
+                notice = self.workflow("\n".join(lines))
+                self.assertEqual((notice.kind, notice.target), ("notice", "lead"))
+                for sequence in ([hot, *lines], [*lines, hot]):
+                    denied = self.workflow("\n".join(sequence))
+                    self.assertEqual((denied.kind, denied.target), ("deny", "worker-b"))
+
+    def test_script_must_be_inline_bounded_and_parseable(self):
+        limit = "agent() #".ljust(65536, "x")
+        self.assertTrue(self.workflow(limit).allowed)
+        self.assertFalse(self.workflow("agent()", ScriptPath="private").allowed)
+        for script in (
+            None,
+            5,
+            "",
+            "  ",
+            "agent(",
+            limit[:-1] + "é",
+            "agent()\n" * 2500,
+        ):
+            with self.subTest(size=len(str(script))):
+                self.assertFalse(self.workflow(script).allowed)
+
+    def test_unverifiable_models_fail_closed_even_with_a_cool_literal(self):
+        for statement in (
+            "opts['model'] = 'b-model'",
+            "opts |= {'model': 'b-model'}",
+            "merged = opts | other",
+            "opts.update(other)",
+            "setattr(opts, 'model', name)",
+            "exec(source)",
+            "agent(**opts)",
+            "agent({**opts})",
+            "agent({key: 'b-model'})",
+            "agent(model=name)",
+            "agent(Model='b-' + 'model')",
+            "agent({'model': f'{name}'})",
+            "agent(model=None)",
+            "agent(model=(name := 'b-model'))",
+            "models = [x for x in choices]",
+            "opts = {k: v for k, v in entries}",
+        ):
+            with self.subTest(statement=statement):
+                result = self.workflow("opts = {'model': 'a-model'}\n" + statement)
+                self.assertFalse(result.allowed)
+                self.assertNotIn("failed closed", result.reason)
+                self.assertNotIn(statement, result.reason)
 
 
 if __name__ == "__main__":
