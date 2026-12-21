@@ -348,6 +348,13 @@ def _scan(t, i, sub, out, depth=0):
         nonlocal conditional
         endword()
         if not words:
+            if separator in ("|", "||", "|&", "&&"):
+                conditional = True
+                if out:
+                    out[-1].separator = separator
+            elif separator in (";", "&") and not conditional:
+                if out:
+                    out[-1].separator = separator
             return  # A newline after && or || continues the same list.
         head = words[0]
         if blocks and head == blocks[-1]:
@@ -810,7 +817,6 @@ _READ_ONLY_COMMANDS = frozenset(
         "true",
         ":",
         "false",
-        "gh",
         "diff",
         "cmp",
         "sha256sum",
@@ -841,13 +847,54 @@ _READ_ONLY_COMMANDS = frozenset(
 )
 
 
+_GH_SAFE_READ_ONLY = frozenset(
+    {
+        ("issue", "list"),
+        ("issue", "view"),
+        ("issue", "status"),
+        ("pr", "list"),
+        ("pr", "view"),
+        ("pr", "status"),
+        ("pr", "diff"),
+        ("pr", "checks"),
+        ("repo", "list"),
+        ("repo", "view"),
+        ("release", "list"),
+        ("release", "view"),
+        ("run", "list"),
+        ("run", "view"),
+        ("run", "watch"),
+        ("workflow", "list"),
+        ("workflow", "view"),
+        ("label", "list"),
+        ("auth", "status"),
+    }
+)
+
+
+def _gh_is_known_read_only(words):
+    """True only for explicitly non-file-writing gh query subcommands."""
+    i = 1
+    while i < len(words) and words[i].startswith("-"):
+        if words[i] in ("-R", "--repo", "--hostname"):
+            i += 2
+        else:
+            return False
+    if i + 1 >= len(words):
+        return False
+    if (words[i], words[i + 1]) not in _GH_SAFE_READ_ONLY:
+        return False
+    for arg in words[i + 2 :]:
+        if arg in ("-o", "--output", "-D", "--dir", "--clobber") or arg.startswith(
+            ("--output=", "--dir=", "-o", "-D")
+        ):
+            return False
+    return True
+
+
 def pending_file_writes(name, cwd, prior):
     """Yield a literal body for each plain cat overwrite, None for other possible writes."""
     target = os.path.realpath(os.path.join(cwd, name))
-    try:
-        target_exists = os.path.lexists(target)
-    except OSError:
-        target_exists = True
 
     changes_directory = any(
         os.path.basename(w[0]) in ("cd", "pushd", "popd") for w in prior
@@ -885,8 +932,8 @@ def pending_file_writes(name, cwd, prior):
             if index + 1 >= len(words) or not matches(words[index + 1]):
                 continue
             # Only a direct cat with exactly one stdin document and one stdout
-            # overwrite copies the document unchanged. When the target already
-            # exists, command flow must guarantee gh runs only if the write succeeds.
+            # overwrite copies the document unchanged, and command flow must
+            # guarantee gh runs only if the write succeeds.
             if (
                 program == "cat"
                 and len(words) == 4
@@ -895,7 +942,7 @@ def pending_file_writes(name, cwd, prior):
             ):
                 doc = words[3] if index == 1 else words[1]
                 if isinstance(doc, _Redirect) and doc in ("<<", "0<<"):
-                    flow_guaranteed = (not target_exists) or all(
+                    flow_guaranteed = all(
                         getattr(cmd, "separator", "") == "&&" for cmd in prior[cmd_idx:]
                     )
                     yield doc.body if (doc.standalone and flow_guaranteed) else None
@@ -931,6 +978,9 @@ def pending_file_writes(name, cwd, prior):
         elif program in ("sed", "truncate", "rm", "touch"):
             if any(matches(arg) for arg in args if not arg.startswith("-")):
                 yield None
+        elif program == "gh":
+            if not _gh_is_known_read_only(words):
+                yield None
         elif program not in _READ_ONLY_COMMANDS:
             # Any unrecognized or multi-file command (interpreters, archive extractors,
             # patchers, external scripts) may overwrite the target without naming it.
@@ -947,17 +997,21 @@ def shell_dependent_path(name, prior):
 
 
 def analyse_invocation(tokens, cwd, prior, limit, measured):
-    """tokens start at `gh`. Returns (kind, body_len or None, extra_text) or None. `measured` collects
-    (length, source) pairs for the block message."""
+    """tokens start at `gh`. Returns (kind, entries, oversize, unresolved_body) or None.
+
+    `entries` is a list of (length, text) pairs whose marker scope matches their exact body text.
+    `measured` collects (length, source) pairs for the block message.
+    """
     i = 1
     while i < len(tokens) and tokens[i].startswith("-"):
         i += 2 if tokens[i] in ("-R", "--repo", "--hostname") else 1
     if i >= len(tokens):
         return None
     rest = tokens[i:]
-    lens, extra, kind = [], [], None
+    entries, kind = [], None
     state = {"oversize": False}
     unwritten = []
+    body_sources = 0
 
     def add_file(name, flag):
         txt = None
@@ -975,26 +1029,32 @@ def analyse_invocation(tokens, cwd, prior, limit, measured):
         if txt is OVERSIZE:
             state["oversize"] = True
             measured.append(
-                (MAX_BODY_FILE + 1, f"{flag} {name} (file over {MAX_BODY_FILE} bytes)")
+                (
+                    max(limit + 1, MAX_BODY_FILE + 1),
+                    f"{flag} {name} (file over {MAX_BODY_FILE} bytes)",
+                )
             )
         elif txt is None:
             unwritten.append(f"{flag} {name}")
         else:
-            lens.append(len(txt))
-            extra.append(txt)
+            entries.append((len(txt), txt))
             measured.append((len(txt), source))
 
     if len(rest) >= 2 and (rest[0], rest[1]) in GH_VERBS:
         kind = f"gh {rest[0]} {rest[1]}"
         for option, value in gh_options(rest[2:]):
             if option in ("--body", "-b"):
-                lens.append(len(value))
-                extra.append(value)
+                body_sources += 1
+                entries.append((len(value), value))
                 measured.append((len(value), f"{option} (inline)"))
             elif option in ("--body-file", "-F"):
+                body_sources += 1
                 add_file(value, option)
+        if body_sources > 1:
+            unwritten.append("duplicate body options")
     elif rest[0] == "api" and len(rest) >= 2:
         method, path, has_body = "", None, False
+        api_body_sources = 0
         for option, value in gh_options(rest[1:]):
             if option in ("-X", "--method"):
                 method = value.upper()
@@ -1006,18 +1066,18 @@ def analyse_invocation(tokens, cwd, prior, limit, measured):
                     and value.startswith("query=")
                     and re.search(r"\bmutation\b", value)
                 ):
-                    lens.append(len(value[6:]))
-                    extra.append(value[6:])
+                    entries.append((len(value[6:]), value[6:]))
                     measured.append((len(value[6:]), f"{option} query (inline)"))
                 if m:
+                    api_body_sources += 1
                     if m.group(1).startswith("@") and option in ("-F", "--field"):
                         add_file(m.group(1)[1:], f"{option} body=@")
                     else:
-                        lens.append(len(m.group(1)))
-                        extra.append(m.group(1))
+                        entries.append((len(m.group(1)), m.group(1)))
                         measured.append((len(m.group(1)), f"{option} body (inline)"))
             elif option == "--input":
                 has_body = True
+                api_body_sources += 1
                 add_file(value, "--input")
             elif not option.startswith("-") and path is None:
                 path = option
@@ -1026,10 +1086,12 @@ def analyse_invocation(tokens, cwd, prior, limit, measured):
         ):
             return None
         kind = "gh api"
+        if api_body_sources > 1:
+            unwritten.append("duplicate body options")
     else:
         return None
     if state["oversize"]:
-        return kind, MAX_BODY_FILE + 1, ""
+        return kind, [], True, False
     if unwritten:
         measured.append(
             (
@@ -1037,9 +1099,9 @@ def analyse_invocation(tokens, cwd, prior, limit, measured):
                 "; ".join(unwritten) + " (not readable or not resolvable at hook time)",
             )
         )
-        return kind, limit + 1, ""
-    if lens:
-        return kind, max(lens), "\n".join(extra)
+        return kind, [], False, True
+    if entries:
+        return kind, entries, False, False
     return None
 
 
@@ -1165,35 +1227,45 @@ def unresolved_reason(command, limit):
 
 
 def find_body(command, cwd, cfg, transcript):
-    """Return the first over-limit body without valid evidence, else the longest."""
+    """Return the first over-limit/oversize body without valid evidence, else the longest."""
     limit = cfg["max_chars"]
-    best = None, None, []
+    best = None, None, [], False
     commands = []
     for words in iter_commands(command):
         commands.append(words)
         if len(commands) > MAX_COMMANDS:
-            return None, None, []
+            return None, None, [], False
     for gh_idx, w in enumerate(commands):
         if os.path.basename(w[0]) != "gh":
             continue
         measured = []
-        body = analyse_invocation(w, cwd, commands[:gh_idx], limit, measured)
-        if not body:
+        analysed = analyse_invocation(w, cwd, commands[:gh_idx], limit, measured)
+        if not analysed:
             continue
-        _, length, extra = body
-        marker = None
-        if length is not None and length > limit:
-            marker = marker_state(extra, cfg["marker"], cfg["allowed_reasons"])
-            if (
-                marker == "ok"
-                and re.search(r"(?i)\bverbatim\b", extra)
-                and not verbatim_verified(extra, transcript)
-            ):
-                marker = "bad-reason"
-            if marker != "ok":
-                return body, marker, measured
-        if best[0] is None or (length or 0) > (best[0][1] or 0):
-            best = body, marker, measured
+        kind, entries, oversize, unresolved_body = analysed
+        if oversize:
+            return (
+                (kind, max(limit + 1, MAX_BODY_FILE + 1), ""),
+                None,
+                measured,
+                True,
+            )
+        if unresolved_body:
+            return (kind, limit + 1, ""), None, measured, False
+        for length, text in entries:
+            marker = None
+            if length > limit:
+                marker = marker_state(text, cfg["marker"], cfg["allowed_reasons"])
+                if (
+                    marker == "ok"
+                    and re.search(r"(?i)\bverbatim\b", text)
+                    and not verbatim_verified(text, transcript)
+                ):
+                    marker = "bad-reason"
+                if marker != "ok":
+                    return (kind, length, text), marker, measured, False
+            if best[0] is None or length > (best[0][1] or 0):
+                best = (kind, length, text), marker, measured, False
     return best
 
 
@@ -1267,11 +1339,12 @@ def evaluate(event, cfg):
     elif not mentions_gh(command):
         return verdict
     transcript = str(event.get("transcript_path") or "")
-    found, marker, measured = (
-        (None, None, []) if too_large else find_body(command, cwd, cfg, transcript)
+    found, marker, measured, body_oversize = (
+        (None, None, [], False)
+        if too_large
+        else find_body(command, cwd, cfg, transcript)
     )
     reason = unresolved_reason(command, limit)
-    body_oversize = bool(found and found[1] == MAX_BODY_FILE + 1)
     unresolved = too_large or body_oversize or bool(reason)
     why = (
         "command over 256 KB"
@@ -1282,6 +1355,12 @@ def evaluate(event, cfg):
     )
     if unresolved and not body_oversize:
         found = (found[0] if found else "gh unknown", limit + 1, "")
+    elif body_oversize:
+        found = (
+            found[0] if found else "gh unknown",
+            max(limit + 1, MAX_BODY_FILE + 1),
+            "",
+        )
     if not found or found[1] is None:
         return verdict
     kind, body_len, _ = found

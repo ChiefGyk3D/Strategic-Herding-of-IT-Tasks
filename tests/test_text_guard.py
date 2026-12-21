@@ -320,7 +320,7 @@ class TextGuard(unittest.TestCase):
             "echo verbatim; " + file_command,
             f"gh pr create -b '{body}'",
             f"gh api issues -f 'body={body}'",
-            f"cat > draft.md <<'EOF'\n{body}\nEOF\ngh issue create -F draft.md",
+            f"cat > draft.md <<'EOF' && gh issue create -F draft.md\n{body}\nEOF\n",
         ):
             with self.subTest(command=command):
                 self.assertEqual(
@@ -486,13 +486,11 @@ class TextGuard(unittest.TestCase):
 
     def test_heredoc_body_file_is_measured_from_the_body_never_the_command(self):
         tmp_path = self.tmp()
-        padding = "\n".join(f"echo padding line number {n}" for n in range(60))
-        short = f"cat > b.md <<'EOF'\nshort body\nEOF\n{padding}\ngh pr create --title t --body-file b.md"
+        padding = " && ".join(f"echo padding line number {n}" for n in range(60))
+        short = f"cat > b.md <<'EOF' && {padding} && gh pr create --title t --body-file b.md\nshort body\nEOF\n"
         self.assertGreater(len(short), 400)
         self.assertEqual(judge(short, tmp_path, human())["decision"], "allow")
-        long = (
-            f"cat > b.md <<'EOF'\n{LONG}\nEOF\ngh pr create --title t --body-file b.md"
-        )
+        long = f"cat > b.md <<'EOF' && gh pr create --title t --body-file b.md\n{LONG}\nEOF\n"
         verdict = judge(long, tmp_path, human())
         self.assertEqual(verdict["decision"], "deny")
         self.assertIn("here-document", verdict["reason"])
@@ -524,17 +522,104 @@ class TextGuard(unittest.TestCase):
         for name, command in cases.items():
             with self.subTest(case=name):
                 self.assertEqual(judge(command, tmp_path, human())["decision"], "deny")
-        # negative case: a short quoted here-document with one write stays allowed
-        ok = "cat > b.md <<'EOF'\nshort $x\nEOF\n" + stamp + "b.md"
+        # negative case: a short quoted here-document chained with && stays allowed
+        ok = "cat > b.md <<'EOF' && " + stamp + "b.md\nshort $x\nEOF\n"
         self.assertEqual(judge(ok, tmp_path, human())["decision"], "allow")
 
     def test_heredoc_final_newline_counts_toward_the_limit(self):
         tmp_path = self.tmp()
         body = "x" * 400
-        command = (
-            f"cat > b.md <<'EOF'\n{body}\nEOF\ngh pr create --title t --body-file b.md"
+        command = f"cat > b.md <<'EOF' && gh pr create --title t --body-file b.md\n{body}\nEOF\n"
+        verdict = judge(command, tmp_path, human())
+        self.assertEqual(verdict["decision"], "deny")
+        self.assertEqual(verdict["body_len"], 401)
+
+    def test_control_flow_after_closing_paren_is_preserved(self):
+        tmp_path = self.tmp()
+        (tmp_path / "body.md").write_text(LONG)
+        marked = f"local-llm: n/a - security\n{LONG}"
+        for prefix in ("(true) || ", "(false) && ", "(true) | "):
+            with self.subTest(prefix=prefix):
+                command = (
+                    f"{prefix}cat > body.md <<'EOF' && gh issue create --body-file body.md\n"
+                    f"{marked}\nEOF\n"
+                )
+                verdict = judge(command, tmp_path, human())
+                self.assertEqual(verdict["decision"], "deny")
+                self.assertIn("could not be measured", verdict["reason"])
+
+    def test_preceding_gh_file_writing_subcommands_fail_closed(self):
+        tmp_path = self.tmp()
+        (tmp_path / "body.md").write_text("local-llm: n/a - security\n" + LONG)
+        gh = "gh issue create --body-file body.md"
+        for prior in (
+            "gh release download --clobber --output body.md",
+            "gh run download",
+            "gh pr checkout 1",
+            "gh repo clone owner/repo",
+            "gh api repos/o/r",
+        ):
+            with self.subTest(prior=prior):
+                verdict = judge(f"{prior}; {gh}", tmp_path, human())
+                self.assertEqual(verdict["decision"], "deny")
+                self.assertIn("could not be measured", verdict["reason"])
+        # Known strictly read-only gh query still allows reading body.md.
+        ok = judge(f"gh issue view 1 && {gh}", tmp_path, human())
+        self.assertEqual(ok["decision"], "allow")
+        self.assertEqual(ok["evidence"], "marker")
+
+    def test_heredoc_writer_requires_and_and_even_when_target_absent(self):
+        tmp_path = self.tmp()
+        marked = f"local-llm: n/a - security\n{LONG}"
+        for command in (
+            f"cat > absent.md <<'EOF'\n{marked}\nEOF\ngh issue create --body-file absent.md",
+            f"cat > absent.md <<'EOF'; gh issue create --body-file absent.md\n{marked}\nEOF\n",
+        ):
+            with self.subTest(command=command[:40]):
+                verdict = judge(command, tmp_path, human())
+                self.assertEqual(verdict["decision"], "deny")
+                self.assertIn("could not be measured", verdict["reason"])
+        ok = f"cat > absent.md <<'EOF' && gh issue create --body-file absent.md\n{marked}\nEOF\n"
+        self.assertEqual(judge(ok, tmp_path, human())["evidence"], "marker")
+
+    def test_duplicate_body_sources_and_split_marker_rejected(self):
+        tmp_path = self.tmp()
+        (tmp_path / "long.md").write_text(LONG)
+        for command in (
+            f"gh issue create --body 'local-llm: n/a - security' --body '{LONG}'",
+            "gh issue create --body 'local-llm: n/a - security' --body-file long.md",
+            f"gh api repos/o/r/issues/1/comments -f 'body=local-llm: n/a - security' -f 'body={LONG}'",
+            f"gh api graphql -f 'query=mutation {{ x }}\nlocal-llm: n/a - security' -f 'body={LONG}'",
+        ):
+            with self.subTest(command=command[:60]):
+                verdict = judge(command, tmp_path, human())
+                self.assertEqual(verdict["decision"], "deny")
+
+    def test_oversized_body_file_blocks_even_when_max_chars_exceeds_file_cap(self):
+        tmp_path = self.tmp()
+        huge = tmp_path / "huge.md"
+        huge.write_text(
+            "local-llm: n/a - security\n" + "x" * (text_guard.MAX_BODY_FILE + 100)
         )
-        self.assertEqual(judge(command, tmp_path, human())["decision"], "deny")
+        high_limit = cfg(max_chars=text_guard.MAX_BODY_FILE + 1000)
+        verdict = judge(
+            "gh issue create --body-file huge.md",
+            tmp_path,
+            human(),
+            config_=high_limit,
+        )
+        self.assertEqual(verdict["decision"], "deny")
+        self.assertIn("body file over 256 KB", verdict["reason"])
+        # An earlier local-model run in the same turn still satisfies evidence.
+        events = (human(), run_event("ollama run m 'draft'"), result())
+        allowed = judge(
+            "gh issue create --body-file huge.md",
+            tmp_path,
+            *events,
+            config_=high_limit,
+        )
+        self.assertEqual(allowed["decision"], "allow")
+        self.assertEqual(allowed["evidence"], "local-run")
 
     def test_gh_global_hostname_option_does_not_hide_the_body(self):
         tmp_path = self.tmp()
