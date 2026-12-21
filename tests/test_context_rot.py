@@ -495,3 +495,351 @@ suggest_score = 0.8
         )
         self.assertEqual(run.stderr, "")
         self.assertIn("handoff", json.loads(run.stdout)["systemMessage"])
+
+    def test_invalid_schema_settings(self):
+        for value in (
+            'schema="claude"',
+            'schema.unknown="x"',
+            'schema.type_path=""',
+            'schema.type_path="a..b"',
+            'schema.usage_path="a/b"',
+            'schema.timestamp_path="a.b.c.d.e.f.g.h.i"',
+            "schema.human_types=[]",
+            'schema.human_types=["user","user"]',
+            'schema.human_types=[" user"]',
+            'schema.human_types=["bad\\nlabel"]',
+            "schema.usage_fields=[]",
+            'schema.usage_fields=["a.b"]',
+            'schema.compaction_subtype_path=""\nschema.compaction_subtypes=["x"]',
+            'schema.compaction_subtype_path="kind"\nschema.compaction_subtypes=[]',
+        ):
+            with self.subTest(value=value), self.assertRaises(ContractError):
+                config.parse(GOOD + "\n[context_rot]\n" + value)
+
+    def test_custom_schema_codex_style(self):
+        cfg = config.parse(
+            GOOD
+            + """
+[context_rot]
+enabled = true
+warn_first = false
+consecutive_hits = 1
+
+[context_rot.split]
+signals = ["turns", "compactions", "elapsed_minutes"]
+thresholds = [10, 2, 60]
+
+[context_rot.compact]
+signals = ["context_tokens"]
+thresholds = [50000]
+
+[context_rot.schema]
+type_path = "payload.type"
+human_types = ["user_message"]
+assistant_types = ["token_count"]
+usage_path = "payload.info.last_token_usage"
+usage_fields = ["input_tokens", "cached_input_tokens"]
+compaction_types = ["context_compacted"]
+timestamp_path = "timestamp"
+"""
+        )["context_rot"]
+        rows = [
+            {
+                "timestamp": "2026-12-21T00:00:00Z",
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": "hello"},
+            },
+            {
+                "timestamp": "2026-12-21T00:15:00Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {
+                            "input_tokens": 35000,
+                            "cached_input_tokens": 15000,
+                        }
+                    },
+                },
+            },
+            {
+                "timestamp": "2026-12-21T00:30:00Z",
+                "type": "event_msg",
+                "payload": {"type": "context_compacted"},
+            },
+        ]
+        self.path.write_text("\n".join(map(json.dumps, rows)))
+        self.path.chmod(0o600)
+        obs = rot.read_observations(
+            {"transcript_path": str(self.path)},
+            cfg,
+            deadline=time.monotonic() + 1,
+        )
+        self.assertEqual(obs["turns"], 1)
+        self.assertEqual(obs["compactions"], 1)
+        self.assertEqual(obs["context_tokens"], 50000)
+        self.assertAlmostEqual(obs["elapsed_minutes"], 30.0)
+        scores = rot.score(obs, cfg)
+        self.assertEqual(scores["compact"], 1.0)
+        self.assertAlmostEqual(scores["split"], (0.1 + 0.5 + 0.5) / 3)
+
+    def test_custom_schema_content_subtypes_and_ms_timestamps(self):
+        cfg = config.parse(
+            GOOD
+            + """
+[context_rot]
+enabled = true
+
+[context_rot.schema]
+type_path = "role"
+human_types = ["human", "user"]
+content_path = "content"
+assistant_types = ["model"]
+context_tokens_path = "metrics.context_tokens"
+compaction_types = ["event"]
+compaction_subtype_path = "event_kind"
+compaction_subtypes = ["compacted"]
+timestamp_path = "meta.created_at"
+"""
+        )["context_rot"]
+        base_ms = 1_700_000_000_000
+        rows = [
+            {"role": "human", "content": "start", "meta": {"created_at": base_ms}},
+            {
+                "role": "user",
+                "content": [{"type": "tool_result"}],
+                "meta": {"created_at": base_ms + 60_000},
+            },
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "follow-up"}],
+                "meta": {"created_at": base_ms + 120_000},
+            },
+            {
+                "role": "model",
+                "metrics": {"context_tokens": 95000},
+                "meta": {"created_at": base_ms + 1_800_000},
+            },
+            {
+                "role": "event",
+                "event_kind": "other",
+                "meta": {"created_at": base_ms + 2_400_000},
+            },
+            {
+                "role": "event",
+                "event_kind": "compacted",
+                "meta": {"created_at": base_ms + 3_600_000},
+            },
+        ]
+        self.path.write_text("\n".join(map(json.dumps, rows)))
+        self.path.chmod(0o600)
+        obs = rot.read_observations(
+            {"transcript_path": str(self.path)},
+            cfg,
+            deadline=time.monotonic() + 1,
+        )
+        self.assertEqual(obs["turns"], 2)
+        self.assertEqual(obs["compactions"], 1)
+        self.assertEqual(obs["context_tokens"], 95000)
+        self.assertAlmostEqual(obs["elapsed_minutes"], 60.0)
+
+    def test_elapsed_minutes_from_transcript_timestamps(self):
+        cfg = settings(
+            split={"signals": ["elapsed_minutes"], "thresholds": [60]},
+            compact={"signals": ["elapsed_minutes"], "thresholds": [120]},
+        )
+        # 2026-12-21T00:00:00Z = 1797811200
+        t0 = 1797811200
+        rows = [
+            {
+                "type": "user",
+                "timestamp": "2026-12-21T00:00:00Z",
+                "message": {"content": "hello"},
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-21T00:30:00+00:00",
+                "message": {"usage": {"input_tokens": 100}},
+            },
+        ]
+        self.path.write_text("\n".join(map(json.dumps, rows)))
+        self.path.chmod(0o600)
+        event = {
+            "session_id": "ts-session",
+            "stop_id": "stop-1",
+            "transcript_path": str(self.path),
+        }
+        health = rot._run(event, cfg, state_dir=self.state, now=t0 + 3600, health=True)
+        self.assertEqual(health["status"], "ok")
+        self.assertAlmostEqual(health["scores"]["split"], 1.0)
+        self.assertEqual(list(self.state.iterdir()), [])
+
+        res = rot.check(event, cfg, state_dir=self.state, now=t0 + 3600)
+        self.assertEqual(res["status"], "ok")
+        self.assertIn("handoff", res["systemMessage"])
+
+        # Future transcript timestamp relative to now stays unknown (never negative).
+        skew = rot._run(
+            event | {"session_id": "skew-session"},
+            cfg,
+            state_dir=self.state,
+            now=t0 - 60,
+            health=True,
+        )
+        self.assertEqual(skew["status"], "degraded")
+        self.assertIsNone(skew["scores"]["split"])
+
+        # Naive ISO timestamps without timezone are ignored in health checks.
+        self.path.write_text(
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-21T00:00:00",
+                    "message": {"content": "naive"},
+                }
+            )
+        )
+        naive = rot._run(
+            event | {"session_id": "naive-session"},
+            cfg,
+            state_dir=self.state,
+            now=t0 + 3600,
+            health=True,
+        )
+        self.assertEqual(naive["status"], "degraded")
+        self.assertIsNone(naive["scores"]["split"])
+
+    def test_elapsed_minutes_from_persisted_session_start(self):
+        cfg = settings(
+            split={"signals": ["elapsed_minutes"], "thresholds": [60]},
+            compact={"signals": ["elapsed_minutes"], "thresholds": [120]},
+        )
+        base = {"session_id": "persisted-elapsed"}
+        first = rot.check(base | {"stop_id": "s1"}, cfg, state_dir=self.state, now=1000)
+        self.assertEqual(first["status"], "ok")
+        self.assertEqual(first["scores"]["split"], 0.0)
+        self.assertNotIn("systemMessage", first)
+
+        health = rot._run(
+            base | {"stop_id": "s2"}, cfg, state_dir=self.state, now=2800, health=True
+        )
+        self.assertEqual(health["status"], "ok")
+        self.assertAlmostEqual(health["scores"]["split"], 0.5)
+
+        second = rot.check(
+            base | {"stop_id": "s2"}, cfg, state_dir=self.state, now=4600
+        )
+        self.assertEqual(second["status"], "ok")
+        self.assertAlmostEqual(second["scores"]["split"], 1.0)
+        self.assertIn("handoff", second["systemMessage"])
+
+        # Clock regression below started_at degrades instead of going negative.
+        backwards = rot.check(
+            base | {"stop_id": "s3"}, cfg, state_dir=self.state, now=500
+        )
+        self.assertEqual(backwards["status"], "degraded")
+        self.assertIsNone(backwards["scores"]["split"])
+
+        # Corrupt started_at in saved state is rejected by _load.
+        (file,) = self.state.iterdir()
+        saved = json.loads(file.read_text())
+        with rot._locked(self.state) as directory:
+            for bad in (-1, True, "1000"):
+                saved["started_at"] = bad
+                file.write_text(json.dumps(saved))
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    rot._load(directory, file.name)
+
+    def test_elapsed_minutes_partial_transcript_tail(self):
+        line1 = (
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": 1000,
+                    "message": {"content": "first-turn-padding-" + "a" * 80},
+                }
+            ).encode()
+            + b"\n"
+        )
+        line2 = (
+            json.dumps(
+                {
+                    "type": "user",
+                    "timestamp": 2000,
+                    "message": {"content": "second"},
+                }
+            ).encode()
+            + b"\n"
+        )
+        self.path.write_bytes(line1 + line2)
+        self.path.chmod(0o600)
+        cfg = settings(
+            max_scan_bytes=len(line2) + 1,
+            split={"signals": ["elapsed_minutes"], "thresholds": [60]},
+            compact={"signals": ["elapsed_minutes"], "thresholds": [120]},
+        )
+        event = {
+            "session_id": "partial-ts",
+            "transcript_path": str(self.path),
+        }
+        # Below suggest_score from a partial tail without persisted start: stays unknown.
+        low = rot.check(event | {"stop_id": "s1"}, cfg, state_dir=self.state, now=2600)
+        self.assertEqual(low["status"], "degraded")
+        self.assertIsNone(low["scores"]["split"])
+
+        # Above suggest_score even from a partial tail: still advises handoff.
+        high = rot.check(event | {"stop_id": "s2"}, cfg, state_dir=self.state, now=6000)
+        self.assertEqual(high["status"], "degraded")
+        self.assertAlmostEqual(high["scores"]["split"], 1.0)
+        self.assertIn("handoff", high["systemMessage"])
+
+        # If session start was persisted before truncation, elapsed_minutes remains exact.
+        full_cfg = settings(
+            max_scan_bytes=4096,
+            split={"signals": ["elapsed_minutes"], "thresholds": [60]},
+            compact={"signals": ["elapsed_minutes"], "thresholds": [120]},
+        )
+        first = rot.check(
+            {
+                "session_id": "known-start",
+                "stop_id": "s1",
+                "transcript_path": str(self.path),
+            },
+            full_cfg,
+            state_dir=self.state,
+            now=2200,
+        )
+        self.assertEqual(first["status"], "ok")
+        self.assertAlmostEqual(first["scores"]["split"], (2200 - 1000) / 3600)
+        later = rot.check(
+            {
+                "session_id": "known-start",
+                "stop_id": "s2",
+                "transcript_path": str(self.path),
+            },
+            cfg,
+            state_dir=self.state,
+            now=2800,
+        )
+        self.assertAlmostEqual(later["scores"]["split"], (2800 - 1000) / 3600)
+
+        # Partial transcript without timestamps and no prior start stays unknown.
+        no_ts = b'{"type":"user","message":{"content":"x"}}\n'
+        self.path.write_bytes(no_ts * 2)
+        no_ts_cfg = settings(
+            max_scan_bytes=len(no_ts) + 1,
+            split={"signals": ["elapsed_minutes"], "thresholds": [60]},
+            compact={"signals": ["elapsed_minutes"], "thresholds": [120]},
+        )
+        unknown = rot.check(
+            {
+                "session_id": "partial-no-ts",
+                "stop_id": "s1",
+                "transcript_path": str(self.path),
+            },
+            no_ts_cfg,
+            state_dir=self.state,
+            now=5000,
+        )
+        self.assertEqual(unknown["status"], "degraded")
+        self.assertIsNone(unknown["scores"]["split"])

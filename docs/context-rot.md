@@ -13,7 +13,7 @@ Send one JSON object on standard input and close the stream within 0.5 seconds. 
 {"hook_event_name":"Stop","session_id":"example","stop_id":"turn-42","turns":42,"context_tokens":75000}
 ```
 
-Keep `session_id` stable and give each Stop a distinct `stop_id` so retries count once. An absolute `transcript_path` can supply human turn and compaction counts and the latest assistant usage from a bounded JSONL tail. Missing signals leave the affected score unknown. A partial scan cannot establish a reset from transcript counts alone.
+Keep `session_id` stable and give each Stop a distinct `stop_id` so retries count once. An absolute `transcript_path` can supply human turn and compaction counts, elapsed duration from timestamps, and the latest assistant usage from a bounded JSONL tail; configure `[context_rot.schema]` for alternate or custom JSONL schemas. When `elapsed_minutes` is not supplied directly, the monitor derives it from configured transcript timestamps or from the persisted session start timestamp recorded on the first observed Stop. Missing signals leave the affected score unknown. A partial scan cannot establish a reset from truncated transcript counts or tail timestamps alone.
 
 By default two consecutive hits trigger a warning. A suggestion requires the higher score and a 15-minute cooldown after the warning. After a suggestion the score must fall to the reset level before another warning. Handoff takes priority over compaction. See [configuration](config.md#context_rot) for tuning.
 

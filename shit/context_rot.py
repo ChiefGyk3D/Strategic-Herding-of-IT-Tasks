@@ -20,6 +20,7 @@ import stat
 import sys
 import time
 from contextlib import contextmanager, suppress
+from datetime import datetime
 from pathlib import Path
 
 from . import config, project
@@ -33,8 +34,27 @@ _LINE_LIMIT = 256 * 1024
 _CHUNK_SIZE = 64 * 1024
 _MAX_STATE_FILES = 64
 _STATE_FILE_RE = re.compile(r"^[0-9a-f]{64}\.json$")
+_PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _POLICIES = ("split", "compact")
 _TRANSCRIPT_COUNTS = ("turns", "compactions")
+_SCHEMA_KEYS = {
+    "type_path",
+    "human_types",
+    "content_path",
+    "assistant_types",
+    "usage_path",
+    "context_tokens_path",
+    "usage_fields",
+    "compaction_types",
+    "compaction_subtype_path",
+    "compaction_subtypes",
+    "timestamp_path",
+}
+_DEFAULT_USAGE_FIELDS = (
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
 _LIMITS = {
     "consecutive_hits": (2, 1, 100),
     "cooldown_seconds": (900, 0, 604800),
@@ -104,12 +124,118 @@ def _policy(raw, name):
     return result
 
 
+def _validate_path(value, *, allow_empty=False):
+    if type(value) is not str:
+        raise ValueError
+    if not value:
+        if allow_empty:
+            return ""
+        raise ValueError
+    if len(value) > 128:
+        raise ValueError
+    parts = value.split(".")
+    if not 1 <= len(parts) <= 8 or any(
+        not _PATH_SEGMENT_RE.fullmatch(part) for part in parts
+    ):
+        raise ValueError
+    return value
+
+
+def _validate_labels(value, *, max_items=16, allow_empty=False):
+    if not isinstance(value, list) or len(value) > max_items:
+        raise ValueError
+    if not value and not allow_empty:
+        raise ValueError
+    for item in value:
+        if (
+            type(item) is not str
+            or not 1 <= len(item) <= 64
+            or item != item.strip()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in item)
+        ):
+            raise ValueError
+    if len(set(value)) != len(value):
+        raise ValueError
+    return list(value)
+
+
+def _validate_usage_fields(value):
+    if not isinstance(value, list) or not 1 <= len(value) <= 8:
+        raise ValueError
+    for item in value:
+        if type(item) is not str or not _PATH_SEGMENT_RE.fullmatch(item):
+            raise ValueError
+    if len(set(value)) != len(value):
+        raise ValueError
+    return list(value)
+
+
+def _schema(raw):
+    if not isinstance(raw, dict) or raw.keys() - _SCHEMA_KEYS:
+        raise ValueError
+    type_path = _validate_path(raw.get("type_path", "type"))
+    human_types = _validate_labels(raw.get("human_types", ["user"]))
+    default_human = type_path == "type" and human_types == ["user"]
+    if "content_path" in raw:
+        content_path = _validate_path(raw["content_path"], allow_empty=True)
+    else:
+        content_path = "message.content" if default_human else ""
+    assistant_types = _validate_labels(raw.get("assistant_types", ["assistant"]))
+    usage_path = _validate_path(
+        raw.get("usage_path", "message.usage"), allow_empty=True
+    )
+    context_tokens_path = _validate_path(
+        raw.get("context_tokens_path", "context_tokens"), allow_empty=True
+    )
+    usage_fields = _validate_usage_fields(
+        raw.get("usage_fields", list(_DEFAULT_USAGE_FIELDS))
+    )
+    compaction_types = _validate_labels(raw.get("compaction_types", ["system"]))
+    if "compaction_subtype_path" in raw:
+        compaction_subtype_path = _validate_path(
+            raw["compaction_subtype_path"], allow_empty=True
+        )
+    elif "compaction_subtypes" in raw or compaction_types == ["system"]:
+        compaction_subtype_path = "subtype"
+    else:
+        compaction_subtype_path = ""
+    if compaction_subtype_path:
+        compaction_subtypes = _validate_labels(
+            raw.get("compaction_subtypes", ["compact_boundary"])
+        )
+    else:
+        compaction_subtypes = _validate_labels(
+            raw.get("compaction_subtypes", []), allow_empty=True
+        )
+        if compaction_subtypes:
+            raise ValueError
+    timestamp_path = _validate_path(
+        raw.get("timestamp_path", "timestamp"), allow_empty=True
+    )
+    return {
+        "type_path": type_path,
+        "human_types": human_types,
+        "content_path": content_path,
+        "assistant_types": assistant_types,
+        "usage_path": usage_path,
+        "context_tokens_path": context_tokens_path,
+        "usage_fields": usage_fields,
+        "compaction_types": compaction_types,
+        "compaction_subtype_path": compaction_subtype_path,
+        "compaction_subtypes": compaction_subtypes,
+        "timestamp_path": timestamp_path,
+    }
+
+
+_DEFAULT_SCHEMA = _schema({})
+
+
 def validate_config(raw):
     """Validate the context_rot table and return fresh, normalized settings."""
     cfg = {"enabled": False, "warn_first": True}
     if not isinstance(raw, dict) or raw.keys() - cfg.keys() - _LIMITS.keys() - set(
         _POLICIES
-    ):
+    ) - {"schema"}:
         raise ValueError
     for key, default in cfg.items():
         cfg[key] = raw.get(key, default)
@@ -122,7 +248,101 @@ def validate_config(raw):
         cfg[key] = value
     for name in _POLICIES:
         cfg[name] = _policy(raw.get(name, {}), name)
+    cfg["schema"] = _schema(raw.get("schema", {}))
     return cfg
+
+
+def _get_path(record, path):
+    cur = record
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def _parse_timestamp(value):
+    if type(value) in (int, float):
+        if not math.isfinite(value) or not 0 <= value <= 1e15:
+            return None
+        return float(value / 1000 if value >= 1e11 else value)
+    if type(value) is str:
+        if not value or len(value) > 64 or value != value.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            return None
+        stamp = parsed.timestamp()
+        return stamp if math.isfinite(stamp) and 0 <= stamp <= 1e15 else None
+    return None
+
+
+def _is_human_turn(row, schema):
+    if (
+        schema["type_path"] == "type"
+        and schema["human_types"] == ["user"]
+        and schema["content_path"] == "message.content"
+    ):
+        return is_human_turn_start(row)
+    row_type = _get_path(row, schema["type_path"])
+    if not isinstance(row_type, str) or row_type not in schema["human_types"]:
+        return False
+    origin = row.get("origin")
+    if isinstance(origin, dict) and origin.get("kind") not in (None, "human"):
+        return False
+    if not schema["content_path"]:
+        return True
+    content = _get_path(row, schema["content_path"])
+    if isinstance(content, str):
+        return True
+    if isinstance(content, list):
+        return any(
+            isinstance(block, dict)
+            and block.get("type") in ("text", "image", "input_text")
+            for block in content
+        )
+    return False
+
+
+def _is_compaction(row, schema, row_type):
+    if not isinstance(row_type, str) or row_type not in schema["compaction_types"]:
+        return False
+    if not schema["compaction_subtype_path"]:
+        return True
+    subtype = _get_path(row, schema["compaction_subtype_path"])
+    return isinstance(subtype, str) and subtype in schema["compaction_subtypes"]
+
+
+def _extract_tokens(row, schema):
+    if schema["context_tokens_path"]:
+        explicit = _get_path(row, schema["context_tokens_path"])
+        if explicit is not None:
+            return explicit if _number(explicit) else None
+    default_usage = (
+        schema["usage_path"] == "message.usage"
+        and schema["context_tokens_path"] == "context_tokens"
+    )
+    if default_usage:
+        message = row.get("message")
+        if isinstance(message, dict) and message.get("context_tokens") is not None:
+            value = message["context_tokens"]
+            return value if _number(value) else None
+    if not schema["usage_path"]:
+        return None
+    usage = _get_path(row, schema["usage_path"])
+    if usage is None and default_usage and isinstance(row.get("usage"), dict):
+        usage = row["usage"]
+    if not isinstance(usage, dict):
+        return None
+    explicit = usage.get("context_tokens")
+    if explicit is not None:
+        return explicit if _number(explicit) else None
+    fields = schema["usage_fields"]
+    parts = [usage.get(fields[0]), *(usage.get(name, 0) for name in fields[1:])]
+    return sum(parts) if all(_number(n) for n in parts) else None
 
 
 def _tokens(record):
@@ -181,10 +401,11 @@ def _lines(fd, start, size, deadline):
         yield pending
 
 
-def _scan(path, limit, deadline):
+def _scan(path, limit, deadline, schema=None):
     _budget(deadline)
     if not isinstance(path, str) or not os.path.isabs(path):
         raise ValueError
+    active_schema = _DEFAULT_SCHEMA if schema is None else schema
     with os.fdopen(open_regular(path, base=os.sep), "rb") as stream:
         fd = stream.fileno()
         info = os.fstat(fd)
@@ -194,6 +415,8 @@ def _scan(path, limit, deadline):
         start = max(0, size - limit)
         turns = compactions = 0
         tokens = None
+        first_ts = None
+        last_ts = None
         found = False
         for line in _lines(fd, start, size, deadline):
             if not line.strip():
@@ -201,17 +424,26 @@ def _scan(path, limit, deadline):
             _budget(deadline)
             row = _parse(line.decode())
             _budget(deadline)
+            if not isinstance(row, dict):
+                raise TypeError
             found = True
             if row.get("isSidechain") or row.get("isMeta") or row.get("isSynthetic"):
                 continue
-            if is_human_turn_start(row):
+            if active_schema["timestamp_path"]:
+                ts = _parse_timestamp(_get_path(row, active_schema["timestamp_path"]))
+                if ts is not None:
+                    first_ts = ts if first_ts is None else min(first_ts, ts)
+                    last_ts = ts if last_ts is None else max(last_ts, ts)
+            row_type = _get_path(row, active_schema["type_path"])
+            if _is_human_turn(row, active_schema):
                 turns += 1
-            elif row.get("type") == "assistant":
-                tokens = _tokens(row.get("message") or row)
-            elif (
-                row.get("type") == "system" and row.get("subtype") == "compact_boundary"
-            ):
+            elif _is_compaction(row, active_schema, row_type):
                 compactions += 1
+            elif (
+                isinstance(row_type, str)
+                and row_type in active_schema["assistant_types"]
+            ):
+                tokens = _extract_tokens(row, active_schema)
         if not found or os.fstat(fd).st_mtime_ns != info.st_mtime_ns:
             raise ValueError
     _budget(deadline)
@@ -221,16 +453,52 @@ def _scan(path, limit, deadline):
         "context_tokens": tokens,
         "transcript_bytes": size,
         "partial": bool(start),
+        "first_timestamp": first_ts,
+        "last_timestamp": last_ts,
         "revision": (info.st_dev, info.st_ino, size, info.st_mtime_ns),
     }
 
 
-def read_observations(event, cfg, *, deadline):
+def read_observations(event, cfg, *, deadline, now=None, started_at=None):
     """Counts from a truncated tail are lower bounds, never evidence of reset."""
     obs = dict.fromkeys(_THRESHOLDS)
     if "transcript_path" in event:
-        obs.update(_scan(event["transcript_path"], cfg["max_scan_bytes"], deadline))
+        obs.update(
+            _scan(
+                event["transcript_path"],
+                cfg["max_scan_bytes"],
+                deadline,
+                cfg.get("schema", _DEFAULT_SCHEMA),
+            )
+        )
     partial_counts = list(_TRANSCRIPT_COUNTS) if obs.get("partial") else []
+    first_ts = obs.get("first_timestamp")
+    last_ts = obs.get("last_timestamp")
+    session_start = started_at if _number(started_at) else None
+    elapsed_partial = False
+    if first_ts is not None:
+        if not obs.get("partial"):
+            if session_start is None or first_ts < session_start:
+                session_start = first_ts
+        elif session_start is None or first_ts < session_start:
+            session_start = first_ts
+            elapsed_partial = True
+    if session_start is not None:
+        if _number(now):
+            if now >= session_start:
+                obs["elapsed_minutes"] = (now - session_start) / 60
+        elif last_ts is not None and last_ts >= session_start:
+            obs["elapsed_minutes"] = (last_ts - session_start) / 60
+    if elapsed_partial and obs["elapsed_minutes"] is not None:
+        partial_counts.append("elapsed_minutes")
+    if (
+        session_start is not None
+        and not elapsed_partial
+        and (not _number(now) or session_start <= now)
+    ):
+        obs["started_at"] = session_start
+    else:
+        obs["started_at"] = None
     for key in ("elapsed_minutes", *_TRANSCRIPT_COUNTS, "context_percent"):
         if key in event and _number(event[key]):
             obs[key] = event[key]
@@ -360,7 +628,10 @@ def _load(directory, name):
     if len(data) > 4096:
         raise ValueError
     state = _parse(data.decode())
-    if state.keys() != {"split", "compact", "seen"}:
+    required = {"split", "compact", "seen"}
+    if not required <= state.keys() <= (required | {"started_at"}):
+        raise ValueError
+    if "started_at" in state and not _number(state["started_at"]):
         raise ValueError
     seen = state["seen"]
     if (
@@ -436,7 +707,27 @@ def _run(event, cfg, *, state_dir, now, health):
         deadline = time.monotonic() + cfg["scan_timeout_ms"] / 1000
         with _locked(state_dir) as directory:
             state, original = _load(directory, name)
-            obs = read_observations(event, cfg, deadline=deadline)
+            persisted_start = state.get("started_at")
+            if (
+                not health
+                and persisted_start is None
+                and _number(now)
+                and "transcript_path" not in event
+            ):
+                persisted_start = now
+            obs = read_observations(
+                event, cfg, deadline=deadline, now=now, started_at=persisted_start
+            )
+            if (
+                not health
+                and persisted_start is None
+                and obs.get("first_timestamp") is None
+                and obs.get("elapsed_minutes") is None
+                and not obs.get("partial")
+                and _number(now)
+            ):
+                obs["started_at"] = now
+                obs["elapsed_minutes"] = 0.0
             scores = score(obs, cfg)
             degraded = obs.get("partial") or None in scores.values()
             result = {"status": "degraded" if degraded else "ok", "scores": scores}
@@ -448,6 +739,10 @@ def _run(event, cfg, *, state_dir, now, health):
             if stamp is not None and stamp in seen:
                 return result if degraded else {"status": "duplicate"}
             action, updated = evaluate(scores, state, cfg, now=now)
+            if obs.get("started_at") is not None:
+                updated["started_at"] = obs["started_at"]
+            elif persisted_start is not None:
+                updated["started_at"] = persisted_start
             updated["seen"] = (
                 [*seen[-31:], stamp] if stamp is not None else list(seen[-32:])
             )
