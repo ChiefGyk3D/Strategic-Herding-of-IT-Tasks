@@ -1,8 +1,9 @@
+#!/usr/bin/python3 -I
 # SPDX-License-Identifier: Apache-2.0
 """Check rootless Podman or run one command in an isolated worktree.
 
-python3 scripts/podman_run.py --check [--json]
-python3 scripts/podman_run.py --image IMAGE --worktree DIR [options] -- CMD [ARGS...]
+/usr/bin/python3 -I scripts/podman_run.py --check [--json]
+/usr/bin/python3 -I scripts/podman_run.py --image IMAGE --worktree DIR [options] -- CMD [ARGS...]
 """
 
 from __future__ import annotations
@@ -10,39 +11,33 @@ from __future__ import annotations
 import os
 import sys
 
+_ISOLATION_ERROR = "podman_run: use /usr/bin/python3 -I scripts/podman_run.py"
+
 if __name__ == "__main__":
-    # Exclude the current directory, script directory and PYTHONPATH on direct use.
-    _root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-    _prefixes = tuple(
-        os.path.realpath(p) + os.sep for p in (sys.prefix, sys.base_prefix)
-    )
-    _excluded = {
-        os.path.realpath(p) for p in os.environ.get("PYTHONPATH", "").split(os.pathsep)
-    }
-    _excluded.add(os.path.dirname(os.path.realpath(__file__)))
-    sys.path[:] = [_root] + [
-        p
-        for p in sys.path
-        if os.path.isabs(p)
-        and os.path.realpath(p).startswith(_prefixes)
-        and os.path.realpath(p) not in _excluded
-    ]
+    # Only interpreter startup can prevent Python startup hooks from running.
+    if not sys.flags.isolated:
+        print(_ISOLATION_ERROR, file=sys.stderr)
+        sys.exit(2)
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 
 import argparse
 import contextlib
 import json
+import select
 import selectors
-import shutil
 import signal
+import stat
 import subprocess
+import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn
 
 from shit import podman
 
+MAX_OUTPUT_BYTES = 1_048_576
 _MAX_INFO_BYTES = 1024 * 1024
 
 
@@ -57,10 +52,16 @@ class _Parser(argparse.ArgumentParser):
 
 
 def _kill_group(proc: subprocess.Popen[bytes]) -> None:
-    with contextlib.suppress(ProcessLookupError, OSError):
+    try:
         os.killpg(proc.pid, signal.SIGKILL)
-    with contextlib.suppress(subprocess.TimeoutExpired):
+    except ProcessLookupError:
+        pass
+    except OSError:
+        print("podman_run: client group termination failed", file=sys.stderr)
+    try:
         proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        print("podman_run: client did not exit", file=sys.stderr)
 
 
 def _read_bounded(proc: subprocess.Popen[bytes], limit: int, timeout_s: float) -> bytes:
@@ -144,12 +145,35 @@ def _parse(argv: list[str]) -> tuple[bool, podman.PodmanConfig | None, list[str]
     return False, podman.PodmanConfig(env=env, **options), argv[split + 1 :]
 
 
+def _podman_binary() -> str:
+    """Check each component from the root down. Never follow a symlink."""
+    for directory in ("/usr/local/bin", "/usr/bin", "/bin"):
+        binary = Path(directory) / "podman"
+        try:
+            for path in (*reversed(binary.parents), binary):
+                info = path.lstat()
+                mode = info.st_mode
+                expected = stat.S_ISREG if path == binary else stat.S_ISDIR
+                if (
+                    not expected(mode)
+                    or info.st_uid != 0
+                    or mode & (stat.S_ISUID | stat.S_ISGID | 0o022)
+                    or not mode & 0o111
+                    or not os.access(path, os.X_OK)
+                ):
+                    raise _CliError("untrusted Podman installation")
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise _CliError("cannot verify Podman installation") from None
+        return str(binary)
+    raise _CliError("Podman missing from system directories")
+
+
 def _check(env: dict[str, str]) -> podman.PodmanStatus:
     if not hasattr(os, "getuid") or os.getuid() == 0 or os.geteuid() == 0:
         raise _CliError("a non-root user is required")
-    binary = shutil.which("podman")
-    if not binary or not os.path.isabs(binary):
-        raise _CliError("Podman is missing from absolute PATH entries")
+    binary = _podman_binary()
     proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         [binary, "info", "--format", "json"],
         shell=False,
@@ -172,7 +196,152 @@ def _check(env: dict[str, str]) -> podman.PodmanStatus:
     return status
 
 
+@contextlib.contextmanager
+def _environment_file(config: podman.PodmanConfig) -> Iterator[Path | None]:
+    if not config.env:
+        yield None
+        return
+    # Keep this outside the bind mount even when TMPDIR points into the checkout.
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        path = Path(directory) / "env"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                for key, value in config.env.items():
+                    stream.write(f"{key}={value}\n")
+            yield path
+        finally:
+            path.unlink(missing_ok=True)
+
+
+class _Interrupted(Exception):
+    """A termination request deferred until the child can be cleaned up."""
+
+
+def _forward(
+    proc: subprocess.Popen[bytes], timeout: int, check_signal: Callable[[], None]
+) -> int:
+    assert proc.stdout is not None and proc.stderr is not None
+    deadline = time.monotonic() + timeout
+
+    def interval() -> float:
+        check_signal()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout)
+        return min(left, 0.1)
+
+    with selectors.PollSelector() as reader, selectors.PollSelector() as writer:
+        remaining = {}
+        for source, target in ((proc.stdout, sys.stdout), (proc.stderr, sys.stderr)):
+            fd = source.fileno()
+            os.set_blocking(fd, False)
+            reader.register(fd, selectors.EVENT_READ, target)
+            remaining[fd] = MAX_OUTPUT_BYTES
+        while reader.get_map():
+            for key, _ in reader.select(interval()):
+                fd = key.fd
+                try:
+                    chunk = os.read(fd, min(65536, remaining[fd] + 1))
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    reader.unregister(fd)
+                    continue
+                if len(chunk) > remaining[fd]:
+                    raise _CliError("Podman run output exceeded size limit")
+                remaining[fd] -= len(chunk)
+                # Backpressure from a downstream pipe must not disable the deadline.
+                dest = key.data.fileno()
+                writer.register(dest, selectors.EVENT_WRITE)
+                pending = memoryview(chunk)
+                while pending:
+                    if writer.select(interval()):
+                        try:
+                            sent = os.write(dest, pending[: select.PIPE_BUF])
+                        except BlockingIOError:
+                            continue
+                        pending = pending[sent:]
+                writer.unregister(dest)
+    # Both pipes may close before the client exits.
+    while True:
+        wait_slice = interval()
+        try:
+            return proc.wait(timeout=wait_slice)
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _remove(binary: str, name: str, env: dict[str, str]) -> None:
+    try:
+        subprocess.run(
+            [binary, "rm", "-f", "-t", "0", name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        print("podman_run: container removal failed", file=sys.stderr)
+
+
+def _run(
+    config: podman.PodmanConfig, command: list[str], binary: str, env: dict[str, str]
+) -> int:
+    interrupted = 0
+
+    def remember(signum, frame):
+        nonlocal interrupted
+        interrupted = interrupted or signum
+
+    def check_signal() -> None:
+        if interrupted:
+            raise _Interrupted(interrupted)
+
+    with contextlib.ExitStack() as stack:
+        # Never raise inside Popen, file creation or cleanup.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(sig, remember)
+            stack.callback(signal.signal, sig, previous)
+        path = stack.enter_context(_environment_file(config))
+        args = podman.build_command(config, command, binary=binary, env_file=path)
+        name = args[args.index("--name") + 1]
+        podman.verify_worktree(config)
+        check_signal()
+        proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
+            args,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            rc = _forward(proc, config.timeout_s, check_signal)
+            check_signal()
+        except BaseException:
+            try:
+                _remove(binary, name, env)
+            finally:
+                _kill_group(proc)
+            raise
+        finally:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    pipe.close()
+        return rc if rc >= 0 else 128 - rc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    if not sys.flags.isolated and any(
+        key in os.environ for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME")
+    ):
+        print(_ISOLATION_ERROR, file=sys.stderr)
+        return 2
     as_json = False
     running = False
     exit_code = 2
@@ -189,22 +358,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             return 0
 
-        args = podman.build_command(config, command, binary=status.binary)
         running = True
-        # Explicit argv list built by shit.podman.build_command, verified binary, shell=False, sanitized env.
-        proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-            args,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-        )
-        try:
-            rc = proc.wait(timeout=config.timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
-            raise
-        return rc if rc >= 0 else 128 - rc
+        return _run(config, command, status.binary, env)
+    except _Interrupted as exc:
+        exit_code = 128 + exc.args[0]
+        reason = "Podman run interrupted"
     except _CliError as exc:
         reason = str(exc)
     except podman.PodmanError as exc:

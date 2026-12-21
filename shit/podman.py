@@ -9,6 +9,7 @@ import math
 import os
 import pwd
 import re
+import secrets
 import stat
 import sys
 from collections.abc import Mapping, Sequence
@@ -49,7 +50,26 @@ _IMAGE = re.compile(
     r"(?::(?P<tag>[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127})|@sha256:(?P<digest>[a-f0-9]{64}))"
 )
 _KEY = re.compile(r"[A-Z_][A-Z0-9_]{0,63}")
-_SECRET = ("_TOKEN", "_API_KEY", "_PASSWORD", "_SECRET", "_PRIVATE_KEY")
+_SECRET = frozenset(
+    [
+        "TOKEN",
+        "SECRET",
+        "PASSWORD",
+        "PASSWD",
+        "PASS",
+        "KEY",
+        "APIKEY",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "AUTHORIZATION",
+        "COOKIE",
+        "SESSION",
+        "PRIVATE",
+        "SIGNING",
+    ]
+)
+_MAX_WORKTREE_ENTRIES = 100_000
 _SENSITIVE_HOME_DIRS = (
     ".ssh",
     ".gnupg",
@@ -91,7 +111,28 @@ def _mount_path(path: str) -> bool:
     )
 
 
-def _check_worktree(path: Path) -> None:
+def _scan_worktree(fd: int, remaining: int) -> int:
+    """Share one entry budget across all directories without following links."""
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            if remaining <= 0:
+                raise PodmanError("unsafe worktree")
+            remaining -= 1
+            info = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                raise PodmanError("unsafe worktree")
+            if stat.S_ISDIR(info.st_mode):
+                child = os.open(
+                    entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
+                )
+                try:
+                    remaining = _scan_worktree(child, remaining)
+                finally:
+                    os.close(child)
+    return remaining
+
+
+def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
     if not isinstance(path, Path) or not _mount_path(str(path)):
         raise PodmanError("unsafe worktree")
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -135,6 +176,9 @@ def _check_worktree(path: Path) -> None:
                     info.st_gid
                 ):
                     raise PodmanError("unsafe worktree")
+            if scan:
+                _scan_worktree(fd, _MAX_WORKTREE_ENTRIES)
+            return info.st_dev, info.st_ino
         finally:
             os.close(fd)
     except (OSError, KeyError, RuntimeError, ValueError):
@@ -144,6 +188,7 @@ def _check_worktree(path: Path) -> None:
 class _PodmanFields(NamedTuple):
     image: str
     worktree: Path
+    worktree_identity: tuple[int, int]
     network: str = "none"
     cpus: float = 2.0
     memory_mb: int = 2048
@@ -227,17 +272,18 @@ class PodmanConfig(_PodmanFields):
                 or not _KEY.fullmatch(key)
                 or key.startswith(("AWS_", "DOPPLER_"))
                 or key == "SSH_AUTH_SOCK"
-                or key.endswith(_SECRET)
+                or not _SECRET.isdisjoint(key.split("_"))
                 or not isinstance(value, str)
-                or "\0" in value
+                or any(char in value for char in "\0\r\n")
             ):
                 raise PodmanError("invalid environment")
-        _check_worktree(worktree)
+        identity = _check_worktree(worktree)
         # A dictionary view exposes a read-only proxy for our private copy.
         return super().__new__(
             cls,
             image=image,
             worktree=worktree,
+            worktree_identity=identity,
             network=network,
             cpus=cpus,
             memory_mb=memory_mb,
@@ -314,8 +360,18 @@ def parse_info_json(raw: str | bytes, *, binary: str = "podman") -> PodmanStatus
         raise PodmanError("invalid Podman info") from None
 
 
+def verify_worktree(config: PodmanConfig, *, scan: bool = False) -> None:
+    """Reopen every component and compare the leaf with the original descriptor."""
+    if _check_worktree(config.worktree, scan=scan) != config.worktree_identity:
+        raise PodmanError("unsafe worktree")
+
+
 def build_command(
-    config: PodmanConfig, argv: Sequence[str], *, binary: str = "podman"
+    config: PodmanConfig,
+    argv: Sequence[str],
+    *,
+    binary: str = "podman",
+    env_file: Path | None = None,
 ) -> list[str]:
     if (
         not isinstance(config, PodmanConfig)
@@ -326,6 +382,15 @@ def build_command(
         or isinstance(argv, (str, bytes))
     ):
         raise PodmanError("invalid command")
+    if bool(config.env) != (env_file is not None) or (
+        env_file is not None
+        and (
+            not isinstance(env_file, Path)
+            or not env_file.is_absolute()
+            or "\0" in str(env_file)
+        )
+    ):
+        raise PodmanError("invalid environment")
     args = list(argv)
     if (
         not args
@@ -334,13 +399,15 @@ def build_command(
     ):
         raise PodmanError("invalid command")
     # Recheck immediately before handing the bind source name to the client.
-    _check_worktree(config.worktree)
+    verify_worktree(config, scan=True)
     dest = config.container_workdir
     cpus = str(float(config.cpus)).removesuffix(".0")
     return [
         binary,
         "run",
         "--rm",
+        "--name",
+        f"shit-podman-{secrets.token_hex(16)}",
         "--init",
         "--read-only",
         "--cap-drop=ALL",
@@ -354,7 +421,7 @@ def build_command(
         f"--mount=type=bind,src={config.worktree},dst={dest},rw",
         f"--workdir={dest}",
         "--env-host=false",
-        *(arg for key, value in config.env.items() for arg in ("-e", f"{key}={value}")),
+        *(("--env-file", str(env_file)) if env_file is not None else ()),
         "--",
         config.image,
         *args,
@@ -362,8 +429,8 @@ def build_command(
 
 
 def client_env(environ: Mapping[str, str]) -> dict[str, str]:
-    return {
-        key: environ[key]
-        for key in ("PATH", "HOME", "XDG_RUNTIME_DIR")
-        if key in environ
-    }
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+    for key in ("HOME", "XDG_RUNTIME_DIR"):
+        if key in environ:
+            env[key] = environ[key]
+    return env
