@@ -407,7 +407,7 @@ DEFAULTS = {
         "enabled": False,
         "mode": "warn",
         "max_chars": 400,
-        "local_commands": ["ollama"],
+        "local_commands": ["ollama", "llm-local"],
         "marker": "local-llm",
         "allowed_reasons": [
             "code",

@@ -238,9 +238,9 @@ Optional hook for long issue and pull request text; see [text-guard.md](text-gua
 | `enabled` | `false` | Enable the guard. |
 | `mode` | `"warn"` | `warn` reports and allows; `block` denies. |
 | `max_chars` | `400` | A body longer than this needs evidence. Integer from 1 to 1000000. |
-| `local_commands` | `["ollama"]` | Command names whose run earlier in the turn counts as evidence: 1 to 16 names of letters, digits, `.`, `_` and `-`. |
+| `local_commands` | `["ollama", "llm-local"]` | Command names whose run earlier in the turn counts as evidence: 1 to 16 names of letters, digits, `.`, `_` and `-`. |
 | `marker` | `"local-llm"` | The word before `: n/a` in the opt-out line. A lowercase word of letters, digits and `-`. |
-| `allowed_reasons` | `code`, `implementation`, `state-change`, `security`, `credentials`, `verbatim` | Words the opt-out reason must contain: 1 to 32 lowercase words; `-` matches a space. |
+| `allowed_reasons` | `code`, `implementation`, `state-change`, `security`, `credentials`, `verbatim` | The opt-out reason must begin with one of these categories. Configure 1 to 32 lowercase words. A hyphen also matches a space. |
 | `log_path` | `.shit/text-guard.jsonl` | Confined decision log path (counts and labels only). |
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; the decision continues. |
 
