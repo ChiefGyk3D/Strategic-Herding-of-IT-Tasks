@@ -2487,9 +2487,11 @@ class WorkflowRouting(unittest.TestCase):
         pol = policy(primary_pool="worker-b")
         for tool, data in (
             ("run_workflow", {"Script": "agent()"}),
+            ("run_workflow", {"Script": "agent()\nagent(model='a-model')"}),
+            ("run_workflow", {"Script": "parallel(agent(), agent(model='a-model'))"}),
             ("swarm", {"action": "add"}),
         ):
-            with self.subTest(tool=tool):
+            with self.subTest(tool=tool, data=data):
                 result = pool_guard.judge_event(
                     {"tool_name": tool, "tool_input": data}, pol, self.usage, now=NOW
                 )

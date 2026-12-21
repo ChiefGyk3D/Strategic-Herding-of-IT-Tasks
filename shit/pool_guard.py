@@ -82,6 +82,8 @@ _MODEL_KEYS = ("model", "Model")
 _WORKFLOW_CALLS = frozenset(
     {"agent", "parallel", "pipeline", "phase", "call_tool", "invoke_subagent", "swarm"}
 )
+_WORKFLOW_DISPATCH_CALLS = frozenset({"agent", "invoke_subagent", "swarm"})
+_SWARM_NON_DISPATCH_ACTIONS = frozenset({"status", "models", "title", "kill"})
 _BLOCKED_WORKFLOW_NAMES = frozenset(
     {
         "eval",
@@ -491,20 +493,21 @@ def validate_policy(raw: object) -> Policy:
     if type(raw_pools) is not dict or len(raw_pools) > MAX_POOLS:
         raise PolicyError("pool_guard: pools must be a table of at most 32 pools")
     pools = tuple(_validate_pool(name, spec) for name, spec in raw_pools.items())
-    for label in ("match_models", "match_commands"):
+    for label, get_entries, scoped, multi_word in (
+        ("match_models", lambda p: p.match_models, True, False),
+        ("match_commands", lambda p: p.match_commands, False, True),
+    ):
         seen: list[tuple[str, frozenset[str]]] = []
         for pool in pools:
             # Commands are global. Model patterns compete only at equal specificity
             # and only if the same verified client could select both pools.
-            clients = frozenset(pool.match_clients if label == "match_models" else ())
-            for entry in getattr(pool, label):
+            clients = frozenset(pool.match_clients if scoped else ())
+            for entry in get_entries(pool):
                 key = entry.casefold()
                 for prev, scope in seen:
                     if (clients or scope) and clients.isdisjoint(scope):
                         continue
-                    if _patterns_overlap(
-                        key, prev, multi_word=label == "match_commands"
-                    ):
+                    if _patterns_overlap(key, prev, multi_word=multi_word):
                         raise PolicyError(
                             f"pool_guard: {label} entries must be unique and non-overlapping"
                         )
@@ -1958,7 +1961,40 @@ def _model_text(value: object) -> str:
     return value
 
 
-def _workflow_models(data: dict) -> list[str]:
+def _node_has_model(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, ast.Dict):
+            for key in child.keys:
+                if isinstance(key, ast.Constant) and key.value in _MODEL_KEYS:
+                    return True
+    return False
+
+
+def _call_has_model(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg in _MODEL_KEYS:
+            return True
+        if kw.arg is None and _node_has_model(kw.value):
+            return True
+    return any(_node_has_model(arg) for arg in call.args)
+
+
+def _swarm_call_is_non_dispatch(call: ast.Call) -> bool:
+    for kw in call.keywords:
+        if kw.arg == "action" and isinstance(kw.value, ast.Constant):
+            return kw.value.value in _SWARM_NON_DISPATCH_ACTIONS
+        if kw.arg is None and isinstance(kw.value, ast.Dict):
+            for key, value in zip(kw.value.keys, kw.value.values, strict=True):
+                if (
+                    isinstance(key, ast.Constant)
+                    and key.value == "action"
+                    and isinstance(value, ast.Constant)
+                ):
+                    return value.value in _SWARM_NON_DISPATCH_ACTIONS
+    return False
+
+
+def _workflow_models(data: dict) -> list[str | None]:
     """Inspect a bounded subset of inline Python. Never load paths or evaluate expressions."""
     script = data.get("Script")
     if (
@@ -2020,6 +2056,12 @@ def _workflow_models(data: dict) -> list[str]:
                 or node.func.id not in _WORKFLOW_CALLS
             ):
                 raise EventError("unsupported workflow call")
+            if (
+                node.func.id in _WORKFLOW_DISPATCH_CALLS
+                and not _call_has_model(node)
+                and (node.func.id != "swarm" or not _swarm_call_is_non_dispatch(node))
+            ):
+                models.append(None)
         elif isinstance(node, ast.Await):
             # The call itself is checked by the same walk.
             if not isinstance(node.value, ast.Call):
