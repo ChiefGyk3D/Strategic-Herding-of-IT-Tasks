@@ -4935,21 +4935,30 @@ class MemIntegrityError(ValueError):
     """A memory database or its checkpoint could not be verified."""
 
 
+def _check_memory_journal(conn):
+    mode = conn.execute("PRAGMA journal_mode").fetchone()
+    if not mode or mode[0] not in ("delete", "truncate", "persist"):
+        raise MemIntegrityError("memory journal mode unavailable")
+
+
 @contextlib.contextmanager
-def memory_connection(fd, *, write=False, create=False):
+def memory_connection(fd, *, write=False, create=False, on_commit=None):
     """Open only a pinned zone file. Hold one snapshot through verification and copying."""
     try:
         with contextlib.closing(
             sqlite3.connect(f"/proc/self/fd/{fd}", isolation_level=None)
         ) as conn:
             conn.row_factory = sqlite3.Row
-            if conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] != "delete":
-                raise MemIntegrityError("memory journal mode unavailable")
             conn.execute("PRAGMA temp_store=MEMORY")
+            _check_memory_journal(conn)
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             else:
                 conn.execute("BEGIN")
+                # A deferred BEGIN alone does not acquire a read snapshot.
+                conn.execute("PRAGMA schema_version").fetchone()
+            # The mode could have changed before we acquired the lock.
+            _check_memory_journal(conn)
             if create:
                 conn.execute(
                     """CREATE TABLE entries (
@@ -4970,7 +4979,24 @@ def memory_connection(fd, *, write=False, create=False):
                     "CREATE TABLE mem_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
                 )
             yield conn
-            conn.execute("COMMIT")
+            try:
+                conn.execute("COMMIT")
+            except BaseException as exc:
+                # Only a confirmed rollback rules out publication after a failed COMMIT.
+                rolled_back = False
+                with contextlib.suppress(BaseException):
+                    if conn.in_transaction is True:
+                        conn.execute("ROLLBACK")
+                        rolled_back = conn.in_transaction is False
+                if write and not rolled_back and on_commit is not None:
+                    on_commit()
+                # Preserve interrupts unless a write may already be visible.
+                if not isinstance(exc, Exception) and (rolled_back or not write):
+                    raise
+                raise MemIntegrityError("cannot commit memory transaction") from exc
+            # Closing can still fail after the write is visible.
+            if write and on_commit is not None:
+                on_commit()
     except sqlite3.Error as exc:
         raise MemIntegrityError("cannot access memory database or FTS5 index") from exc
 

@@ -1,12 +1,17 @@
 """One private local evidence database and optional checkpoint per trust zone."""
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import store
@@ -18,6 +23,30 @@ _TAG = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 _GENESIS = "0" * 64
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _CREATE = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+_CONNECT_LOCK = threading.Lock()
+_publication = ContextVar("memory_publication", default=None)
+
+
+@dataclass
+class _Publication:
+    published: bool = False
+
+
+@contextmanager
+def track_publication():
+    """Track successful writes through output and cleanup for one CLI invocation."""
+    result = _Publication()
+    token = _publication.set(result)
+    try:
+        yield result
+    finally:
+        _publication.reset(token)
+
+
+def _published():
+    result = _publication.get()
+    if result is not None:
+        result.published = True
 
 
 def default_root() -> Path:
@@ -72,18 +101,73 @@ def _check_file(info):
         raise MemIntegrityError("expected a private single-link file with mode 0600")
 
 
-def _exists(directory, name):
+def _file_info(directory, name):
     try:
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
-        return False
+        return None
     _check_file(info)
-    return True
+    return info
+
+
+def _exists(directory, name):
+    return _file_info(directory, name) is not None
 
 
 def _sidecars(directory, name):
     for suffix in ("-journal", "-wal", "-shm"):
         _exists(directory, name + suffix)
+
+
+def _sync_published(directory):
+    try:
+        os.fsync(directory)
+    except OSError:
+        print(
+            "warning: operation succeeded, durability uncertain. Please do not retry.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _regular_fds():
+    with os.scandir("/proc/self/fd") as entries:
+        return {
+            int(entry.name)
+            for entry in entries
+            if stat.S_ISREG(os.fstat(int(entry.name)).st_mode)
+        }
+
+
+def _check_zone(directory, name, expected, fd):
+    current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    _check_file(current)
+    if not os.path.samestat(expected, current) or not os.path.samestat(
+        current, os.fstat(fd)
+    ):
+        raise MemIntegrityError("memory database identity changed")
+
+
+def _database_fd(directory, name, existing, new, expected):
+    current = _regular_fds()
+    opened = current - existing
+    # Creating the schema in memory_connection also opens a rollback journal.
+    if new and (journal := _file_info(directory, name + "-journal")) is not None:
+        opened = {fd for fd in opened if not os.path.samestat(journal, os.fstat(fd))}
+    if not new and not opened:
+        # SQLite can reuse a deferred-close descriptor while a second connection
+        # holds POSIX locks. Require both data descriptors on the pinned inode.
+        matching = [
+            fd
+            for fd in current
+            if os.path.samestat(expected, os.fstat(fd))
+            and not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH
+        ]
+        if len(matching) >= 2:
+            return matching[0]
+    if len(opened) != 1:
+        raise MemIntegrityError("cannot identify open memory database")
+    return opened.pop()
 
 
 @contextmanager
@@ -93,24 +177,42 @@ def _database(root, zone, *, write=False, create=False):
     with _directory(root, create=create) as directory:
         _sidecars(directory, name)
         new = False
-        if create and not _exists(directory, name):
+        expected = _file_info(directory, name)
+        if create and expected is None:
             if _exists(directory, zone + ".checkpoint.json"):
                 raise MemIntegrityError("checkpoint exists without database")
             try:
-                fd = os.open(name, _CREATE, 0o600, dir_fd=directory)
+                created = os.open(name, _CREATE, 0o600, dir_fd=directory)
                 new = True
             except FileExistsError:
-                pass
-        if not new:
-            if not _exists(directory, name):
+                expected = _file_info(directory, name)
+        # Pin the inode without a data descriptor. Closing a regular descriptor
+        # can release another SQLite connection's POSIX locks in this process.
+        if new:
+            try:
+                expected = os.fstat(created)
+                _check_file(expected)
+                fd = os.open(f"/proc/self/fd/{created}", os.O_PATH)
+            finally:
+                os.close(created)
+        else:
+            if expected is None:
                 raise MemIntegrityError("memory zone does not exist")
-            fd = os.open(
-                name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-            )
+            fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
         try:
-            _check_file(os.fstat(fd))
-            with store.memory_connection(fd, write=write, create=new) as conn:
-                yield directory, conn
+            with _CONNECT_LOCK:
+                _check_zone(directory, name, expected, fd)
+                existing = _regular_fds()
+                with store.memory_connection(
+                    fd, write=write, create=new, on_commit=_published
+                ) as conn:
+                    opened = _database_fd(directory, name, existing, new, expected)
+                    _check_zone(directory, name, expected, opened)
+                    yield directory, conn
+                    _check_zone(directory, name, expected, opened)
+                if write:
+                    _sync_published(directory)
+                _check_zone(directory, name, expected, fd)
         finally:
             os.close(fd)
 
@@ -299,7 +401,7 @@ def _atomic(directory, name):
         os.fsync(fd)
         _exists(directory, name)
         os.rename(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
+        _published()
     finally:
         os.close(fd)
         try:
@@ -326,9 +428,10 @@ def checkpoint(root: Path, zone):
 
 
 def backup(root: Path, zone, dest: Path):
-    with _database(root, zone) as (directory, conn):
-        tip, anchor = _verify(directory, zone, conn)
-        with _directory(dest, create=True) as target:
+    with ExitStack() as stack:
+        with _database(root, zone) as (directory, conn):
+            tip, anchor = _verify(directory, zone, conn)
+            target = stack.enter_context(_directory(dest, create=True))
             source_info, target_info = os.fstat(directory), os.fstat(target)
             if (source_info.st_dev, source_info.st_ino) == (
                 target_info.st_dev,
@@ -357,9 +460,10 @@ def backup(root: Path, zone, dest: Path):
                 store.memory_snapshot(conn, fd)
             if anchor:
                 _write_checkpoint(target, zone, anchor)
-    copied = verify(dest, zone)
-    if copied != tip:
-        raise MemIntegrityError("backup differs from source")
+        copied = verify(dest, zone)
+        if copied != tip:
+            raise MemIntegrityError("backup differs from source")
+        _sync_published(target)
     return copied
 
 
