@@ -29,11 +29,9 @@ if __name__ == "__main__":
     ]
 
 import argparse
-import contextlib
 import json
 import selectors
 import shutil
-import signal
 import subprocess
 import time
 from collections.abc import Sequence
@@ -41,6 +39,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn
 
+from scripts._process_group import (
+    kill_and_reap,
+    leader_exited,
+    manage,
+    prepare_sigchld,
+    wait_unreaped,
+)
 from shit import podman
 
 _MAX_INFO_BYTES = 1024 * 1024
@@ -56,15 +61,8 @@ class _Parser(argparse.ArgumentParser):
         raise _CliError("invalid arguments, see --help")
 
 
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
-    with contextlib.suppress(ProcessLookupError, OSError):
-        os.killpg(proc.pid, signal.SIGKILL)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=5)
-
-
 def _read_bounded(proc: subprocess.Popen[bytes], limit: int, timeout_s: float) -> bytes:
-    """Read stdout up to `limit` bytes within `timeout_s`, killing the group on overflow or timeout."""
+    """Read stdout up to `limit` bytes within `timeout_s`, leaving cleanup to the caller."""
     assert proc.stdout is not None
     fd = proc.stdout.fileno()
     os.set_blocking(fd, False)
@@ -76,11 +74,12 @@ def _read_bounded(proc: subprocess.Popen[bytes], limit: int, timeout_s: float) -
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                _kill_group(proc)
                 raise subprocess.TimeoutExpired(proc.args, timeout_s)
-            events = sel.select(timeout=min(remaining, 0.25))
-            if not events:
-                if proc.poll() is not None:
+            if not sel.select(timeout=min(remaining, 0.25)):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(proc.args, timeout_s)
+                if leader_exited(proc, timeout=min(left, 1.0)):
                     break
                 continue
             try:
@@ -91,15 +90,10 @@ def _read_bounded(proc: subprocess.Popen[bytes], limit: int, timeout_s: float) -
                 break
             total += len(chunk)
             if total > limit:
-                _kill_group(proc)
                 raise _CliError("Podman info output exceeded size limit")
             chunks.append(chunk)
     remaining = max(0.05, deadline - time.monotonic())
-    try:
-        proc.wait(timeout=remaining)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        raise
+    wait_unreaped(proc, remaining)
     return b"".join(chunks)
 
 
@@ -150,6 +144,10 @@ def _check(env: dict[str, str]) -> podman.PodmanStatus:
     binary = shutil.which("podman")
     if not binary or not os.path.isabs(binary):
         raise _CliError("Podman is missing from absolute PATH entries")
+    try:
+        prepare_sigchld()
+    except RuntimeError:
+        raise _CliError("Podman invocation failed") from None
     proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
         [binary, "info", "--format", "json"],
         shell=False,
@@ -159,11 +157,15 @@ def _check(env: dict[str, str]) -> podman.PodmanStatus:
         env=env,
         start_new_session=True,
     )
+    manage(proc)
     try:
         raw = _read_bounded(proc, _MAX_INFO_BYTES, 10.0)
     finally:
-        if proc.stdout is not None:
-            proc.stdout.close()
+        try:
+            kill_and_reap(proc)
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
     if proc.returncode:
         raise _CliError("Podman info failed")
     status = podman.parse_info_json(raw, binary=binary)
@@ -192,6 +194,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = podman.build_command(config, command, binary=status.binary)
         running = True
         # Explicit argv list built by shit.podman.build_command, verified binary, shell=False, sanitized env.
+        try:
+            prepare_sigchld()
+        except RuntimeError:
+            raise _CliError("Podman invocation failed") from None
         proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             args,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
             shell=False,
@@ -199,17 +205,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             env=env,
             start_new_session=True,
         )
+        manage(proc)
         try:
-            rc = proc.wait(timeout=config.timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
-            raise
+            wait_unreaped(proc, config.timeout_s)
+        finally:
+            kill_and_reap(proc)
+        rc = proc.returncode
+        if rc is None:
+            raise _CliError("Podman exit status unavailable")
         return rc if rc >= 0 else 128 - rc
     except _CliError as exc:
         reason = str(exc)
     except podman.PodmanError as exc:
         reason = exc.reason
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired):
         if running:
             exit_code = 124
         reason = "Podman run timed out" if running else "Podman info timed out"

@@ -1,12 +1,18 @@
 """One private local evidence database and optional checkpoint per trust zone."""
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 
 from . import store
@@ -18,6 +24,30 @@ _TAG = re.compile(r"[a-z0-9][a-z0-9_.-]{0,31}")
 _GENESIS = "0" * 64
 _DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _CREATE = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+_CONNECT_LOCK = threading.Lock()
+_publication = ContextVar("memory_publication", default=None)
+
+
+@dataclass
+class _Publication:
+    published: bool = False
+
+
+@contextmanager
+def track_publication():
+    """Track successful writes through output and cleanup for one CLI invocation."""
+    result = _Publication()
+    token = _publication.set(result)
+    try:
+        yield result
+    finally:
+        _publication.reset(token)
+
+
+def _published():
+    result = _publication.get()
+    if result is not None:
+        result.published = True
 
 
 def default_root() -> Path:
@@ -41,15 +71,22 @@ def _directory(root: Path, *, create=False):
     if ".." in path.parts:
         raise ValueError("parent traversal in memory directory")
     fd = os.open(path.anchor, _DIRECTORY)
+    created_parents = []
     try:
         for part in path.parts[1:]:
+            created = False
             if create:
                 try:
                     os.mkdir(part, 0o700, dir_fd=fd)
                 except FileExistsError:
                     pass
+                else:
+                    created = True
             child = os.open(part, _DIRECTORY, dir_fd=fd)
-            os.close(fd)
+            if created:
+                created_parents.append(fd)
+            else:
+                os.close(fd)
             fd = child
             info = os.fstat(fd)
             if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
@@ -57,9 +94,11 @@ def _directory(root: Path, *, create=False):
         info = os.fstat(fd)
         if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
             raise ValueError("memory directory must be owned by you with mode 0700")
-        yield fd
+        yield fd, tuple(created_parents)
     finally:
         os.close(fd)
+        for parent in created_parents:
+            os.close(parent)
 
 
 def _check_file(info):
@@ -72,13 +111,17 @@ def _check_file(info):
         raise MemIntegrityError("expected a private single-link file with mode 0600")
 
 
-def _exists(directory, name):
+def _file_info(directory, name):
     try:
         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
-        return False
+        return None
     _check_file(info)
-    return True
+    return info
+
+
+def _exists(directory, name):
+    return _file_info(directory, name) is not None
 
 
 def _sidecars(directory, name):
@@ -86,37 +129,139 @@ def _sidecars(directory, name):
         _exists(directory, name + suffix)
 
 
+def _sync_published(*directories):
+    failed = False
+    for directory in directories:
+        try:
+            os.fsync(directory)
+        except OSError:
+            failed = True
+    if failed:
+        print(
+            "warning: operation succeeded, durability uncertain. Please do not retry.",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _regular_fds():
+    with os.scandir("/proc/self/fd") as entries:
+        return {
+            int(entry.name)
+            for entry in entries
+            if stat.S_ISREG(os.fstat(int(entry.name)).st_mode)
+        }
+
+
+def _same_file(first, second):
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+def _check_zone(directory, name, expected, fd):
+    current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    _check_file(current)
+    if not _same_file(expected, current) or not _same_file(current, os.fstat(fd)):
+        raise MemIntegrityError("memory database identity changed")
+
+
+def _database_fd(directory, name, existing, new, expected):
+    current = _regular_fds()
+    opened = current - existing
+    # Creating the schema in memory_connection also opens a rollback journal.
+    if new and (journal := _file_info(directory, name + "-journal")) is not None:
+        opened = {fd for fd in opened if not _same_file(journal, os.fstat(fd))}
+    if not new and not opened:
+        # SQLite can reuse a deferred-close descriptor while a second connection
+        # holds POSIX locks. Require both data descriptors on the pinned inode.
+        matching = [
+            fd
+            for fd in current
+            if _same_file(expected, os.fstat(fd))
+            and not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH
+        ]
+        if len(matching) >= 2:
+            return matching[0]
+    if len(opened) != 1:
+        raise MemIntegrityError("cannot identify open memory database")
+    return opened.pop()
+
+
+def _unlink_pinned(directory, name, expected, fd):
+    if expected is None:
+        return
+    try:
+        _check_zone(directory, name, expected, fd)
+    except (OSError, MemIntegrityError):
+        return
+    try:
+        os.unlink(name, dir_fd=directory)
+    except OSError:
+        pass
+
+
 @contextmanager
 def _database(root, zone, *, write=False, create=False):
     _zone(zone)
     name = zone + ".db"
-    with _directory(root, create=create) as directory:
+    with _directory(root, create=create) as (directory, created_parents):
         _sidecars(directory, name)
         new = False
-        if create and not _exists(directory, name):
+        expected = _file_info(directory, name)
+        if create and expected is None:
             if _exists(directory, zone + ".checkpoint.json"):
                 raise MemIntegrityError("checkpoint exists without database")
             try:
-                fd = os.open(name, _CREATE, 0o600, dir_fd=directory)
+                created = os.open(name, _CREATE, 0o600, dir_fd=directory)
                 new = True
             except FileExistsError:
-                pass
-        if not new:
-            if not _exists(directory, name):
+                expected = _file_info(directory, name)
+        # Pin the inode without a data descriptor. Closing a regular descriptor
+        # can release another SQLite connection's POSIX locks in this process.
+        if new:
+            try:
+                expected = os.fstat(created)
+                _check_file(expected)
+                fd = os.open(f"/proc/self/fd/{created}", os.O_PATH)
+            except BaseException:
+                _unlink_pinned(directory, name, expected, created)
+                raise
+            finally:
+                os.close(created)
+        else:
+            if expected is None:
                 raise MemIntegrityError("memory zone does not exist")
-            fd = os.open(
-                name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
-            )
+            fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=directory)
+        published = False
+
+        def mark_published():
+            nonlocal published
+            published = True
+            _published()
+
         try:
-            _check_file(os.fstat(fd))
-            with store.memory_connection(fd, write=write, create=new) as conn:
-                yield directory, conn
+            with _CONNECT_LOCK:
+                _check_zone(directory, name, expected, fd)
+                existing = _regular_fds()
+                with store.memory_connection(
+                    fd, write=write, create=new, on_commit=mark_published
+                ) as conn:
+                    opened = _database_fd(directory, name, existing, new, expected)
+                    _check_zone(directory, name, expected, opened)
+                    yield directory, conn
+                    _check_zone(directory, name, expected, opened)
+                if write:
+                    _sync_published(directory, *reversed(created_parents))
+                _check_zone(directory, name, expected, fd)
+        except BaseException:
+            if new and not published:
+                _unlink_pinned(directory, name, expected, fd)
+            raise
         finally:
             os.close(fd)
 
 
 def zones(root: Path):
-    with _directory(root, create=True) as directory:
+    with _directory(root, create=True) as (directory, _):
         return sorted(
             name[:-3]
             for name in os.listdir(directory)
@@ -242,8 +387,11 @@ def _verify(directory, zone, conn):
         anchored = anchor is None or (
             anchor["tip_seq"] == 0 and anchor["tip_hash"] == tip
         )
-        expected_fts = []
-        for row in store.memory_rows(conn):
+        for row, fts_row in zip_longest(
+            store.memory_rows(conn), store.memory_fts_rows(conn)
+        ):
+            if row is None:
+                raise MemIntegrityError("memory FTS5 index does not match entries")
             seq += 1
             fields = dict(row)
             digest = fields.pop("entry_hash")
@@ -253,26 +401,25 @@ def _verify(directory, zone, conn):
                 or _digest(fields) != digest
             ):
                 raise MemIntegrityError(f"broken memory chain at sequence {seq}")
-            expected_fts.append(
-                (
-                    seq,
-                    fields["title"],
-                    fields["body"],
-                    fields["source_ref"],
-                    fields["tags"],
-                )
-            )
+            if fts_row is None or (
+                fts_row["rowid"],
+                fts_row["title"],
+                fts_row["body"],
+                fts_row["source_ref"],
+                fts_row["tags"],
+            ) != (
+                seq,
+                fields["title"],
+                fields["body"],
+                fields["source_ref"],
+                fields["tags"],
+            ):
+                raise MemIntegrityError("memory FTS5 index does not match entries")
             tip = digest
             if anchor and anchor["tip_seq"] == seq:
                 anchored = tip == anchor["tip_hash"]
         if not anchored:
             raise MemIntegrityError("memory chain does not match checkpoint")
-        actual_fts = [
-            (r["rowid"], r["title"], r["body"], r["source_ref"], r["tags"])
-            for r in store.memory_fts_rows(conn)
-        ]
-        if actual_fts != expected_fts:
-            raise MemIntegrityError("memory FTS5 index does not match entries")
         return {
             "zone": zone,
             "entry_count": seq,
@@ -294,18 +441,40 @@ def verify(root: Path, zone):
 def _atomic(directory, name):
     temp = f".{name}.{time.time_ns()}.tmp"
     fd = os.open(temp, _CREATE, 0o600, dir_fd=directory)
+    temp_intact = True
     try:
         yield fd
         os.fsync(fd)
         _exists(directory, name)
-        os.rename(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
-        os.fsync(directory)
+        renamed = False
+        notified = False
+        try:
+            os.rename(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
+            renamed = True
+            temp_intact = False
+            _published()
+            notified = True
+        except BaseException as exc:
+            # Only a confirmed intact temp file rules out publication after rename.
+            temp_intact = False
+            if not renamed:
+                with suppress(BaseException):
+                    temp_info = os.stat(temp, dir_fd=directory, follow_symlinks=False)
+                    temp_intact = _same_file(temp_info, os.fstat(fd))
+            if not temp_intact:
+                if not notified:
+                    _published()
+                raise MemIntegrityError(
+                    "cannot confirm atomic file replacement"
+                ) from exc
+            raise
     finally:
         os.close(fd)
-        try:
-            os.unlink(temp, dir_fd=directory)
-        except FileNotFoundError:
-            pass
+        if temp_intact:
+            try:
+                os.unlink(temp, dir_fd=directory)
+            except FileNotFoundError:
+                pass
 
 
 def _write_checkpoint(directory, zone, record):
@@ -326,9 +495,10 @@ def checkpoint(root: Path, zone):
 
 
 def backup(root: Path, zone, dest: Path):
-    with _database(root, zone) as (directory, conn):
-        tip, anchor = _verify(directory, zone, conn)
-        with _directory(dest, create=True) as target:
+    with ExitStack() as stack:
+        with _database(root, zone) as (directory, conn):
+            tip, anchor = _verify(directory, zone, conn)
+            target, created_parents = stack.enter_context(_directory(dest, create=True))
             source_info, target_info = os.fstat(directory), os.fstat(target)
             if (source_info.st_dev, source_info.st_ino) == (
                 target_info.st_dev,
@@ -357,9 +527,10 @@ def backup(root: Path, zone, dest: Path):
                 store.memory_snapshot(conn, fd)
             if anchor:
                 _write_checkpoint(target, zone, anchor)
-    copied = verify(dest, zone)
-    if copied != tip:
-        raise MemIntegrityError("backup differs from source")
+        copied = verify(dest, zone)
+        if copied != tip:
+            raise MemIntegrityError("backup differs from source")
+        _sync_published(target, *reversed(created_parents))
     return copied
 
 

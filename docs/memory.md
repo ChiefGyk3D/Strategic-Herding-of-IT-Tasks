@@ -41,9 +41,14 @@ records directly. Use verify to check the chain.
 
 ## Chain and checkpoint
 
-Each append takes an immediate SQLite transaction, verifies the existing
-chain, then inserts the next sequence number starting at 1. The first previous
-hash is 64 zeros. SHA-256 covers a JSON object containing all stored entry
+Each append updates the zone database in place. SQLite's `BEGIN IMMEDIATE`
+serializes writers to the same zone before they verify the chain and assign
+the next sequence number. SHIT checks the journal mode before starting a
+transaction and again after acquiring the read or write lock. It accepts only
+DELETE, TRUNCATE, and PERSIST. SQLite may access database metadata when
+opening or locking the file before SHIT can reject WAL mode.
+Sequence numbers start at 1. The first previous hash is 64 zeros.
+SHA-256 covers a JSON object containing all stored entry
 columns except `entry_hash`, including `prev_hash` and the JSON text of the
 tags. Canonical JSON uses sorted keys, ASCII escapes, and no extra whitespace.
 An insert trigger updates the FTS5 index in the same transaction.
@@ -65,16 +70,43 @@ signature validation.
 
 ## Storage and recovery
 
+Treat processes running under the same user ID as trusted. SHIT checks the
+database's permissions and compares its device and inode with the open file
+when connecting and before and after commit. A process with the same user ID
+can replace files between checks. Use separate OS accounts for isolation.
+
+If the directory `fsync` (for the zone or backup directory, or any newly
+created parent directory) fails after `add`, `checkpoint`, or `backup`
+publishes a change, the command prints this warning to stderr and exits 0 if
+reporting and cleanup succeed.
+
+> warning: operation succeeded, durability uncertain. Please do not retry.
+
+The change is visible but might be lost in a crash. The command exits 3 if
+it cannot print the result or deliver the warning after publication. It also
+exits 3 if `add` commits the entry and then fails to close the SQLite connection.
+If `COMMIT` raises an error and SQLite confirms the transaction is still active,
+SHIT rolls it back and exits 2. Otherwise, SHIT cannot rule out publication
+and exits 3 even if the entry was never written.
+On exit 3, SHIT reports the following message when stderr is available.
+
+> shit mem: change published, output or durability uncertain. Please do not retry.
+
+After exit 3 or a durability warning, retrying `add` could duplicate the entry.
+Verify the affected zone after recovery and inspect the latest entry.
+For a backup, use `--root` to verify the destination. A confirmed failure
+before publication exits 2.
+
 - Confidentiality. The root and backup directory must be owned by the caller
   with mode 0700. Databases and checkpoints use 0600. Symlinks and multiply
   linked files are refused. Data is plaintext. Keep secrets out of arguments,
-  shell history, and records. Separate accounts are needed for OS access isolation.
+  shell history, and records.
 - Integrity. Backup verifies the source, copies its SQLite snapshot to a private
   temporary file, and atomically replaces the destination database. It copies
   an existing checkpoint separately and verifies the destination against the
   source tip. Keep the destination offline during replacement. Each file is
   atomic individually. After interruption, verify both before use.
 - Availability. Full chain checks cost time proportional to zone size. DELETE
-  journaling avoids persistent WAL and shared-memory files. Validation or
-  integrity errors exit 2. Preserve the original files and verify a known-good
-  backup in its own directory before selecting it with `--root`.
+  journaling avoids persistent WAL and shared-memory files. Preserve the
+  original files and verify a known-good backup in its own directory before
+  selecting it with `--root`.
