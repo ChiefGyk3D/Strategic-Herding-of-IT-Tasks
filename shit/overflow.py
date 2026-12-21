@@ -10,12 +10,25 @@ import json
 import os
 import re
 import threading
+import weakref
 from dataclasses import dataclass, field
+from pathlib import Path
 
-from . import config, privacy
+from . import audit_chain, config, privacy
 from .errors import ContractError
 
 PUBLIC = "public"
+LEDGER_STATUSES = frozenset({"ok", "failed", "unknown", "refused"})
+LEDGER_REASONS = frozenset(
+    {
+        "ok",
+        "authorization_refused",
+        "credential_unavailable",
+        "invalid_request",
+        "transport_error",
+        "invalid_response",
+    }
+)
 
 
 class OverflowError(Exception):
@@ -35,6 +48,196 @@ class Policy:
     max_response_bytes: int = 262144
     max_output_tokens: int = 1024
     timeout_seconds: int = 15
+
+
+def _policy_fingerprint(policy: Policy):
+    return (
+        policy.enabled,
+        policy.endpoint,
+        policy.model,
+        policy.credential_ref,
+        policy.allowed_sensitivity,
+        policy.max_request_cost_microunits,
+        policy.price_microunits,
+        policy.max_prompt_bytes,
+        policy.max_response_bytes,
+        policy.max_output_tokens,
+        policy.timeout_seconds,
+    )
+
+
+def _make_provenance():
+    lock = threading.Lock()
+    resolved = {}
+
+    def register(policy):
+        if type(policy) is not Policy or not policy.enabled:
+            raise OverflowError("disabled")
+        ident = id(policy)
+        fingerprint = _policy_fingerprint(policy)
+
+        def _cleanup(_ref, key=ident):
+            with lock:
+                entry = resolved.get(key)
+                if entry is not None and entry[0] is _ref:
+                    resolved.pop(key, None)
+
+        ref = weakref.ref(policy, _cleanup)
+        with lock:
+            resolved[ident] = (ref, fingerprint)
+        return policy
+
+    def verify(policy):
+        if type(policy) is not Policy or not policy.enabled:
+            return False
+        with lock:
+            entry = resolved.get(id(policy))
+        if entry is None:
+            return False
+        ref, expected = entry
+        return ref() is policy and expected == _policy_fingerprint(policy)
+
+    return register, verify
+
+
+_register_policy, _is_verified_policy = _make_provenance()
+
+
+@dataclass(frozen=True)
+class LedgerEntry:
+    """Redacted local ledger record: counts, estimated spend, and status only."""
+
+    model: str
+    sensitivity: str
+    prompt_sha256: str
+    prompt_bytes: int
+    response_bytes: int
+    request_count: int
+    estimated_spend_microunits: int
+    status: str
+    reason: str
+
+    def to_detail(self):
+        if (
+            type(self.model) is not str
+            or not self.model
+            or type(self.sensitivity) is not str
+            or self.sensitivity != PUBLIC
+            or type(self.prompt_sha256) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", self.prompt_sha256)
+            or type(self.prompt_bytes) is not int
+            or self.prompt_bytes < 0
+            or type(self.response_bytes) is not int
+            or self.response_bytes < 0
+            or type(self.request_count) is not int
+            or self.request_count < 1
+            or type(self.estimated_spend_microunits) is not int
+            or self.estimated_spend_microunits < 0
+            or self.status not in LEDGER_STATUSES
+            or self.reason not in LEDGER_REASONS
+        ):
+            raise OverflowError("invalid ledger entry")
+        return {
+            "model": self.model,
+            "sensitivity": self.sensitivity,
+            "prompt_sha256": self.prompt_sha256,
+            "prompt_bytes": self.prompt_bytes,
+            "response_bytes": self.response_bytes,
+            "request_count": self.request_count,
+            "estimated_spend_microunits": self.estimated_spend_microunits,
+            "status": self.status,
+            "reason": self.reason,
+        }
+
+
+class OverflowLedger:
+    """Durable, hash-chained local JSONL ledger for overflow counts, spend, and outcomes."""
+
+    def __init__(self, path, *, create=True):
+        if not isinstance(path, (str, os.PathLike)) or not os.fspath(path):
+            raise OverflowError("ledger unavailable")
+        self.path = Path(path)
+        self._create = bool(create)
+        self._init_lock = threading.Lock()
+
+    def _ensure_ready(self):
+        try:
+            audit_chain.verify(self.path)
+            return
+        except audit_chain.AuditChainError:
+            if not self._create:
+                raise OverflowError("ledger unavailable") from None
+        with self._init_lock:
+            try:
+                audit_chain.verify(self.path)
+                return
+            except audit_chain.AuditChainError:
+                pass
+            checkpoint = self.path.with_name(self.path.name + ".checkpoint.json")
+            if os.path.lexists(self.path) or os.path.lexists(checkpoint):
+                raise OverflowError("ledger unavailable") from None
+            try:
+                audit_chain.init_ledger(self.path)
+            except audit_chain.AuditChainError:
+                try:
+                    audit_chain.verify(self.path)
+                except audit_chain.AuditChainError:
+                    raise OverflowError("ledger unavailable") from None
+
+    def verify(self):
+        self._ensure_ready()
+        try:
+            return audit_chain.verify(self.path)
+        except audit_chain.AuditChainError:
+            raise OverflowError("ledger unavailable") from None
+
+    def record(self, entry):
+        if not isinstance(entry, LedgerEntry):
+            raise OverflowError("invalid ledger entry")
+        detail = entry.to_detail()
+        self._ensure_ready()
+        try:
+            return audit_chain.append(self.path, "overflow_request", "overflow", detail)
+        except audit_chain.AuditChainError:
+            raise OverflowError("ledger failed") from None
+
+    def entries(self):
+        self._ensure_ready()
+        all_rows = []
+        cursor = 0
+        try:
+            while True:
+                batch = audit_chain.export_since(
+                    self.path, after_seq=cursor, limit=10000
+                )
+                if not batch:
+                    break
+                all_rows.extend(batch)
+                cursor = batch[-1]["seq"]
+                if len(batch) < 10000:
+                    break
+        except audit_chain.AuditChainError:
+            raise OverflowError("ledger unavailable") from None
+        return all_rows
+
+    def summary(self):
+        counts = {status: 0 for status in sorted(LEDGER_STATUSES)}
+        total_requests = 0
+        total_spend = 0
+        for row in self.entries():
+            if row.get("event") != "overflow_request":
+                continue
+            detail = row.get("detail") or {}
+            status = detail.get("status")
+            if status in counts:
+                counts[status] += detail.get("request_count", 0)
+            total_requests += detail.get("request_count", 0)
+            total_spend += detail.get("estimated_spend_microunits", 0)
+        return {
+            "total_requests": total_requests,
+            "estimated_spend_microunits": total_spend,
+            "counts": counts,
+        }
 
 
 @dataclass(frozen=True)
@@ -158,17 +361,23 @@ def resolve(section, env=None):
         if not low <= limit <= high:
             raise OverflowError("invalid operator limit")
         limits[key] = min(project[key], limit)
-    return Policy(
-        enabled=True,
-        endpoint=_endpoint(setting("ENDPOINT")),
-        model=model,
-        credential_ref=ref,
-        allowed_sensitivity=tuple(
-            s for s in project["allowed_sensitivity"] if s == PUBLIC and s in allowed
-        ),
-        max_request_cost_microunits=min(cap, project["max_request_cost_microunits"]),
-        price_microunits=amount("PRICE_MICROUNITS"),
-        **limits,
+    return _register_policy(
+        Policy(
+            enabled=True,
+            endpoint=_endpoint(setting("ENDPOINT")),
+            model=model,
+            credential_ref=ref,
+            allowed_sensitivity=tuple(
+                s
+                for s in project["allowed_sensitivity"]
+                if s == PUBLIC and s in allowed
+            ),
+            max_request_cost_microunits=min(
+                cap, project["max_request_cost_microunits"]
+            ),
+            price_microunits=amount("PRICE_MICROUNITS"),
+            **limits,
+        )
     )
 
 
@@ -191,6 +400,8 @@ class PrepaidBudget:
 
 def authorize(request, policy, approval=None, budget=None):
     """Only literal True from both trusted verifiers permits a send."""
+    if not _is_verified_policy(policy):
+        raise OverflowError("authorization refused")
     price = policy.price_microunits
     if (
         not policy.enabled
@@ -274,6 +485,29 @@ def parse_response(data, max_bytes):
     return content
 
 
+def _prepare_ledger(ledger):
+    if isinstance(ledger, OverflowLedger):
+        ledger.verify()
+        return ledger.record
+    if isinstance(ledger, (str, os.PathLike)):
+        wrapped = OverflowLedger(ledger)
+        wrapped.verify()
+        return wrapped.record
+    if callable(ledger):
+        return ledger
+    raise OverflowError("ledger unavailable")
+
+
+def _emit_ledger(record_fn, entry):
+    entry.to_detail()
+    try:
+        record_fn(entry)
+    except OverflowError:
+        raise
+    except Exception:  # noqa: BLE001 - discard ledger diagnostics
+        raise OverflowError("ledger failed") from None
+
+
 def generate(
     prompt,
     cfg,
@@ -284,9 +518,10 @@ def generate(
     credential_provider=None,
     repo=None,
     transport=None,
+    ledger=None,
 ):
     """`transport(message, timeout=, max_bytes=)` returns the raw body bytes; none means refuse."""
-    if not cfg.enabled:
+    if not _is_verified_policy(cfg):
         raise OverflowError("disabled")
     if (
         type(sensitivity) is not str
@@ -309,23 +544,69 @@ def generate(
         raise OverflowError("credential unavailable")
     if not callable(transport):
         raise OverflowError("transport unavailable")
+    record_fn = _prepare_ledger(ledger)
     request = Request(sensitivity, hashlib.sha256(data).hexdigest(), len(data))
-    authorize(request, cfg, approval, budget)
     try:
-        credential = credential_provider(cfg.credential_ref)
-    except Exception:  # noqa: BLE001 - discard provider diagnostics
-        credential = None
-    if credential is None:
-        raise OverflowError("credential unavailable")
-    message = build_request(prompt, cfg, credential)
-    if request.sensitivity != PUBLIC:
-        raise OverflowError("sensitivity refused")
-    try:
-        data = transport(
-            message, timeout=cfg.timeout_seconds, max_bytes=cfg.max_response_bytes
-        )
+        authorize(request, cfg, approval, budget)
     except OverflowError:
+        _emit_ledger(
+            record_fn,
+            LedgerEntry(
+                model=cfg.model,
+                sensitivity=request.sensitivity,
+                prompt_sha256=request.prompt_sha256,
+                prompt_bytes=request.prompt_bytes,
+                response_bytes=0,
+                request_count=1,
+                estimated_spend_microunits=0,
+                status="refused",
+                reason="authorization_refused",
+            ),
+        )
         raise
-    except Exception:  # noqa: BLE001 - discard transport diagnostics
-        raise OverflowError("exchange failed") from None
-    return parse_response(data, cfg.max_response_bytes)
+    status = "failed"
+    reason = "credential_unavailable"
+    response_bytes = 0
+    try:
+        try:
+            credential = credential_provider(cfg.credential_ref)
+        except Exception:  # noqa: BLE001 - discard provider diagnostics
+            credential = None
+        if credential is None:
+            raise OverflowError("credential unavailable")
+        reason = "invalid_request"
+        message = build_request(prompt, cfg, credential)
+        if request.sensitivity != PUBLIC:
+            raise OverflowError("sensitivity refused")
+        status = "unknown"
+        reason = "transport_error"
+        try:
+            raw = transport(
+                message, timeout=cfg.timeout_seconds, max_bytes=cfg.max_response_bytes
+            )
+        except OverflowError:
+            raise
+        except Exception:  # noqa: BLE001 - discard transport diagnostics
+            raise OverflowError("exchange failed") from None
+        response_bytes = len(raw) if isinstance(raw, (bytes, bytearray)) else 0
+        status = "failed"
+        reason = "invalid_response"
+        content = parse_response(raw, cfg.max_response_bytes)
+        status = "ok"
+        reason = "ok"
+        return content
+    finally:
+        _emit_ledger(
+            record_fn,
+            LedgerEntry(
+                model=cfg.model,
+                sensitivity=request.sensitivity,
+                prompt_sha256=request.prompt_sha256,
+                prompt_bytes=request.prompt_bytes,
+                response_bytes=response_bytes,
+                request_count=1,
+                estimated_spend_microunits=cfg.price_microunits,
+                status=status,
+                reason=reason,
+            ),
+        )

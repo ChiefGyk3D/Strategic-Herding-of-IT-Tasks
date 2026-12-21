@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import tempfile
 import threading
 import time
 import traceback
@@ -12,6 +13,7 @@ import unittest
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import _bootstrap
@@ -66,12 +68,17 @@ class OverflowTests(unittest.TestCase):
         self.opener.open.return_value = Response()
         self.enterContext(patch("ssl.create_default_context"))
         self.cfg = overflow.resolve(PROJECT, ENV)
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.ledger_path = Path(self.tmpdir.name) / "overflow.jsonl"
+        self.ledger = overflow.OverflowLedger(self.ledger_path)
         self.provider = Mock(return_value="opaque-value")
         self.kw = {
             "sensitivity": "public",
             "credential_provider": self.provider,
             "approval": Mock(return_value=True),
             "budget": overflow.PrepaidBudget(7),
+            "ledger": self.ledger,
         }
 
     def send(self, prompt="unique prompt", **changes):
@@ -318,7 +325,7 @@ class OverflowTests(unittest.TestCase):
     def test_privacy_and_utf8_limit_before_lookup(self):
         with self.assertRaises(overflow.OverflowError):
             self.send("password=" + "x" * 20)
-        self.cfg = replace(self.cfg, max_prompt_bytes=3)
+        self.cfg = overflow.resolve(PROJECT | {"max_prompt_bytes": 3}, ENV)
         with self.assertRaises(overflow.OverflowError):
             self.send("éé")
         self.provider.assert_not_called()
@@ -408,7 +415,7 @@ class OverflowTests(unittest.TestCase):
             self.assertTrue(finished.wait(1))
 
     def test_response_limit(self):
-        self.cfg = replace(self.cfg, max_response_bytes=10)
+        self.cfg = overflow.resolve(PROJECT | {"max_response_bytes": 10}, ENV)
         for headers, count in (({}, 11), ({"Content-Length": "42"}, 0)):
             response = Response(headers=headers)
             self.opener.open.return_value = response
@@ -459,4 +466,116 @@ class OverflowTests(unittest.TestCase):
                 "messages": [{"role": "user", "content": "café"}],
                 "stream": False,
             },
+        )
+
+    def test_forged_or_mutated_policy_refused(self):
+        forged = overflow.Policy(
+            enabled=True,
+            endpoint="https://example.invalid/v1/chat/completions",
+            model="small",
+            credential_ref="ref/overflow",
+            allowed_sensitivity=("public",),
+            max_request_cost_microunits=8,
+            price_microunits=7,
+        )
+        mutated = replace(self.cfg, max_request_cost_microunits=100)
+        tampered = overflow.resolve(PROJECT, ENV)
+        object.__setattr__(tampered, "endpoint", "https://other.invalid/v1/chat")
+        request = overflow.Request("public", "0" * 64, 5)
+        for bad in (forged, mutated, tampered):
+            with self.subTest(bad=bad):
+                with self.assertRaises(overflow.OverflowError):
+                    overflow.generate(
+                        "unique prompt",
+                        bad,
+                        **({"transport": overflow_run.post} | self.kw),
+                    )
+                with self.assertRaises(overflow.OverflowError):
+                    overflow.authorize(
+                        request, bad, self.kw["approval"], self.kw["budget"]
+                    )
+        self.kw["approval"].assert_not_called()
+        self.provider.assert_not_called()
+        self.opener.open.assert_not_called()
+
+    def test_ledger_required_and_verified_before_debit(self):
+        for bad_ledger in (None, 123, ""):
+            with (
+                self.subTest(ledger=bad_ledger),
+                self.assertRaises(overflow.OverflowError),
+            ):
+                self.send(ledger=bad_ledger)
+        self.kw["approval"].assert_not_called()
+        self.provider.assert_not_called()
+        self.opener.open.assert_not_called()
+
+        # Tampering with an existing ledger fails closed before authorization/debit.
+        self.assertEqual(self.send("initial"), "ok")
+        self.ledger_path.write_text('{"tampered":true}\n', encoding="utf-8")
+        approval = Mock(return_value=True)
+        budget = overflow.PrepaidBudget(7)
+        with self.assertRaises(overflow.OverflowError):
+            self.send(approval=approval, budget=budget)
+        approval.assert_not_called()
+        self.assertTrue(budget.reserve(7))
+
+    def test_ledger_records_outcomes_and_reconciles_across_restarts(self):
+        # 1. Success
+        self.assertEqual(self.send("unique public prompt"), "ok")
+        # 2. Refused at authorization (zero budget left)
+        with self.assertRaises(overflow.OverflowError):
+            self.send("second prompt")
+        # 3. Failed credential lookup after debit
+        with self.assertRaises(overflow.OverflowError):
+            self.send(
+                "third prompt",
+                budget=overflow.PrepaidBudget(7),
+                credential_provider=Mock(return_value=None),
+            )
+        # 4. Unknown transport outcome after debit
+        with self.assertRaises(overflow.OverflowError):
+            self.send(
+                "fourth prompt",
+                budget=overflow.PrepaidBudget(7),
+                transport=Mock(side_effect=TimeoutError("network lost")),
+            )
+        # 5. Failed response parse after debit
+        with self.assertRaises(overflow.OverflowError):
+            self.send(
+                "fifth prompt",
+                budget=overflow.PrepaidBudget(7),
+                transport=Mock(return_value=b"not json"),
+            )
+
+        # Re-open ledger cleanly (simulating a new process/restart)
+        reopened = overflow.OverflowLedger(self.ledger_path, create=False)
+        summary = reopened.summary()
+        self.assertEqual(summary["total_requests"], 5)
+        self.assertEqual(summary["estimated_spend_microunits"], 28)
+        self.assertEqual(
+            summary["counts"],
+            {"failed": 2, "ok": 1, "refused": 1, "unknown": 1},
+        )
+        raw_ledger = self.ledger_path.read_text(encoding="utf-8")
+        for forbidden in (
+            "unique public prompt",
+            "second prompt",
+            "opaque-value",
+            "network lost",
+            "not json",
+        ):
+            self.assertNotIn(forbidden, raw_ledger)
+        details = [row["detail"] for row in reopened.entries()]
+        self.assertEqual(
+            [
+                (d["status"], d["reason"], d["estimated_spend_microunits"])
+                for d in details
+            ],
+            [
+                ("ok", "ok", 7),
+                ("refused", "authorization_refused", 0),
+                ("failed", "credential_unavailable", 7),
+                ("unknown", "transport_error", 7),
+                ("failed", "invalid_response", 7),
+            ],
         )

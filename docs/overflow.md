@@ -45,12 +45,18 @@ module. `scripts/overflow_run.py` owns the HTTPS transport (`urllib` and `ssl`)
 and passes it in.
 
 Call `overflow_run.generate(prompt, policy, sensitivity=..., approval=...,
-budget=..., credential_provider=..., repo=...)` with the resolved policy and
-trusted callbacks. It calls `shit.overflow.generate(..., transport=overflow_run.post)`.
-The library call refuses when no transport callable is supplied, before any
+budget=..., credential_provider=..., ledger=..., repo=...)` with the policy
+returned by `overflow.resolve(section, env)` and trusted callbacks. Direct
+construction or mutation of `Policy` is refused by `authorize` and `generate`.
+`overflow_run.generate` calls `shit.overflow.generate(..., transport=overflow_run.post)`.
+The library call refuses when no transport or ledger is supplied, before any
 approval, budget debit or credential lookup. A transport is
 `transport(message, timeout=, max_bytes=)` and returns the raw response body bytes.
-Supply the repository root when a privacy deny file is configured.
+Supply `ledger` as an `OverflowLedger(path)` (backed by `shit.audit_chain`), a
+filesystem path, or a callback accepting a redacted `LedgerEntry` with counts,
+estimated spend, and status (`ok`, `failed`, `unknown`, `refused`) and never
+prompt text or credentials. Supply the repository root when a privacy deny file
+is configured.
 
 - **Confidentiality**. The privacy scan precedes credential lookup. The provider
   resolves the reference to a bearer credential. TLS verification is required,
