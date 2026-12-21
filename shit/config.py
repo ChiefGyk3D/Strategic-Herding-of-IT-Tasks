@@ -174,12 +174,34 @@ WEIGHT_KEYS = (
 )
 _MAX_WEIGHT = 1000
 
+OVERFLOW_DEFAULTS = {
+    "enabled": False,
+    "allowed_sensitivity": ["public"],
+    "require_approval": True,
+    "prepaid_only": True,
+    "max_request_cost_microunits": 0,
+    "max_prompt_bytes": 16384,
+    "max_response_bytes": 262144,
+    "max_output_tokens": 1024,
+    "timeout_seconds": 15,
+}
+OVERFLOW_LIMITS = {
+    "max_request_cost_microunits": (0, 2**63 - 1),
+    "max_prompt_bytes": (1, 1048576),
+    "max_response_bytes": (1, 1048576),
+    "max_output_tokens": (1, 65536),
+    "timeout_seconds": (1, 300),
+}
+# Only public prompts may ever leave the machine. Any other label fails validation.
+OVERFLOW_SENSITIVITY = ("public",)
+
 # table -> {key: kind}. Kinds: "int1" exact schema version, "text" bounded string, "line" bounded single-line string, "slug" lowercase slug,
 # "repo" owner/repo reference, "host" code host name, "log" path under .shit, "root" the fixed storage root, "bool", "window"
 # context size in tokens, "slugs" list of slugs, "weight" integer 0 to 1000, "limit" positive int up to 10 million,
 # "mode" warn or fail, "idlemode" off, warn or block, "idlesource" queue or file, "capacity" integer 1 to 1000,
 # "gap" seconds 0 to 86400, "blocks" integer 0 to 1000, "ready" path under .shit (the idle policy's ready-work file), "timeout" milliseconds 0 to 600000 (the store lock wait). The top level has only schema_version.
 SCHEMA = {
+    "overflow": {key: "overflow_" + key for key in OVERFLOW_DEFAULTS},
     "": {"schema_version": "int1"},
     "approval": {"no_key_ack_days": "approval_days"},
     "project": {"name": "slug"},
@@ -309,6 +331,7 @@ REQUIRED = {
 }
 # Defaults applied when an optional key is absent. Privacy scanning fails closed: absent means on.
 DEFAULTS = {
+    "overflow": OVERFLOW_DEFAULTS,
     "approval": {"no_key_ack_days": 90},
     # The local model tier is off until the user turns it on in their environment. `enabled`, `endpoint` and
     # `allow_cleartext` are validated here but never used from a repository: shit/local_model.py `resolve`
@@ -384,7 +407,7 @@ DEFAULTS = {
         "enabled": False,
         "mode": "warn",
         "max_chars": 400,
-        "local_commands": ["ollama"],
+        "local_commands": ["ollama", "llm-local"],
         "marker": "local-llm",
         "allowed_reasons": [
             "code",
@@ -484,7 +507,39 @@ def _normalized_relative_path(value):
     return "/".join(part for part in value.split("/") if part and part != ".") or "."
 
 
+def _overflow_value(key, value):
+    if key == "enabled":
+        valid = type(value) is bool
+    elif key in ("prepaid_only", "require_approval"):
+        valid = value is True
+    elif key == "allowed_sensitivity":
+        valid = (
+            type(value) is list
+            and len(value) <= len(OVERFLOW_SENSITIVITY)
+            and all(item in OVERFLOW_SENSITIVITY for item in value)
+            and len(set(value)) == len(value)
+        )
+    else:
+        low, high = OVERFLOW_LIMITS[key]
+        valid = type(value) is int and low <= value <= high
+    if not valid:
+        raise rejected("overflow: invalid setting")
+    return value
+
+
+def overflow_settings(section):
+    """Apply the same strict checks to a standalone project section."""
+    if not isinstance(section, Mapping) or set(section) - OVERFLOW_DEFAULTS.keys():
+        raise rejected("overflow: invalid section")
+    return {
+        key: _overflow_value(key, section.get(key, default))
+        for key, default in OVERFLOW_DEFAULTS.items()
+    }
+
+
 def _check_value(kind, value):
+    if kind.startswith("overflow_"):
+        return _overflow_value(kind.removeprefix("overflow_"), value)
     if kind in (
         "gate_files",
         "grammar_interpreters",

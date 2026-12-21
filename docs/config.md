@@ -246,6 +246,22 @@ Optional `[context_rot.schema]` configures JSONL transcript extraction for alter
 | `compaction_subtypes` | `["compact_boundary"]` (when `compaction_subtype_path` is non-empty) or `[]` | Subtype labels required when `compaction_subtype_path` is non-empty; must be empty when `compaction_subtype_path` is `""`. |
 | `timestamp_path` | `"timestamp"` | Optional dotted path to a timezone-aware ISO-8601 or Unix (seconds or milliseconds) timestamp used to derive `elapsed_minutes`. |
 
+## `[overflow]`
+
+Optional prepaid chat-completion overflow policy; see [Optional overflow provider](overflow.md). Off by default. Operator grants (`SHIT_OVERFLOW_*` environment variables) are required alongside this table and can only narrow limits.
+
+| Key | Default | Effect |
+|---|---|---|
+| `enabled` | `false` | Project opt-in; operator must also set `SHIT_OVERFLOW_ENABLED=1`. |
+| `allowed_sensitivity` | `["public"]` | Allowed prompt sensitivity labels. Only `public` is accepted; any other label fails validation. |
+| `require_approval` | `true` | Must remain `true`; every call requires an explicit approval verifier returning `True`. |
+| `prepaid_only` | `true` | Must remain `true`; every call requires atomic prepaid budget reservation. |
+| `max_request_cost_microunits` | `0` | Maximum cost per request in integer microunits (`0` to `2^63 - 1`); the lower of project and operator caps applies. |
+| `max_prompt_bytes` | `16384` | Maximum UTF-8 prompt size in bytes (`1` to `1048576`). |
+| `max_response_bytes` | `262144` | Maximum response body size in bytes (`1` to `1048576`). |
+| `max_output_tokens` | `1024` | Maximum completion output tokens (`1` to `65536`). |
+| `timeout_seconds` | `15` | Per-request wall-clock deadline in seconds (`1` to `300`). |
+
 ## `[text_guard]`
 
 Optional hook for long issue and pull request text; see [text-guard.md](text-guard.md). Off by default.
@@ -255,9 +271,9 @@ Optional hook for long issue and pull request text; see [text-guard.md](text-gua
 | `enabled` | `false` | Enable the guard. |
 | `mode` | `"warn"` | `warn` reports and allows; `block` denies. |
 | `max_chars` | `400` | A body longer than this needs evidence. Integer from 1 to 1000000. |
-| `local_commands` | `["ollama"]` | Command names whose run earlier in the turn counts as evidence: 1 to 16 names of letters, digits, `.`, `_` and `-`. |
+| `local_commands` | `["ollama", "llm-local"]` | Command names whose run earlier in the turn counts as evidence: 1 to 16 names of letters, digits, `.`, `_` and `-`. |
 | `marker` | `"local-llm"` | The word before `: n/a` in the opt-out line. A lowercase word of letters, digits and `-`. |
-| `allowed_reasons` | `code`, `implementation`, `state-change`, `security`, `credentials`, `verbatim` | Words the opt-out reason must contain: 1 to 32 lowercase words; `-` matches a space. |
+| `allowed_reasons` | `code`, `implementation`, `state-change`, `security`, `credentials`, `verbatim` | The opt-out reason must begin with one of these categories. Configure 1 to 32 lowercase words. A hyphen also matches a space. |
 | `log_path` | `.shit/text-guard.jsonl` | Confined decision log path (counts and labels only). |
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; the decision continues. |
 

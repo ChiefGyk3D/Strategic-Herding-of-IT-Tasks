@@ -1,7 +1,7 @@
 """CLI entry point for `shit pool-guard` (issue #351).
 
     shit pool-guard --config FILE [--snapshot PATH] [--highwater PATH]
-        [--hook | --target-pool NAME [--task-class CLASS] | --status] [--json]
+        [--hook [--host-client CLIENT] | --target-pool NAME [--task-class CLASS] | --status] [--json]
 
 Exit 0 means allow (or `--status` printed cleanly); exit 2 means deny or any error, including `--help`
 in every mode, so a launcher or hook that treats exit 0 as allow cannot be bypassed by `--help`.
@@ -30,7 +30,8 @@ def _build_parser():
         add_help=False,
         allow_abbrev=False,
         description=(
-            "Deny work aimed at a quota pool that is much hotter than the coolest eligible worker pool. "
+            "Check quota spread or use primary_pool and ordered spillover_pools for pace routing. "
+            "Pace routing defaults to primary_pace_limit=1.0 and window_seconds=604800. "
             "Exits 0 on allow and 2 on deny (fail closed, including --help)."
         ),
     )
@@ -61,6 +62,12 @@ def _build_parser():
         help="read one PreToolUse event from standard input",
     )
     parser.add_argument(
+        "--host-client",
+        action="append",
+        metavar="CLIENT",
+        help="identify the client running --hook from the trusted hook command",
+    )
+    parser.add_argument(
         "--target-pool",
         default=None,
         help="check whether the named pool may receive new work",
@@ -73,7 +80,7 @@ def _build_parser():
     parser.add_argument(
         "--status",
         action="store_true",
-        help="print each configured pool's trusted usage",
+        help="print trusted usage and configured readiness",
     )
     parser.add_argument(
         "--json",
@@ -160,7 +167,8 @@ def _status(policy, usage, now, *, as_json: bool, out) -> int:
                 weekly="unknown" if weekly is None else f"{weekly:.1f}%",
                 short="unknown" if short is None else f"{short:.1f}%",
                 state=row["state"],
-            ),
+            )
+            + (f" readiness={row['readiness']}" if "readiness" in row else ""),
             file=out,
         )
     return pool_guard.ALLOW_EXIT
@@ -192,6 +200,10 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None, stdin=None, now=None)
             sum(1 for flag in chosen if flag) != 1
             or (args.task_class is not None and args.target_pool is None)
             or (args.hook and args.json)
+            or (
+                args.host_client is not None
+                and (not args.hook or len(args.host_client) != 1)
+            )
             or (args.highwater is not None and not args.highwater.strip())
         ):
             return _deny(
@@ -207,6 +219,11 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None, stdin=None, now=None)
 
         if args.hook:
             try:
+                host_client = (
+                    pool_guard.normalize_host_client(args.host_client[0])
+                    if args.host_client is not None
+                    else None
+                )
                 event = _read_event(inp)
             except pool_guard.EventError as exc:
                 return _deny(
@@ -223,7 +240,9 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None, stdin=None, now=None)
             highwater_path=args.highwater,
         )
         if args.hook:
-            result = pool_guard.evaluate_pool_event(event, policy, usage, now=stamp)
+            result = pool_guard.evaluate_pool_event(
+                event, policy, usage, now=stamp, host_client=host_client
+            )
             return _emit(result, as_json=False, out=out, err=err)
         if args.status:
             return _status(policy, usage, stamp, as_json=wants_json, out=out)
