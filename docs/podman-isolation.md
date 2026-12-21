@@ -55,8 +55,9 @@ is opened relative to a directory descriptor with no symlink following.
 Shared writable parents are refused except for system-owned sticky directories
 and group writes by a verified user-private group. The filesystem root, the
 user's home, parent traversal, commas, and double quotes are refused.
-The launcher refuses hardlinked regular files and rechecks the directory
-identity before launch. Read the [worktree mount boundary](podman.md)
+The launcher refuses hardlinked regular files and special entries (such as
+FIFOs, Unix sockets, and device nodes), and rechecks the directory identity
+before launch. Read the [worktree mount boundary](podman.md)
 before sharing a worker account. Keep secrets, host sockets, and sensitive files out of the checkout.
 
 ## Mandatory controls

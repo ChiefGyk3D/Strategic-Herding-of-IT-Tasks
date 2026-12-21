@@ -19,11 +19,13 @@ or its parent directories during validation and launch.
 The launcher records the device and inode of the open worktree directory.
 It scans the tree at configuration time and again when building the command.
 Each scan counts up to 100,000 entries across all directories, including
-symlinks. It opens child directories relative to their parents with
-`O_NOFOLLOW` and skips symlink targets. An incomplete scan, an entry over
-the limit, or a regular file with multiple hardlinks stops the run. This
-also excludes hardlinks entirely within the checkout because the link count
-does not identify where the other names are.
+symlinks. It allows only single-link regular files, directories, and symlinks
+(opening child directories relative to their parents with `O_NOFOLLOW` and
+skipping symlink targets). An incomplete scan, an entry over the limit, a
+regular file with multiple hardlinks, or any special entry (such as a FIFO,
+Unix socket, or device node) stops the run. This also excludes hardlinks
+entirely within the checkout because the link count does not identify where
+the other names are.
 
 Immediately before starting `podman run`, the launcher reopens the path
 component by component and compares the directory descriptor's device and

@@ -119,9 +119,11 @@ def _scan_worktree(fd: int, remaining: int) -> int:
                 raise PodmanError("unsafe worktree")
             remaining -= 1
             info = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
-                raise PodmanError("unsafe worktree")
-            if stat.S_ISDIR(info.st_mode):
+            mode = info.st_mode
+            if stat.S_ISREG(mode):
+                if info.st_nlink > 1:
+                    raise PodmanError("unsafe worktree")
+            elif stat.S_ISDIR(mode):
                 child = os.open(
                     entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
                 )
@@ -129,6 +131,8 @@ def _scan_worktree(fd: int, remaining: int) -> int:
                     remaining = _scan_worktree(child, remaining)
                 finally:
                     os.close(child)
+            elif not stat.S_ISLNK(mode):
+                raise PodmanError("unsafe worktree")
     return remaining
 
 

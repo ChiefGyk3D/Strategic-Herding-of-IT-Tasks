@@ -4,8 +4,10 @@ import io
 import json
 import os
 import signal
+import socket
 import stat
 import subprocess
+import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
@@ -234,6 +236,52 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(PodmanError, "^unsafe worktree$"):
                 build_command(cfg, ["build"])
 
+    def test_special_filesystem_entries_refused(self):
+        nested = self.tree / "nested"
+        nested.mkdir()
+        cfg = self.config()
+
+        fifo = nested / "pipe"
+        os.mkfifo(fifo)
+        try:
+            with self.assertRaisesRegex(PodmanError, "^unsafe worktree$"):
+                self.config()
+            with self.assertRaisesRegex(PodmanError, "^unsafe worktree$"):
+                build_command(cfg, ["build"])
+        finally:
+            fifo.unlink()
+
+        sock_path = nested / "sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+            sock.bind(str(sock_path))
+            try:
+                with self.assertRaisesRegex(PodmanError, "^unsafe worktree$"):
+                    self.config()
+                with self.assertRaisesRegex(PodmanError, "^unsafe worktree$"):
+                    build_command(cfg, ["build"])
+            finally:
+                sock_path.unlink()
+
+        probe = nested / "entry"
+        probe.touch()
+        real_stat = podman.os.stat
+        for fake_mode in (stat.S_IFCHR | 0o600, stat.S_IFBLK | 0o600, 0):
+
+            def special_stat(path, *args, fake_mode=fake_mode, **kwargs):
+                info = real_stat(path, *args, **kwargs)
+                if path == "entry":
+                    return SimpleNamespace(st_mode=fake_mode, st_nlink=1)
+                return info
+
+            with (
+                self.subTest(fake_mode=oct(fake_mode)),
+                patch("shit.podman.os.stat", side_effect=special_stat),
+            ):
+                with self.assertRaisesRegex(PodmanError, "^unsafe worktree$"):
+                    self.config()
+                with self.assertRaisesRegex(PodmanError, "^unsafe worktree$"):
+                    build_command(cfg, ["build"])
+
     def test_replacement_before_command_build_is_refused(self):
         tree = self.tree / "checkout"
         tree.mkdir(mode=0o700)
@@ -450,13 +498,26 @@ class BinaryTests(unittest.TestCase):
                     podman_run._podman_binary()
 
 
+_REAL_FLAGS = sys.flags
+
+
+class _FlagsProxy:
+    """Override only sys.flags.isolated while keeping every interpreter flag."""
+
+    def __init__(self, *, isolated: int):
+        self.isolated = isolated
+
+    def __getattr__(self, name: str):
+        return getattr(_REAL_FLAGS, name)
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ))
         for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME"):
             os.environ.pop(key, None)
         self.enterContext(
-            patch.object(podman_run.sys, "flags", SimpleNamespace(isolated=1))
+            patch.object(podman_run.sys, "flags", _FlagsProxy(isolated=1))
         )
         self.binary = self.enterContext(
             patch.object(podman_run, "_podman_binary", return_value="/usr/bin/podman")
@@ -481,8 +542,26 @@ class CliTests(unittest.TestCase):
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.err = self.enterContext(redirect_stderr(io.StringIO()))
 
+    def test_patched_flags_preserve_interpreter_attributes(self):
+        for isolated in (1, 0):
+            with (
+                self.subTest(isolated=isolated),
+                patch.object(podman_run.sys, "flags", _FlagsProxy(isolated=isolated)),
+            ):
+                self.assertEqual(podman_run.sys.flags.isolated, isolated)
+                self.assertEqual(
+                    podman_run.sys.flags.ignore_environment,
+                    _REAL_FLAGS.ignore_environment,
+                )
+                for attr in dir(_REAL_FLAGS):
+                    if attr.startswith("_") or attr == "isolated":
+                        continue
+                    expected = getattr(_REAL_FLAGS, attr)
+                    if not callable(expected):
+                        self.assertEqual(getattr(podman_run.sys.flags, attr), expected)
+
     def test_unisolated_main_refused_without_python_env_vars(self):
-        with patch.object(podman_run.sys, "flags", SimpleNamespace(isolated=0)):
+        with patch.object(podman_run.sys, "flags", _FlagsProxy(isolated=0)):
             self.assertEqual(podman_run.main(["--check"]), 2)
         self.assertIn("python3 -I", self.err.getvalue())
         self.popen.assert_not_called()
@@ -492,7 +571,7 @@ class CliTests(unittest.TestCase):
             with (
                 self.subTest(key=key),
                 patch.dict(os.environ, {key: "/attacker/bin"}),
-                patch.object(podman_run.sys, "flags", SimpleNamespace(isolated=0)),
+                patch.object(podman_run.sys, "flags", _FlagsProxy(isolated=0)),
             ):
                 self.assertEqual(podman_run.main(["--check"]), 2)
                 self.assertIn("python3 -I", self.err.getvalue())
@@ -501,7 +580,7 @@ class CliTests(unittest.TestCase):
     def test_isolated_check_ignores_python_environment(self):
         with (
             patch.dict(os.environ, PYTHONPATH="/attacker/bin"),
-            patch.object(podman_run.sys, "flags", SimpleNamespace(isolated=1)),
+            patch.object(podman_run.sys, "flags", _FlagsProxy(isolated=1)),
         ):
             self.assertEqual(podman_run.main(["--check"]), 0)
         self.assertNotIn("PYTHONPATH", self.popen.call_args.kwargs["env"])
