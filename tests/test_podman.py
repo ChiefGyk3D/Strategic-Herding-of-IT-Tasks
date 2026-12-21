@@ -3,6 +3,7 @@
 import io
 import json
 import subprocess
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
@@ -291,11 +292,12 @@ class ClientTests(unittest.TestCase):
 
 
 class _FakeProc:
-    def __init__(self, returncode=0, stdout=b"", *, wait_exc=None):
-        self.returncode = returncode
+    def __init__(self, returncode=0, stdout=b""):
+        self.returncode = None
+        self._exit_status = returncode
+        self._waitpid_lock = threading.Lock()
         self.pid = 424242
         self.args = ["podman"]
-        self._wait_exc = wait_exc
         self.stdout = None
         if stdout is not None:
             buf = TemporaryFile()  # noqa: SIM115 - closed by _check finally block
@@ -303,15 +305,9 @@ class _FakeProc:
             buf.seek(0)
             self.stdout = buf
 
-    def poll(self):
-        return self.returncode
-
     def wait(self, timeout=None):
         self.last_timeout = timeout
-        if self._wait_exc is not None:
-            exc = self._wait_exc
-            self._wait_exc = None
-            raise exc
+        self.returncode = self._exit_status
         return self.returncode
 
 
@@ -332,6 +328,11 @@ class CliTests(unittest.TestCase):
                 return check(env)
 
         self.enterContext(patch.object(podman_run, "_check", probe))
+        # waitid observes an exited child. Only wait() collects its status.
+        self.enterContext(patch("os.waitid", return_value=object()))
+        self.wait_unreaped = self.enterContext(
+            patch.object(podman_run, "wait_unreaped", wraps=podman_run.wait_unreaped)
+        )
         self.killpg = self.enterContext(patch("os.killpg"))
         self.popen = self.enterContext(patch("subprocess.Popen"))
         self.popen.side_effect = lambda *a, **kw: _FakeProc(0, INFO.encode())
@@ -366,12 +367,12 @@ class CliTests(unittest.TestCase):
         self.popen.assert_not_called()
 
     def test_info_timeout(self):
-        self.popen.side_effect = lambda *a, **kw: _FakeProc(
-            0, b"", wait_exc=subprocess.TimeoutExpired("podman", 10)
-        )
+        self.wait_unreaped.side_effect = TimeoutError
         self.assertEqual(podman_run.main(["--check", "--json"]), 2)
-        self.assertIs(json.loads(self.out.getvalue())["ready"], False)
-        self.killpg.assert_called()
+        result = json.loads(self.out.getvalue())
+        self.assertIs(result["ready"], False)
+        self.assertEqual(result["error"], "Podman info timed out")
+        self.killpg.assert_called_once()
 
     def test_info_oversized_refusal(self):
         big = b"x" * (1024 * 1024 + 64)
@@ -413,9 +414,8 @@ class CliTests(unittest.TestCase):
 
     def test_run_timeout_and_options(self):
         tree = self.enterContext(TemporaryDirectory())
-        run_proc = _FakeProc(
-            0, None, wait_exc=subprocess.TimeoutExpired("private-value", 6)
-        )
+        run_proc = _FakeProc(0, None)
+        self.wait_unreaped.side_effect = [None, TimeoutError("private-value")]
         self.popen.side_effect = [_FakeProc(0, INFO.encode()), run_proc]
         args = [
             "--image",
@@ -442,8 +442,10 @@ class CliTests(unittest.TestCase):
             "build",
         ]
         self.assertEqual(podman_run.main(args), 124)
-        self.assertEqual(run_proc.last_timeout, 5)
-        self.killpg.assert_called()
+        self.wait_unreaped.assert_called_with(run_proc, 6)
+        self.assertGreater(run_proc.last_timeout, 0)
+        self.assertLessEqual(run_proc.last_timeout, 5)
+        self.assertEqual(self.killpg.call_count, 2)
         call = self.popen.call_args
         self.assertIs(call.kwargs["start_new_session"], True)
         for arg in (
