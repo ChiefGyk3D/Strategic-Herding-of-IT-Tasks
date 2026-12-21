@@ -9,7 +9,7 @@ import stat
 import sys
 import threading
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import zip_longest
@@ -441,18 +441,40 @@ def verify(root: Path, zone):
 def _atomic(directory, name):
     temp = f".{name}.{time.time_ns()}.tmp"
     fd = os.open(temp, _CREATE, 0o600, dir_fd=directory)
+    temp_intact = True
     try:
         yield fd
         os.fsync(fd)
         _exists(directory, name)
-        os.rename(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
-        _published()
+        renamed = False
+        notified = False
+        try:
+            os.rename(temp, name, src_dir_fd=directory, dst_dir_fd=directory)
+            renamed = True
+            temp_intact = False
+            _published()
+            notified = True
+        except BaseException as exc:
+            # Only a confirmed intact temp file rules out publication after rename.
+            temp_intact = False
+            if not renamed:
+                with suppress(BaseException):
+                    temp_info = os.stat(temp, dir_fd=directory, follow_symlinks=False)
+                    temp_intact = _same_file(temp_info, os.fstat(fd))
+            if not temp_intact:
+                if not notified:
+                    _published()
+                raise MemIntegrityError(
+                    "cannot confirm atomic file replacement"
+                ) from exc
+            raise
     finally:
         os.close(fd)
-        try:
-            os.unlink(temp, dir_fd=directory)
-        except FileNotFoundError:
-            pass
+        if temp_intact:
+            try:
+                os.unlink(temp, dir_fd=directory)
+            except FileNotFoundError:
+                pass
 
 
 def _write_checkpoint(directory, zone, record):

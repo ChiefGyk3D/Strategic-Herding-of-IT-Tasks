@@ -1009,3 +1009,98 @@ finally:
                 "issue/12",
             )
         self.assertFalse((self.root / "fresh-rolled-back.db").exists())
+
+    def test_atomic_post_rename_interrupt_marks_publication_for_backup_and_checkpoint(
+        self,
+    ):
+        self.add()
+        real_published = mem._published
+        real_rename = os.rename
+        warning = (
+            "change published, output or durability uncertain. Please do not retry."
+        )
+
+        # 1) Backup interrupted after os.rename returns, before _published() finishes.
+        interrupted = False
+
+        def interrupt_first_published():
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                raise KeyboardInterrupt("injected failure")
+            real_published()
+
+        with patch.object(mem, "_published", side_effect=interrupt_first_published):
+            try:
+                output = self.command(
+                    "backup",
+                    "--zone",
+                    "alpha",
+                    str(self.dest),
+                    expected=3,
+                    warning=warning,
+                )
+            except KeyboardInterrupt:
+                self.fail("interrupt escaped after backup replaced destination")
+        self.assertEqual(output, "")
+        self.assertEqual(mem.verify(self.dest, "alpha")["entry_count"], 1)
+
+        # 2) Backup interrupted after os.rename moves the file, before returning.
+        dest_ambiguous = self.base / "backup-ambiguous"
+
+        def rename_then_interrupt(*args, **kwargs):
+            real_rename(*args, **kwargs)
+            raise KeyboardInterrupt("injected failure")
+
+        with patch.object(os, "rename", side_effect=rename_then_interrupt):
+            try:
+                output = self.command(
+                    "backup",
+                    "--zone",
+                    "alpha",
+                    str(dest_ambiguous),
+                    expected=3,
+                    warning=warning,
+                )
+            except KeyboardInterrupt:
+                self.fail("interrupt escaped after ambiguous backup rename")
+        self.assertEqual(output, "")
+        self.assertEqual(mem.verify(dest_ambiguous, "alpha")["entry_count"], 1)
+
+        # 3) Direct Python API fails closed with MemIntegrityError on post-rename interrupt.
+        dest_api = self.base / "backup-api"
+        with (
+            patch.object(os, "rename", side_effect=rename_then_interrupt),
+            self.assertRaises(mem.MemIntegrityError),
+        ):
+            mem.backup(self.root, "alpha", dest_api)
+        self.assertEqual(mem.verify(dest_api, "alpha")["entry_count"], 1)
+
+        # 4) Pre-rename interrupt propagates and removes the temp file without publishing.
+        dest_before = self.base / "backup-before"
+
+        def interrupt_before_rename(*args, **kwargs):
+            raise KeyboardInterrupt("injected failure")
+
+        with (
+            patch.object(os, "rename", side_effect=interrupt_before_rename),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.command("backup", "--zone", "alpha", str(dest_before))
+        self.assertEqual(list(dest_before.iterdir()), [])
+
+        # 5) Checkpoint interrupted after os.rename publishes the checkpoint file.
+        with patch.object(os, "rename", side_effect=rename_then_interrupt):
+            try:
+                output = self.command(
+                    "checkpoint",
+                    "--zone",
+                    "alpha",
+                    expected=3,
+                    warning=warning,
+                )
+            except KeyboardInterrupt:
+                self.fail("interrupt escaped after checkpoint published file")
+        self.assertEqual(output, "")
+        self.assertTrue(self.anchor.exists())
+        self.assertEqual(mem.verify(self.root, "alpha")["entry_count"], 1)
