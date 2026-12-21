@@ -139,12 +139,14 @@ def _regular_fds():
         }
 
 
+def _same_file(first, second):
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
 def _check_zone(directory, name, expected, fd):
     current = os.stat(name, dir_fd=directory, follow_symlinks=False)
     _check_file(current)
-    if not os.path.samestat(expected, current) or not os.path.samestat(
-        current, os.fstat(fd)
-    ):
+    if not _same_file(expected, current) or not _same_file(current, os.fstat(fd)):
         raise MemIntegrityError("memory database identity changed")
 
 
@@ -153,14 +155,14 @@ def _database_fd(directory, name, existing, new, expected):
     opened = current - existing
     # Creating the schema in memory_connection also opens a rollback journal.
     if new and (journal := _file_info(directory, name + "-journal")) is not None:
-        opened = {fd for fd in opened if not os.path.samestat(journal, os.fstat(fd))}
+        opened = {fd for fd in opened if not _same_file(journal, os.fstat(fd))}
     if not new and not opened:
         # SQLite can reuse a deferred-close descriptor while a second connection
         # holds POSIX locks. Require both data descriptors on the pinned inode.
         matching = [
             fd
             for fd in current
-            if os.path.samestat(expected, os.fstat(fd))
+            if _same_file(expected, os.fstat(fd))
             and not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH
         ]
         if len(matching) >= 2:

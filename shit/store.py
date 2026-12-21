@@ -4935,8 +4935,7 @@ class MemIntegrityError(ValueError):
     """A memory database or its checkpoint could not be verified."""
 
 
-def _check_memory_journal(conn):
-    mode = conn.execute("PRAGMA journal_mode").fetchone()
+def _validate_memory_journal_mode(mode):
     if not mode or mode[0] not in ("delete", "truncate", "persist"):
         raise MemIntegrityError("memory journal mode unavailable")
 
@@ -4950,7 +4949,9 @@ def memory_connection(fd, *, write=False, create=False, on_commit=None):
         ) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA temp_store=MEMORY")
-            _check_memory_journal(conn)
+            _validate_memory_journal_mode(
+                conn.execute("PRAGMA journal_mode").fetchone()
+            )
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             else:
@@ -4958,7 +4959,9 @@ def memory_connection(fd, *, write=False, create=False, on_commit=None):
                 # A deferred BEGIN alone does not acquire a read snapshot.
                 conn.execute("PRAGMA schema_version").fetchone()
             # The mode could have changed before we acquired the lock.
-            _check_memory_journal(conn)
+            _validate_memory_journal_mode(
+                conn.execute("PRAGMA journal_mode").fetchone()
+            )
             if create:
                 conn.execute(
                     """CREATE TABLE entries (
