@@ -938,6 +938,10 @@ _EMPTY_TABLE_SENTINEL_RE = re.compile(
     r"^(?:None|No\s+(?:open\s+)?findings)\.?$",
     re.IGNORECASE,
 )
+_STANDALONE_NO_FINDINGS_RE = re.compile(
+    r"^No\s+(?:open\s+)?findings\.?$",
+    re.IGNORECASE,
+)
 _EMPTY_ROW_SENTINEL_CELLS = frozenset(
     {
         "none",
@@ -950,11 +954,6 @@ _EMPTY_ROW_SENTINEL_CELLS = frozenset(
 )
 _EMPTY_ROW_ALLOWED_CELLS = _EMPTY_ROW_SENTINEL_CELLS | frozenset(
     {"", "-", "--", "---", "n/a"}
-)
-_CLEAN_SUMMARY_RE = re.compile(
-    r"^(?:(?:open\s+findings?\s*:\s*)?(?:no|zero|0)\s+(?:open\s+)?(?:(?:critical|high|medium|low)(?:\s*(?:,|or|and)\s*(?:(?:no|zero|0)\s+)?(?:critical|high|medium|low))*\s+)?(?:findings?|issues?)?\.?|"
-    r"open_(?:critical|high|medium|low)\s*[:=]\s*0(?:\s*,\s*open_(?:critical|high|medium|low)\s*[:=]\s*0)*\.?)$",
-    re.IGNORECASE,
 )
 
 
@@ -1150,16 +1149,20 @@ def validate_review_artifact(
             table_closed = True
             continue
         if (
-            not table_separated
+            expected_stop_rule == "S1"
+            and not table_separated
             and table_header_cols is None
+            and not clean_summary_seen
             and not metadata_footer_seen
-            and _CLEAN_SUMMARY_RE.fullmatch(line)
+            and _STANDALONE_NO_FINDINGS_RE.fullmatch(line)
         ):
             clean_summary_seen = True
             continue
         raise ValueError(
             "artifact permits only structural metadata, findings table, and exact empty-table sentinel"
         )
+    if not table_separated and not clean_summary_seen:
+        raise ValueError("artifact missing findings table or zero-finding summary")
     if bound_commit is None or bound_tree is None:
         raise ValueError("missing commit or tree binding in artifact")
     if stop_rule is None or stop_rule != expected_stop_rule:

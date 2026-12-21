@@ -1359,6 +1359,30 @@ class ReviewGateTests(unittest.TestCase):
                 "S1",
                 f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNone\n{s1_footer}",
             ),
+            # Partial-severity summary without a table (R2-1)
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nOpen findings: 0 High\n{s1_footer}",
+            ),
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNo High findings.\n{s1_footer}",
+            ),
+            # Missing both findings table and standalone zero-finding summary (R2-1)
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n{s1_footer}",
+            ),
+            # Duplicate standalone zero-finding summary
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNo findings.\nNo findings.\n{s1_footer}",
+            ),
+            # Tableless summary is refused for S2
+            (
+                "S2",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNo findings.\n{s2_footer}",
+            ),
             # Duplicate sentinel or placeholder row
             ("S1", header + "None\nNone\n" + s1_footer),
             (
