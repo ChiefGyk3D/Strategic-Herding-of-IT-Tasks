@@ -1796,6 +1796,9 @@ OS_ALLOWED_ATTRS = frozenset(
         "fspath",
         "fstat",
         "fsync",
+        # Preserve the input descriptor's blocking mode around bounded Stop reads.
+        "get_blocking",
+        "set_blocking",
         "getcwd",
         "geteuid",
         "getuid",

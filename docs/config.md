@@ -213,6 +213,39 @@ Optional advisory hook; see [pace-guard.md](pace-guard.md).
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
 | `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |
 
+## `[context_rot]`
+
+The [context monitor](context-rot.md) advises when to hand off a session or compact its context.
+
+| Key | Default | Effect |
+|---|---|---|
+| `enabled` | `false` | Read Stop events and evaluate both policies. |
+| `warn_first` | `true` | Warn before suggesting an action. |
+| `consecutive_hits` | `2` | Distinct observations required in a row (1 to 100). |
+| `cooldown_seconds` | `900` | Minimum interval between messages per policy (0 to 604800). |
+| `max_scan_bytes` | `1048576` | Transcript tail size in bytes (1 to 8388608). |
+| `scan_timeout_ms` | `100` | Transcript scan budget in milliseconds (1 to 1000). |
+
+`[context_rot.split]` defaults to `signals = ["turns"]` and `[context_rot.compact]` to `signals = ["context_tokens"]`. Each accepts a nonempty list of distinct signals. Default thresholds are `turns` 120, `compactions` 2, `elapsed_minutes` 240, `context_tokens` 120000, `context_percent` 80 and `transcript_bytes` 1048576.
+
+Set `weights` and `thresholds` as lists in signal order or tables keyed by every selected signal. Values must be positive. Weights default to equal shares and must sum to 1. Each signal contributes its weight times the fraction of its threshold reached, capped at its weight. Scores must satisfy `0 <= reset_score < warn_score <= suggest_score <= 1`. Defaults are 0.4, 0.6 and 0.8 respectively.
+
+Optional `[context_rot.schema]` configures JSONL transcript extraction for alternate or custom clients. Dotted field paths accept 1 to 8 `[A-Za-z0-9_-]` segments (up to 128 characters); optional paths may be set to `""` to disable that field lookup.
+
+| Key | Default | Effect |
+|---|---|---|
+| `type_path` | `"type"` | Dotted path to the event type or role string. |
+| `human_types` | `["user"]` | Non-empty list of up to 16 type labels counted as human turns. |
+| `content_path` | `"message.content"` (default schema) or `""` | Optional dotted path to message content for filtering non-human tool results; `""` counts any matching `human_types` row. |
+| `assistant_types` | `["assistant"]` | Non-empty list of up to 16 type labels inspected for token usage. |
+| `usage_path` | `"message.usage"` | Optional dotted path to a usage object on assistant rows. |
+| `context_tokens_path` | `"context_tokens"` | Optional dotted path to an explicit numeric context token count on assistant rows. |
+| `usage_fields` | `["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]` | 1 to 8 unique field names summed inside `usage_path` (the first is required; remaining fields default to 0 when absent). |
+| `compaction_types` | `["system"]` | Non-empty list of up to 16 type labels matching compaction events. |
+| `compaction_subtype_path` | `"subtype"` (when `compaction_types` is default or `compaction_subtypes` is set) or `""` | Optional dotted path to a compaction subtype field. |
+| `compaction_subtypes` | `["compact_boundary"]` (when `compaction_subtype_path` is non-empty) or `[]` | Subtype labels required when `compaction_subtype_path` is non-empty; must be empty when `compaction_subtype_path` is `""`. |
+| `timestamp_path` | `"timestamp"` | Optional dotted path to a timezone-aware ISO-8601 or Unix (seconds or milliseconds) timestamp used to derive `elapsed_minutes`. |
+
 ## `[overflow]`
 
 Optional prepaid chat-completion overflow policy; see [Optional overflow provider](overflow.md). Off by default. Operator grants (`SHIT_OVERFLOW_*` environment variables) are required alongside this table and can only narrow limits.
