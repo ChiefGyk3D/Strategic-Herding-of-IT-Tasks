@@ -97,18 +97,40 @@ def _check_finite(value: object) -> None:
 
 
 def _read_bounded_bytes(path: Path, limit: int = MAX_MODEL_BYTES) -> bytes:
-    """Read at most limit + 1 raw bytes from a regular file without following symlinks."""
-    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
-        raise OSError("bounded file read requires POSIX O_NOFOLLOW and O_NONBLOCK")
-    entry = os.lstat(path)
-    if not stat.S_ISREG(entry.st_mode):
-        raise ValueError("threat model path must be a regular file")
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    fd = os.open(path, flags)
+    """Walk every ancestor component with O_NOFOLLOW and read at most limit + 1 raw bytes from a regular file."""
+    if (
+        not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_NONBLOCK")
+        or not hasattr(os, "O_DIRECTORY")
+    ):
+        raise OSError(
+            "bounded file read requires POSIX O_DIRECTORY, O_NOFOLLOW, and O_NONBLOCK"
+        )
+    if ".." in path.parts or "\0" in str(path):
+        raise ValueError("threat model path must not contain traversal or NUL bytes")
+    abs_path = path.absolute()
+    if len(abs_path.parts) < 2:
+        raise ValueError("threat model path must name a file")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent_fd = os.open(abs_path.anchor, dir_flags)
     try:
-        handle = os.fdopen(fd, "rb")
+        for part in abs_path.parts[1:-1]:
+            child_fd = os.open(part, dir_flags, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = child_fd
+        leaf_name = abs_path.parts[-1]
+        entry = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+        if not stat.S_ISREG(entry.st_mode):
+            raise ValueError("threat model path must be a regular file")
+        file_fd = os.open(
+            leaf_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd
+        )
+    finally:
+        os.close(parent_fd)
+    try:
+        handle = os.fdopen(file_fd, "rb")
     except BaseException:
-        os.close(fd)
+        os.close(file_fd)
         raise
     with handle:
         info = os.fstat(handle.fileno())
@@ -197,6 +219,16 @@ def validate_schema(model: dict[str, Any]) -> list[str]:
             problems.append("diagram missing title")
         if type(diagram.get("id")) is not int:
             problems.append("diagram missing integer id")
+        thumb = diagram.get("thumbnail")
+        if not isinstance(thumb, str) or not thumb.strip():
+            problems.append(
+                f"diagram {diagram.get('title')!r} missing required thumbnail"
+            )
+        diag_version = diagram.get("version")
+        if not isinstance(diag_version, str) or not diag_version.startswith("2."):
+            problems.append(
+                f"diagram {diagram.get('title')!r} version must start with '2.', got {diag_version!r}"
+            )
         cells = diagram.get("cells")
         if not isinstance(cells, list) or not cells:
             problems.append("diagram has no cells")
@@ -381,56 +413,71 @@ def _overlap(
 
 
 def layout_problems(model: dict[str, Any], margin: int = 20) -> list[str]:
-    """Every node sits inside one boundary with margin, nothing overlaps, flows are orthogonal and clear of nodes."""
-    cells = model["detail"]["diagrams"][0]["cells"]
-    by_id = {c["id"]: c for c in cells}
-    nodes = [c for c in cells if c["shape"] in NODE_SHAPES]
-    boundaries = [c for c in cells if c["shape"] == "trust-boundary-box"]
+    """Every node in every diagram sits inside one boundary with margin, nothing overlaps, flows are orthogonal and clear of nodes."""
+    diagrams = model["detail"]["diagrams"]
+    if not diagrams:
+        return ["no diagrams collected"]
     problems: list[str] = []
-    if not nodes or not boundaries:
-        return ["no nodes or no boundaries collected"]
-    for node in nodes:
-        nb = _box(node)
-        touched = [b["id"] for b in boundaries if _overlap(nb, _box(b))]
-        inside = [
-            b["id"]
-            for b in boundaries
-            if _box(b)[0] + margin <= nb[0]
-            and _box(b)[1] + margin <= nb[1]
-            and nb[2] <= _box(b)[2] - margin
-            and nb[3] <= _box(b)[3] - margin
-        ]
-        if len(touched) != 1:
-            problems.append(f"{node['id']} touches boundaries {touched}")
-        elif touched != inside:
-            problems.append(
-                f"{node['id']} is not inside {touched} with margin {margin}"
+    for diag_idx, diagram in enumerate(diagrams):
+        prefix = f"diagram[{diag_idx}]"
+        cells = diagram["cells"]
+        by_id = {c["id"]: c for c in cells}
+        nodes = [c for c in cells if c["shape"] in NODE_SHAPES]
+        boundaries = [c for c in cells if c["shape"] == "trust-boundary-box"]
+        if not nodes or not boundaries:
+            problems.append(f"{prefix}: no nodes or no boundaries collected")
+            continue
+        for node in nodes:
+            nb = _box(node)
+            touched = [b["id"] for b in boundaries if _overlap(nb, _box(b))]
+            inside = [
+                b["id"]
+                for b in boundaries
+                if _box(b)[0] + margin <= nb[0]
+                and _box(b)[1] + margin <= nb[1]
+                and nb[2] <= _box(b)[2] - margin
+                and nb[3] <= _box(b)[3] - margin
+            ]
+            if len(touched) != 1:
+                problems.append(f"{prefix}: {node['id']} touches boundaries {touched}")
+            elif touched != inside:
+                problems.append(
+                    f"{prefix}: {node['id']} is not inside {touched} with margin {margin}"
+                )
+        for idx, left in enumerate(nodes):
+            for right in nodes[idx + 1 :]:
+                if _overlap(_box(left), _box(right)):
+                    problems.append(f"{prefix}: {left['id']} overlaps {right['id']}")
+        for idx, left in enumerate(boundaries):
+            for right in boundaries[idx + 1 :]:
+                if _overlap(_box(left), _box(right)):
+                    problems.append(
+                        f"{prefix}: boundary {left['id']} overlaps {right['id']}"
+                    )
+        for flow in (c for c in cells if c["shape"] == "flow"):
+            src, dst = by_id[flow["source"]["cell"]], by_id[flow["target"]["cell"]]
+            pts = (
+                [_anchor(src, flow["source"])]
+                + [(v["x"], v["y"]) for v in flow.get("vertices", [])]
+                + [_anchor(dst, flow["target"])]
             )
-    for idx, left in enumerate(nodes):
-        for right in nodes[idx + 1 :]:
-            if _overlap(_box(left), _box(right)):
-                problems.append(f"{left['id']} overlaps {right['id']}")
-    for idx, left in enumerate(boundaries):
-        for right in boundaries[idx + 1 :]:
-            if _overlap(_box(left), _box(right)):
-                problems.append(f"boundary {left['id']} overlaps {right['id']}")
-    for flow in (c for c in cells if c["shape"] == "flow"):
-        src, dst = by_id[flow["source"]["cell"]], by_id[flow["target"]["cell"]]
-        pts = (
-            [_anchor(src, flow["source"])]
-            + [(v["x"], v["y"]) for v in flow.get("vertices", [])]
-            + [_anchor(dst, flow["target"])]
-        )
-        for p, q in pairwise(pts):
-            if p[0] != q[0] and p[1] != q[1]:
-                problems.append(f"{flow['id']} has slanted leg {p}->{q}")
-            seg = (min(p[0], q[0]), min(p[1], q[1]), max(p[0], q[0]), max(p[1], q[1]))
-            for node in nodes:
-                if node["id"] in (src["id"], dst["id"]):
-                    continue
-                nx0, ny0, nx1, ny1 = _box(node)
-                if seg[0] < nx1 and nx0 < seg[2] and seg[1] < ny1 and ny0 < seg[3]:
-                    problems.append(f"{flow['id']} passes through {node['id']}")
+            for p, q in pairwise(pts):
+                if p[0] != q[0] and p[1] != q[1]:
+                    problems.append(f"{prefix}: {flow['id']} has slanted leg {p}->{q}")
+                seg = (
+                    min(p[0], q[0]),
+                    min(p[1], q[1]),
+                    max(p[0], q[0]),
+                    max(p[1], q[1]),
+                )
+                for node in nodes:
+                    if node["id"] in (src["id"], dst["id"]):
+                        continue
+                    nx0, ny0, nx1, ny1 = _box(node)
+                    if seg[0] < nx1 and nx0 < seg[2] and seg[1] < ny1 and ny0 < seg[3]:
+                        problems.append(
+                            f"{prefix}: {flow['id']} passes through {node['id']}"
+                        )
     return problems
 
 
@@ -502,6 +549,32 @@ class PodmanThreatModelTests(unittest.TestCase):
         )
 
         broken = json.loads(json.dumps(base))
+        broken["detail"]["diagrams"][0].pop("thumbnail", None)
+        self.assertTrue(
+            any("missing required thumbnail" in p for p in validate_schema(broken))
+        )
+
+        broken = json.loads(json.dumps(base))
+        broken["detail"]["diagrams"][0]["version"] = "1.6.0"
+        self.assertTrue(
+            any("version must start with '2.'" in p for p in validate_schema(broken))
+        )
+
+        broken = json.loads(json.dumps(base))
+        second = json.loads(json.dumps(broken["detail"]["diagrams"][0]))
+        second["id"] = 1
+        second["title"] = "Second Diagram"
+        second_nodes = [c for c in second["cells"] if c["shape"] in NODE_SHAPES]
+        second_nodes[0]["position"] = dict(second_nodes[1]["position"])
+        broken["detail"]["diagrams"].append(second)
+        self.assertTrue(
+            any(
+                p.startswith("diagram[1]:") and "overlaps" in p
+                for p in layout_problems(broken)
+            )
+        )
+
+        broken = json.loads(json.dumps(base))
         nodes = [c for c in cells_of(broken) if c["shape"] in NODE_SHAPES]
         nodes[0]["position"] = dict(nodes[1]["position"])
         self.assertTrue(layout_problems(broken))
@@ -537,7 +610,7 @@ class PodmanThreatModelTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             load_model("[]")
         with tempfile.TemporaryDirectory() as tmpdir:
-            tmp = Path(tmpdir)
+            tmp = Path(tmpdir).resolve()
             oversized = tmp / "oversized.json"
             oversized.write_bytes(b" " * (MAX_MODEL_BYTES + 16))
             with self.assertRaises(ShitError) as cm:
@@ -548,6 +621,16 @@ class PodmanThreatModelTests(unittest.TestCase):
             symlink.symlink_to(MODEL)
             with self.assertRaises(ValueError):
                 load_model(path=symlink)
+
+            real_dir = tmp / "real"
+            real_dir.mkdir()
+            (real_dir / "model.json").write_text(
+                '{"version": "2.6.2"}', encoding="utf-8"
+            )
+            parent_link = tmp / "parent-link"
+            parent_link.symlink_to(real_dir, target_is_directory=True)
+            with self.assertRaises(OSError):
+                load_model(path=parent_link / "model.json")
 
             fifo = tmp / "pipe.json"
             os.mkfifo(fifo, 0o600)

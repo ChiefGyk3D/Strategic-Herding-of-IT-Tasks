@@ -9,7 +9,7 @@
 
 ## Scope, method, and limits
 
-**In scope:** Stage 1 rootless Podman policy and standalone launcher (`shit/podman.py`, `scripts/podman_run.py`, `docs/podman-isolation.md`), configurable root-owned system policy resolution (`shit/system_policy.py`), append-only audit chaining (`shit/audit_chain.py`), external host launcher patterns (`tools/shit-launch.py`, `shit/run.py`), and the Stage 2 design for the hardened worker OCI image (Phase 2B), configurable host-side auth and egress proxy (Phase 2C), and opt-in `--backend podman` external launcher wiring (Phase 2D). The core `shit` Python package remains strictly pure-stdlib with zero subprocess or network imports.
+**In scope:** Stage 1 rootless Podman policy and standalone launcher (`shit/podman.py`, `scripts/podman_run.py`, `docs/podman-isolation.md`), configurable root-owned system policy resolution (`shit/system_policy.py`), append-only audit chaining (`shit/audit_chain.py`), external host launcher patterns (`tools/shit-launch.py`, `shit/run.py`), and the Stage 2 design for the hardened worker OCI image (Phase 2B), configurable host-side auth and egress proxy (Phase 2C), and opt-in `--backend podman` external launcher wiring (Phase 2D). The `shit` Python package remains strictly pure-stdlib with zero subprocess imports and zero network imports outside the single registered `http.client` allowance in `shit/local_model.py` (`tests/test_hostile.py` `NetworkDenial`), keeping all Stage 2 policy modules strictly subprocess-free and network-free.
 
 **Out of scope:** Linux kernel zero-day isolation (containers share the host kernel), remote model provider internal security, hardware-key signing ceremony internals, and core SQLite task-store controls (modeled separately in [Threat model](threat-model.md) and [Threat model diagrams](threat-model-diagram.md)).
 
@@ -142,7 +142,7 @@ Ranked 1 (highest priority) through 14 by impact and exploit prerequisites. All 
 - **Prerequisites:** Execution inside a Tier-2 worker container with access to the mounted proxy Unix-domain socket.
 - **Mitigation:**
   - **V.** `shit/podman.py` defaults to `--network=none` and rejects `host`, `bridge`, and `container:*` networking modes.
-  - **P.** Phase 2C host egress proxy enforces strict per-class HTTPS host/method/path allowlists, pins resolved DNS answers and rejects private, loopback, link-local, and CGNAT targets (unless explicitly opted in for an operator-configured local model endpoint), refuses all HTTP 3xx redirects (zero credential carry), caps request/response payload sizes, and appends every allow/deny event to `shit/audit_chain.py`.
+  - **P.** Phase 2C host egress proxy enforces strict per-class HTTPS host/method/path allowlists, unconditionally blocks link-local, cloud-metadata, unspecified, and multicast targets on every endpoint, pins resolved DNS answers to public-only destination IPs (rejecting private LAN, loopback, and CGNAT ranges) on all non-local HTTPS profiles while restricting private/loopback addresses solely to explicitly opted-in local-model profiles, refuses all HTTP 3xx redirects (zero credential carry), caps request/response payload sizes, and appends every allow/deny event to `shit/audit_chain.py`.
 - **Verification:** `tests/test_podman.py` (`test_command_preserves_argument_boundaries`, `test_network_requires_consent_and_supported_mode`) and planned Phase 2C proxy allowlist, DNS-pinning, redirect-refusal, and payload-cap tests.
 - **Residual risk:** Sensitive repository data embedded inside a legitimate prompt to an allowlisted model endpoint cannot be blocked by network policy alone; brief validation and privacy scanning remain the compensating controls.
 
@@ -255,7 +255,7 @@ Ranked 1 (highest priority) through 14 by impact and exploit prerequisites. All 
 - **Prerequisites:** Compromise or malfunction of an allowlisted upstream endpoint or CA trust store.
 - **Mitigation:**
   - **V.** `shit/records.py` and `shit/modelout.py` enforce byte and nesting depth caps, duplicate-key rejection, finite-number checks, and control/bidi character filtering.
-  - **P.** Phase 2C proxy enforces system-store TLS verification with ambient proxy variables disabled, pins validated non-private resolved IPs, refuses all HTTP 3xx redirects, caps streamed response bytes and deadlines, and parses control metadata through strict bounded loaders.
+  - **P.** Phase 2C proxy enforces system-store TLS verification with ambient proxy variables disabled, unconditionally blocks link-local, cloud-metadata, unspecified, and multicast targets, pins resolved DNS answers to public-only destination IPs on non-local HTTPS profiles (restricting private LAN, loopback, and CGNAT targets solely to explicitly opted-in local-model profiles), refuses all HTTP 3xx redirects, caps streamed response bytes and deadlines, and parses control metadata through strict bounded loaders.
 - **Verification:** `tests/test_records.py`, `tests/test_modelout.py`, `tests/test_hostile.py`, and planned Phase 2C hostile-upstream proxy tests.
 - **Residual risk:** Compromise of a trusted system CA or legitimate upstream model vendor sits outside local proxy enforcement.
 

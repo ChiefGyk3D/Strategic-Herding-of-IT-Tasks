@@ -9,7 +9,7 @@
 
 **Goals:**
 1. Run any configured AI worker CLI through external launchers (`scripts/podman_run.py`, `tools/shit-launch.py`, and plans exported by `shit run`) inside an opt-in, rootless Podman container (`--backend podman`) with `--network=none` and zero host secrets inside the container.
-2. Preserve SHIT's core package boundary: the `shit` Python package remains strictly pure-stdlib with zero subprocess or network imports (policy parsing, command construction, system policy loading, and audit-chain recording live in `shit/`; container and socket process execution lives strictly in external scripts under `scripts/` and `tools/`).
+2. Preserve SHIT's core package boundary: the `shit` Python package remains strictly pure-stdlib with zero subprocess imports and zero network imports outside the single registered `http.client` allowance in `shit/local_model.py` (`tests/test_hostile.py` `NetworkDenial`); all Stage 2 policy modules (`shit/podman.py`, `shit/system_policy.py`, `shit/audit_chain.py`, `shit/egress_policy.py`) stay strictly subprocess-free and network-free while container and socket process execution lives in external scripts under `scripts/` and `tools/`.
 3. Mediate every required model or tool API call through a configurable host-side auth and egress proxy listening on a per-run `0600` Unix-domain socket mounted as a single file into the container.
 4. Build and consume a minimal, non-root, digest-pinned worker OCI image verified through an operator-pinned CI container release pipeline with cryptographic signatures, SPDX SBOM, SLSA provenance, vulnerability scanning, and a 7-day dependency cooldown.
 5. Enforce configurable root-owned system policy precedence (`/etc/shit` default via `shit/system_policy.py`), strict worktree boundary scanning, verified container teardown, `shit/audit_chain.py` (`shit audit-chain`) logging, and live end-to-end verification with explicit rollback criteria.
@@ -120,7 +120,7 @@ Every build and publish of the worker image uses an operator-pinned reusable CI 
 
 ### Package boundary and security invariant
 
-To preserve SHIT's strict library invariant (`shit/` never imports `socket`, `http`, `urllib`, or `subprocess`), Phase 2C splits into:
+To preserve SHIT's strict library invariant (`tests/test_hostile.py` `NetworkDenial`: zero subprocess imports anywhere in `shit/`, and zero network imports outside the single registered `http.client` allowance in `shit/local_model.py`), Phase 2C splits into:
 - **Pure-stdlib policy and framing schema (`shit/egress_policy.py`):** closed-schema policy parsing via `shit/system_policy.py`, allowlist matching, header scrubbing rules, and request/response envelope validation.
 - **External host proxy process (`scripts/egress_proxy.py`):** standalone host daemon started per worker run by the external launcher.
 
@@ -198,7 +198,7 @@ Every configured endpoint entry MUST declare:
 
 1. **Inbound scrubbing:** Strip every sensitive or hop-by-hop header from worker requests (`authorization`, `proxy-authorization`, `x-api-key`, `x-goog-api-key`, `cookie`, `host`, `x-forwarded-for`, `x-forwarded-host`, `x-forwarded-proto`, `connection`, `transfer-encoding`, `upgrade`). Only an explicit small allowlist (`content-type`, `accept`) passes through.
 2. **Host-side credential injection:** The proxy resolves the secret value for `auth_profile` from the operator's configured secrets backend (see [Secrets backends](secrets-backends.md)) or a `0600` host credential file at host initialization, injects the required auth header solely onto the outbound TLS request in memory, and never serializes it into logs, exception strings, or worker replies.
-3. **DNS pinning and no redirects:** Before opening TCP/TLS, resolve the allowlisted hostname once, verify the resolved IP is non-private/non-link-local/non-loopback/non-CGNAT (unless the endpoint is an explicitly opted-in local model profile), ignore ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars, verify TLS certificate and SNI against the system trust store, and **refuse all HTTP 3xx redirects** (`allow_redirects=False`) so credentials can never carry to another host.
+3. **DNS pinning and no redirects:** Before opening TCP/TLS, resolve the allowlisted hostname once and unconditionally block link-local, cloud-metadata, unspecified, and multicast targets across all endpoints. For non-local HTTPS profiles, the proxy additionally enforces public-only destination IPs (rejecting private LAN, loopback, and CGNAT ranges), restricting private LAN, loopback, or CGNAT addresses strictly to explicitly opted-in local-model profiles. The proxy ignores ambient `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` env vars, verifies TLS certificate and SNI against the system trust store, and **refuses all HTTP 3xx redirects** (`allow_redirects=False`) so credentials can never carry to another host.
 4. **Closed fail-closed error mapping:** Upstream 4xx/5xx/redirect/timeout/oversize outcomes return fixed coded JSON responses (`allowlist_denied`, `size_limit_exceeded`, `rate_limited`, `upstream_redirect_refused`, `upstream_timeout`, `upstream_http_error`, `proxy_internal_error`). Raw upstream error bodies are never echoed back if they exceed caps or contain secret shapes, and HTTP 429 is returned immediately with zero automatic retry loops.
 
 ### `shit/audit_chain.py` event schema (proxy + launcher)
