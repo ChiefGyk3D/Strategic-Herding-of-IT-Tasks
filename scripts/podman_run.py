@@ -64,22 +64,31 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         print("podman_run: client did not exit", file=sys.stderr)
 
 
-def _read_bounded(proc: subprocess.Popen[bytes], limit: int, timeout_s: float) -> bytes:
-    """Read stdout up to `limit` bytes within `timeout_s`, killing the group on overflow or timeout."""
+def _read_bounded(
+    proc: subprocess.Popen[bytes],
+    limit: int,
+    timeout_s: float,
+    check_signal: Callable[[], None],
+) -> bytes:
+    """Read stdout up to `limit` bytes within `timeout_s`, checking signals."""
     assert proc.stdout is not None
     fd = proc.stdout.fileno()
     os.set_blocking(fd, False)
     deadline = time.monotonic() + timeout_s
     chunks: list[bytes] = []
     total = 0
+
+    def interval() -> float:
+        check_signal()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(proc.args, timeout_s)
+        return min(remaining, 0.1)
+
     with selectors.PollSelector() as sel:
         sel.register(fd, selectors.EVENT_READ)
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                _kill_group(proc)
-                raise subprocess.TimeoutExpired(proc.args, timeout_s)
-            events = sel.select(timeout=min(remaining, 0.25))
+            events = sel.select(timeout=interval())
             if not events:
                 if proc.poll() is not None:
                     break
@@ -92,15 +101,15 @@ def _read_bounded(proc: subprocess.Popen[bytes], limit: int, timeout_s: float) -
                 break
             total += len(chunk)
             if total > limit:
-                _kill_group(proc)
                 raise _CliError("Podman info output exceeded size limit")
             chunks.append(chunk)
-    remaining = max(0.05, deadline - time.monotonic())
-    try:
-        proc.wait(timeout=remaining)
-    except subprocess.TimeoutExpired:
-        _kill_group(proc)
-        raise
+    while True:
+        wait_slice = interval()
+        try:
+            proc.wait(timeout=wait_slice)
+            break
+        except subprocess.TimeoutExpired:
+            continue
     return b"".join(chunks)
 
 
@@ -170,24 +179,50 @@ def _podman_binary() -> str:
     raise _CliError("Podman missing from system directories")
 
 
+@contextlib.contextmanager
+def _defer_signals() -> Iterator[Callable[[], None]]:
+    interrupted = 0
+
+    def remember(signum: int, frame: object) -> None:
+        nonlocal interrupted
+        interrupted = interrupted or signum
+
+    def check_signal() -> None:
+        if interrupted:
+            raise _Interrupted(interrupted)
+
+    with contextlib.ExitStack() as stack:
+        # Never raise inside Popen, file creation, or cleanup.
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.signal(sig, remember)
+            stack.callback(signal.signal, sig, previous)
+        yield check_signal
+
+
 def _check(env: dict[str, str]) -> podman.PodmanStatus:
     if not hasattr(os, "getuid") or os.getuid() == 0 or os.geteuid() == 0:
         raise _CliError("a non-root user is required")
     binary = _podman_binary()
-    proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-        [binary, "info", "--format", "json"],
-        shell=False,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        env=env,
-        start_new_session=True,
-    )
-    try:
-        raw = _read_bounded(proc, _MAX_INFO_BYTES, 10.0)
-    finally:
-        if proc.stdout is not None:
-            proc.stdout.close()
+    with _defer_signals() as check_signal:
+        check_signal()
+        proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
+            [binary, "info", "--format", "json"],
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            raw = _read_bounded(proc, _MAX_INFO_BYTES, 10.0, check_signal)
+            check_signal()
+        except BaseException:
+            _kill_group(proc)
+            raise
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
     if proc.returncode:
         raise _CliError("Podman info failed")
     status = podman.parse_info_json(raw, binary=binary)
@@ -291,21 +326,8 @@ def _remove(binary: str, name: str, env: dict[str, str]) -> None:
 def _run(
     config: podman.PodmanConfig, command: list[str], binary: str, env: dict[str, str]
 ) -> int:
-    interrupted = 0
-
-    def remember(signum, frame):
-        nonlocal interrupted
-        interrupted = interrupted or signum
-
-    def check_signal() -> None:
-        if interrupted:
-            raise _Interrupted(interrupted)
-
     with contextlib.ExitStack() as stack:
-        # Never raise inside Popen, file creation or cleanup.
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            previous = signal.signal(sig, remember)
-            stack.callback(signal.signal, sig, previous)
+        check_signal = stack.enter_context(_defer_signals())
         path = stack.enter_context(_environment_file(config))
         args = podman.build_command(config, command, binary=binary, env_file=path)
         name = args[args.index("--name") + 1]
@@ -337,9 +359,7 @@ def _run(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    if not sys.flags.isolated and any(
-        key in os.environ for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME")
-    ):
+    if not sys.flags.isolated:
         print(_ISOLATION_ERROR, file=sys.stderr)
         return 2
     as_json = False
@@ -362,7 +382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run(config, command, status.binary, env)
     except _Interrupted as exc:
         exit_code = 128 + exc.args[0]
-        reason = "Podman run interrupted"
+        reason = "Podman run interrupted" if running else "Podman info interrupted"
     except _CliError as exc:
         reason = str(exc)
     except podman.PodmanError as exc:

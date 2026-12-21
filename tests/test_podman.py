@@ -455,6 +455,9 @@ class CliTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ))
         for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME"):
             os.environ.pop(key, None)
+        self.enterContext(
+            patch.object(podman_run.sys, "flags", SimpleNamespace(isolated=1))
+        )
         self.binary = self.enterContext(
             patch.object(podman_run, "_podman_binary", return_value="/usr/bin/podman")
         )
@@ -477,6 +480,12 @@ class CliTests(unittest.TestCase):
         self.remove.return_value.returncode = 0
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.err = self.enterContext(redirect_stderr(io.StringIO()))
+
+    def test_unisolated_main_refused_without_python_env_vars(self):
+        with patch.object(podman_run.sys, "flags", SimpleNamespace(isolated=0)):
+            self.assertEqual(podman_run.main(["--check"]), 2)
+        self.assertIn("python3 -I", self.err.getvalue())
+        self.popen.assert_not_called()
 
     def test_unisolated_python_environment_refused_before_probe(self):
         for key in ("PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME"):
@@ -523,12 +532,55 @@ class CliTests(unittest.TestCase):
         self.popen.assert_not_called()
 
     def test_info_timeout(self):
-        self.popen.side_effect = lambda *a, **kw: _FakeProc(
-            0, b"", wait_exc=subprocess.TimeoutExpired("podman", 10)
-        )
-        self.assertEqual(podman_run.main(["--check", "--json"]), 2)
+        proc = _FakeProc(0, b"", wait_exc=subprocess.TimeoutExpired("podman", 10))
+        self.popen.side_effect = [proc]
+        with patch.object(podman_run, "time") as clock:
+            clock.monotonic.return_value = 0
+            original_wait = proc.wait
+
+            def wait(timeout):
+                clock.monotonic.return_value = 11
+                return original_wait(timeout)
+
+            proc.wait = wait
+            self.assertEqual(podman_run.main(["--check", "--json"]), 2)
         self.assertIs(json.loads(self.out.getvalue())["ready"], False)
-        self.killpg.assert_called()
+        self.killpg.assert_called_once_with(424242, signal.SIGKILL)
+        self.assertTrue(proc.stdout.closed)
+
+    def test_info_interrupted_kills_probe_group(self):
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            for extra in ([], ["--json"]):
+                with self.subTest(sig=sig, extra=extra):
+                    self.killpg.reset_mock()
+                    previous = signal.getsignal(sig)
+                    procs = []
+
+                    def launch(*args, sig=sig, procs=procs, **kwargs):
+                        proc = _FakeProc(0, INFO.encode())
+                        procs.append(proc)
+                        signal.raise_signal(sig)
+                        return proc
+
+                    self.popen.side_effect = launch
+                    with (
+                        redirect_stdout(io.StringIO()) as out,
+                        redirect_stderr(io.StringIO()) as err,
+                    ):
+                        self.assertEqual(
+                            podman_run.main(["--check", *extra]), 128 + sig
+                        )
+                    self.killpg.assert_called_once_with(424242, signal.SIGKILL)
+                    self.assertTrue(procs[0].stdout.closed)
+                    self.assertEqual(signal.getsignal(sig), previous)
+                    if extra:
+                        payload = json.loads(out.getvalue())
+                        self.assertEqual(
+                            payload,
+                            {"ready": False, "error": "Podman info interrupted"},
+                        )
+                    else:
+                        self.assertIn("Podman info interrupted", err.getvalue())
 
     def test_info_oversized_refusal(self):
         big = b"x" * (1024 * 1024 + 64)
