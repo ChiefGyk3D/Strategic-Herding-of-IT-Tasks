@@ -197,6 +197,7 @@ def _defer_signals() -> Iterator[Callable[[], None]]:
             previous = signal.signal(sig, remember)
             stack.callback(signal.signal, sig, previous)
         yield check_signal
+    check_signal()
 
 
 def _check(env: dict[str, str]) -> podman.PodmanStatus:

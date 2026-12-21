@@ -582,6 +582,22 @@ class CliTests(unittest.TestCase):
                     else:
                         self.assertIn("Podman info interrupted", err.getvalue())
 
+    def test_info_interrupted_before_handler_restore_does_not_report_ready(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        proc = _FakeProc(0, INFO.encode())
+        real_close = proc.stdout.close
+
+        def close_with_signal():
+            real_close()
+            signal.raise_signal(signal.SIGTERM)
+
+        proc.stdout.close = close_with_signal
+        self.popen.side_effect = [proc]
+        self.assertEqual(podman_run.main(["--check"]), 128 + signal.SIGTERM)
+        self.assertEqual(self.out.getvalue(), "")
+        self.assertIn("Podman info interrupted", self.err.getvalue())
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
     def test_info_oversized_refusal(self):
         big = b"x" * (1024 * 1024 + 64)
         self.popen.side_effect = lambda *a, **kw: _FakeProc(0, big)
