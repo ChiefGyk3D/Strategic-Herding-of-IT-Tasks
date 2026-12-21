@@ -75,9 +75,10 @@ database's permissions and compares its device and inode with the open file
 when connecting and before and after commit. A process with the same user ID
 can replace files between checks. Use separate OS accounts for isolation.
 
-If the directory `fsync` fails after `add`, `checkpoint`, or `backup` publishes
-a change, the command prints this warning to stderr and exits 0 if reporting
-and cleanup succeed.
+If the directory `fsync` (for the zone or backup directory, or any newly
+created parent directory) fails after `add`, `checkpoint`, or `backup`
+publishes a change, the command prints this warning to stderr and exits 0 if
+reporting and cleanup succeed.
 
 > warning: operation succeeded, durability uncertain. Please do not retry.
 

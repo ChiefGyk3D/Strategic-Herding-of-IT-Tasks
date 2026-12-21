@@ -824,3 +824,101 @@ finally:
             mem.verify(self.root, "alpha")
         with self.assertRaises(mem.MemIntegrityError):
             mem.search(self.root, "alpha", "compiler")
+
+    def test_first_add_prepublication_failure_removes_empty_zone_db(self):
+        class FailSchema(sqlite3.Connection):
+            def execute(self, sql, *args):
+                if "CREATE TABLE entries" in sql:
+                    raise sqlite3.OperationalError("disk full")
+                return super().execute(sql, *args)
+
+        connect = partial(sqlite3.connect, factory=FailSchema)
+        with patch.object(sqlite3, "connect", connect):
+            self.command(
+                "add",
+                "--zone",
+                "fresh",
+                "--title",
+                "notes",
+                "--body",
+                "build",
+                "--source-ref",
+                "issue/12",
+                expected=2,
+            )
+        self.assertFalse((self.root / "fresh.db").exists())
+        record = self.add(zone="fresh")
+        self.assertEqual(record["seq"], 1)
+        self.assertEqual(mem.verify(self.root, "fresh")["entry_count"], 1)
+
+    def test_created_parent_directories_are_synced_and_warn_on_failure(self):
+        nested_root = self.base / "new-parent" / "mem-root"
+        nested_dest = self.base / "new-backup-parent" / "mem-dest"
+        synced_inodes = []
+        real_fsync = os.fsync
+
+        def record_fsync(fd):
+            st = os.fstat(fd)
+            synced_inodes.append((st.st_dev, st.st_ino))
+            return real_fsync(fd)
+
+        with patch.object(os, "fsync", side_effect=record_fsync):
+            mem.add(
+                nested_root,
+                "alpha",
+                title="notes",
+                body="build",
+                source_ref="issue/12",
+                tags=["ci"],
+            )
+            mem.backup(nested_root, "alpha", nested_dest)
+
+        for created_dir in (
+            self.base,
+            nested_root.parent,
+            nested_root,
+            nested_dest.parent,
+            nested_dest,
+        ):
+            st = created_dir.stat()
+            self.assertIn((st.st_dev, st.st_ino), synced_inodes)
+
+        fail_dest = self.base / "warn-parent" / "mem-dest"
+        parent_st = self.base.stat()
+
+        def fail_parent_sync(fd):
+            st = os.fstat(fd)
+            if (st.st_dev, st.st_ino) == (parent_st.st_dev, parent_st.st_ino):
+                raise OSError("parent sync failed")
+            return real_fsync(fd)
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.object(os, "fsync", side_effect=fail_parent_sync),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = cli.main(
+                [
+                    "mem",
+                    "backup",
+                    "--root",
+                    str(nested_root),
+                    "--zone",
+                    "alpha",
+                    str(fail_dest),
+                ]
+            )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn(DURABILITY_WARNING, err.getvalue())
+        self.assertEqual(mem.verify(fail_dest, "alpha")["entry_count"], 1)
+
+    def test_verify_detects_extra_fts_row_incrementally(self):
+        self.add()
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute(
+                "INSERT INTO entries_fts(rowid, title, body, source_ref, tags) "
+                "VALUES(2, 'extra', 'body', 'issue/99', '[]')"
+            )
+        with self.assertRaises(mem.MemIntegrityError):
+            mem.verify(self.root, "alpha")
