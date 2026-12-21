@@ -59,7 +59,7 @@ def trusted_git():
     return binary
 
 
-def git(*args):
+def git(*args, optional=False):
     deadline = time.monotonic() + 10
     env = {
         "PATH": "/usr/bin:/bin",
@@ -79,12 +79,69 @@ def git(*args):
     ) as proc:
         try:
             data = bounded(proc.stdout.fileno(), deadline)
-            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+            rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            if rc:
+                if optional and rc > 0:
+                    return b""
                 raise ValueError("Git failed")
             return data
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def worktree_identity():
+    try:
+        head_raw = (
+            git("symbolic-ref", "--short", "HEAD", optional=True)
+            .decode("utf-8")
+            .strip()
+        )
+    except UnicodeDecodeError:
+        head_raw = ""
+    expected_head = head_raw or None
+    try:
+        fetch_lines = (
+            git("remote", "get-url", "--all", "origin", optional=True)
+            .decode("utf-8")
+            .splitlines()
+        )
+        push_lines = (
+            git("remote", "get-url", "--all", "--push", "origin", optional=True)
+            .decode("utf-8")
+            .splitlines()
+        )
+    except UnicodeDecodeError:
+        fetch_lines = push_lines = []
+    fetch_urls = [line.strip() for line in fetch_lines if line.strip()]
+    push_urls = [line.strip() for line in push_lines if line.strip()]
+    expected_repo = None
+    if len(fetch_urls) == 1:
+        try:
+            fetch_repo = gate.parse_remote_repo(fetch_urls[0])
+            if not push_urls or (
+                len(push_urls) == 1
+                and gate.parse_remote_repo(push_urls[0]) == fetch_repo
+            ):
+                expected_repo = fetch_repo
+        except ValueError:
+            expected_repo = None
+    if expected_head is None or expected_repo is None:
+        return None, None
+    return expected_head, expected_repo
+
+
+def resolve_default_base(configured_base):
+    if configured_base is not None:
+        return gate.checked_base(configured_base)
+    origin_head = git("symbolic-ref", "refs/remotes/origin/HEAD", optional=True).strip()
+    if origin_head:
+        if origin_head != b"refs/remotes/origin/main":
+            return None
+        return "main"
+    if git("remote", "get-url", "origin", optional=True).strip():
+        return None
+    return "main"
 
 
 def write_receipt(path, receipt):
@@ -120,7 +177,7 @@ def hook_target(args):
     if not isinstance(tool, str) or not tool.strip():
         raise ValueError("missing tool")
     if tool not in ("Bash", "run_command"):
-        return False, None
+        return False, None, None, None
     fields = payload["tool_input"]
     if not isinstance(fields, dict):
         raise TypeError("invalid tool input")
@@ -129,9 +186,19 @@ def hook_target(args):
     ]
     if len(commands) != 1 or not isinstance(commands[0], str):
         raise ValueError("missing or ambiguous command")
-    creation, target = gate.classify_pr_command(commands[0], args.pattern)
+    expected_head = expected_repo = None
+    if "gh" in commands[0] and any(
+        flag in commands[0] for flag in ("--head", "--repo", "-H", "-R")
+    ):
+        expected_head, expected_repo = worktree_identity()
+    creation, target = gate.classify_pr_command(
+        commands[0],
+        args.pattern,
+        expected_head=expected_head,
+        expected_repo=expected_repo,
+    )
     if not creation:
-        return False, None
+        return False, None, None, None
     for cwd in (
         payload.get("Cwd"),
         payload.get("cwd"),
@@ -146,40 +213,56 @@ def hook_target(args):
     ):
         if cwd is not None and not Path(cwd).samefile(Path.cwd()):
             raise ValueError("different working directory")
-    return creation, target
+    return creation, target, expected_head, expected_repo
 
 
 def run(args):
     broker = bool(args.broker) or gate.broker_mode()
     if args.record and broker:
         raise ValueError("broker mode is read-only")
-    target = None
+    target = verified_head = verified_repo = None
     if args.hook:
-        creation, target = hook_target(args)
+        creation, target, verified_head, verified_repo = hook_target(args)
         if not creation:
             return gate.ReceiptVerdict(True, "No PR creation.")
-    configured_base = gate.checked_base(args.base)
-    base = gate.checked_base(target) if target is not None else configured_base
-    if base != configured_base and (
-        broker or args.strict_base or args.base_sha is not None
-    ):
-        return gate.ReceiptVerdict(False, "PR target differs from the configured base.")
+    strict = broker or args.strict_base or args.base_sha is not None
+    if target is not None and not strict and args.base is None:
+        base = gate.checked_base(target)
+    else:
+        configured_base = resolve_default_base(args.base)
+        if configured_base is None:
+            return gate.ReceiptVerdict(
+                False,
+                "Specify --base explicitly when refs/remotes/origin/HEAD is unset or differs from main.",
+            )
+        base = gate.checked_base(target) if target is not None else configured_base
+        if base != configured_base and strict:
+            return gate.ReceiptVerdict(
+                False, "PR target differs from the configured base."
+            )
     diff_base = base
     if args.base_sha is not None:
         if not gate._SHA_RE.fullmatch(args.base_sha):
             raise ValueError("invalid base sha")
         diff_base = args.base_sha
     elif not base.startswith(("origin/", "refs/")):
-        try:
-            git("rev-parse", "--verify", f"refs/remotes/origin/{base}")
+        if git(
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"refs/remotes/origin/{base}",
+            optional=True,
+        ):
             diff_base = f"refs/remotes/origin/{base}"
-        except ValueError:
-            diff_base = base
     resolved_base_sha = (
         git("rev-parse", "--verify", f"{diff_base}^{{commit}}").decode().strip()
     )
     commit = git("rev-parse", "--verify", "HEAD").decode().strip()
     tree = git("rev-parse", "--verify", "HEAD^{tree}").decode().strip()
+    if verified_head is not None or verified_repo is not None:
+        current_head, current_repo = worktree_identity()
+        if (current_head, current_repo) != (verified_head, verified_repo):
+            raise ValueError("worktree identity changed")
     if not args.record and (args.base_sha or not broker):
         diff = git(
             "diff",
@@ -229,7 +312,11 @@ def main():
     parser.add_argument("--client", choices=("antigravity", "claude", "codex"))
     parser.add_argument("--ledger", type=Path, required=True)
     parser.add_argument("--receipts-dir", type=Path, required=True)
-    parser.add_argument("--base", default="main")
+    parser.add_argument(
+        "--base",
+        default=None,
+        help="PR base branch (defaults to main when refs/remotes/origin/HEAD points to main or no origin remote exists).",
+    )
     parser.add_argument("--base-sha")
     parser.add_argument(
         "--strict-base",
