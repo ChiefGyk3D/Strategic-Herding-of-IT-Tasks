@@ -177,7 +177,7 @@ def hook_target(args):
     if not isinstance(tool, str) or not tool.strip():
         raise ValueError("missing tool")
     if tool not in ("Bash", "run_command"):
-        return False, None
+        return False, None, None, None
     fields = payload["tool_input"]
     if not isinstance(fields, dict):
         raise TypeError("invalid tool input")

@@ -1305,6 +1305,32 @@ class ReviewGateTests(unittest.TestCase):
         self.check_decision(repo, "gh pr create --head topic", "deny")
         self.check_decision(repo, "gh pr create --repo Org/Repo", "deny")
 
+    def test_issue_404_hook_ignores_non_shell_tools(self):
+        repo = make_repo(self.temporary_root())
+        for client, tool_name in (
+            ("antigravity", "read_file"),
+            ("claude", "Read"),
+            ("codex", "Edit"),
+        ):
+            with self.subTest(client=client, tool_name=tool_name):
+                payload = json.dumps(
+                    {
+                        "tool_name": tool_name,
+                        "tool_input": {"path": str(repo / "code.py")},
+                    }
+                )
+                result = json.loads(
+                    invoke(repo, "--hook", "--client", client, payload=payload)
+                )
+                if client == "antigravity":
+                    self.assertEqual(result["decision"], "allow")
+                else:
+                    event = result["hookSpecificOutput"]
+                    self.assertEqual(event["permissionDecision"], "allow")
+                    self.assertEqual(
+                        event["permissionDecisionReason"], "No PR creation."
+                    )
+
     def test_issue_404_s1_empty_table_sentinels_and_placeholder_rows(self):
         root = self.temporary_root()
         header = (
