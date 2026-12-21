@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import stat
+import tempfile
 import unittest
 from itertools import pairwise
 from pathlib import Path
@@ -14,7 +17,7 @@ from typing import Any
 import _bootstrap  # noqa: F401
 
 from shit import privacy
-from shit.errors import ShitError
+from shit.errors import INPUT_LIMIT, ShitError
 from shit.records import parse_value
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,10 +25,15 @@ MODEL = ROOT / "docs" / "threat-models" / "podman-worker-isolation.json"
 THREAT_DOC = ROOT / "docs" / "podman-threat-model.md"
 ARCH_DOC = ROOT / "docs" / "podman-stage2-architecture.md"
 ISOLATION_DOC = ROOT / "docs" / "podman-isolation.md"
+SIDEBAR_DOC = ROOT / "docs" / "_sidebar.md"
+HOME_DOC = ROOT / "docs" / "home.md"
+README_DOC = ROOT / "README.md"
 TERMS_FILE = Path(__file__).resolve().parent / "privacy-terms.txt"
 
 MAX_MODEL_BYTES = 1024 * 1024
 MAX_MODEL_DEPTH = 32
+EXPECTED_THREAT_NUMBERS = tuple(range(1, 15))
+EXPECTED_THREAT_IDS = frozenset(f"t-p{n:02d}" for n in EXPECTED_THREAT_NUMBERS)
 
 VALID_STATUSES = frozenset({"Open", "Mitigated", "NotApplicable"})
 VALID_SEVERITIES = frozenset({"Low", "Medium", "High", "Critical"})
@@ -64,7 +72,7 @@ CIA_RE = re.compile(
     r"\bCIA:\s*(?:Confidentiality|Integrity|Availability)(?:,\s*(?:Confidentiality|Integrity|Availability))*\b"
 )
 NODE_SHAPES = ("actor", "process", "store")
-PORTABILITY_FORBIDDEN = (
+PORTABILITY_FORBIDDEN_ALL = (
     "/etc/safo",
     "~/.config/safo",
     "safo-codex-run",
@@ -73,8 +81,8 @@ PORTABILITY_FORBIDDEN = (
     "safo-audit-chain",
     "safo-pool-guard",
     "bladerunner",
-    "chiefgyk3d",
 )
+PORTABILITY_FORBIDDEN_PODMAN_DOCS = (*PORTABILITY_FORBIDDEN_ALL, "chiefgyk3d")
 
 
 def _check_finite(value: object) -> None:
@@ -88,9 +96,32 @@ def _check_finite(value: object) -> None:
         raise ValueError("nonfinite number in threat model JSON")
 
 
-def load_model(text: str | None = None) -> dict[str, Any]:
-    raw = MODEL.read_text(encoding="utf-8") if text is None else text
-    loaded = parse_value(raw.encode("utf-8"), MAX_MODEL_BYTES, MAX_MODEL_DEPTH)
+def _read_bounded_bytes(path: Path, limit: int = MAX_MODEL_BYTES) -> bytes:
+    """Read at most limit + 1 raw bytes from a regular file without following symlinks."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("threat model path must be a regular file")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ShitError(INPUT_LIMIT)
+    return data
+
+
+def load_model(text: str | None = None, *, path: Path = MODEL) -> dict[str, Any]:
+    if text is None:
+        raw_bytes = _read_bounded_bytes(path, MAX_MODEL_BYTES)
+    else:
+        if len(text) > MAX_MODEL_BYTES:
+            raise ShitError(INPUT_LIMIT)
+        raw_bytes = text.encode("utf-8")
+    loaded = parse_value(raw_bytes, MAX_MODEL_BYTES, MAX_MODEL_DEPTH)
     if not isinstance(loaded, dict):
         raise TypeError("Threat Dragon model root must be a JSON object")
     _check_finite(loaded)
@@ -138,6 +169,7 @@ def validate_schema(model: dict[str, Any]) -> list[str]:
         problems.append("detail.diagramTop is missing or below diagram count")
 
     all_ids: set[str] = set()
+    threat_ids: set[str] = set()
     threat_numbers: list[int] = []
     boundaries = 0
     flows = 0
@@ -228,11 +260,23 @@ def validate_schema(model: dict[str, Any]) -> list[str]:
                     problems.append(f"duplicate id {tid!r}")
                 else:
                     all_ids.add(tid)
+                    threat_ids.add(tid)
                 num = threat.get("number")
                 if type(num) is not int or num < 1:
                     problems.append(f"threat {tid!r} missing positive integer number")
                 else:
                     threat_numbers.append(num)
+                    expected_tid = f"t-p{num:02d}"
+                    if isinstance(tid, str) and tid != expected_tid:
+                        problems.append(
+                            f"threat {tid!r} id does not match number {num} (expected {expected_tid!r})"
+                        )
+                    title = threat.get("title")
+                    expected_prefix = f"P{num:02d}: "
+                    if isinstance(title, str) and not title.startswith(expected_prefix):
+                        problems.append(
+                            f"threat {tid!r} title must start with {expected_prefix!r}"
+                        )
                 for field in ("title", "description", "mitigation"):
                     val = threat.get(field)
                     if not isinstance(val, str) or not val.strip():
@@ -268,10 +312,22 @@ def validate_schema(model: dict[str, Any]) -> list[str]:
         problems.append("model must define at least two trust boundaries")
     if flows < 1:
         problems.append("model has no data flows")
-    if len(all_threats) < 10:
-        problems.append("model must define at least 10 threats")
+    if len(all_threats) != len(EXPECTED_THREAT_NUMBERS):
+        problems.append(
+            f"model must define exactly {len(EXPECTED_THREAT_NUMBERS)} threats"
+        )
     if len(threat_numbers) != len(set(threat_numbers)):
         problems.append("threat numbers are not unique")
+    if tuple(sorted(threat_numbers)) != EXPECTED_THREAT_NUMBERS:
+        problems.append(
+            f"threat numbers must cover P01-P14 exactly, got {sorted(threat_numbers)!r}"
+        )
+    if threat_ids != EXPECTED_THREAT_IDS:
+        missing_ids = sorted(EXPECTED_THREAT_IDS - threat_ids)
+        extra_ids = sorted(threat_ids - EXPECTED_THREAT_IDS)
+        problems.append(
+            f"threat IDs must match P01-P14 exactly (missing={missing_ids!r}, extra={extra_ids!r})"
+        )
     threat_top = detail.get("threatTop")
     if type(threat_top) is not int or (
         threat_numbers and threat_top < max(threat_numbers)
@@ -453,6 +509,16 @@ class PodmanThreatModelTests(unittest.TestCase):
         cell["data"]["hasOpenThreats"] = False
         self.assertTrue(any("hasOpenThreats" in p for p in validate_schema(broken)))
 
+        broken = json.loads(json.dumps(base))
+        t02 = next(t for t in threats_of(broken) if t["id"] == "t-p02")
+        t02["id"] = "t-p15"
+        t02["number"] = 15
+        t02["title"] = t02["title"].replace("P02:", "P15:", 1)
+        broken["detail"]["threatTop"] = 15
+        self.assertTrue(
+            any("threat IDs must match P01-P14" in p for p in validate_schema(broken))
+        )
+
         with self.assertRaises(ShitError):
             load_model('{"version": "1.0", "version": "2.6.2"}')
         with self.assertRaises(ShitError):
@@ -461,6 +527,12 @@ class PodmanThreatModelTests(unittest.TestCase):
             load_model('{"version": "2.6.2", "detail": {"threatTop": 1e999}}')
         with self.assertRaises(TypeError):
             load_model("[]")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            oversized = Path(tmpdir) / "oversized.json"
+            oversized.write_bytes(b" " * (MAX_MODEL_BYTES + 16))
+            with self.assertRaises(ShitError) as cm:
+                load_model(path=oversized)
+            self.assertEqual(cm.exception.code, INPUT_LIMIT)
 
     def test_companion_markdown_matches_json_model_and_existing_tests(self) -> None:
         model = load_model()
@@ -519,13 +591,28 @@ class PodmanThreatModelTests(unittest.TestCase):
 
     def test_no_em_dashes_privacy_hits_or_non_portable_references(self) -> None:
         terms = _load_privacy_terms()
-        for path in (MODEL, THREAT_DOC, ARCH_DOC, ISOLATION_DOC):
+        podman_docs = {MODEL, THREAT_DOC, ARCH_DOC, ISOLATION_DOC}
+        scoped_docs = (
+            MODEL,
+            THREAT_DOC,
+            ARCH_DOC,
+            ISOLATION_DOC,
+            SIDEBAR_DOC,
+            HOME_DOC,
+            README_DOC,
+        )
+        for path in scoped_docs:
             with self.subTest(path=path.relative_to(ROOT).as_posix()):
                 text = path.read_text(encoding="utf-8")
                 self.assertNotIn("\u2014", text, f"{path} contains an em dash")
                 self.assertEqual(content_privacy_hits(text, terms), [])
                 lowered = text.lower()
-                for forbidden in PORTABILITY_FORBIDDEN:
+                forbidden_list = (
+                    PORTABILITY_FORBIDDEN_PODMAN_DOCS
+                    if path in podman_docs
+                    else PORTABILITY_FORBIDDEN_ALL
+                )
+                for forbidden in forbidden_list:
                     self.assertNotIn(
                         forbidden,
                         lowered,

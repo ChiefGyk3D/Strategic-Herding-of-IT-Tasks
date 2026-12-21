@@ -24,17 +24,17 @@
 
 ```mermaid
 flowchart TD
-    START["Operator or lead invokes external launcher with --backend podman"] --> POL["Read worker-policy.json via shit/system_policy.py (/etc/shit default)"]
-    POL --> PRE["Run preflight() + verify @sha256 digest and root-owned podman binary"]
+    START["Operator or lead invokes external launcher with --backend podman"] --> POL["Call audit_system_dir() then read_policy_json() via shit/system_policy.py"]
+    POL --> PRE["Run preflight() + dispatch-check + verify @sha256 digest and root-owned podman binary"]
     PRE --> SCAN["Scan worktree (reject hardlinks, bad symlinks, FIFOs, sockets, devices, suid)"]
     SCAN --> PRX["Start per-run host egress proxy (0700 dir, 0600 UDS, SO_PEERCRED)"]
     PRX --> AUD1["Append podman_run_start row via shit/audit_chain.py"]
-    AUD1 --> CRE["podman create (--network=none, --read-only, --cap-drop=ALL, /work RW, UDS file mount)"]
+    AUD1 --> CRE["podman create (--network=none, --read-only, --cap-drop=ALL, --default-mounts-file=/dev/null, /work RW, UDS file mount)"]
     CRE --> INS["podman inspect: verify exact mode-aware mount allowlist (RW/RO flags)"]
     INS --> RUN["podman start --attach (bounded stdout/stderr, hard timeout)"]
-    RUN --> POST["Post-run worktree boundary check + .git snapshot verification"]
-    POST --> CLEAN["Teardown: stop proxy, podman kill/rm -f, confirm container exists == 1, unlink UDS"]
-    CLEAN --> AUD2["Append podman_run_finish row via shit/audit_chain.py"]
+    RUN --> CLEAN["Teardown: stop proxy, podman kill/rm -f, confirm container exists == 1, unlink UDS"]
+    CLEAN --> POST["Post-teardown worktree boundary scan + .git snapshot verification (bar host handoff on failure)"]
+    POST --> AUD2["Append podman_run_finish row via shit/audit_chain.py"]
 ```
 
 Any failure at `POL`, `PRE`, `SCAN`, `PRX`, `AUD1`, `CRE`, or `INS` aborts immediately with exit code `2` (refused), executes deterministic cleanup of any created resources, and **never** retries the command on the host.
@@ -174,7 +174,7 @@ Two strict protocol modes are supported by the proxy design (both forbid `CONNEC
 
 ### Strict configurable per-class HTTPS allowlist and resource caps
 
-Policy lives in `egress-policy.json` resolved via `shit/system_policy.py` (`read_policy_json`, defaulting to `/etc/shit/egress-policy.json` with configurable `system_dir` and private `user_dir` fallback). Closed schema with zero defaults that allow arbitrary egress:
+Policy lives in `egress-policy.json` resolved via `shit/system_policy.py` (calling `audit_system_dir(system_dir)` first and refusing startup if `status == "unsafe"`, then calling `read_policy_json()`, defaulting to `/etc/shit/egress-policy.json` with configurable `system_dir` and private `user_dir` fallback). Closed schema with zero defaults that allow arbitrary egress:
 
 | Worker class | Allowed `endpoint_id` examples (operator-configured) | Allowed methods | Allowed path prefixes | Max req bytes | Max resp bytes | Max requests / run | Max in-flight |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -212,7 +212,7 @@ Every lifecycle and egress event is appended via `append()` in `shit/audit_chain
 | `egress_attempt` | Pre-egress (write-ahead, fail-closed) | `egress-proxy` | `run_id`, `request_id`, `worker_class`, `endpoint_id`, `method`, `path_prefix`, `req_bytes` |
 | `egress_result` | Post-egress (closing record) | `egress-proxy` | `run_id`, `request_id`, `worker_class`, `endpoint_id`, `method`, `path_prefix`, `outcome`, `http_status`, `resp_bytes`, `duration_ms` |
 | `egress_deny` | Pre-egress policy refusal (fail-closed) | `egress-proxy` | `run_id`, `request_id`, `worker_class`, `endpoint_id`, `method`, `reason_code`, `req_bytes` |
-| `podman_run_finish` | Post-teardown (closing record) | `podman-launcher` | `run_id`, `worker_class`, `exit_code`, `cleanup_verified`, `duration_s` |
+| `podman_run_finish` | Post-teardown and post-scan (closing record) | `podman-launcher` | `run_id`, `worker_class`, `exit_code`, `cleanup_verified`, `post_scan_verified`, `duration_s` |
 
 Fail-closed audit rules:
 - If `append()` raises `AuditChainError` on `podman_run_start`, `egress_attempt`, or `egress_deny`, the launcher or proxy **aborts before starting the container or opening any outbound socket**.
@@ -228,14 +228,14 @@ Fail-closed audit rules:
 External launchers (`scripts/podman_run.py`, `tools/shit-launch.py`) and adapter plan exports (`shit run`) share one pure-stdlib policy helper in `shit/podman.py` that adds:
 - CLI option `--backend {host,podman}` (optional; default resolved from policy, starting as `host` during staged rollout).
 - Configurable `--system-dir` (defaulting to `shit.system_policy.DEFAULT_SYSTEM_DIR`, `/etc/shit`), `--user-dir`, `--audit-ledger`, and `--egress-socket-dir`.
-- Root-owned system runtime verification: resolve `podman` strictly from root-owned, non-group/world-writable system executable directories (`/usr/local/bin`, `/usr/bin`, `/bin`) with zero setuid/setgid bits, pass `--default-mounts-file=/dev/null` and `--env-host=false`, align `--userns=keep-id` with `--user=<euid>:<egid>`, and run two-phase `podman create` -> `podman inspect` (exact mode-aware mount allowlist) -> `podman start --attach` with independent stdout/stderr byte caps (1 MiB default, max 64 MiB).
+- Root-owned system runtime verification: resolve `podman` strictly from root-owned, non-group/world-writable system executable directories (`/usr/local/bin`, `/usr/bin`, `/bin`) with zero setuid/setgid bits, run `shit dispatch-check` before launch, pass `--default-mounts-file=/dev/null` and `--env-host=false`, enforce a strict policy allowlist of non-secret environment keys with secret-value scanning (closing Stage 1's permissive `--env KEY=VAL` value path), align `--userns=keep-id` with `--user=<euid>:<egid>`, and run two-phase `podman create` -> `podman inspect` (exact mode-aware mount allowlist) -> `podman start --attach` with independent stdout/stderr byte caps (1 MiB default, max 64 MiB).
 - No flag may select arbitrary container images, network modes, extra mounts, or disable rootless checks when system policy mandates Tier 2.
 
 ### Configurable system policy precedence contract (`shit/system_policy.py`)
 
-Using `shit/system_policy.py` (`read_policy_json` for `worker-policy.json` with configurable `system_dir` and private `user_dir` fallback):
+Using `shit/system_policy.py` (`audit_system_dir` followed by `read_policy_json` for `worker-policy.json` with configurable `system_dir` and private `user_dir` fallback):
 
-1. **System policy wins:** If `<system_dir>/worker-policy.json` exists, it is authoritative. If `<system_dir>` exists and any entry fails `audit_system_dir()` (wrong owner, symlink, group/world write, extra hard link), the launcher **fails closed with exit `2`** without reading `user_dir`.
+1. **System directory audit before policy read:** Because `read_policy_json()` only audits sibling entries when the requested system file is absent, Phase 2D launchers and the Phase 2C proxy MUST call `audit_system_dir(system_dir)` first and **fail closed with exit `2`** whenever `status == "unsafe"` (wrong owner, symlink, group/world write, or extra hard link on any entry in `system_dir`), even when `worker-policy.json` itself is present and valid. When `status == "trusted"`, `<system_dir>/worker-policy.json` is authoritative and overrides `user_dir`; when `status == "absent"`, private `user_dir` is consulted.
 2. **Monotonic tightening only:** If system `worker-policy.json` sets `"require_podman_classes": ["implementer", "reviewer"]` (or `"default_backend": "podman"`, `"allow_host_downgrade": false`), passing `--backend host` is **refused with exit `2`**. A user CLI flag may upgrade a `host`-default class to `podman`, never downgrade a system-mandated `podman` class to `host`.
 3. **Closed schema validation:** Reject unknown keys, non-boolean flags, invalid digest formats, out-of-range CPU/memory/PID/tmpfs/timeout limits, or mutable image tags when `require_digest` is true.
 4. **Zero silent fallback:** When resolved backend is `podman`, any failure in preflight, digest validation, worktree boundary scan, proxy startup, `podman create`, `podman inspect`, or `podman start` exits `2` (or `124`/`143` on timeout/SIGTERM) and never re-runs on the host.
@@ -256,14 +256,15 @@ Stage 1 (`shit/podman.py` `_check_worktree`) already walks every ancestor direct
      - **Detached source mode (`git_mode="detached"`, default for git worktrees):** The container receives the verified `/work` directory with `.git` masked via a read-only `/dev/null` bind mount (`--mount=type=bind,src=/dev/null,dst=/work/.git,ro`, verified as `RW=False` in the 4-mount `_verify_mounts` allowlist) so the worker edits and tests files inside `/work` without seeing or mutating host `.git` admin pointers. Host-side hardened `git` (hooks path `/dev/null`, fsmonitor disabled, external protocols disabled) handles `git status`, `git diff`, and `git commit` only after the post-run scan and `.git` integrity snapshot check pass.
      - **Read-only git metadata mode (`git_mode="ro-objects"`, optional):** When a worker class explicitly requires read-only `git diff`/`git log`, the launcher **still masks `/work/.git` read-only with `/dev/null`** (`RW=False`) so `/work/.git` cannot be overwritten inside the container, and additionally mounts only the verified object store (`<main-repo>/.git/objects`) read-only (`--mount=type=bind,src=<main-repo>/.git/objects,dst=/run/worker/git-objects,ro,nodev,nosuid,noexec`, verified as `RW=False` in the 5-mount `_verify_mounts` allowlist). The launcher initializes a sanitized ephemeral gitdir under `/tmp/worker-gitdir` (pointing `objects/info/alternates` at `/run/worker/git-objects`, pinned single `HEAD` ref, hardened git settings with hooks path `/dev/null`, fsmonitor disabled, external protocols disabled) and passes `GIT_DIR=/tmp/worker-gitdir` and `GIT_WORK_TREE=/work`, giving zero write access to host `.git`, `.git/refs`, `.git/hooks`, or `.git/config`.
 
-### Deterministic cleanup and orphan prevention
+### Deterministic cleanup, post-teardown verification, and orphan prevention
 
-On normal exit, timeout (`124`), `SIGTERM` (`143`), output overflow, or unexpected exception, the external launcher executes teardown in strict order:
+On normal exit, timeout (`124`), `SIGTERM` (`143`), output overflow, or unexpected exception, the external launcher executes teardown and verification in strict order so no live container process can mutate `/work` after the final scan:
 1. Close the host egress proxy listening socket and cancel any in-flight upstream TLS connection (bounded 5-second drain).
 2. Kill the Podman client process group (`killpg` with `SIGKILL`) and, for abnormal exits, run `podman kill <container_name>`.
-3. Run `podman rm -f <container_name>` and confirm exit status `1` from `podman container exists <container_name>`. Any other status raises a fixed cleanup error and records `cleanup_verified: false` in the audit ledger.
+3. Run `podman rm -f <container_name>` and confirm exit status `1` from `podman container exists <container_name>`. Any other status raises a fixed cleanup error, bars host handoff, and records `cleanup_verified: false` in the audit ledger.
 4. Unlink `<run-dir>/egress-ipc` and remove `<run-dir>` (`O_NOFOLLOW` safe unlink/rmdir, never wildcard delete).
-5. Append the closing `podman_run_finish` event via `shit/audit_chain.py` (failing closed with a non-zero exit status if closing ledger write fails).
+5. Only after `podman container exists` confirms removal (`cleanup_verified: true`), run the post-teardown worktree boundary scan and `.git` identity snapshot verification. Any detected special file, escaping symlink, hardlink, or `.git` mutation sets `post_scan_verified: false`, fails closed with exit `2`, and bars any host git command or diff handoff.
+6. Append the closing `podman_run_finish` event via `shit/audit_chain.py` (failing closed with a non-zero exit status if closing ledger write fails).
 
 ---
 
