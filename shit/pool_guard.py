@@ -46,6 +46,7 @@ from .pool_balance import (
     PoolBalanceError,
     PoolReadiness,
     judge_pace,
+    primary_pace_unavailable,
     readiness_status,
 )
 
@@ -1769,29 +1770,39 @@ def _balance(
             for name in statuses
             if (r := _usable(usage.readings.get(name), policy, now)) is not None
         }
-        decision = judge_pace(
-            target.name,
+        if not primary_pace_unavailable(
             policy,
             readings,
             statuses,
             now=now,
             lockdown=policy.lockdown_pct,
-            short_hot=policy.short_window_hot_pct,
             strict=policy.fail_closed_on_missing,
-        )
-        if target.role == "worker" and not exempt:
-            if decision.allow:
-                return Result(True, "allow", "", target.name)
-            return _target_violation(
+            readiness_fail_closed=policy.readiness_fail_closed,
+        ):
+            decision = judge_pace(
+                target.name,
                 policy,
-                target,
-                decision.reason,
-                _pool_by_name(policy, decision.recommended_pool),
+                readings,
+                statuses,
+                now=now,
+                lockdown=policy.lockdown_pct,
+                short_hot=policy.short_window_hot_pct,
+                strict=policy.fail_closed_on_missing,
+                readiness_fail_closed=policy.readiness_fail_closed,
             )
-        sample = readings.get(target.name)
-        target_incomplete = (
-            sample is None or sample.pace(now, policy.window_seconds) is None
-        )
+            if target.role == "worker" and not exempt:
+                if decision.allow:
+                    return Result(True, "allow", "", target.name)
+                return _target_violation(
+                    policy,
+                    target,
+                    decision.reason,
+                    _pool_by_name(policy, decision.recommended_pool),
+                )
+            sample = readings.get(target.name)
+            target_incomplete = (
+                sample is None or sample.pace(now, policy.window_seconds) is None
+            )
     eligible = []
     alternatives_unknown = False
     for pool in policy.pools:
@@ -1800,7 +1811,12 @@ def _balance(
         # A lead or exempt target must never be redirected to a rejected worker.
         if decision is not None and pool.name != decision.recommended_pool:
             continue
-        if statuses.get(pool.name, "ready") != "ready":
+        pool_status = statuses.get(pool.name, "ready")
+        if pool_status != "ready" and (
+            policy.primary_pool is None
+            or pool_status != "unknown"
+            or policy.readiness_fail_closed
+        ):
             continue
         reading = _usable(usage.readings.get(pool.name), policy, now)
         if (
@@ -1939,7 +1955,13 @@ def check_pool(
     skipped = [
         f"{name} ({status})"
         for name, status in statuses.items()
-        if name != target.name and status != "ready"
+        if name != target.name
+        and status != "ready"
+        and (
+            policy.primary_pool is None
+            or status != "unknown"
+            or policy.readiness_fail_closed
+        )
     ]
     if skipped:
         notice = "skipped " + ", ".join(skipped)
@@ -2021,8 +2043,16 @@ def _workflow_models(data: dict) -> list[str | None]:
         models.append(_model_text(value.value))
 
     callees = {call.func for call in ast.walk(tree) if isinstance(call, ast.Call)}
-    # Accept simple bindings and literal containers. Dynamic keys, unpacking
-    # and writes through aliases cannot reliably identify the effective model.
+    unpack_dicts = {
+        kw.value
+        for kw in ast.walk(tree)
+        if isinstance(kw, ast.keyword)
+        and kw.arg is None
+        and isinstance(kw.value, ast.Dict)
+    }
+    # Accept simple bindings and literal containers. Only direct call keywords
+    # and top-level ** unpack dicts supply dispatch models; nested/data dicts
+    # must not be mistaken for dispatch model arguments.
     for count, node in enumerate(ast.walk(tree), 1):
         if count > MAX_SCRIPT_NODES:
             raise EventError("workflow too complex")
@@ -2041,7 +2071,7 @@ def _workflow_models(data: dict) -> list[str | None]:
             for key, value in zip(node.keys, node.values, strict=True):
                 if not isinstance(key, ast.Constant):
                     raise EventError("dynamic workflow key")
-                if key.value in _MODEL_KEYS:
+                if node in unpack_dicts and key.value in _MODEL_KEYS:
                     record(value)
         elif isinstance(node, ast.Call):
             if (

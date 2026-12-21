@@ -386,6 +386,78 @@ class PoolPaceTests(unittest.TestCase):
         )
         self.assert_route("pool-b", readings)
 
+    def test_pace_honors_readiness_fail_closed_false_for_unknown_only(self) -> None:
+        self.cfg = replace(
+            self.cfg, readiness_enabled=True, readiness_fail_closed=False
+        )
+        # Missing/stale readiness (unknown) on primary still allows primary.
+        stale = {"pool-a": PoolReadiness(True, NOW - 301)}
+        self.assert_route("pool-a", stale)
+        self.assert_route("pool-a", None)
+        # When primary spills, an unknown spillover is still eligible.
+        self.snaps["pool-a"] = self.snapshot("pool-a", 30, 20)
+        self.assert_route("pool-c", {"pool-a": PoolReadiness(True, NOW)})
+        # Explicit unavailable/disabled readiness is still rejected even when fail_closed is False.
+        self.snaps["pool-a"] = self.snapshot("pool-a", 11, 27)
+        self.assert_route(
+            "pool-c",
+            {
+                "pool-a": PoolReadiness(False, NOW, "unavailable"),
+                "pool-c": PoolReadiness(True, NOW - 301),
+            },
+        )
+        disabled_cfg = replace(
+            self.cfg, local_workers={"pool-a": LocalWorker(enabled=False)}
+        )
+        dec = judge_pool("pool-a", self.snaps, disabled_cfg, now=NOW)
+        self.assertEqual((dec.allow, dec.recommended_pool), (False, "pool-c"))
+
+    def test_pace_falls_back_to_raw_percentages_when_reset_missing_or_invalid(
+        self,
+    ) -> None:
+        self.cfg = replace(self.cfg, fail_closed_on_missing=False)
+        for bad_reset in (None, NOW - 1, NOW + self.WEEK + 1, float("nan")):
+            with self.subTest(bad_reset=bad_reset):
+                # 50% primary vs 48% spillover is within the 8pp spread: primary stays eligible.
+                snaps = {
+                    "pool-a": PoolSnapshot(
+                        "pool-a",
+                        PoolWindow(50, NOW, resets_at=bad_reset),
+                        PoolWindow(5, NOW),
+                    ),
+                    "pool-c": PoolSnapshot(
+                        "pool-c", PoolWindow(48, NOW), PoolWindow(5, NOW)
+                    ),
+                    "pool-b": PoolSnapshot(
+                        "pool-b", PoolWindow(60, NOW), PoolWindow(5, NOW)
+                    ),
+                }
+                dec = judge_pool("pool-a", snaps, self.cfg, now=NOW)
+                self.assertEqual((dec.allow, dec.recommended_pool), (True, "pool-a"))
+                # When primary exceeds the spread without 5h headroom unlock, it spills to pool-c.
+                hot_snaps = dict(
+                    snaps,
+                    **{
+                        "pool-a": PoolSnapshot(
+                            "pool-a",
+                            PoolWindow(65, NOW, resets_at=bad_reset),
+                            PoolWindow(90, NOW),
+                        )
+                    },
+                )
+                spill = judge_pool("pool-a", hot_snaps, self.cfg, now=NOW)
+                self.assertEqual(
+                    (spill.allow, spill.recommended_pool), (False, "pool-c")
+                )
+        # Primary at lockdown still cannot use raw-percentage fallback.
+        locked = {
+            "pool-a": PoolSnapshot("pool-a", PoolWindow(95, NOW), PoolWindow(5, NOW)),
+            "pool-c": PoolSnapshot("pool-c", PoolWindow(48, NOW), PoolWindow(5, NOW)),
+            "pool-b": PoolSnapshot("pool-b", PoolWindow(60, NOW), PoolWindow(5, NOW)),
+        }
+        dec = judge_pool("pool-a", locked, self.cfg, now=NOW)
+        self.assertEqual((dec.allow, dec.recommended_pool), (False, "pool-c"))
+
     def test_strict_policy_requires_a_current_weekly_reset(self) -> None:
         self.snaps["pool-c"] = replace(self.snaps["pool-c"], weekly=PoolWindow(1, NOW))
         for reset in (

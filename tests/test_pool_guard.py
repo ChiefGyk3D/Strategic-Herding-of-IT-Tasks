@@ -2518,8 +2518,8 @@ class WorkflowRouting(unittest.TestCase):
 
     def test_worst_verdict_across_keyword_and_dict_models(self):
         cool = "agent(model='a-model')"
-        missing = "agent({'model': 'lead-model'})"
-        hot = "agent([{'Model': 'b-model'}])"
+        missing = "agent(**{'model': 'lead-model'})"
+        hot = "agent(**{'Model': 'b-model'})"
         for lines in ([cool, missing], [missing, cool]):
             with self.subTest(lines=lines):
                 notice = self.workflow("\n".join(lines))
@@ -2527,6 +2527,50 @@ class WorkflowRouting(unittest.TestCase):
                 for sequence in ([hot, *lines], [*lines, hot]):
                     denied = self.workflow("\n".join(sequence))
                     self.assertEqual((denied.kind, denied.target), ("deny", "worker-b"))
+
+    def test_nested_and_non_unpack_dicts_not_treated_as_dispatch_model(self):
+        # Nested/prompt dict keys must not route as dispatch models.
+        for script in (
+            "agent(prompt={'model': 'b-model'})",
+            "agent(model='a-model', prompt={'model': 'b-model'})",
+            "agent(**{'model': 'a-model', 'prompt': {'model': 'b-model'}})",
+            "agent([{'Model': 'b-model'}])",
+        ):
+            with self.subTest(script=script):
+                result = self.workflow(script, policy(default_pool="worker-a"))
+                self.assertEqual((result.kind, result.target), ("allow", "worker-a"))
+        # Non-unpack literal containers fall back to default/primary instead of using nested cool values.
+        for script in (
+            "steps = [{'Model': 'a-model'}]",
+            "agent([{'Model': 'a-model'}])",
+            "agent(prompt={'model': 'a-model'})",
+        ):
+            with self.subTest(fallback_script=script):
+                result = self.workflow(script, policy(default_pool="worker-b"))
+                self.assertEqual((result.kind, result.target), ("deny", "worker-b"))
+        # Direct top-level ** unpack dict still extracts its model.
+        unpacked = self.workflow(
+            "agent(**{'model': 'b-model'})", policy(default_pool="worker-a")
+        )
+        self.assertEqual((unpacked.kind, unpacked.target), ("deny", "worker-b"))
+
+    def test_pace_readiness_fail_open_and_raw_percentage_fallback(self):
+        pol = policy(
+            primary_pool="worker-a",
+            spillover_pools=["worker-b"],
+            readiness_enabled=True,
+            readiness_fail_closed=False,
+            fail_closed_on_missing=False,
+        )
+        # Missing readiness (unknown) and missing weekly reset on primary: falls back to raw % and allows within spread.
+        usage = usage_of(snapshot(worker_a=(50, 5), worker_b=(48, 5)))
+        res = pool_guard.judge_event(agent(model="a-model"), pol, usage, now=NOW)
+        self.assertEqual((res.kind, res.target), ("allow", "worker-a"))
+        # When spread exceeds limit without reset, spills to worker-b.
+        hot_usage = usage_of(snapshot(worker_a=(65, 5), worker_b=(48, 5)))
+        denied = pool_guard.judge_event(agent(model="a-model"), pol, hot_usage, now=NOW)
+        self.assertEqual((denied.kind, denied.target), ("deny", "worker-a"))
+        self.assertEqual(denied.suggestion, "worker-b")
 
     def test_script_must_be_inline_bounded_and_parseable(self):
         limit = "agent() #".ljust(65536, "x")

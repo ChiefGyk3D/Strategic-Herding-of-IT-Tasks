@@ -396,6 +396,31 @@ class PaceReading:
         return weekly_pace(self.weekly, remaining, window_seconds)
 
 
+def primary_pace_unavailable(
+    policy: PacePolicy,
+    readings: Mapping[str, PaceReading],
+    statuses: Mapping[str, str],
+    *,
+    now: float,
+    lockdown: float,
+    strict: bool,
+    readiness_fail_closed: bool = True,
+) -> bool:
+    """True when non-strict pace routing should fall back to raw percentage balancing."""
+    primary = policy.primary_pool
+    if strict or primary is None:
+        return False
+    status = statuses.get(primary, "ready")
+    if status != "ready" and (status != "unknown" or readiness_fail_closed):
+        return False
+    reading = readings.get(primary)
+    if reading is None or reading.weekly is None or reading.five_hour is None:
+        return False
+    if reading.weekly >= lockdown or reading.five_hour >= lockdown:
+        return False
+    return reading.pace(now, policy.window_seconds) is None
+
+
 def judge_pace(
     target: str,
     policy: PacePolicy,
@@ -406,6 +431,7 @@ def judge_pace(
     lockdown: float,
     short_hot: float,
     strict: bool,
+    readiness_fail_closed: bool = True,
 ) -> BalanceDecision:
     """Choose one destination independently of which pool requested work."""
     primary = policy.primary_pool
@@ -415,7 +441,7 @@ def judge_pace(
     for name in (primary, *policy.spillover_pools):
         status = statuses.get(name, "ready")
         reading = readings.get(name)
-        if status != "ready":
+        if status != "ready" and (status != "unknown" or readiness_fail_closed):
             problem = f"readiness: {status}"
         elif reading is None:
             problem = "missing or stale telemetry"
@@ -429,7 +455,7 @@ def judge_pace(
             problem = "short window hot"
         else:
             pace = reading.pace(now, policy.window_seconds)
-            if pace is None and (strict or name == primary):
+            if pace is None and strict:
                 problem = "missing or invalid weekly reset"
             elif (
                 name == primary
@@ -440,7 +466,11 @@ def judge_pace(
             else:
                 winner = name
                 if name == primary:
-                    reason = f"primary pace {pace:.3f}x below limit"
+                    reason = (
+                        f"primary pace {pace:.3f}x below limit"
+                        if pace is not None
+                        else "primary pace unavailable (raw-percentage fallback)"
+                    )
                 break
         if name == primary:
             reason = f"primary {_display_name(name)} {problem}"
@@ -492,7 +522,11 @@ def judge_pool(
             statuses[pool] = status
             if pool == target_pool:
                 target_status = status
-            elif status != "ready":
+            elif status != "ready" and (
+                cfg.primary_pool is None
+                or status != "unknown"
+                or cfg.readiness_fail_closed
+            ):
                 skipped.append(f"{_display_name(pool)} ({status})")
                 continue
         snap = snapshots.get(pool)
@@ -519,7 +553,6 @@ def judge_pool(
                 snap.weekly.resets_at if snap.weekly else None,
                 snap.weekly.captured_at if snap.weekly else None,
             )
-            continue
         if fh is not None:
             if pool != target_pool and fh >= cfg.short_window_hot_pct:
                 continue
@@ -527,7 +560,15 @@ def judge_pool(
         if wk is not None:
             weekly_fresh[pool] = wk
 
-    if cfg.primary_pool is not None:
+    if cfg.primary_pool is not None and not primary_pace_unavailable(
+        cfg,
+        pace_readings,
+        statuses,
+        now=now,
+        lockdown=cfg.lockdown_pct,
+        strict=cfg.fail_closed_on_missing,
+        readiness_fail_closed=cfg.readiness_fail_closed,
+    ):
         decision = judge_pace(
             target_pool,
             cfg,
@@ -537,6 +578,7 @@ def judge_pool(
             lockdown=cfg.lockdown_pct,
             short_hot=cfg.short_window_hot_pct,
             strict=cfg.fail_closed_on_missing,
+            readiness_fail_closed=cfg.readiness_fail_closed,
         )
     elif target_status != "ready" and (
         target_status != "unknown" or cfg.readiness_fail_closed
@@ -546,6 +588,31 @@ def judge_pool(
             _pick_replacement(cfg, weekly_fresh, five_hour_fresh, exclude=target_pool),
             f"readiness for {_display_name(target_pool)}: {target_status}",
         )
+    elif cfg.primary_pool is not None:
+        fallback_weekly = {
+            p: v
+            for p, v in weekly_fresh.items()
+            if v < cfg.lockdown_pct and five_hour_fresh.get(p, 0.0) < cfg.lockdown_pct
+        }
+        fallback_five_hour = {
+            p: v for p, v in five_hour_fresh.items() if p in fallback_weekly
+        }
+        target_reading = pace_readings.get(target_pool)
+        if target_reading is not None and any(
+            v is not None and v >= cfg.lockdown_pct
+            for v in (target_reading.weekly, target_reading.five_hour)
+        ):
+            decision = BalanceDecision(
+                False,
+                _pick_replacement(
+                    cfg, fallback_weekly, fallback_five_hour, exclude=target_pool
+                ),
+                f"pool {_display_name(target_pool)} at lockdown",
+            )
+        else:
+            decision = _judge_usage(
+                target_pool, cfg, fallback_weekly, fallback_five_hour
+            )
     else:
         decision = _judge_usage(target_pool, cfg, weekly_fresh, five_hour_fresh)
     if skipped:
