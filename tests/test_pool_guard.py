@@ -2489,6 +2489,8 @@ class WorkflowRouting(unittest.TestCase):
             ("run_workflow", {"Script": "agent()"}),
             ("run_workflow", {"Script": "agent()\nagent(model='a-model')"}),
             ("run_workflow", {"Script": "parallel(agent(), agent(model='a-model'))"}),
+            ("run_workflow", {"Script": "agent(prompt={'model': 'a-model'})"}),
+            ("run_workflow", {"Script": "agent({'model': 'a-model'})"}),
             ("swarm", {"action": "add"}),
         ):
             with self.subTest(tool=tool, data=data):

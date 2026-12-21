@@ -1961,22 +1961,15 @@ def _model_text(value: object) -> str:
     return value
 
 
-def _node_has_model(node: ast.AST) -> bool:
-    for child in ast.walk(node):
-        if isinstance(child, ast.Dict):
-            for key in child.keys:
-                if isinstance(key, ast.Constant) and key.value in _MODEL_KEYS:
-                    return True
-    return False
-
-
 def _call_has_model(call: ast.Call) -> bool:
     for kw in call.keywords:
         if kw.arg in _MODEL_KEYS:
             return True
-        if kw.arg is None and _node_has_model(kw.value):
-            return True
-    return any(_node_has_model(arg) for arg in call.args)
+        if kw.arg is None and isinstance(kw.value, ast.Dict):
+            for key in kw.value.keys:
+                if isinstance(key, ast.Constant) and key.value in _MODEL_KEYS:
+                    return True
+    return False
 
 
 def _swarm_call_is_non_dispatch(call: ast.Call) -> bool:
