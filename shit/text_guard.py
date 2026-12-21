@@ -928,18 +928,12 @@ def pending_file_writes(name, cwd, prior):
         elif program == "dd":
             if any(arg.startswith("of=") and matches(arg[3:]) for arg in args):
                 yield None
-        elif program.startswith("python") or program in (
-            "perl",
-            "ruby",
-            "node",
-            "eval",
-        ):
-            # Interpreter code can construct the target path dynamically.
-            yield None
-        elif program not in _READ_ONLY_COMMANDS and any(
-            matches(arg) or ("=" in arg and matches(arg.split("=", 1)[1]))
-            for arg in args
-        ):
+        elif program in ("sed", "truncate", "rm", "touch"):
+            if any(matches(arg) for arg in args if not arg.startswith("-")):
+                yield None
+        elif program not in _READ_ONLY_COMMANDS:
+            # Any unrecognized or multi-file command (interpreters, archive extractors,
+            # patchers, external scripts) may overwrite the target without naming it.
             yield None
 
 

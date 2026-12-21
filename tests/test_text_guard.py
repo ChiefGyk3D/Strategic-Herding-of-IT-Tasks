@@ -391,6 +391,8 @@ class TextGuard(unittest.TestCase):
             f"tee '{path}'",
             "printf 'x' | sponge body.md",
             "./rewrite.sh body.md",
+            "tar -xf payload.tar",
+            "unzip -o payload.zip",
             "mv other body.md",
             "cp other body.md",
             "dd if=other of=body.md",
