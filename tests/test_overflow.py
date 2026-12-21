@@ -185,18 +185,79 @@ class OverflowTests(unittest.TestCase):
             "https://[:::]/path",
             "https://[127.0.0.1]/path",
             "https://999.0.0.1/path",
+            "https://127.0.0.1/path",
+            "https://10.0.0.1/path",
+            "https://169.254.169.254/path",
+            "https://192.168.1.1/path",
+            "https://100.64.0.1/path",
+            "https://0.0.0.0/path",
+            "https://[::1]/path",
+            "https://[fc00::1]/path",
+            "https://[fe80::1]/path",
+            "https://[::ffff:127.0.0.1]/path",
+            "https://2130706433/path",
+            "https://0x7f000001/path",
+            "https://0177.0.0.1/path",
+            "https://127.1/path",
+            "https://localhost/path",
+            "https://sub.localhost/path",
             "https://a/../path",
             "https://a",
             "https://a\n/path",
         ):
             with self.subTest(url=url), self.assertRaises(overflow.OverflowError):
                 overflow.build_request("x", replace(self.cfg, endpoint=url), "key")
+        self.assertEqual(
+            overflow.validate_endpoint("https://93.184.216.34/v1/chat/completions"),
+            "https://93.184.216.34/v1/chat/completions",
+        )
+
+    def test_dns_resolution_and_ip_pinning(self):
+        fake_sock = Mock()
+        fake_ctx = Mock()
+        fake_ctx.wrap_socket.return_value = Mock()
+        for answers in (
+            [(2, 1, 6, "", ("127.0.0.1", 443))],
+            [(10, 1, 6, "", ("::1", 443, 0, 0))],
+            [(2, 1, 6, "", ("169.254.169.254", 443))],
+            [
+                (2, 1, 6, "", ("93.184.216.34", 443)),
+                (2, 1, 6, "", ("10.0.0.5", 443)),
+            ],
+            [],
+        ):
+            with (
+                patch("socket.getaddrinfo", return_value=answers),
+                patch("socket.create_connection") as dial,
+                self.assertRaises(overflow.OverflowError),
+            ):
+                conn = overflow_run._PinnedHTTPSConnection(
+                    "api.example.invalid", 443, context=fake_ctx
+                )
+                conn.connect()
+            dial.assert_not_called()
+
+        with (
+            patch(
+                "socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+            ),
+            patch("socket.create_connection", return_value=fake_sock) as dial,
+        ):
+            conn = overflow_run._PinnedHTTPSConnection(
+                "api.example.invalid", 443, timeout=7, context=fake_ctx
+            )
+            conn.connect()
+        dial.assert_called_once_with(("93.184.216.34", 443), 7, None)
+        fake_ctx.wrap_socket.assert_called_once_with(
+            fake_sock, server_hostname="api.example.invalid"
+        )
 
     def test_redirects(self):
         # Run the real opener and status handlers. Replace only the wire.
         with (
             patch("urllib.request.build_opener", self.build_opener),
-            patch.object(urllib.request.HTTPSHandler, "https_open") as wire,
+            patch.object(overflow_run._PinnedHTTPSHandler, "https_open") as wire,
         ):
             for status in range(300, 400):
                 response = Response(

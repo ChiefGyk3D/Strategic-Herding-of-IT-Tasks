@@ -28,7 +28,9 @@ if __name__ == "__main__":
         and os.path.realpath(p) not in _excluded
     ]
 
+import http.client
 import re
+import socket
 import ssl
 import threading
 import time
@@ -50,6 +52,54 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+def _resolve_public_ips(host, port):
+    """Resolve host and require every answer to be a globally routable IP."""
+    if overflow.is_public_ip(host):
+        return (host,)
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    ips = []
+    for _family, _socktype, _proto, _canonname, sockaddr in infos:
+        ip = sockaddr[0]
+        if not overflow.is_public_ip(ip):
+            raise OverflowError("endpoint address refused")
+        if ip not in ips:
+            ips.append(ip)
+    if not ips:
+        raise OverflowError("endpoint address refused")
+    return tuple(ips)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Resolve, require public IPs, and pin TCP to the validated IP with TLS SNI verification."""
+
+    def connect(self):
+        if self._tunnel_host:
+            raise OverflowError("proxy refused")
+        ips = _resolve_public_ips(self.host, self.port)
+        last_error = None
+        raw = None
+        for ip in ips:
+            try:
+                raw = socket.create_connection(
+                    (ip, self.port), self.timeout, self.source_address
+                )
+                break
+            except OSError as exc:
+                last_error = exc
+        if raw is None:
+            raise last_error or OSError("connection failed")
+        try:
+            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+        except Exception:
+            raw.close()
+            raise
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PinnedHTTPSConnection, req, context=self._context)
+
+
 def _exchange(message, deadline, max_bytes):
     """One bounded HTTPS POST. Returns the raw body bytes."""
     request = urllib.request.Request(
@@ -59,7 +109,7 @@ def _exchange(message, deadline, max_bytes):
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         NoRedirect(),
-        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        _PinnedHTTPSHandler(context=ssl.create_default_context()),
     )
     remaining = deadline - time.monotonic()
     if remaining <= 0:

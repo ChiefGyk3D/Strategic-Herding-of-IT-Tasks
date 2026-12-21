@@ -53,7 +53,9 @@ approval, budget debit or credential lookup. A transport is
 Supply the repository root when a privacy deny file is configured.
 
 - **Confidentiality**. The privacy scan precedes credential lookup. The provider
-  resolves the reference to a bearer credential. TLS verification is required.
+  resolves the reference to a bearer credential. TLS verification is required,
+  non-public IP literals and non-public DNS answers are refused, and each
+  connection is pinned to a validated public IP with TLS hostname verification.
   Redirects and environment proxies are disabled by the launcher transport.
 - **Integrity**. `approval(request, policy)` receives the prompt digest, byte count,
   sensitivity and effective policy. It must return `True`. Then

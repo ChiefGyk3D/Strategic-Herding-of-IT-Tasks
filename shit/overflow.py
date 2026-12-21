@@ -53,6 +53,28 @@ class Message:
     authorization: str = field(repr=False)
 
 
+def is_public_ip(host):
+    """Return True only when host parses as a globally routable IP address."""
+    if type(host) is not str or not host or "%" in host:
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        addr = mapped
+    return (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
+
+
 def _endpoint(url):
     parts = config.parse_endpoint(url)
     if not parts or parts[0] != "https" or parts[3] in ("", "/"):
@@ -60,16 +82,27 @@ def _endpoint(url):
     host = parts[1]
     if url.startswith("https://[") and ":" not in host:
         raise OverflowError("invalid endpoint")
-    if ":" in host or re.fullmatch(r"[0-9.]+", host):
+    labels = host.split(".")
+    if ":" in host or all(
+        re.fullmatch(r"(?:0[xX][0-9a-fA-F]+|[0-9]+)", label) for label in labels
+    ):
         try:
-            ipaddress.ip_address(host)
+            addr = ipaddress.ip_address(host)
         except ValueError:
             raise OverflowError("invalid endpoint") from None
-    elif any(
-        not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
-        for label in host.split(".")
-    ):
-        raise OverflowError("invalid endpoint")
+        if ":" not in host and str(addr) != host:
+            raise OverflowError("invalid endpoint")
+        if not is_public_ip(host):
+            raise OverflowError("invalid endpoint")
+    else:
+        lower = host.lower()
+        if lower == "localhost" or lower.endswith(".localhost"):
+            raise OverflowError("invalid endpoint")
+        if any(
+            not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+            for label in labels
+        ):
+            raise OverflowError("invalid endpoint")
     if any(part in (".", "..") for part in parts[3].split("/")):
         raise OverflowError("invalid endpoint")
     return url
