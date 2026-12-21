@@ -46,7 +46,7 @@ The optional idle policy (`shit ready`, `shit idle check`) reports ready work wh
 
 The confined SQLite store, schema, fingerprint, error mapping, and operations are described in [docs/store.md](docs/store.md). Its hash-chained audit export, the offline verifier (`shit audit verify`) and the queue section of `shit check` are described in [docs/audit-export.md](docs/audit-export.md).
 
-The [threat model](docs/threat-model.md) states the same-user boundary and residual risks. [Bounded work](docs/bounded-work.md), the [task lifecycle](docs/lifecycle.md), and [exit codes](docs/exit-codes.md) complete the store documentation set.
+The [threat model](docs/threat-model.md) states the same-user boundary and residual risks. For Tier-2 rootless Podman worker isolation, see [docs/podman-isolation.md](docs/podman-isolation.md), the living OWASP Threat Dragon v2 threat model ([docs/podman-threat-model.md](docs/podman-threat-model.md), machine-readable JSON in [docs/threat-models/podman-worker-isolation.json](docs/threat-models/podman-worker-isolation.json)), and the Stage 2B-2D architecture specification in [docs/podman-stage2-architecture.md](docs/podman-stage2-architecture.md). [Bounded work](docs/bounded-work.md), the [task lifecycle](docs/lifecycle.md), and [exit codes](docs/exit-codes.md) complete the store documentation set.
 
 The [`run` command](docs/run.md) exports an adapter plan for a launcher you control; see the optional [external launcher](docs/launcher.md).
 
