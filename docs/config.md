@@ -213,6 +213,23 @@ Optional advisory hook; see [pace-guard.md](pace-guard.md).
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
 | `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |
 
+## `[context_rot]`
+
+The [context monitor](context-rot.md) advises when to hand off a session or compact its context.
+
+| Key | Default | Effect |
+|---|---|---|
+| `enabled` | `false` | Read Stop events and evaluate both policies. |
+| `warn_first` | `true` | Warn before suggesting an action. |
+| `consecutive_hits` | `2` | Distinct observations required in a row (1 to 100). |
+| `cooldown_seconds` | `900` | Minimum interval between messages per policy (0 to 604800). |
+| `max_scan_bytes` | `1048576` | Transcript tail size in bytes (1 to 8388608). |
+| `scan_timeout_ms` | `100` | Transcript scan budget in milliseconds (1 to 1000). |
+
+`[context_rot.split]` defaults to `signals = ["turns"]` and `[context_rot.compact]` to `signals = ["context_tokens"]`. Each accepts a nonempty list of distinct signals. Default thresholds are `turns` 120, `compactions` 2, `elapsed_minutes` 240, `context_tokens` 120000, `context_percent` 80 and `transcript_bytes` 1048576.
+
+Set `weights` and `thresholds` as lists in signal order or tables keyed by every selected signal. Values must be positive. Weights default to equal shares and must sum to 1. Each signal contributes its weight times the fraction of its threshold reached, capped at its weight. Scores must satisfy `0 <= reset_score < warn_score <= suggest_score <= 1`. Defaults are 0.4, 0.6 and 0.8 respectively.
+
 ## `[text_guard]`
 
 Optional hook for long issue and pull request text; see [text-guard.md](text-guard.md). Off by default.

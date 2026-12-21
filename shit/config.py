@@ -1197,6 +1197,9 @@ def queue_providers(cfg):
     )
 
 
+_CUSTOM_TABLES = {"routing", "secrets", "queue_providers", "pool_guard", "context_rot"}
+
+
 def parse(text, *, dispatch_defaults=True):
     """Validate configuration text and return a dict of tables. Raises ContractError."""
     if not isinstance(text, str):
@@ -1212,18 +1215,12 @@ def parse(text, *, dispatch_defaults=True):
         if name in SCHEMA:
             if not isinstance(value, dict):
                 raise rejected(f"{name}: must be a table")
-        elif (
-            name not in ("routing", "secrets", "queue_providers", "pool_guard")
-            and name not in SCHEMA[""]
-        ):
+        elif name not in _CUSTOM_TABLES and name not in SCHEMA[""]:
             raise rejected("unknown key or table")
     for table, keys in SCHEMA.items():
         section = raw if table == "" else raw.get(table, {})
         for key in section:
-            if table == "" and (
-                key in SCHEMA
-                or key in ("routing", "secrets", "queue_providers", "pool_guard")
-            ):
+            if table == "" and (key in SCHEMA or key in _CUSTOM_TABLES):
                 continue
             if key not in keys:
                 raise rejected("unknown key")
@@ -1331,6 +1328,12 @@ def parse(text, *, dispatch_defaults=True):
     out["queue_providers"] = _check_queue_providers(raw.get("queue_providers", {}))
     out["secrets"] = _check_secrets(raw.get("secrets", {}))
     out["routing"] = _check_routing(raw.get("routing", {}))
+    from .context_rot import validate_config
+
+    try:
+        out["context_rot"] = validate_config(raw.get("context_rot", {}))
+    except ValueError:
+        raise rejected("context_rot: invalid monitor settings") from None
     if "pool_guard" in raw:
         out["pool_guard"] = _check_pool_guard(raw["pool_guard"])
     return out

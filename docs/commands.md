@@ -33,6 +33,7 @@
 | `shit pace-guard` | advise on dispatch pace | [pace-guard.md](pace-guard.md) |
 | `shit pool-guard` | deny work aimed at a quota pool far hotter than the coolest worker pool | [pool-guard.md](pool-guard.md) |
 | `shit quota` | read weekly quota pace | [quota.md](quota.md) |
+| `shit context-rot` | advise on context pressure and session handoff | [context-rot.md](context-rot.md) |
 | `shit text-guard` | require local-model evidence for long issue and pull request text | [text-guard.md](text-guard.md) |
 | `shit digest` | save big captured output and print a capped digest | [digest.md](digest.md) |
 | `shit idle` | the idle policy (idle check) | [idle-policy.md](idle-policy.md) |

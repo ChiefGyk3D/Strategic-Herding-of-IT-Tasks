@@ -47,6 +47,8 @@ For privacy scan findings, output contains only the file path and line number. I
 | `dispatch-check` | 2 | Denied, or failed closed on any error or `--help` (so help flags can never bypass a launcher checking exit 0 as allow). |
 | `pool-guard` | 0 | Allowed (a warn-mode warning or a missing-data notice may go to standard error), or `--status` printed cleanly. |
 | `pool-guard` | 2 | Denied, or failed closed on any error, a corrupt or unsafe policy, or `--help` (so help flags can never bypass a hook or launcher checking exit 0 as allow). |
+| `context-rot` | 0 | Advice is optional. Stop mode also returns 0 for most degraded checks and writes a diagnostic to standard error. |
+| `context-rot` | 1 | Standard input timed out or exceeded 1 MiB, or `--health` found a degraded check. |
 | `doctor` | 0 | No failing check; an uninitialized store and missing adapters are notes. |
 | `doctor` | 2 | Arguments are invalid. |
 | `doctor` | 8 | Unsupported Python, an unreadable or unsupported existing store, overly open store permissions, or an active write-ahead log. |
