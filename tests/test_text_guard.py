@@ -170,6 +170,7 @@ class TextGuard(unittest.TestCase):
             ("ollama run llama3.2", {"metadata": {"exitCode": 2}}, False),
             ("false && ollama run llama3.2", {}, False),
             ("ollama run llama3.2; gh issue list", {}, False),
+            ("ollama run llama3.2 &", {}, False),
         ):
             with self.subTest(command=command, metadata=metadata):
                 response = result()
@@ -388,6 +389,8 @@ class TextGuard(unittest.TestCase):
             "cat other>|./body.md",
             "exec <>body.md",
             f"tee '{path}'",
+            "printf 'x' | sponge body.md",
+            "./rewrite.sh body.md",
             "mv other body.md",
             "cp other body.md",
             "dd if=other of=body.md",
@@ -410,7 +413,7 @@ class TextGuard(unittest.TestCase):
         ):
             for body in (LONG, "short"):
                 with self.subTest(consumer=consumer, length=len(body)):
-                    command = f"cat <<'EOF' > ./body.md\n{body}\nEOF\n{consumer}"
+                    command = f"cat <<'EOF' > ./body.md && {consumer}\n{body}\nEOF\n"
                     verdict = judge(command, tmp_path, human())
                     self.assertEqual(verdict["body_len"], len(body) + 1)
                     self.assertEqual(
@@ -430,9 +433,17 @@ class TextGuard(unittest.TestCase):
         self.assertEqual(
             judge(f"{gh}\n{write}{gh}", tmp_path, human())["decision"], "deny"
         )
+        # Overwriting an existing file without && fails closed (e.g. under set -C).
+        self.assertEqual(
+            judge("set -C; " + write + gh, tmp_path, human())["decision"], "deny"
+        )
+        self.assertEqual(judge(write + gh, tmp_path, human())["decision"], "deny")
+        chained = (
+            f"cat > body.txt <<'EOF' && {gh}\nlocal-llm: n/a - security\n{LONG}\nEOF\n"
+        )
         for prefix in ("", "true; ", "true && "):
             with self.subTest(prefix=prefix):
-                verdict = judge(prefix + write + gh, tmp_path, human())
+                verdict = judge(prefix + chained, tmp_path, human())
                 self.assertEqual(verdict["decision"], "allow")
                 self.assertEqual(verdict["evidence"], "marker")
         path.write_text("short")
@@ -443,6 +454,14 @@ class TextGuard(unittest.TestCase):
             judge(f"{gh}; echo new > body.txt; {gh}", tmp_path, human())["decision"],
             "deny",
         )
+
+    def test_too_many_subcommands_fails_closed_without_quadratic_scan(self):
+        tmp_path = self.tmp()
+        (tmp_path / "body.md").write_text("short")
+        command = "gh issue create -F body.md; " * (text_guard.MAX_COMMANDS + 10)
+        verdict = judge(command, tmp_path, human())
+        self.assertEqual(verdict["decision"], "deny")
+        self.assertIn("subcommands", verdict["reason"])
 
     def test_uncertain_heredoc_never_uses_marker_or_stale_disk(self):
         tmp_path = self.tmp()

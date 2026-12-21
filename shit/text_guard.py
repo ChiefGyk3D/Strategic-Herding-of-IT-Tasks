@@ -39,6 +39,7 @@ READ_BOUND = (
     MAX_INPUT * 64
 )  # 16 MB: an event can be far over the 256 KB command cap and still be read whole
 MAX_BODY_FILE = 256 * 1024
+MAX_COMMANDS = 256
 SCAN_DEADLINE = 2.0
 SCAN_BUDGET = 64 * 1024 * 1024
 BLOCK = 1 << 20
@@ -294,6 +295,12 @@ class _Redirect(str):
     standalone = False
 
 
+class _Command(list):
+    """Scanned command words plus the shell control operator that terminated it."""
+
+    separator = ""
+
+
 def _heredoc_skip(t, i, delim, dash, operator, quoted):
     start = i
     n = len(t)
@@ -364,7 +371,9 @@ def _scan(t, i, sub, out, depth=0):
         conditional = separator in ("|", "||", "|&") or (
             separator == "&&" and (conditional or words not in (["true"], [":"]))
         )
-        out.append(list(words))
+        cmd = _Command(words)
+        cmd.separator = separator
+        out.append(cmd)
         words.clear()
 
     while i < n:
@@ -542,6 +551,7 @@ def iter_commands(command, depth=0):
     out = []
     _scan(command, 0, False, out, depth)
     for words in out:
+        sep = getattr(words, "separator", "")
         w = strip_prefix(words)
         if not w:
             continue
@@ -562,7 +572,9 @@ def iter_commands(command, depth=0):
                 if os.path.basename(w[i]) == "gh" and not w[i + 1].startswith("-"):
                     w = w[i:]
                     break
-        yield w
+        cmd = _Command(w)
+        cmd.separator = sep
+        yield cmd
         if os.path.basename(w[0]) in SHELLS and depth < 4 and not parse_only(w):
             for k, a in enumerate(w[1:], 1):
                 if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", a) and k + 1 < len(w):
@@ -575,7 +587,7 @@ def invokes_local(command, names):
     if isinstance(command, str):
         commands = []
         _scan(command, 0, False, commands)
-        if len(commands) != 1:
+        if len(commands) != 1 or getattr(commands[0], "separator", "") == "&":
             return False
         command = commands[0]
     elif not isinstance(command, (list, tuple)) or any(
@@ -778,9 +790,64 @@ def gh_options(tokens):
         i += 1
 
 
+_READ_ONLY_COMMANDS = frozenset(
+    {
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ls",
+        "stat",
+        "test",
+        "[",
+        "[[",
+        "echo",
+        "printf",
+        "true",
+        ":",
+        "false",
+        "gh",
+        "diff",
+        "cmp",
+        "sha256sum",
+        "sha512sum",
+        "md5sum",
+        "cksum",
+        "file",
+        "readlink",
+        "realpath",
+        "basename",
+        "dirname",
+        "pwd",
+        "env",
+        "id",
+        "whoami",
+        "date",
+        "uname",
+        "set",
+        "export",
+        "unset",
+        "local",
+        "declare",
+        "readonly",
+        "cd",
+        "pushd",
+        "popd",
+    }
+)
+
+
 def pending_file_writes(name, cwd, prior):
     """Yield a literal body for each plain cat overwrite, None for other possible writes."""
     target = os.path.realpath(os.path.join(cwd, name))
+    try:
+        target_exists = os.path.lexists(target)
+    except OSError:
+        target_exists = True
 
     changes_directory = any(
         os.path.basename(w[0]) in ("cd", "pushd", "popd") for w in prior
@@ -810,7 +877,7 @@ def pending_file_writes(name, cwd, prior):
         except OSError:
             return False
 
-    for words in prior:
+    for cmd_idx, words in enumerate(prior):
         program = os.path.basename(words[0])
         for index, word in enumerate(words):
             if not isinstance(word, _Redirect) or word.endswith("<<"):
@@ -818,7 +885,8 @@ def pending_file_writes(name, cwd, prior):
             if index + 1 >= len(words) or not matches(words[index + 1]):
                 continue
             # Only a direct cat with exactly one stdin document and one stdout
-            # overwrite copies the document unchanged.
+            # overwrite copies the document unchanged. When the target already
+            # exists, command flow must guarantee gh runs only if the write succeeds.
             if (
                 program == "cat"
                 and len(words) == 4
@@ -827,7 +895,10 @@ def pending_file_writes(name, cwd, prior):
             ):
                 doc = words[3] if index == 1 else words[1]
                 if isinstance(doc, _Redirect) and doc in ("<<", "0<<"):
-                    yield doc.body if doc.standalone else None
+                    flow_guaranteed = (not target_exists) or all(
+                        getattr(cmd, "separator", "") == "&&" for cmd in prior[cmd_idx:]
+                    )
+                    yield doc.body if (doc.standalone and flow_guaranteed) else None
                     continue
             yield None
 
@@ -840,7 +911,7 @@ def pending_file_writes(name, cwd, prior):
                     next(tokens, None)
             else:
                 args.append(token)
-        if program == "tee":
+        if program in ("tee", "sponge"):
             if any(matches(arg) for arg in args if not arg.startswith("-")):
                 yield None
         elif program in ("cp", "mv", "install", "ln") and args:
@@ -865,8 +936,9 @@ def pending_file_writes(name, cwd, prior):
         ):
             # Interpreter code can construct the target path dynamically.
             yield None
-        elif program in ("sed", "truncate", "rm", "touch", "patch") and any(
-            matches(arg) for arg in args if not arg.startswith("-")
+        elif program not in _READ_ONLY_COMMANDS and any(
+            matches(arg) or ("=" in arg and matches(arg.split("=", 1)[1]))
+            for arg in args
         ):
             yield None
 
@@ -1055,7 +1127,9 @@ def unresolved_reason(command, limit):
         short = re.search(r"(?:--body(?:=|\s+)|-b\s+)([^\s'\"]+)", text)
         if not short or len(short.group(1)) > limit or dynamic.search(short.group(1)):
             return f"`{os.path.basename(raw[0])}` command with gh text that may run a body-bearing gh command"
-    for words in iter_commands(command):
+    for count, words in enumerate(iter_commands(command), 1):
+        if count > MAX_COMMANDS:
+            return f"command has more than {MAX_COMMANDS} subcommands"
         if words[0] == "__unresolved_wrapper__":
             if any(os.path.basename(word) == "gh" for word in words[1:]):
                 return "gh behind a wrapper or launcher that cannot be parsed"
@@ -1100,7 +1174,11 @@ def find_body(command, cwd, cfg, transcript):
     """Return the first over-limit body without valid evidence, else the longest."""
     limit = cfg["max_chars"]
     best = None, None, []
-    commands = list(iter_commands(command))
+    commands = []
+    for words in iter_commands(command):
+        commands.append(words)
+        if len(commands) > MAX_COMMANDS:
+            return None, None, []
     for gh_idx, w in enumerate(commands):
         if os.path.basename(w[0]) != "gh":
             continue
