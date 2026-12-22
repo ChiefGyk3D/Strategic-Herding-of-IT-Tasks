@@ -1,0 +1,1003 @@
+{
+  "version": "2.6.2",
+  "summary": {
+    "title": "SHIT Tier-2 Podman Worker Isolation Threat Model",
+    "owner": "SHIT maintainers",
+    "description": "Living OWASP Threat Dragon v2 threat model for portable Tier-2 rootless Podman worker isolation (issue #408, Part of #354, Epic #95). Models the external host worker launcher, configurable host auth and egress proxy, rootless Podman worker container (--userns=keep-id, --read-only, --cap-drop=ALL, --pids-limit, --network=none), bind-mounted git worktree boundary, configurable root-owned system policy store (shit/system_policy.py, /etc/shit default), append-only audit chain ledger (shit/audit_chain.py), and configured remote model APIs and offload services. Every threat maps CIA triad impact, Microsoft STRIDE category, MITRE ATT&CK technique ID, MITRE ATLAS technique ID, concrete mitigations, and verification test hooks. This is a living threat model, not a complete security audit."
+  },
+  "detail": {
+    "contributors": [
+      {
+        "name": "SHIT maintainers"
+      }
+    ],
+    "diagrams": [
+      {
+        "id": 0,
+        "title": "SHIT Tier-2 Podman Worker Isolation Data Flow",
+        "diagramType": "STRIDE",
+        "thumbnail": "./public/content/images/thumbnail.stride.jpg",
+        "version": "2.6.2",
+        "cells": [
+          {
+            "id": "tb-external",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 40,
+              "y": 40
+            },
+            "size": {
+              "width": 1260,
+              "height": 180
+            },
+            "zIndex": 0,
+            "data": {
+              "type": "tm.BoundaryBox",
+              "name": "Untrusted External Inputs and Remote Services",
+              "description": "Attacker-controlled repository and issue text, upstream packages and OCI images, configured remote model provider APIs, and optional remote test offload runners.",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "label": {
+                "text": "Untrusted External Inputs and Remote Services",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "tb-system-policy",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 40,
+              "y": 260
+            },
+            "size": {
+              "width": 320,
+              "height": 200
+            },
+            "zIndex": 1,
+            "data": {
+              "type": "tm.BoundaryBox",
+              "name": "Root-Owned System Policy (/etc/shit default)",
+              "description": "Administrator-controlled root-owned immutable policy directory (configurable via system_dir, defaulting to /etc/shit) that takes strict precedence over private user configuration.",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "label": {
+                "text": "Root-Owned System Policy (/etc/shit default)",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "tb-host",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 400,
+              "y": 260
+            },
+            "size": {
+              "width": 900,
+              "height": 400
+            },
+            "zIndex": 2,
+            "data": {
+              "type": "tm.BoundaryBox",
+              "name": "Host Workstation (Unprivileged User Account)",
+              "description": "External host worker launcher, configurable host auth and egress proxy holding credentials outside the container, single git worktree, and local append-only audit chain ledger.",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "label": {
+                "text": "Host Workstation (Unprivileged User Account)",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "tb-container",
+            "shape": "trust-boundary-box",
+            "position": {
+              "x": 400,
+              "y": 720
+            },
+            "size": {
+              "width": 900,
+              "height": 220
+            },
+            "zIndex": 3,
+            "data": {
+              "type": "tm.BoundaryBox",
+              "name": "Rootless Podman Worker Container (--network=none)",
+              "description": "Isolated execution namespace with --userns=keep-id, --read-only, --cap-drop=ALL, --security-opt=no-new-privileges:true, --pids-limit, --cpus, --memory, bounded tmpfs, and zero host secrets.",
+              "isTrustBoundary": true,
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "label": {
+                "text": "Rootless Podman Worker Container (--network=none)",
+                "refX": 16,
+                "refY": 12
+              }
+            }
+          },
+          {
+            "id": "a-untrusted-content",
+            "shape": "actor",
+            "position": {
+              "x": 100,
+              "y": 90
+            },
+            "size": {
+              "width": 220,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Untrusted Repo and Issue Content",
+              "description": "External contributors, pull request diffs, issues, dependency files, and adversarial text capable of indirect prompt injection.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "Untrusted Repo and\nIssue Content"
+              }
+            }
+          },
+          {
+            "id": "a-remote-apis",
+            "shape": "actor",
+            "position": {
+              "x": 980,
+              "y": 90
+            },
+            "size": {
+              "width": 240,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Actor",
+              "name": "Configured Model APIs and Remote Services",
+              "description": "Operator-configured allowlisted HTTPS model provider endpoints, signed container image registries, and optional remote test offload services.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "Configured Model APIs\nand Remote Services"
+              }
+            }
+          },
+          {
+            "id": "s-system-policy",
+            "shape": "store",
+            "position": {
+              "x": 90,
+              "y": 320
+            },
+            "size": {
+              "width": 220,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Store",
+              "name": "Configurable System Policy Store",
+              "description": "Root-owned, single-link, non-group/world-writable policy directory (default /etc/shit, configurable via system_dir) read via shit/system_policy.py with fail-closed precedence over private user configuration.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p07",
+                  "number": 7,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P07: Host policy bypass or silent downgrade from Tier-2 Podman to host execution",
+                  "description": "Rank 7. CIA: Integrity. STRIDE: Tampering. ATT&CK: T1562. ATLAS: AML.T0053. Asset at risk: Tier-2 isolation mandate and host policy integrity. Actor class: a same-user process or prompt-injected agent modifying private user policy files, planting a symlink in the system policy directory, or inducing a Podman failure to force host fallback. Prerequisites: same-user write access on the host or ability to trigger a Podman preflight or launch error.",
+                  "mitigation": "[V] shit/system_policy.py walks every ancestor descriptor with O_NOFOLLOW, requires root ownership, single hard link, non-group/world-writable modes, strict 65,536-byte cap, bounded JSON parsing with finite-number and duplicate-key rejection, provides audit_system_dir() to inspect every entry in the system directory, and audits siblings before falling back to user configuration when a requested system file is absent. [V] scripts/podman_run.py exits 2 on preflight or validation failure and never retries on the host. [P] Phase 2D calls audit_system_dir() before read_policy_json() (refusing launch if any sibling entry in the system policy directory is unsafe even when worker-policy.json exists) and wires configurable worker-policy.json precedence into external worker launchers so user CLI flags can only tighten and never downgrade a system-mandated Podman requirement. Verification: tests/test_system_policy.py, tests/test_podman.py (test_run_stops_on_preflight_failure, test_invalid_options_stop_before_launch), and planned Phase 2D policy-precedence and sibling-audit tests. Residual: Root can modify the system policy directory; accepted by operator and reopened on any silent fallback event."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "Configurable System\nPolicy Store"
+              }
+            }
+          },
+          {
+            "id": "s-worktree",
+            "shape": "store",
+            "position": {
+              "x": 440,
+              "y": 320
+            },
+            "size": {
+              "width": 220,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Store",
+              "name": "Bind-Mounted Git Worktree",
+              "description": "Single dedicated RW git worktree mounted at configurable container_workdir (default /work) with read-only .git object store boundary and pre-launch boundary checks.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p04",
+                  "number": 4,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P04: Worktree mount escape via symlinks, hardlinks, special files, or shared .git object tampering",
+                  "description": "Rank 4. CIA: Confidentiality, Integrity. STRIDE: Tampering. ATT&CK: T1611. ATLAS: AML.T0025. Asset at risk: host filesystem outside /work and main repository git objects and hooks. Actor class: untrusted checkout content or a same-user process racing the pre-launch worktree check. Prerequisites: untrusted repository tree inside the worktree or same-user filesystem race.",
+                  "mitigation": "[V] shit/podman.py walks every worktree ancestor with O_NOFOLLOW, refuses /, HOME, and sensitive home subdirectories, requires private caller-owned leaf permissions, rejects shared writable ancestors, and re-checks the worktree inside build_command immediately before launch. [P] Phase 2D adds a bounded worktree tree scan (250,000-entry and 128-depth caps) rejecting hardlinks, out-of-tree symlinks, FIFOs, sockets, device nodes, and setuid/setgid files, adds two-phase podman inspect mount verification, and enforces a detached or read-only .git common object boundary with pre/post-run identity snapshots. Verification: tests/test_podman.py (test_worktree_path, test_leaf_and_intermediate_directory_checks, test_writable_ancestors, test_worktree_checked_again_when_building_command), tests/test_privacy.py, and planned Phase 2D worktree tree-scan and .git isolation tests. Residual: A same-user process can still race between host check and kernel mount resolution; keep worktrees under exclusive user control."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "Bind-Mounted Git\nWorktree"
+              }
+            }
+          },
+          {
+            "id": "p-host-launcher",
+            "shape": "process",
+            "position": {
+              "x": 740,
+              "y": 310
+            },
+            "size": {
+              "width": 160,
+              "height": 100
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Process",
+              "name": "External Host Worker Launcher",
+              "description": "External launchers (scripts/podman_run.py, tools/shit-launch.py) driven by pure-stdlib policy and plan helpers (shit/podman.py, shit/run.py) orchestrating preflight, policy resolution, container lifecycle, and cleanup.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p14",
+                  "number": 14,
+                  "status": "Open",
+                  "severity": "Low",
+                  "type": "Spoofing",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P14: Untrusted Podman binary, ambient environment, or default mounts expand container surface",
+                  "description": "Rank 14. CIA: Confidentiality, Integrity. STRIDE: Spoofing. ATT&CK: T1552. ATLAS: AML.T0040. Asset at risk: container runtime integrity and host secret isolation. Actor class: local process writing to user PATH or user container mounts config. Prerequisites: local write access to a PATH directory or container config file on the host.",
+                  "mitigation": "[V] shit/podman.py builds explicit argv lists with --env-host=false and client_env() passing only PATH, HOME, and XDG_RUNTIME_DIR; scripts/podman_run.py requires an absolute executable path, refuses UID/EUID 0, and executes with shell=False and DEVNULL stdin while the shit package itself never spawns subprocesses. [P] Phase 2D restricts Podman binary resolution to root-owned non-writable system executable directories with zero setuid/setgid bits, adds --default-mounts-file=/dev/null, and enforces two-phase podman create -> podman inspect exact mode-aware mount allowlist check -> podman start --attach. Verification: tests/test_podman.py (test_client_environment_is_explicit, test_root_or_missing_engine, test_command_preserves_argument_boundaries), tests/test_hostile.py, and planned Phase 2D system-binary and inspect-allowlist tests. Residual: Compromise of root-owned system binaries is outside the unprivileged threat model."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "External Host\nWorker Launcher"
+              }
+            }
+          },
+          {
+            "id": "p-egress-proxy",
+            "shape": "process",
+            "position": {
+              "x": 1020,
+              "y": 310
+            },
+            "size": {
+              "width": 160,
+              "height": 100
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Process",
+              "name": "Host Auth and Egress Proxy",
+              "description": "Configurable host-side Unix-domain socket proxy holding credentials outside the container, enforcing configured HTTPS/host/method/path allowlists, size caps, header scrubbing, and audit-chain logging.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p02",
+                  "number": 2,
+                  "status": "Open",
+                  "severity": "Critical",
+                  "type": "Information disclosure",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P02: Credential exfiltration or secret leakage across the container-to-proxy boundary",
+                  "description": "Rank 2. CIA: Confidentiality. STRIDE: Information disclosure. ATT&CK: T1552. ATLAS: AML.T0025, AML.T0057. Asset at risk: model provider API keys, forge tokens, and host secret directories. Actor class: a compromised or prompt-injected worker attempting to read host secrets from environment variables, mounted paths, echoed request headers, or proxy error replies. Prerequisites: code execution inside the worker container.",
+                  "mitigation": "[V] shit/podman.py blocks secret-shaped env keys (AWS_*, DOPPLER_*, SSH_AUTH_SOCK, *_TOKEN, *_API_KEY, *_PASSWORD, *_SECRET, *_PRIVATE_KEY), enforces --env-host=false, and refuses sensitive home directories (.ssh, .gnupg, .aws, .config, .kube, .docker, .gemini, .claude, .codex); Stage 1 still permits caller-supplied non-blocked --env values and does not suppress default container mounts. [V] shit/audit_chain.py rejects secret-shaped detail keys and shit/privacy.py scans repositories without printing matched secret text. [P] Phase 2C host egress proxy holds all credentials outside the container, scrubs inbound auth headers before injecting host credentials on outbound TLS only, and returns closed coded error replies with zero raw upstream error echoes; Phase 2D adds --default-mounts-file=/dev/null, policy-allowlisted non-secret env keys with value scanning, and pre-start podman inspect exact mount verification. Verification: tests/test_podman.py (test_environment_policy, test_worktree_path, test_invalid_options_stop_before_launch), tests/test_audit_chain.py, tests/test_privacy.py, and planned Phase 2C/2D proxy credential-isolation and mount-inspect tests. Residual: Memory-safety flaws in the host proxy process or host same-user access remain outside container isolation."
+                },
+                {
+                  "id": "t-p10",
+                  "number": 10,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P10: Host egress proxy saturation, slow-client deadlock, or API quota exhaustion",
+                  "description": "Rank 10. CIA: Availability. STRIDE: Denial of service. ATT&CK: T1496. ATLAS: AML.T0029. Asset at risk: proxy responsiveness and model subscription or API quota headroom. Actor class: a runaway or compromised worker opening concurrent connections, stalling socket reads or writes, or flooding inference requests. Prerequisites: access to the worker's mounted proxy Unix-domain socket.",
+                  "mitigation": "[V] shit/pool_guard.py provides configurable fail-closed pool-balance and quota gating without network calls, and shit/records.py enforces bounded JSON byte and depth caps. [P] Phase 2C egress proxy enforces per-run connection caps, strict read/write/upstream deadlines, request/response byte limits, per-run request budgets integrated with shit pool-guard, and zero automatic retry loops on HTTP 429. Verification: tests/test_pool_guard.py, tests/test_records.py, and planned Phase 2C proxy concurrency, slow-client deadline, and rate-cap tests. Residual: A single worker can consume its own per-run budget until the cap trips; host and other workers remain isolated."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Host Auth and\nEgress Proxy"
+              }
+            }
+          },
+          {
+            "id": "s-audit-chain",
+            "shape": "store",
+            "position": {
+              "x": 840,
+              "y": 530
+            },
+            "size": {
+              "width": 240,
+              "height": 80
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Store",
+              "name": "Audit Chain Append-Only Ledger",
+              "description": "Private 0700 directory and 0600 single-link SHA-256 hash-chained JSONL ledger (shit/audit_chain.py) with atomic sibling checkpoint and external anchor verification.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p12",
+                  "number": 12,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Repudiation",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P12: Audit trail tampering, truncation, or silent omission of container and egress events",
+                  "description": "Rank 12. CIA: Integrity. STRIDE: Repudiation. ATT&CK: T1070. ATLAS: AML.T0025. Asset at risk: forensic integrity of container lifecycle and egress allow/deny logs. Actor class: a same-user host process rewriting or rolling back local audit files, or an unhandled crash omitting closing events. Prerequisites: same-user write access to the host audit directory or a crash or storage fault during logging.",
+                  "mitigation": "[V] shit/audit_chain.py locks the 0700 ledger directory, enforces 0600 single-link regular files with O_NOFOLLOW, verifies the full SHA-256 chain before every append, atomically publishes a synced sibling checkpoint, caps lines at 16 KiB and ledgers at 64 MiB, and supports external anchor verification (--anchor-seq/--anchor-hash) and paginated export. [P] Phase 2C/2D wire container lifecycle and two-phase proxy egress events (write-ahead egress_attempt before connect, closing egress_result, and egress_deny) directly into shit/audit_chain.py with fail-closed abort on pre-action audit error. Verification: tests/test_audit_chain.py, tests/test_audit_export.py, and planned Phase 2C/2D proxy and launcher audit integration tests. Residual: A same-user process can replace both local files together unless checkpoints are preserved externally."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 13,
+                "text": "Audit Chain\nAppend-Only Ledger"
+              }
+            }
+          },
+          {
+            "id": "p-worker",
+            "shape": "process",
+            "position": {
+              "x": 700,
+              "y": 780
+            },
+            "size": {
+              "width": 260,
+              "height": 100
+            },
+            "zIndex": 10,
+            "data": {
+              "type": "tm.Process",
+              "name": "Rootless Podman Worker Container",
+              "description": "Digest-pinned non-root OCI image running under --userns=keep-id, --read-only, --cap-drop=ALL, --security-opt=no-new-privileges:true, --pids-limit, --network=none, bounded noexec/nosuid/nodev /tmp tmpfs.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p05",
+                  "number": 5,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P05: Supply chain compromise of the worker OCI image or embedded toolchain",
+                  "description": "Rank 5. CIA: Integrity, Availability. STRIDE: Tampering. ATT&CK: T1195. ATLAS: AML.T0010. Asset at risk: worker container execution integrity and mounted worktree code. Actor class: compromised upstream base image, mutable registry tag, or malicious dependency package inside the worker image. Prerequisites: upstream compromise prior to image build or tag mutation before pull.",
+                  "mitigation": "[V] PodmanConfig(require_digest=True) enforces immutable @sha256: image digests and rejects unpinned or latest tags unless explicitly opted in (shit/podman.py). [P] Phase 2B Containerfile pins base image by SHA-256 digest, installs minimal hash-locked toolchain under a 7-day dependency cooldown, strips setuid/setgid bits, runs as non-root UID, and builds through an operator-pinned signed OCI release pipeline (linter, no untrusted cache on publish, non-root and --read-only probes, vulnerability SARIF scan, keyless cryptographic image signing, SPDX SBOM attestation, and SLSA provenance). Verification: tests/test_podman.py (test_image_policy) and planned Phase 2B OCI release and signature verification gates. Residual: A malicious change accepted inside a signed upstream base image after the 7-day cooldown remains dependent on vulnerability scanning, SBOM review, and human oversight."
+                },
+                {
+                  "id": "t-p06",
+                  "number": 6,
+                  "status": "Open",
+                  "severity": "Critical",
+                  "type": "Elevation of privilege",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P06: Container escape to host via kernel flaw, UID 0 mapping, or retained capabilities",
+                  "description": "Rank 6. CIA: Confidentiality, Integrity, Availability. STRIDE: Elevation of privilege. ATT&CK: T1611, T1548. ATLAS: AML.T0025. Asset at risk: full host workstation user account and credentials. Actor class: compromised worker exploiting retained Linux capabilities, setuid binaries, rootful Podman misconfiguration, or a host kernel vulnerability. Prerequisites: arbitrary code execution inside the container plus either runtime misconfiguration or an unpatched host kernel flaw.",
+                  "mitigation": "[V] scripts/podman_run.py refuses real or effective UID 0 and shit/podman.py parse_info_json requires explicit boolean host.security.rootless == true; build_command enforces --userns=keep-id, --cap-drop=ALL, --security-opt=no-new-privileges:true, --read-only, --tmpfs=/tmp:rw,noexec,nosuid,nodev, and --init with default Seccomp active and zero host fallback on error. [P] Phase 2D adds runtime --user=<euid>:<egid> alignment with --userns=keep-id, root-owned system Podman binary verification, and live rootless E2E verification. Verification: tests/test_podman.py (test_info_requires_boolean_rootless, test_rootful_refusal, test_root_or_missing_engine, test_command_preserves_argument_boundaries, test_run_stops_on_preflight_failure) and planned Phase 2D live rootless E2E verification. Residual: Containers share the host Linux kernel; zero-day kernel escapes are out of scope for rootless Podman and require host patching or VM isolation."
+                },
+                {
+                  "id": "t-p09",
+                  "number": 9,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Denial of service",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P09: Resource exhaustion via fork bombs, memory/CPU abuse, stdout floods, or orphaned containers",
+                  "description": "Rank 9. CIA: Availability. STRIDE: Denial of service. ATT&CK: T1496. ATLAS: AML.T0029. Asset at risk: host workstation CPU, RAM, PID table, disk, and launcher availability. Actor class: runaway or hostile worker spawning unbounded processes, filling tmpfs, flooding stdout or stderr, or hanging past timeout. Prerequisites: code execution inside the worker container.",
+                  "mitigation": "[V] shit/podman.py enforces --pids-limit (default 256, range 16..4096), --cpus (default 2.0, range 0.25..16), --memory (default 2048m, range 128..65536), bounded /tmp tmpfs (default 256m, range 16..4096), and hard timeout_s (default 900s, range 5..7200); scripts/podman_run.py kills the client process group on timeout and bounds podman info output to 1 MiB. [P] Phase 2D adds independent container stdout/stderr byte caps and explicit podman kill, podman rm -f, and podman container exists cleanup verification (failing closed if removal is unverified). Verification: tests/test_podman.py (test_limits, test_info_timeout, test_info_oversized_refusal, test_run_timeout_and_options), tests/test_launcher.py, and planned Phase 2D output-cap and verified-teardown tests. Residual: Tmpfs cap does not bound disk writes into the mounted host /work directory; host filesystem quota or monitoring remains the backstop."
+                }
+              ]
+            },
+            "attrs": {
+              "text": {
+                "fontSize": 12,
+                "text": "Rootless Podman Worker\nContainer (--network=none)"
+              }
+            }
+          },
+          {
+            "id": "f-untrusted-to-worktree",
+            "shape": "flow",
+            "source": {
+              "cell": "a-untrusted-content"
+            },
+            "target": {
+              "cell": "s-worktree"
+            },
+            "vertices": [
+              {
+                "x": 550,
+                "y": 130
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Untrusted Repo, PR Diff, and Issue Text",
+              "description": "External repository files and issue or PR text checked out into the worktree or framed into task briefs.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p01",
+                  "number": 1,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Elevation of privilege",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P01: Indirect prompt injection triggers unauthorized tool abuse inside the worker container",
+                  "description": "Rank 1. CIA: Confidentiality, Integrity, Availability. STRIDE: Elevation of privilege. ATT&CK: T1059. ATLAS: AML.T0051.001, AML.T0053. Asset at risk: worktree integrity, host secrets, and downstream repository actions. Actor class: any external contributor authoring text in a repository, issue, or PR read by an AI worker. Prerequisites: ability to submit text to a repository or issue processed by the worker.",
+                  "mitigation": "[V] Stage 1 Tier-2 container flags (--read-only, --cap-drop=ALL, --security-opt=no-new-privileges:true, --network=none, --env-host=false, secret-shaped env-key rejection, and one configured /work bind mount) restrict the container namespace without direct network access, though Stage 1 does not yet suppress default container mounts or inspect caller-supplied non-blocked --env values (shit/podman.py). [V] Separate host workflow gates exist and are tested independently for brief validation (shit/dispatch_check.py), model output validation (shit/modelout.py), human-only approval lifecycle, and pre-PR review verification (shit/review_gate.py); Stage 1 scripts/podman_run.py does not invoke them automatically. [P] Phase 2C host egress proxy enforces strict per-class API allowlists outside the container; Phase 2D wires mandatory pre-launch dispatch-check, --default-mounts-file=/dev/null, policy-allowlisted env keys with value scanning, and pre-start podman inspect mount verification into the integrated external worker launcher. Verification: tests/test_podman.py, tests/test_dispatch_check.py, tests/test_modelout.py, tests/test_review_gate.py, and planned Phase 2C/2D proxy allowlist and integrated launcher tests. Residual: No control prevents a model from following an injected instruction within /work; independent review and configured cyber-tier adversarial review gate every diff before merge."
+                }
+              ]
+            },
+            "labels": [
+              {
+                "position": 0.45,
+                "attrs": {
+                  "label": {
+                    "text": "Untrusted repo/PR text"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-policy-to-launcher",
+            "shape": "flow",
+            "source": {
+              "cell": "s-system-policy"
+            },
+            "target": {
+              "cell": "p-host-launcher"
+            },
+            "vertices": [
+              {
+                "x": 200,
+                "y": 470
+              },
+              {
+                "x": 820,
+                "y": 470
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Root-Owned Policy Precedence to Launcher",
+              "description": "Immutable backend requirement, digest enforcement, and resource bounds resolved via shit/system_policy.py.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "Worker policy"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-policy-to-proxy",
+            "shape": "flow",
+            "source": {
+              "cell": "s-system-policy",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -40,
+                  "dy": 0
+                }
+              }
+            },
+            "target": {
+              "cell": "p-egress-proxy"
+            },
+            "vertices": [
+              {
+                "x": 160,
+                "y": 495
+              },
+              {
+                "x": 1100,
+                "y": 495
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Root-Owned Egress Allowlist Policy to Proxy",
+              "description": "Per-class HTTPS host, method, path, size, and rate policy resolved fail-closed via shit/system_policy.py.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.52,
+                "attrs": {
+                  "label": {
+                    "text": "Egress allowlist"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-worktree-to-worker",
+            "shape": "flow",
+            "source": {
+              "cell": "s-worktree"
+            },
+            "target": {
+              "cell": "p-worker"
+            },
+            "vertices": [
+              {
+                "x": 550,
+                "y": 830
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Single Worktree Bind Mount (/work RW + RO .git Boundary)",
+              "description": "One verified host worktree bound read-write at container_workdir (default /work); edits persist after container exit and are reviewed on the host.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p08",
+                  "number": 8,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P08: Poisoned worktree artifacts execute on the host after container exit",
+                  "description": "Rank 8. CIA: Integrity. STRIDE: Tampering. ATT&CK: T1059. ATLAS: AML.T0051.001. Asset at risk: host workstation execution integrity after worker teardown. Actor class: a compromised worker writing malicious git hooks, git config directives, scripts, or test fixtures into /work that run later on the host. Prerequisites: write access inside /work during a run followed by host-side git or test invocation.",
+                  "mitigation": "[V] shit/clone_guard.py and shit/review_gate.py restrict git operations and enforce review evidence before PR creation, while the shit package itself never executes repository code or launches subprocesses. [P] Phase 2D masks /work/.git read-only with /dev/null in both detached and ro-objects modes, invokes host-side git with hardened flags (hooks path /dev/null, fsmonitor disabled, external protocols disabled), and verifies a pre/post-run worktree boundary and .git pointer hash/inode snapshot before host handoff; optional remote test offload keeps heavy untrusted test suites off the workstation. Verification: tests/test_clone_guard.py, tests/test_review_gate.py, tests/test_hostile.py, and planned Phase 2D post-run integrity tests. Residual: A subtle bug or backdoor inside normal source files that passes tests and human review remains a human review boundary."
+                }
+              ]
+            },
+            "labels": [
+              {
+                "position": 0.45,
+                "attrs": {
+                  "label": {
+                    "text": "/work RW mount"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-launcher-to-worker",
+            "shape": "flow",
+            "source": {
+              "cell": "p-host-launcher",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -40,
+                  "dy": 0
+                }
+              }
+            },
+            "target": {
+              "cell": "p-worker",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -50,
+                  "dy": 0
+                }
+              }
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Container Lifecycle Control and Bounded Stdio",
+              "description": "podman create, podman inspect, podman start --attach, allowlisted non-secret env vars, bounded stdout/stderr, and verified teardown.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "Lifecycle / stdio"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-worker-to-proxy",
+            "shape": "flow",
+            "source": {
+              "cell": "p-worker"
+            },
+            "target": {
+              "cell": "p-egress-proxy",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": 60,
+                  "dy": 0
+                }
+              }
+            },
+            "vertices": [
+              {
+                "x": 1160,
+                "y": 830
+              }
+            ],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Per-Run Unix-Domain Socket (0600, Secretless API Request)",
+              "description": "Single mounted Unix-domain socket at a configurable host and container path carrying secretless framed model or tool API requests from the --network=none container to the host proxy.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p03",
+                  "number": 3,
+                  "status": "Open",
+                  "severity": "High",
+                  "type": "Information disclosure",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P03: Unauthorized network egress or data leakage through the host auth and egress proxy",
+                  "description": "Rank 3. CIA: Confidentiality. STRIDE: Information disclosure. ATT&CK: T1041. ATLAS: AML.T0024, AML.T0057. Asset at risk: private repository code and local worktree contents. Actor class: a prompt-injected or compromised worker attempting to reach arbitrary hosts, smuggle payloads via non-allowlisted endpoints, or exploit HTTP redirects over the proxy socket. Prerequisites: execution inside a Tier-2 worker container with access to the mounted proxy socket.",
+                  "mitigation": "[V] Container runs with --network=none by default (no IP stack, no DNS, no direct internet) and network opt-in refuses host, bridge, and container modes (shit/podman.py). [P] Phase 2C host egress proxy enforces strict per-class HTTPS host/method/path allowlists, unconditionally blocks link-local, cloud-metadata, unspecified, and multicast targets on every endpoint, pins DNS answers and enforces public-only destination IPs (rejecting private LAN, loopback, and CGNAT ranges) on all non-local HTTPS profiles while restricting private/loopback addresses strictly to explicitly opted-in local-model profiles, refuses all HTTP 3xx redirects, caps request/response payload sizes, and logs every allow/deny decision to shit/audit_chain.py. Verification: tests/test_podman.py (test_command_preserves_argument_boundaries, test_network_requires_consent_and_supported_mode) and planned Phase 2C proxy allowlist, DNS-pinning, redirect-refusal, and size-cap tests. Residual: Sensitive text placed inside a legitimate prompt to an allowlisted model API cannot be distinguished by network policy alone; brief and privacy scanning remain the defense-in-depth controls."
+                },
+                {
+                  "id": "t-p11",
+                  "number": 11,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Spoofing",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P11: Unauthorized local process connects to the proxy socket or spoofs a worker class",
+                  "description": "Rank 11. CIA: Confidentiality, Integrity. STRIDE: Spoofing. ATT&CK: T1552. ATLAS: AML.T0040. Asset at risk: per-class egress isolation and credential mediation boundaries. Actor class: another local user or a lower-privilege worker container connecting to a higher-privilege proxy socket or forging class headers. Prerequisites: local filesystem access to the socket path or shared socket reuse across worker classes.",
+                  "mitigation": "[V] shit/podman.py restricts container mounts explicitly to validated paths built by build_command(). [P] Phase 2C proxy creates a per-run 0700 directory and 0600 owner-only socket at a configurable runtime path, verifies SO_PEERCRED UID on every accept(), mounts only that single socket file (never a shared directory), binds worker class and run ID server-side to the listener, and unlinks the socket on teardown; Phase 2D verifies exact container mounts via podman inspect before start. Verification: tests/test_podman.py (test_command_and_mount_validation) and planned Phase 2C/2D SO_PEERCRED, socket-mode, per-run isolation, server-bound class, and mount-inspect tests. Residual: Another host process running as the exact same UID can reach the host socket while the run is active."
+                }
+              ]
+            },
+            "labels": [
+              {
+                "position": 0.45,
+                "attrs": {
+                  "label": {
+                    "text": "UDS 0600 (no secrets)"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-proxy-to-remote",
+            "shape": "flow",
+            "source": {
+              "cell": "p-egress-proxy"
+            },
+            "target": {
+              "cell": "a-remote-apis"
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Allowlisted HTTPS Egress with Host-Injected Auth",
+              "description": "TLS-verified outbound HTTPS requests to operator-configured allowlisted model APIs with host-injected credentials, no redirects, and bounded response streams.",
+              "hasOpenThreats": true,
+              "threats": [
+                {
+                  "id": "t-p13",
+                  "number": 13,
+                  "status": "Open",
+                  "severity": "Medium",
+                  "type": "Tampering",
+                  "modelType": "STRIDE",
+                  "new": false,
+                  "title": "P13: Hostile, oversized, or redirect-poisoned upstream API responses corrupt proxy or host state",
+                  "description": "Rank 13. CIA: Integrity. STRIDE: Tampering. ATT&CK: T1059. ATLAS: AML.T0051, AML.T0054. Asset at risk: proxy parser integrity, credential confidentiality, and host log integrity. Actor class: a compromised or malfunctioning remote API endpoint or TLS-intercepting intermediary returning 3xx redirects, deeply nested JSON, or oversized streams. Prerequisites: compromise or malfunction of an allowlisted upstream endpoint or CA trust store.",
+                  "mitigation": "[V] shit/records.py and shit/modelout.py enforce strict byte and nesting depth caps, duplicate-key rejection, finite-number checks, and control/bidi character filtering. [P] Phase 2C proxy enforces system-store TLS verification with ambient proxy variables disabled, unconditionally blocks link-local, cloud-metadata, unspecified, and multicast destinations, pins DNS answers to public-only destination IPs on non-local HTTPS profiles (restricting private LAN, loopback, and CGNAT targets solely to explicitly opted-in local-model profiles), refuses all HTTP 3xx redirects so credentials never carry across hosts, bounds response streaming bytes and timeouts, and validates control metadata strictly. Verification: tests/test_records.py, tests/test_modelout.py, tests/test_hostile.py, and planned Phase 2C hostile-upstream proxy tests. Residual: Compromise of a trusted root CA or legitimate upstream model provider remains outside local proxy control."
+                }
+              ]
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "HTTPS allowlist"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-launcher-to-audit",
+            "shape": "flow",
+            "source": {
+              "cell": "p-host-launcher",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": 50,
+                  "dy": 0
+                }
+              }
+            },
+            "target": {
+              "cell": "s-audit-chain",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -90,
+                  "dy": 0
+                }
+              }
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Container Lifecycle Audit Events",
+              "description": "Structured preflight, image digest, mount verification, start, exit, and teardown events appended to shit/audit_chain.py.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "Lifecycle audit"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          },
+          {
+            "id": "f-proxy-to-audit",
+            "shape": "flow",
+            "source": {
+              "cell": "p-egress-proxy",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": -50,
+                  "dy": 0
+                }
+              }
+            },
+            "target": {
+              "cell": "s-audit-chain",
+              "anchor": {
+                "name": "center",
+                "args": {
+                  "dx": 90,
+                  "dy": 0
+                }
+              }
+            },
+            "vertices": [],
+            "connector": "normal",
+            "router": {
+              "name": "normal"
+            },
+            "zIndex": 20,
+            "data": {
+              "type": "tm.Flow",
+              "name": "Egress Write-Ahead and Result Audit Events",
+              "description": "Two-phase proxy audit metadata (egress_attempt pre-connect, egress_result post-response, egress_deny on refusal; endpoint ID, method, path prefix, status, byte counts; zero secrets or prompts) appended to shit/audit_chain.py.",
+              "hasOpenThreats": false,
+              "threats": []
+            },
+            "labels": [
+              {
+                "position": 0.5,
+                "attrs": {
+                  "label": {
+                    "text": "Egress audit"
+                  }
+                }
+              }
+            ],
+            "attrs": {
+              "line": {
+                "stroke": "#333333",
+                "strokeWidth": 1,
+                "targetMarker": {
+                  "name": "block"
+                },
+                "strokeDasharray": null
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "diagramTop": 1,
+    "reviewer": "",
+    "threatTop": 14
+  }
+}
