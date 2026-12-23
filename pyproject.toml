@@ -28,7 +28,7 @@ tui = [
     "markdown-it-py==4.3.0",
     "mdit-py-plugins==0.7.0",
     "mdurl==0.1.2",
-    "platformdirs==4.14.9",
+    "platformdirs==4.15.1",
     "Pygments==2.21.0",
     "rich==15.0.0",
     "typing-extensions==4.16.0",
