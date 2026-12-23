@@ -14,7 +14,13 @@ Rules this module enforces, each with a test:
   config.toml are ignored and reported. The endpoint must be a plain http(s) URL whose exact host and port
   the user listed in SHIT_LOCAL_MODEL_HOSTS (this machine is not trusted by default, not even loopback);
   names are never looked up (`localhost` is the literal 127.0.0.1) and any other name is refused; plain
-  http to a host that is not this machine needs the user's cleartext opt-in;
+  http to a host that is not this machine needs the user's cleartext opt-in; cloud metadata endpoints
+  (169.254.169.254, fd00:ec2::254, 100.100.100.200), link-local, multicast, unspecified, 0.0.0.0/8,
+  255.255.255.255, and RFC 8215 local-use NAT64 (64:ff9b:1::/48) are unconditionally refused, along with
+  IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96), deprecated IPv4-compatible (::/96),
+  6to4 (2002::/16), Teredo (2001::/32), and RFC 6052 well-known NAT64 (64:ff9b::/96) addresses that carry
+  a blocked IPv4 target (site-specific NAT64 prefixes outside RFC 6052 and RFC 8215 cannot be inferred
+  from an address alone);
 - the standard library only (http.client), no proxy, no redirect followed, no credential sent, one
   wall-clock deadline for the whole exchange, and a cap on the bytes read;
 - the reply is parsed with the shared model-output validator and the text with its dangerous-text rules,
@@ -85,13 +91,73 @@ class LocalModelError(Exception):
 
 _LOOPBACK4 = ipaddress.ip_network("127.0.0.0/8")
 _LOOPBACK6 = ipaddress.ip_address("::1")
+_METADATA_HOSTS = frozenset(
+    ipaddress.ip_address(addr)
+    for addr in ("169.254.169.254", "fd00:ec2::254", "100.100.100.200")
+)
+_THIS_NETWORK = ipaddress.ip_network("0.0.0.0/8")
+_BROADCAST4 = ipaddress.ip_address("255.255.255.255")
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV4_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
+
+
+def _embedded_addresses(address):
+    """Yield `address` and any IPv4 address carried in checked IPv6 transition prefixes.
+
+    Checked prefixes: IPv4-mapped (::ffff:0:0/96), IPv4-translated (::ffff:0:0:0/96), 6to4 (2002::/16),
+    Teredo (2001::/32), RFC 6052 well-known NAT64 (64:ff9b::/96), and deprecated IPv4-compatible
+    (::/96 excluding ::1). RFC 8215 local-use NAT64 (64:ff9b:1::/48) is blocked unconditionally in
+    `_is_blocked_address` because its embedded IPv4 bit positions depend on site prefix length.
+    """
+    yield address
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            yield address.ipv4_mapped
+        if address.sixtofour is not None:
+            yield address.sixtofour
+        if address.teredo is not None:
+            yield address.teredo[0]
+            yield address.teredo[1]
+        if (
+            address in _NAT64
+            or address in _IPV4_TRANSLATED
+            or (int(address) < 2**32 and address != _LOOPBACK6)
+        ):
+            yield ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+
+
+def _is_blocked_address(host):
+    """True for cloud metadata, link-local, multicast, unspecified, 0/8, broadcast, RFC 8215 NAT64, or checked transition forms carrying them."""
+    if host.lower() == "localhost":
+        return False
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    if isinstance(address, ipaddress.IPv6Address) and address in _NAT64_LOCAL:
+        return True
+    for candidate in _embedded_addresses(address):
+        if (
+            candidate in _METADATA_HOSTS
+            or candidate.is_link_local
+            or candidate.is_multicast
+            or candidate.is_unspecified
+        ):
+            return True
+        if isinstance(candidate, ipaddress.IPv4Address) and (
+            candidate in _THIS_NETWORK or candidate == _BROADCAST4
+        ):
+            return True
+    return False
 
 
 def _is_loopback(host):
     """True only for `localhost`, an IPv4 address in 127.0.0.0/8 and exactly `::1`.
 
-    An IPv6 form that carries an IPv4 address (mapped, 6to4, Teredo, NAT64) is never loopback here, and an
-    IPv4 spelling the standard library does not accept (decimal, octal, hex, short forms) is just a name.
+    Any IPv6 transition form (::ffff:0:0/96, ::ffff:0:0:0/96, ::/96, 2002::/16, 2001::/32,
+    64:ff9b::/96, 64:ff9b:1::/48) is never loopback here, and an IPv4 spelling the standard library
+    does not accept (decimal, octal, hex, short forms) is just a name.
     """
     if host.lower() == "localhost":
         return True
@@ -123,9 +189,12 @@ def _entry(item):
     if host.lower() == "localhost":
         return "localhost", int(port)
     try:
-        return str(ipaddress.ip_address(host)), int(port)
+        canonical = str(ipaddress.ip_address(host))
     except ValueError:
         return None
+    if _is_blocked_address(canonical):
+        return None
+    return canonical, int(port)
 
 
 def _listed(host, port, env):
@@ -142,8 +211,7 @@ def _listed(host, port, env):
         except ValueError:
             return False
     return any(
-        _entry(item) == (wanted, port)
-        for item in (env.get(ENV_HOSTS) or "").split(",")
+        _entry(item) == (wanted, port) for item in (env.get(ENV_HOSTS) or "").split(",")
     )
 
 
@@ -187,7 +255,7 @@ def _parts(cfg, env):
     if parts is None:
         raise LocalModelError("endpoint-invalid")
     scheme, host, port, path = parts
-    if not _trusted(host, port, env):
+    if _is_blocked_address(host) or not _trusted(host, port, env):
         raise LocalModelError("endpoint-not-trusted")
     if scheme == "http" and not _is_loopback(host) and not cfg.get("allow_cleartext"):
         raise LocalModelError("cleartext-remote")
@@ -250,9 +318,12 @@ def _post(parts, body, timeout, limit):
             raise LocalModelError("redirect")
         if response.status != 200:
             raise LocalModelError("http-error")
-        declared = response.getheader("Content-Length", "")
-        if declared.isdigit() and int(declared) > limit:
-            raise LocalModelError("response-too-large")
+        declared = (response.getheader("Content-Length") or "").strip()
+        if declared:
+            if not (declared.isascii() and declared.isdigit()):
+                raise LocalModelError("bad-response")
+            if int(declared) > limit:
+                raise LocalModelError("response-too-large")
         chunks, size = [], 0
         while True:
             if expired.is_set() or time.monotonic() > deadline:

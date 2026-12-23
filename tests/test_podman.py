@@ -22,11 +22,16 @@ import _bootstrap  # noqa: F401
 from scripts import podman_run
 from shit import podman
 from shit.podman import (
+    DEFAULT_MOUNTS_FLAG,
     PodmanConfig,
     PodmanError,
     build_command,
+    build_create_command,
+    build_start_command,
     client_env,
     parse_info_json,
+    parse_inspect_mounts,
+    verify_mounts,
 )
 
 IMAGE = "registry.example:5000/team/builder:1.0"
@@ -63,6 +68,7 @@ class PolicyTests(unittest.TestCase):
             args,
             [
                 "podman",
+                "--default-mounts-file=/dev/null",
                 "run",
                 "--rm",
                 "--name",
@@ -89,6 +95,123 @@ class PolicyTests(unittest.TestCase):
                 "a b",
             ],
         )
+
+    def test_create_command_disables_default_mounts_and_omits_rm(self):
+        cfg = self.config()
+        args = build_create_command(cfg, ["build"], "shit-podman-abc123")
+        self.assertEqual(
+            args[:5],
+            [
+                "podman",
+                "--default-mounts-file=/dev/null",
+                "create",
+                "--name",
+                "shit-podman-abc123",
+            ],
+        )
+        self.assertNotIn("--rm", args)
+        for bad_name in ("", "-bad", "bad name", "bad/name", "x" * 129):
+            with self.subTest(bad_name=bad_name), self.assertRaises(PodmanError):
+                build_create_command(cfg, ["build"], bad_name)
+
+    def test_start_command_disables_default_mounts(self):
+        self.assertEqual(
+            build_start_command("shit-podman-abc123", binary="/usr/bin/podman"),
+            [
+                "/usr/bin/podman",
+                DEFAULT_MOUNTS_FLAG,
+                "start",
+                "--attach",
+                "shit-podman-abc123",
+            ],
+        )
+        for bad_name in ("", "-bad", "bad name", "bad/name", "x" * 129):
+            with self.subTest(bad_name=bad_name), self.assertRaises(PodmanError):
+                build_start_command(bad_name)
+        for bad_binary in ("", "podman\0bad"):
+            with self.subTest(bad_binary=bad_binary), self.assertRaises(PodmanError):
+                build_start_command("shit-podman-abc123", binary=bad_binary)
+
+    def test_parse_and_verify_inspect_mounts(self):
+        cfg = self.config()
+        valid = json.dumps(
+            [
+                {
+                    "Mounts": [
+                        {
+                            "Type": "bind",
+                            "Source": str(self.tree),
+                            "Destination": "/work",
+                        },
+                        {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
+                    ]
+                }
+            ]
+        )
+        parse_inspect_mounts(valid, cfg)
+        parse_inspect_mounts(valid.encode("utf-8"), cfg)
+
+        # Extra, duplicate, mismatched, or missing mounts must be rejected.
+        bad_mount_lists = [
+            [],
+            [{"Type": "bind", "Source": str(self.tree), "Destination": "/work"}],
+            [{"Type": "tmpfs", "Source": "", "Destination": "/tmp"}],
+            [
+                {"Type": "bind", "Source": str(self.tree), "Destination": "/work"},
+                {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
+                {"Type": "bind", "Source": "/etc", "Destination": "/host-etc"},
+            ],
+            [
+                {"Type": "bind", "Source": str(self.tree), "Destination": "/work"},
+                {"Type": "bind", "Source": str(self.tree), "Destination": "/work"},
+                {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
+            ],
+            [
+                {
+                    "Type": "bind",
+                    "Source": str(self.tree / "sub"),
+                    "Destination": "/work",
+                },
+                {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
+            ],
+            [
+                {"Type": "bind", "Source": str(self.tree), "Destination": "/work"},
+                {"Type": "tmpfs", "Source": "/host", "Destination": "/tmp"},
+            ],
+        ]
+        for mounts in bad_mount_lists:
+            with (
+                self.subTest(mounts=mounts),
+                self.assertRaisesRegex(PodmanError, "^unexpected container mount$"),
+            ):
+                verify_mounts(cfg, {"Mounts": mounts})
+
+        for payload in (
+            "[]",
+            "{}",
+            "[{}]",
+            '[{"Mounts": null}]',
+            '[{"Mounts": {}}]',
+            '[{"Mounts": []}, {"Mounts": []}]',
+        ):
+            with (
+                self.subTest(payload=payload),
+                self.assertRaisesRegex(PodmanError, "^unexpected container mount$"),
+            ):
+                parse_inspect_mounts(payload, cfg)
+
+        for malformed in (
+            "not json",
+            b"\xff",
+            '[{"Mounts": [], "Mounts": []}]',
+            '[{"Mounts": [], "extra": NaN}]',
+            " " * (1024 * 1024 + 1),
+        ):
+            with (
+                self.subTest(malformed=malformed),
+                self.assertRaisesRegex(PodmanError, "^invalid Podman inspect$"),
+            ):
+                parse_inspect_mounts(malformed, cfg)
 
     def test_env_file_required_only_for_validated_environment(self):
         cfg = self.config(env={"BUILD": "yes"})
@@ -198,7 +321,7 @@ class PolicyTests(unittest.TestCase):
             self.refuse(env={key: "test"})
         self.refuse(env={"BUILD": "a\0b"})
         self.refuse(env={"BUILD": 1})
-        for sep in ("\r", "\n"):
+        for sep in ("\r", "\n", "\t", "\x1b", "\x07", "\u202e"):
             self.refuse(env={"BUILD": f"ok{sep}OTHER=value"})
 
     def test_secret_name_components(self):
@@ -299,6 +422,12 @@ class PolicyTests(unittest.TestCase):
         with patch.object(podman, "_MAX_WORKTREE_ENTRIES", 2):
             self.config()
             (nested / "extra").touch()
+            self.refuse()
+
+    def test_worktree_scan_depth_limit(self):
+        nested = self.tree / "a" / "b"
+        nested.mkdir(parents=True)
+        with patch.object(podman, "_MAX_WORKTREE_DEPTH", 1):
             self.refuse()
 
     def test_worktree_path(self):
@@ -507,6 +636,29 @@ class _FlagsProxy:
         return getattr(_REAL_FLAGS, name)
 
 
+def _inspect_bytes(
+    tree: str | Path,
+    *,
+    workdir: str = "/work",
+    extra: list[dict[str, str]] | None = None,
+) -> bytes:
+    mounts = [
+        {"Type": "bind", "Source": str(tree), "Destination": workdir},
+        {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
+        *(extra or []),
+    ]
+    return json.dumps([{"Mounts": mounts}]).encode("utf-8")
+
+
+def _cleanup_run(argv, **kwargs):
+    rc = 1 if len(argv) >= 3 and argv[1:3] == ["container", "exists"] else 0
+    return subprocess.CompletedProcess(argv, rc)
+
+
+def _podman_verb(argv: list[str]) -> str:
+    return argv[2] if len(argv) > 2 and argv[1] == DEFAULT_MOUNTS_FLAG else argv[1]
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ))
@@ -539,7 +691,7 @@ class CliTests(unittest.TestCase):
         self.popen = self.enterContext(patch("subprocess.Popen"))
         self.popen.side_effect = lambda *a, **kw: _FakeProc(0, INFO.encode())
         self.remove = self.enterContext(patch("subprocess.run"))
-        self.remove.return_value.returncode = 0
+        self.remove.side_effect = _cleanup_run
         self.out = self.enterContext(redirect_stdout(io.StringIO()))
         self.err = self.enterContext(redirect_stderr(io.StringIO()))
 
@@ -708,12 +860,12 @@ class CliTests(unittest.TestCase):
         tree.mkdir(mode=0o700)
 
         def swap(*args, **kwargs):
-            command = build_command(*args, **kwargs)
+            command = build_create_command(*args, **kwargs)
             tree.rename(parent / "original")
             tree.mkdir(mode=0o700)
             return command
 
-        with patch.object(podman, "build_command", swap):
+        with patch.object(podman, "build_create_command", swap):
             args = ["--image", IMAGE, "--worktree", str(tree), "--", "build"]
             self.assertEqual(podman_run.main(args), 2)
         self.assertIn("unsafe worktree", self.err.getvalue())
@@ -738,7 +890,12 @@ class CliTests(unittest.TestCase):
         tree = self.enterContext(TemporaryDirectory())
         run_proc = _FakeProc(0, b"")
         run_proc.stderr = self.enterContext(TemporaryFile())
-        self.popen.side_effect = [_FakeProc(0, INFO.encode()), run_proc]
+        self.popen.side_effect = [
+            _FakeProc(0, INFO.encode()),
+            _FakeProc(0, b"cid\n"),
+            _FakeProc(0, _inspect_bytes(tree)),
+            run_proc,
+        ]
         args = [
             "--image",
             DIGEST,
@@ -778,9 +935,12 @@ class CliTests(unittest.TestCase):
             self.assertEqual(podman_run.main(args), 124)
         self.assertGreater(run_proc.last_timeout, 0)
         self.assertLessEqual(run_proc.last_timeout, 5)
-        call = self.popen.call_args
-        self.assertIs(call.kwargs["start_new_session"], True)
+        create_call = self.popen.call_args_list[1]
+        start_call = self.popen.call_args_list[3]
+        self.assertIs(create_call.kwargs["start_new_session"], True)
+        self.assertIs(start_call.kwargs["start_new_session"], True)
         for arg in (
+            "--default-mounts-file=/dev/null",
             "--cpus=0.5",
             "--network=pasta",
             "--memory=512m",
@@ -788,23 +948,29 @@ class CliTests(unittest.TestCase):
             "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m",
             "--env-file",
         ):
-            self.assertIn(arg, call.args[0])
+            self.assertIn(arg, create_call.args[0])
         self.assertNotIn("private-value", self.err.getvalue())
-        self.assert_removed(call)
-        self.assertNotIn("BUILD=one=two", call.args[0])
+        self.assert_removed(create_call, abnormal=True)
+        self.assertNotIn("BUILD=one=two", create_call.args[0])
         self.assertFalse(
-            Path(call.args[0][call.args[0].index("--env-file") + 1]).exists()
+            Path(
+                create_call.args[0][create_call.args[0].index("--env-file") + 1]
+            ).exists()
         )
 
-    def assert_removed(self, run):
-        args = run.args[0]
+    def assert_removed(self, create_call, *, abnormal: bool = True):
+        args = create_call.args[0]
         name = args[args.index("--name") + 1]
-        self.remove.assert_called_once()
-        call = self.remove.call_args
-        self.assertEqual(call.args[0], [args[0], "rm", "-f", "-t", "0", name])
-        self.assertEqual(call.kwargs["env"], run.kwargs["env"])
-        self.assertTrue(0 < call.kwargs["timeout"] <= 10)
-        self.assertEqual(self.killpg.call_count, 2)
+        expected_cmds = [
+            *([[args[0], "kill", name]] if abnormal else []),
+            [args[0], "rm", "-f", "-t", "0", name],
+            [args[0], "container", "exists", name],
+        ]
+        actual_cmds = [call.args[0] for call in self.remove.call_args_list]
+        self.assertEqual(actual_cmds, expected_cmds)
+        for call in self.remove.call_args_list:
+            self.assertEqual(call.kwargs["env"], create_call.kwargs["env"])
+            self.assertTrue(0 < call.kwargs["timeout"] <= 10)
         self.killpg.assert_called_with(424242, signal.SIGKILL)
 
     def test_failed_removal_precedes_client_cleanup(self):
@@ -831,23 +997,29 @@ class CliTests(unittest.TestCase):
                 cleanup = Mock()
                 cleanup.attach_mock(remove, "remove")
                 cleanup.attach_mock(kill, "kill")
+                self.popen.reset_mock()
                 info_proc = _FakeProc(0, INFO.encode())
+                create_proc = _FakeProc(0, b"cid\n")
+                inspect_proc = _FakeProc(0, _inspect_bytes(tree))
                 proc = _FakeProc()
-                self.popen.side_effect = [info_proc, proc]
+                self.popen.side_effect = [info_proc, create_proc, inspect_proc, proc]
                 self.remove.side_effect = failure
                 self.assertEqual(podman_run.main(args), 124)
-                run = self.popen.call_args
-                argv = run.args[0]
+                create_call = self.popen.call_args_list[1]
+                argv = create_call.args[0]
                 name = argv[argv.index("--name") + 1]
                 self.assertEqual(
                     cleanup.mock_calls,
                     [
                         unittest.mock.call.kill(info_proc),
-                        unittest.mock.call.remove(argv[0], name, run.kwargs["env"]),
+                        unittest.mock.call.kill(create_proc),
+                        unittest.mock.call.kill(inspect_proc),
+                        unittest.mock.call.remove(
+                            argv[0], name, create_call.kwargs["env"], abnormal=True
+                        ),
                         unittest.mock.call.kill(proc),
                     ],
                 )
-                self.assertTrue(self.remove.call_args.kwargs["check"])
                 self.assertEqual(
                     err.getvalue(),
                     "podman_run: container removal failed\npodman_run: Podman run timed out\n",
@@ -866,19 +1038,31 @@ class CliTests(unittest.TestCase):
             "build",
         ]
         for sig in (None, signal.SIGTERM, signal.SIGINT):
+            self.popen.reset_mock()
             self.remove.reset_mock()
             self.killpg.reset_mock()
             previous = signal.getsignal(sig) if sig else None
             paths = []
 
-            def launch(argv, sig=sig, paths=paths, **kwargs):
-                if argv[1] == "info":
+            def launch(argv, sig=sig, paths=paths, tree=tree, **kwargs):
+                verb = _podman_verb(argv)
+                if verb == "info":
                     return _FakeProc(0, INFO.encode())
-                self.assertNotIn("BUILD=a b=c", " ".join(argv))
-                path = Path(argv[argv.index("--env-file") + 1])
-                paths.append(path)
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-                self.assertEqual(path.read_bytes(), b"BUILD=a b=c\n")
+                if verb == "create":
+                    self.assertEqual(argv[1], DEFAULT_MOUNTS_FLAG)
+                    self.assertNotIn("BUILD=a b=c", " ".join(argv))
+                    path = Path(argv[argv.index("--env-file") + 1])
+                    paths.append(path)
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                    self.assertEqual(path.read_bytes(), b"BUILD=a b=c\n")
+                    return _FakeProc(0, b"cid\n")
+                if verb == "inspect":
+                    self.assertEqual(argv[1], DEFAULT_MOUNTS_FLAG)
+                    # The env file is already removed once create finishes.
+                    self.assertFalse(paths[0].exists())
+                    return _FakeProc(0, _inspect_bytes(tree))
+                self.assertEqual(argv[1], DEFAULT_MOUNTS_FLAG)
+                self.assertEqual(verb, "start")
                 proc = _FakeProc()
                 proc.stderr = self.enterContext(TemporaryFile())
                 if sig:
@@ -888,11 +1072,10 @@ class CliTests(unittest.TestCase):
             self.popen.side_effect = launch
             self.assertEqual(podman_run.main(args), 128 + sig if sig else 0)
             self.assertFalse(paths[0].exists())
+            create_call = self.popen.call_args_list[1]
+            self.assert_removed(create_call, abnormal=bool(sig))
             if sig:
-                self.assert_removed(self.popen.call_args)
                 self.assertEqual(signal.getsignal(sig), previous)
-            else:
-                self.remove.assert_not_called()
 
     def test_env_file_removed_on_launch_failure(self):
         tree = self.enterContext(TemporaryDirectory())
@@ -918,13 +1101,19 @@ class CliTests(unittest.TestCase):
         args = ["--image", IMAGE, "--worktree", tree, "--", "build"]
         limit = podman_run.MAX_OUTPUT_BYTES
         for excess in (None, "stdout", "stderr"):
+            self.popen.reset_mock()
             self.remove.reset_mock()
             self.killpg.reset_mock()
             proc = _FakeProc(0, b"x" * limit + (b"!" if excess == "stdout" else b""))
             proc.stderr = self.enterContext(TemporaryFile())
             proc.stderr.write(b"y" * limit + (b"!" if excess == "stderr" else b""))
             proc.stderr.seek(0)
-            self.popen.side_effect = [_FakeProc(0, INFO.encode()), proc]
+            self.popen.side_effect = [
+                _FakeProc(0, INFO.encode()),
+                _FakeProc(0, b"cid\n"),
+                _FakeProc(0, _inspect_bytes(tree)),
+                proc,
+            ]
             with (
                 TemporaryFile("w+", encoding="utf-8") as out,
                 TemporaryFile("w+", encoding="utf-8") as err,
@@ -935,38 +1124,306 @@ class CliTests(unittest.TestCase):
                 out.seek(0)
                 err.seek(0)
                 stdout, stderr = out.read(), err.read()
-            run = self.popen.call_args
+            create_call = self.popen.call_args_list[1]
+            start_call = self.popen.call_args_list[3]
             for key in ("stdout", "stderr"):
-                self.assertEqual(run.kwargs[key], subprocess.PIPE)
+                self.assertEqual(start_call.kwargs[key], subprocess.PIPE)
             self.assertTrue(proc.stdout.closed and proc.stderr.closed)
             if excess:
-                self.assert_removed(run)
+                self.assert_removed(create_call, abnormal=True)
                 self.assertIn("output exceeded size limit", stderr)
                 self.assertNotIn("!", stdout + stderr)
                 self.assertLessEqual(stdout.count("x"), limit)
                 self.assertLessEqual(stderr.count("y"), limit)
             else:
-                self.remove.assert_not_called()
+                self.assert_removed(create_call, abnormal=False)
                 self.assertEqual((stdout, stderr), ("x" * limit, "y" * limit))
 
     def test_run_propagates_exit_status(self):
         tree = self.enterContext(TemporaryDirectory())
         run_proc = _FakeProc(7)
         run_proc.stderr = self.enterContext(TemporaryFile())
-        self.popen.side_effect = [_FakeProc(0, INFO.encode()), run_proc]
+        self.popen.side_effect = [
+            _FakeProc(0, INFO.encode()),
+            _FakeProc(0, b"cid\n"),
+            _FakeProc(0, _inspect_bytes(tree)),
+            run_proc,
+        ]
         args = ["--image", IMAGE, "--worktree", tree, "--", "build", "--flag"]
         self.assertEqual(podman_run.main(args), 7)
-        info, run = self.popen.call_args_list
-        self.assertIn("info", info.args[0])
-        self.assertEqual(run.args[0][-4:], ["--", IMAGE, "build", "--flag"])
+        info, create, inspect_call, start = self.popen.call_args_list
+        self.assertEqual(info.args[0][1], "info")
+        self.assertEqual(
+            create.args[0][:3], ["/usr/bin/podman", DEFAULT_MOUNTS_FLAG, "create"]
+        )
+        self.assertNotIn("--rm", create.args[0])
+        self.assertEqual(create.args[0][-4:], ["--", IMAGE, "build", "--flag"])
+        name = create.args[0][create.args[0].index("--name") + 1]
+        self.assertEqual(
+            inspect_call.args[0],
+            [
+                "/usr/bin/podman",
+                DEFAULT_MOUNTS_FLAG,
+                "inspect",
+                "--format",
+                "json",
+                name,
+            ],
+        )
+        self.assertEqual(
+            start.args[0],
+            ["/usr/bin/podman", DEFAULT_MOUNTS_FLAG, "start", "--attach", name],
+        )
         self.assertGreater(run_proc.last_timeout, 0)
-        for call in (info, run):
+        self.assert_removed(create, abnormal=False)
+        for call in (info, create, inspect_call, start):
             self.assertIs(call.kwargs["shell"], False)
             self.assertEqual(call.kwargs["stdin"], subprocess.DEVNULL)
             self.assertIs(call.kwargs["start_new_session"], True)
             self.assertLessEqual(
                 set(call.kwargs["env"]), {"PATH", "HOME", "XDG_RUNTIME_DIR"}
             )
+
+    def test_run_shares_single_deadline_across_phases(self):
+        tree = self.enterContext(TemporaryDirectory())
+        base_args = [
+            "--image",
+            IMAGE,
+            "--worktree",
+            tree,
+            "--timeout",
+            "5",
+            "--",
+            "build",
+        ]
+
+        # Case 1: create (3s) + inspect (2s) exhausts the 5s budget before start launches.
+        now = 0.0
+        create_proc = _FakeProc(0, b"cid\n")
+        inspect_proc = _FakeProc(0, _inspect_bytes(tree))
+        self.popen.side_effect = [
+            _FakeProc(0, INFO.encode()),
+            create_proc,
+            inspect_proc,
+        ]
+        real_wait = self.wait_unreaped._mock_wraps
+
+        def advance_until_start(proc, timeout):
+            nonlocal now
+            if proc is create_proc:
+                now += 3.0
+            elif proc is inspect_proc:
+                now += 2.0
+            return real_wait(proc, timeout)
+
+        with patch.object(podman_run, "time") as clock:
+            clock.monotonic.side_effect = lambda: now
+            self.wait_unreaped.side_effect = advance_until_start
+            self.assertEqual(podman_run.main(base_args), 124)
+        self.assertEqual(
+            [_podman_verb(c.args[0]) for c in self.popen.call_args_list],
+            ["info", "create", "inspect"],
+        )
+        self.assert_removed(self.popen.call_args_list[1], abnormal=True)
+
+        # Case 2: create (2.5s) + inspect (1.5s) leaves 1.0s for start before timeout.
+        self.popen.reset_mock()
+        self.remove.reset_mock()
+        self.killpg.reset_mock()
+        now = 10.0
+        create_proc = _FakeProc(0, b"cid\n")
+        inspect_proc = _FakeProc(0, _inspect_bytes(tree))
+        start_proc = _FakeProc(0, b"")
+        start_proc.stderr = self.enterContext(TemporaryFile())
+        self.popen.side_effect = [
+            _FakeProc(0, INFO.encode()),
+            create_proc,
+            inspect_proc,
+            start_proc,
+        ]
+
+        def advance_across_all(proc, timeout):
+            nonlocal now
+            if proc is create_proc:
+                now += 2.5
+                return real_wait(proc, timeout)
+            if proc is inspect_proc:
+                now += 1.5
+                return real_wait(proc, timeout)
+            if proc is start_proc:
+                now += 1.0
+                raise TimeoutError
+            return real_wait(proc, timeout)
+
+        with patch.object(podman_run, "time") as clock:
+            clock.monotonic.side_effect = lambda: now
+            self.wait_unreaped.side_effect = advance_across_all
+            self.assertEqual(podman_run.main(base_args), 124)
+        self.assertEqual(now, 15.0)
+        self.assertEqual(
+            [_podman_verb(c.args[0]) for c in self.popen.call_args_list],
+            ["info", "create", "inspect", "start"],
+        )
+        self.assert_removed(self.popen.call_args_list[1], abnormal=True)
+
+        # Case 3: create consumes full 5s budget; inspect and start never launch.
+        self.popen.reset_mock()
+        self.remove.reset_mock()
+        self.killpg.reset_mock()
+        now = 20.0
+        create_proc = _FakeProc(0, b"cid\n")
+        self.popen.side_effect = [_FakeProc(0, INFO.encode()), create_proc]
+
+        def exhaust_in_create(proc, timeout):
+            nonlocal now
+            if proc is create_proc:
+                now += 5.0
+            return real_wait(proc, timeout)
+
+        with patch.object(podman_run, "time") as clock:
+            clock.monotonic.side_effect = lambda: now
+            self.wait_unreaped.side_effect = exhaust_in_create
+            self.assertEqual(podman_run.main(base_args), 124)
+        self.assertEqual(
+            [_podman_verb(c.args[0]) for c in self.popen.call_args_list],
+            ["info", "create"],
+        )
+        self.assert_removed(self.popen.call_args_list[1], abnormal=True)
+
+        # Case 4: long run timeout still caps a stalled inspect at 30s.
+        self.popen.reset_mock()
+        self.remove.reset_mock()
+        self.killpg.reset_mock()
+        now = 100.0
+        create_proc = _FakeProc(0, b"cid\n")
+        inspect_proc = _FakeProc(0, b"")
+        self.popen.side_effect = [
+            _FakeProc(0, INFO.encode()),
+            create_proc,
+            inspect_proc,
+        ]
+
+        def stall_inspect(proc, timeout):
+            nonlocal now
+            if proc is inspect_proc:
+                now += 31.0
+                raise TimeoutError
+            return real_wait(proc, timeout)
+
+        long_args = [
+            "--image",
+            IMAGE,
+            "--worktree",
+            tree,
+            "--timeout",
+            "60",
+            "--",
+            "build",
+        ]
+        with patch.object(podman_run, "time") as clock:
+            clock.monotonic.side_effect = lambda: now
+            self.wait_unreaped.side_effect = stall_inspect
+            self.assertEqual(podman_run.main(long_args), 124)
+        self.assertEqual(
+            [_podman_verb(c.args[0]) for c in self.popen.call_args_list],
+            ["info", "create", "inspect"],
+        )
+        self.assert_removed(self.popen.call_args_list[1], abnormal=True)
+
+    def test_run_refuses_injected_mount_before_start_and_cleans_up(self):
+        tree = self.enterContext(TemporaryDirectory())
+        extra = [{"Type": "bind", "Source": "/etc", "Destination": "/host-etc"}]
+        self.popen.side_effect = [
+            _FakeProc(0, INFO.encode()),
+            _FakeProc(0, b"cid\n"),
+            _FakeProc(0, _inspect_bytes(tree, extra=extra)),
+        ]
+        args = ["--image", IMAGE, "--worktree", tree, "--", "build"]
+        self.assertEqual(podman_run.main(args), 2)
+        verbs = [_podman_verb(call.args[0]) for call in self.popen.call_args_list]
+        self.assertEqual(verbs, ["info", "create", "inspect"])
+        self.assertIn("unexpected container mount", self.err.getvalue())
+        self.assert_removed(self.popen.call_args_list[1], abnormal=True)
+
+    def test_run_cleans_up_on_nonzero_create_or_inspect_failure(self):
+        tree = self.enterContext(TemporaryDirectory())
+        args = ["--image", IMAGE, "--worktree", tree, "--", "build"]
+        for label, procs, expected_verbs in (
+            (
+                "create-fail",
+                [_FakeProc(0, INFO.encode()), _FakeProc(1, b"")],
+                ["info", "create"],
+            ),
+            (
+                "inspect-fail",
+                [
+                    _FakeProc(0, INFO.encode()),
+                    _FakeProc(0, b"cid\n"),
+                    _FakeProc(1, b""),
+                ],
+                ["info", "create", "inspect"],
+            ),
+            (
+                "inspect-malformed",
+                [
+                    _FakeProc(0, INFO.encode()),
+                    _FakeProc(0, b"cid\n"),
+                    _FakeProc(0, b"not json"),
+                ],
+                ["info", "create", "inspect"],
+            ),
+        ):
+            with self.subTest(label=label):
+                self.popen.reset_mock()
+                self.remove.reset_mock()
+                self.popen.side_effect = procs
+                self.assertEqual(podman_run.main(args), 2)
+                self.assertEqual(
+                    [_podman_verb(call.args[0]) for call in self.popen.call_args_list],
+                    expected_verbs,
+                )
+                self.assert_removed(self.popen.call_args_list[1], abnormal=True)
+
+    def test_unverified_cleanup_fails_closed_while_gone_container_succeeds(self):
+        tree = self.enterContext(TemporaryDirectory())
+        args = ["--image", IMAGE, "--worktree", tree, "--", "build"]
+
+        # Normal exit when `container exists` reports still present (0) or engine error (125).
+        for exists_rc in (0, 125):
+            with self.subTest(exists_rc=exists_rc):
+                self.popen.reset_mock()
+                self.remove.reset_mock()
+                run_proc = _FakeProc(0)
+                run_proc.stderr = self.enterContext(TemporaryFile())
+                self.popen.side_effect = [
+                    _FakeProc(0, INFO.encode()),
+                    _FakeProc(0, b"cid\n"),
+                    _FakeProc(0, _inspect_bytes(tree)),
+                    run_proc,
+                ]
+                self.remove.side_effect = lambda argv, rc=exists_rc, **kw: (
+                    subprocess.CompletedProcess(
+                        argv, rc if argv[1:3] == ["container", "exists"] else 0
+                    )
+                )
+                self.assertEqual(podman_run.main(args), 2)
+                self.assertIn("could not verify container cleanup", self.err.getvalue())
+
+        # `rm` returns 1, but `container exists` confirms container is gone (rc=1).
+        self.popen.reset_mock()
+        self.remove.reset_mock()
+        run_proc = _FakeProc(0)
+        run_proc.stderr = self.enterContext(TemporaryFile())
+        self.popen.side_effect = [
+            _FakeProc(0, INFO.encode()),
+            _FakeProc(0, b"cid\n"),
+            _FakeProc(0, _inspect_bytes(tree)),
+            run_proc,
+        ]
+        self.remove.side_effect = lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 1
+        )
+        self.assertEqual(podman_run.main(args), 0)
 
     def test_shebang_uses_absolute_isolated_python(self):
         script = Path(podman_run.__file__).read_text(encoding="utf-8")

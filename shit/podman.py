@@ -33,6 +33,8 @@ class PodmanError(Exception):
                 "invalid container workdir",
                 "unsafe worktree",
                 "invalid Podman info",
+                "invalid Podman inspect",
+                "unexpected container mount",
                 "rootless Podman required",
                 "invalid command",
                 "invalid policy switch",
@@ -70,6 +72,9 @@ _SECRET = frozenset(
     ]
 )
 _MAX_WORKTREE_ENTRIES = 100_000
+_MAX_WORKTREE_DEPTH = 128
+_CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
+DEFAULT_MOUNTS_FLAG = "--default-mounts-file=/dev/null"
 _SENSITIVE_HOME_DIRS = (
     ".ssh",
     ".gnupg",
@@ -111,8 +116,10 @@ def _mount_path(path: str) -> bool:
     )
 
 
-def _scan_worktree(fd: int, remaining: int) -> int:
+def _scan_worktree(fd: int, remaining: int, depth: int = 0) -> int:
     """Share one entry budget across all directories without following links."""
+    if depth > _MAX_WORKTREE_DEPTH:
+        raise PodmanError("unsafe worktree")
     with os.scandir(fd) as entries:
         for entry in entries:
             if remaining <= 0:
@@ -128,7 +135,7 @@ def _scan_worktree(fd: int, remaining: int) -> int:
                     entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
                 )
                 try:
-                    remaining = _scan_worktree(child, remaining)
+                    remaining = _scan_worktree(child, remaining, depth + 1)
                 finally:
                     os.close(child)
             elif not stat.S_ISLNK(mode):
@@ -179,6 +186,9 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
                 if mode & (0o070 if leaf else 0o020) and not _private_group(
                     info.st_gid
                 ):
+                    raise PodmanError("unsafe worktree")
+            for home in homes:
+                if home.exists() and os.path.samestat(info, home.stat()):
                     raise PodmanError("unsafe worktree")
             if scan:
                 _scan_worktree(fd, _MAX_WORKTREE_ENTRIES)
@@ -278,7 +288,7 @@ class PodmanConfig(_PodmanFields):
                 or key == "SSH_AUTH_SOCK"
                 or not _SECRET.isdisjoint(key.split("_"))
                 or not isinstance(value, str)
-                or any(char in value for char in "\0\r\n")
+                or not value.isprintable()
             ):
                 raise PodmanError("invalid environment")
         identity = _check_worktree(worktree)
@@ -370,18 +380,85 @@ def verify_worktree(config: PodmanConfig, *, scan: bool = False) -> None:
         raise PodmanError("unsafe worktree")
 
 
-def build_command(
+def _field(entry: Mapping[str, object], key: str) -> object:
+    return entry.get(key, entry.get(key.lower()))
+
+
+def verify_mounts(config: PodmanConfig, container: object) -> None:
+    """Confirm the container mounts only the configured worktree bind and /tmp tmpfs."""
+    if not isinstance(config, PodmanConfig) or not isinstance(container, Mapping):
+        raise PodmanError("unexpected container mount")
+    mounts = _field(container, "Mounts")
+    if not isinstance(mounts, list):
+        raise PodmanError("unexpected container mount")
+    seen_bind = False
+    seen_tmpfs = False
+    for mount in mounts:
+        if not isinstance(mount, Mapping):
+            raise PodmanError("unexpected container mount")
+        kind = _field(mount, "Type")
+        source = _field(mount, "Source")
+        dest = _field(mount, "Destination")
+        if (
+            kind == "bind"
+            and not seen_bind
+            and source == str(config.worktree)
+            and dest == config.container_workdir
+        ):
+            seen_bind = True
+        elif (
+            kind == "tmpfs"
+            and not seen_tmpfs
+            and dest == "/tmp"
+            and source in (None, "", "tmpfs")
+        ):
+            seen_tmpfs = True
+        else:
+            raise PodmanError("unexpected container mount")
+    if not (seen_bind and seen_tmpfs):
+        raise PodmanError("unexpected container mount")
+
+
+def parse_inspect_mounts(raw: str | bytes, config: PodmanConfig) -> None:
+    """Parse `podman inspect --format json` output and verify container mounts."""
+    if not isinstance(config, PodmanConfig):
+        raise PodmanError("unexpected container mount")
+    try:
+        if not isinstance(raw, (str, bytes)) or len(raw) > 1024 * 1024:
+            raise ValueError
+        data = json.loads(
+            raw, object_pairs_hook=_unique, parse_float=_finite, parse_constant=_finite
+        )
+    except (TypeError, ValueError, UnicodeDecodeError, RecursionError):
+        raise PodmanError("invalid Podman inspect") from None
+    if not isinstance(data, list) or len(data) != 1:
+        raise PodmanError("unexpected container mount")
+    verify_mounts(config, data[0])
+
+
+def _validate_client_and_name(binary: str, name: str) -> None:
+    if (
+        not isinstance(binary, str)
+        or not binary
+        or "\0" in binary
+        or not isinstance(name, str)
+        or not _CONTAINER_NAME.fullmatch(name)
+    ):
+        raise PodmanError("invalid command")
+
+
+def _build_command(
     config: PodmanConfig,
     argv: Sequence[str],
+    verb: Sequence[str],
     *,
+    name: str,
     binary: str = "podman",
     env_file: Path | None = None,
 ) -> list[str]:
+    _validate_client_and_name(binary, name)
     if (
         not isinstance(config, PodmanConfig)
-        or not isinstance(binary, str)
-        or not binary
-        or "\0" in binary
         or not isinstance(argv, Sequence)
         or isinstance(argv, (str, bytes))
     ):
@@ -408,10 +485,10 @@ def build_command(
     cpus = str(float(config.cpus)).removesuffix(".0")
     return [
         binary,
-        "run",
-        "--rm",
+        DEFAULT_MOUNTS_FLAG,
+        *verb,
         "--name",
-        f"shit-podman-{secrets.token_hex(16)}",
+        name,
         "--init",
         "--read-only",
         "--cap-drop=ALL",
@@ -430,6 +507,48 @@ def build_command(
         config.image,
         *args,
     ]
+
+
+def build_command(
+    config: PodmanConfig,
+    argv: Sequence[str],
+    *,
+    binary: str = "podman",
+    env_file: Path | None = None,
+) -> list[str]:
+    return _build_command(
+        config,
+        argv,
+        ("run", "--rm"),
+        name=f"shit-podman-{secrets.token_hex(16)}",
+        binary=binary,
+        env_file=env_file,
+    )
+
+
+def build_create_command(
+    config: PodmanConfig,
+    argv: Sequence[str],
+    name: str,
+    *,
+    binary: str = "podman",
+    env_file: Path | None = None,
+) -> list[str]:
+    """Construct a `podman create` argv for a named container removed explicitly."""
+    return _build_command(
+        config,
+        argv,
+        ("create",),
+        name=name,
+        binary=binary,
+        env_file=env_file,
+    )
+
+
+def build_start_command(name: str, *, binary: str = "podman") -> list[str]:
+    """Construct a `podman start --attach` argv with default mounts disabled."""
+    _validate_client_and_name(binary, name)
+    return [binary, DEFAULT_MOUNTS_FLAG, "start", "--attach", name]
 
 
 def client_env(environ: Mapping[str, str]) -> dict[str, str]:

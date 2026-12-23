@@ -599,10 +599,15 @@ def parse_remote_repo(url: str) -> str:
 
 
 def _checked_head_branch(branch: str) -> str:
-    checked = checked_base(branch)
-    if checked == "HEAD" or checked.startswith("refs/"):
+    if (
+        not re.fullmatch(r"[\w][\w./-]*", branch)
+        or any(part in branch for part in ("..", "//", "/.", ".lock/"))
+        or branch.endswith(("/", ".", ".lock"))
+        or branch == "HEAD"
+        or branch.startswith("refs/")
+    ):
         raise ValueError("use one literal head branch")
-    return checked
+    return branch
 
 
 def _matches_expected_repo(repo_arg: str, expected_repo: str | None) -> bool:
@@ -751,7 +756,9 @@ def classify_pr_command(
     while i < len(args):
         token = args[i]
         if token == "--":
-            break
+            raise ValueError("ambiguous PR option terminator")
+        if token == "-C" or token.startswith("-C"):
+            raise ValueError("repository or head override flags are not allowed")
         if gh_create and (
             token in ("--head", "-H")
             or token.startswith("--head=")
@@ -953,7 +960,7 @@ _EMPTY_ROW_SENTINEL_CELLS = frozenset(
     }
 )
 _EMPTY_ROW_ALLOWED_CELLS = _EMPTY_ROW_SENTINEL_CELLS | frozenset(
-    {"", "-", "--", "---", "n/a"}
+    {"", "-", "--", "---", "\u2014", "n/a"}
 )
 
 
@@ -1083,7 +1090,7 @@ def validate_review_artifact(
             if table_separated:
                 table_closed = True
             val = ncm.group(1).strip().rstrip(".").lower()
-            if val and val not in ("none", "n/a", "empty"):
+            if val and val not in ("none", "n/a", "empty", "[]"):
                 raise ValueError("incomplete coverage in artifact")
             continue
         if "|" in line:
