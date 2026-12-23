@@ -24,7 +24,7 @@ classifiers = [
 # exactly; a release is held at least 7 days before it is pinned. The core install stays dependency-free.
 tui = [
     "textual==8.2.8",
-    "linkify-it-py==2.2.0",
+    "linkify-it-py==2.2.1",
     "markdown-it-py==4.3.0",
     "mdit-py-plugins==0.7.0",
     "mdurl==0.1.2",
