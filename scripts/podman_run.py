@@ -35,6 +35,13 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import NoReturn
 
+from scripts._process_group import (
+    kill_and_reap,
+    leader_exited,
+    manage,
+    prepare_sigchld,
+    wait_unreaped,
+)
 from shit import podman
 
 MAX_OUTPUT_BYTES = 1_048_576
@@ -49,19 +56,6 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         # argparse includes raw argument values in its diagnostics.
         raise _CliError("invalid arguments, see --help")
-
-
-def _kill_group(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError:
-        print("podman_run: client group termination failed", file=sys.stderr)
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        print("podman_run: client did not exit", file=sys.stderr)
 
 
 def _read_bounded(
@@ -90,7 +84,11 @@ def _read_bounded(
         while True:
             events = sel.select(timeout=interval())
             if not events:
-                if proc.poll() is not None:
+                check_signal()
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(proc.args, timeout_s)
+                if leader_exited(proc, timeout=min(left, 0.1)):
                     break
                 continue
             try:
@@ -106,9 +104,9 @@ def _read_bounded(
     while True:
         wait_slice = interval()
         try:
-            proc.wait(timeout=wait_slice)
+            wait_unreaped(proc, wait_slice)
             break
-        except subprocess.TimeoutExpired:
+        except TimeoutError:
             continue
     return b"".join(chunks)
 
@@ -204,6 +202,10 @@ def _check(env: dict[str, str]) -> podman.PodmanStatus:
     if not hasattr(os, "getuid") or os.getuid() == 0 or os.geteuid() == 0:
         raise _CliError("a non-root user is required")
     binary = _podman_binary()
+    try:
+        prepare_sigchld()
+    except RuntimeError:
+        raise _CliError("Podman invocation failed") from None
     with _defer_signals() as check_signal:
         check_signal()
         proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
@@ -215,15 +217,16 @@ def _check(env: dict[str, str]) -> podman.PodmanStatus:
             env=env,
             start_new_session=True,
         )
+        manage(proc)
         try:
             raw = _read_bounded(proc, _MAX_INFO_BYTES, 10.0, check_signal)
             check_signal()
-        except BaseException:
-            _kill_group(proc)
-            raise
         finally:
-            if proc.stdout is not None:
-                proc.stdout.close()
+            try:
+                kill_and_reap(proc)
+            finally:
+                if proc.stdout is not None:
+                    proc.stdout.close()
     if proc.returncode:
         raise _CliError("Podman info failed")
     status = podman.parse_info_json(raw, binary=binary)
@@ -256,7 +259,7 @@ class _Interrupted(Exception):
 
 def _forward(
     proc: subprocess.Popen[bytes], timeout: int, check_signal: Callable[[], None]
-) -> int:
+) -> None:
     assert proc.stdout is not None and proc.stderr is not None
     deadline = time.monotonic() + timeout
 
@@ -303,8 +306,9 @@ def _forward(
     while True:
         wait_slice = interval()
         try:
-            return proc.wait(timeout=wait_slice)
-        except subprocess.TimeoutExpired:
+            wait_unreaped(proc, wait_slice)
+            return
+        except TimeoutError:
             continue
 
 
@@ -327,6 +331,10 @@ def _remove(binary: str, name: str, env: dict[str, str]) -> None:
 def _run(
     config: podman.PodmanConfig, command: list[str], binary: str, env: dict[str, str]
 ) -> int:
+    try:
+        prepare_sigchld()
+    except RuntimeError:
+        raise _CliError("Podman invocation failed") from None
     with contextlib.ExitStack() as stack:
         check_signal = stack.enter_context(_defer_signals())
         path = stack.enter_context(_environment_file(config))
@@ -343,19 +351,28 @@ def _run(
             env=env,
             start_new_session=True,
         )
+        manage(proc)
+        failed = False
         try:
-            rc = _forward(proc, config.timeout_s, check_signal)
+            _forward(proc, config.timeout_s, check_signal)
             check_signal()
         except BaseException:
-            try:
-                _remove(binary, name, env)
-            finally:
-                _kill_group(proc)
+            failed = True
             raise
         finally:
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    pipe.close()
+            try:
+                if failed:
+                    _remove(binary, name, env)
+            finally:
+                try:
+                    kill_and_reap(proc)
+                finally:
+                    for pipe in (proc.stdout, proc.stderr):
+                        if pipe is not None:
+                            pipe.close()
+        rc = proc.returncode
+        if rc is None:
+            raise _CliError("Podman exit status unavailable")
         return rc if rc >= 0 else 128 - rc
 
 
@@ -388,7 +405,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reason = str(exc)
     except podman.PodmanError as exc:
         reason = exc.reason
-    except subprocess.TimeoutExpired:
+    except (TimeoutError, subprocess.TimeoutExpired):
         if running:
             exit_code = 124
         reason = "Podman run timed out" if running else "Podman info timed out"

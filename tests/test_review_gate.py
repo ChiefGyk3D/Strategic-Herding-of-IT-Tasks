@@ -1045,3 +1045,458 @@ class ReviewGateTests(unittest.TestCase):
                     gate.classify_pr_command(f"{command} {flags}")
             with self.subTest(command=command), self.assertRaises(ValueError):
                 gate.classify_pr_command(f"git status && {command}")
+
+    def test_parse_remote_repo_formats_and_rejections(self):
+        for url, expected in [
+            ("https://github.com/Owner/Repo.git", "github.com/Owner/Repo"),
+            ("https://github.com/Owner/Repo", "github.com/Owner/Repo"),
+            ("https://user@github.com/Owner/Repo.git", "github.com/Owner/Repo"),
+            ("https://github.com:443/Owner/Repo.git", "github.com/Owner/Repo"),
+            ("ssh://git@github.com/Owner/Repo.git", "github.com/Owner/Repo"),
+            ("ssh://git@github.com:22/Owner/Repo.git", "github.com/Owner/Repo"),
+            ("git@github.com:Owner/Repo.git", "github.com/Owner/Repo"),
+            ("git@Git.Corp.Example:Org/Proj", "git.corp.example/Org/Proj"),
+        ]:
+            with self.subTest(url=url):
+                self.assertEqual(gate.parse_remote_repo(url), expected)
+
+        for bad in [
+            "",
+            "/tmp/local-repo",
+            "file:///tmp/local-repo",
+            "http://github.com/Owner/Repo.git",
+            "git://github.com/Owner/Repo.git",
+            "https://github.com/Owner/Repo.git?x=1",
+            "https://github.com/Owner/Repo.git#frag",
+            "https://github.com/Owner/Repo/extra.git",
+            "https://github.com/Owner",
+            "https://github.com//Owner/Repo.git",
+            "https://github.com/../Owner/Repo.git",
+            "https://github.com:8443/Owner/Repo.git",
+            "https://github.com:0443/Owner/Repo.git",
+            "ssh://git@github.com:2222/Owner/Repo.git",
+            "ssh://git@git.corp.example:2222/Org/Proj.git",
+            "ssh://git@github.com:022/Owner/Repo.git",
+            "https://github.com/-owner/Repo.git",
+            "https://github.com/Owner/-repo.git",
+            "https://github.com/Owner/Repo.git.git",
+            "https://[::1]/Owner/Repo.git",
+            "git@github.com:/Owner/Repo.git",
+            "git@github.com:~user/Repo.git",
+            "git@localhost:Owner/Repo.git",
+            "https://github.com/Owner/Repo.git\n",
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gate.parse_remote_repo(bad)
+
+    def test_issue_404_verified_head_and_repo_flags(self):
+        for command, base in [
+            ("gh pr create --head topic", None),
+            ("gh pr create --head=topic", None),
+            ("gh pr create -H topic", None),
+            ("gh pr create -Htopic", None),
+            ("gh pr create --repo Owner/Repo", None),
+            ("gh pr create --repo=Owner/Repo", None),
+            ("gh pr create -R Owner/Repo", None),
+            ("gh pr create -ROwner/Repo", None),
+            ("gh pr create --repo github.com/Owner/Repo", None),
+            ("gh pr create --repo GITHUB.COM/Owner/Repo", None),
+            (
+                "gh pr create --repo Owner/Repo --head topic --base main",
+                "main",
+            ),
+        ]:
+            with self.subTest(command=command):
+                self.assertEqual(
+                    gate.classify_pr_command(
+                        command,
+                        expected_head="topic",
+                        expected_repo="github.com/Owner/Repo",
+                    ),
+                    (True, base),
+                )
+
+        # Enterprise remote requires explicit matching host; hostless --repo fails closed.
+        self.assertEqual(
+            gate.classify_pr_command(
+                "gh pr create --repo git.corp.example/Org/Proj --head topic",
+                expected_head="topic",
+                expected_repo="git.corp.example/Org/Proj",
+            ),
+            (True, None),
+        )
+        with self.assertRaises(ValueError):
+            gate.classify_pr_command(
+                "gh pr create --repo Org/Proj",
+                expected_head="topic",
+                expected_repo="git.corp.example/Org/Proj",
+            )
+
+        for bad in [
+            "gh pr create --head other",
+            "gh pr create --head Owner:topic",
+            "gh pr create -H=topic",
+            "gh pr create --head topic --head topic",
+            "gh pr create --head topic -H other",
+            "gh pr create --head",
+            "gh pr create -H",
+            "gh pr create --head=",
+            "gh pr create -dH topic",
+            "gh pr create --headx topic",
+            "gh pr create --repo Other/Repo",
+            "gh pr create --repo evil.example/Owner/Repo",
+            "gh pr create --repo Owner/Repo.git",
+            "gh pr create -R=Owner/Repo",
+            "gh pr create --repo Owner/Repo --repo Owner/Repo",
+            "gh pr create --repo Owner/Repo -R Other/Repo",
+            "gh pr create --repo",
+            "gh pr create -R",
+            "gh pr create -dR Owner/Repo",
+            "GH_HOST=evil.example gh pr create --repo Owner/Repo",
+            "glab mr create --head topic",
+            "glab mr create --repo Owner/Repo",
+            "hub pull-request --head topic",
+            "tea pulls create --repo Owner/Repo",
+        ]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                gate.classify_pr_command(
+                    bad,
+                    expected_head="topic",
+                    expected_repo="github.com/Owner/Repo",
+                )
+
+        with (
+            patch.dict(os.environ, GH_HOST="evil.example"),
+            self.assertRaises(ValueError),
+        ):
+            gate.classify_pr_command(
+                "gh pr create --repo Owner/Repo",
+                expected_head="topic",
+                expected_repo="github.com/Owner/Repo",
+            )
+
+        # Without expected worktree context (e.g. detached HEAD or missing origin), flags fail closed.
+        for bad in ("gh pr create --head topic", "gh pr create --repo Owner/Repo"):
+            with self.subTest(unverified=bad), self.assertRaises(ValueError):
+                gate.classify_pr_command(bad)
+
+        with self.assertRaises(ValueError):
+            gate.classify_pr_command("gh pr create --head HEAD", expected_head="HEAD")
+
+    def test_issue_404_hook_head_repo_and_unset_origin_head(self):
+        repo = make_repo(self.temporary_root())
+        git(repo, "remote", "add", "origin", "https://github.com/Org/Repo.git")
+        main_sha = git(repo, "rev-parse", "main")
+        git(repo, "update-ref", "refs/remotes/origin/main", main_sha)
+
+        # Unset refs/remotes/origin/HEAD emits clear base-branch message instead of abrupt Git error.
+        proc = subprocess.run(
+            [
+                RUNNER,
+                "--verify",
+                "--ledger",
+                repo / "ledger",
+                "--receipts-dir",
+                repo / "receipts",
+            ],
+            check=False,
+            text=True,
+            capture_output=True,
+            cwd=repo,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("refs/remotes/origin/HEAD", proc.stderr)
+
+        # Explicit --base still works when origin/HEAD is unset.
+        self.record_and_verify(repo, "--base", "main")
+
+        # Setting origin/HEAD to another default branch also requires explicit --base.
+        git(
+            repo,
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/develop",
+        )
+        proc2 = subprocess.run(
+            [
+                RUNNER,
+                "--verify",
+                "--ledger",
+                repo / "ledger",
+                "--receipts-dir",
+                repo / "receipts",
+            ],
+            check=False,
+            text=True,
+            capture_output=True,
+            cwd=repo,
+            timeout=10,
+        )
+        self.assertEqual(proc2.returncode, 2)
+        self.assertIn("refs/remotes/origin/HEAD", proc2.stderr)
+
+        # Setting origin/HEAD to main clears default base resolution.
+        git(
+            repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"
+        )
+        self.assertEqual(invoke(repo, "--verify"), "Review verified.\n")
+
+        # Matching literal --head / -H and --repo / -R are allowed; mismatches are denied.
+        for command, decision in [
+            ("gh pr create --head topic --repo Org/Repo --base main", "allow"),
+            ("gh pr create -H topic -R Org/Repo", "allow"),
+            ("gh pr create --repo github.com/Org/Repo --head=topic", "allow"),
+            ("gh pr create --head other --repo Org/Repo", "deny"),
+            ("gh pr create --head Org:topic --repo Org/Repo", "deny"),
+            ("gh pr create --head topic --repo Other/Repo", "deny"),
+            ("gh pr create --head topic --repo evil.example/Org/Repo", "deny"),
+        ]:
+            with self.subTest(command=command):
+                self.check_decision(repo, command, decision)
+
+        # Invalid or mismatched origin fails closed on BOTH --repo AND --head (R1-2).
+        git(
+            repo,
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://github.com/Other/Repo.git",
+        )
+        self.check_decision(repo, "gh pr create --repo Org/Repo", "deny")
+        self.check_decision(repo, "gh pr create --head topic", "deny")
+        git(
+            repo,
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            "https://github.com/Org/Repo.git",
+        )
+        self.check_decision(repo, "gh pr create --repo Org/Repo", "allow")
+        self.check_decision(repo, "gh pr create --head topic", "allow")
+
+        # Multiple push URLs fail closed on --repo and --head.
+        git(
+            repo,
+            "remote",
+            "set-url",
+            "--add",
+            "--push",
+            "origin",
+            "https://github.com/Other/Repo.git",
+        )
+        self.check_decision(repo, "gh pr create --repo Org/Repo", "deny")
+        self.check_decision(repo, "gh pr create --head topic", "deny")
+        git(
+            repo,
+            "remote",
+            "set-url",
+            "--delete",
+            "--push",
+            "origin",
+            "https://github.com/Other/Repo.git",
+        )
+        self.check_decision(repo, "gh pr create --repo Org/Repo", "allow")
+
+        # Detached HEAD fails closed on BOTH --head AND --repo (R1-2).
+        git(repo, "checkout", "-q", "--detach", "HEAD")
+        self.check_decision(repo, "gh pr create --head topic", "deny")
+        self.check_decision(repo, "gh pr create --repo Org/Repo", "deny")
+
+    def test_issue_404_hook_ignores_non_shell_tools(self):
+        repo = make_repo(self.temporary_root())
+        for client, tool_name in (
+            ("antigravity", "read_file"),
+            ("claude", "Read"),
+            ("codex", "Edit"),
+        ):
+            with self.subTest(client=client, tool_name=tool_name):
+                payload = json.dumps(
+                    {
+                        "tool_name": tool_name,
+                        "tool_input": {"path": str(repo / "code.py")},
+                    }
+                )
+                result = json.loads(
+                    invoke(repo, "--hook", "--client", client, payload=payload)
+                )
+                if client == "antigravity":
+                    self.assertEqual(result["decision"], "allow")
+                else:
+                    event = result["hookSpecificOutput"]
+                    self.assertEqual(event["permissionDecision"], "allow")
+                    self.assertEqual(
+                        event["permissionDecisionReason"], "No PR creation."
+                    )
+
+    def test_issue_404_s1_empty_table_sentinels_and_placeholder_rows(self):
+        root = self.temporary_root()
+        header = (
+            f"Reviewed-Commit: {COMMIT}\n"
+            f"Reviewed-Tree: {TREE}\n\n"
+            "| id | severity | CIA | class | file:line | origin | failing input and observed behavior | disposition |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        )
+        footer = "COVERED: security\nNOT COVERED: None\nStop rule: S1\n"
+
+        # Empty table with no sentinel, exact closed-set empty-table sentinels, or placeholder rows.
+        for sentinel in (
+            "",
+            "None\n",
+            "None.\n",
+            "No findings.\n",
+            "No open findings.\n",
+            "| No findings. | | | | | | | |\n",
+            "| None | - | - | - | - | - | - | - |\n",
+            "| - | None | - | - | - | - | n/a | - |\n",
+            "| **None** | - | - | - | - | - | - | - |\n",
+        ):
+            with self.subTest(sentinel=sentinel):
+                self.check_artifact(
+                    root, header + sentinel + footer, "S1", accepted=True
+                )
+
+        # S2 with empty placeholder row is also valid when 0 finding rows were parsed.
+        self.check_artifact(
+            root,
+            header
+            + "| None | - | - | - | - | - | - | - |\n"
+            + "COVERED: security\nNOT COVERED: None\nStop rule: S2\n",
+            "S2",
+            accepted=True,
+        )
+
+    def test_issue_404_hostile_artifact_prose_and_sentinel_bypasses(self):
+        root = self.temporary_root()
+        header = (
+            f"Reviewed-Commit: {COMMIT}\n"
+            f"Reviewed-Tree: {TREE}\n"
+            "| ID | Severity | Finding |\n"
+            "| --- | --- | --- |\n"
+        )
+        s1_footer = "COVERED: security\nNOT COVERED: None\nStop rule: S1\n"
+        s2_footer = "COVERED: security\nNOT COVERED: None\nStop rule: S2\n"
+
+        hostile_cases = [
+            # Sentinel without a table
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNone\n{s1_footer}",
+            ),
+            # Partial-severity summary without a table (R2-1)
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nOpen findings: 0 High\n{s1_footer}",
+            ),
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNo High findings.\n{s1_footer}",
+            ),
+            # Missing both findings table and standalone zero-finding summary (R2-1)
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\n{s1_footer}",
+            ),
+            # Duplicate standalone zero-finding summary
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNo findings.\nNo findings.\n{s1_footer}",
+            ),
+            # Tableless summary is refused for S2
+            (
+                "S2",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNo findings.\n{s2_footer}",
+            ),
+            # Duplicate sentinel or placeholder row
+            ("S1", header + "None\nNone\n" + s1_footer),
+            (
+                "S1",
+                header + "| None | - | - |\n| None | - | - |\n" + s1_footer,
+            ),
+            ("S1", header + "| None | - | - |\nNone\n" + s1_footer),
+            # Placeholder row without an explicit None/No findings token
+            ("S1", header + "| - | - | - |\n" + s1_footer),
+            # Placeholder row mixed with finding text or severity
+            ("S1", header + "| None | High | - |\n" + s1_footer),
+            ("S1", header + "| None | - | RCE |\n" + s1_footer),
+            # Table row after sentinel or placeholder row
+            ("S2", header + "None\n| F1 | Medium | sneaky |\n" + s2_footer),
+            (
+                "S2",
+                header + "| None | - | - |\n| F1 | Medium | sneaky |\n" + s2_footer,
+            ),
+            # Sentinel or placeholder row after a real finding row
+            ("S2", header + "| F1 | Medium | note |\nNone\n" + s2_footer),
+            (
+                "S2",
+                header + "| F1 | Medium | note |\n| None | - | - |\n" + s2_footer,
+            ),
+            # Free-form prose BEFORE the findings table (refused in both S1 and S2)
+            (
+                "S1",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nPre-table summary prose.\n"
+                "| ID | Severity | Finding |\n| --- | --- | --- |\nNone\n" + s1_footer,
+            ),
+            (
+                "S2",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nPre-table finding: High RCE\n"
+                "| ID | Severity | Finding |\n| --- | --- | --- |\n| F1 | Medium | note |\n"
+                + s2_footer,
+            ),
+            # Free-form prose AFTER the findings table (Option A refuses all free-form prose)
+            ("S1", header + "None\n\nUnlabelled random text.\n" + s1_footer),
+            (
+                "S1",
+                header + "None\n\n**Fix verification:** R1-1 checked.\n" + s1_footer,
+            ),
+            (
+                "S1",
+                header + "None\n\n**Class coverage:** F1, S1, O1 CLEAR.\n" + s1_footer,
+            ),
+            # R1-1 fullwidth-paren Markdown link bypass attempt
+            (
+                "S1",
+                header
+                + "None\n**Fix verification:** [verified]\uff08Open findings: 1\uff09\n"
+                + s1_footer,
+            ),
+            (
+                "S2",
+                header
+                + "| F1 | Medium | note |\n**Fix verification:** [verified]\uff08Open findings: 1\uff09\n"
+                + s2_footer,
+            ),
+            # Fullwidth inline HTML bypass attempt
+            (
+                "S2",
+                header + "| F1 | H\uff1cb\uff1eigh | open |\n" + s2_footer,
+            ),
+            # Prose after footer
+            (
+                "S1",
+                header + "None\n" + s1_footer + "Trailing text.\n",
+            ),
+            # Clean summary followed by table with finding row
+            (
+                "S2",
+                f"Reviewed-Commit: {COMMIT}\nReviewed-Tree: {TREE}\nNo findings.\n"
+                "| ID | Severity | Finding |\n| --- | --- | --- |\n| F1 | Medium | note |\n"
+                + s2_footer,
+            ),
+            # Post-table prose in S2 refused
+            (
+                "S2",
+                header
+                + "| F1 | Medium | note |\n\n**Fix verification:** High issue remains.\n"
+                + s2_footer,
+            ),
+            (
+                "S2",
+                header
+                + "| F1 | Medium | note |\n\n**Class coverage:** All classes reviewed.\n"
+                + s2_footer,
+            ),
+        ]
+        self.check_rejected_artifacts(root, hostile_cases)

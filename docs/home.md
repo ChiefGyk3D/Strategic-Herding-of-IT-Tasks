@@ -19,6 +19,9 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [Exit codes](exit-codes.md): what each code means.
 - [Multi-framework review](multi-framework-review.md) explains which frameworks apply to a change and how to document coverage.
 - [Threat model](threat-model.md): boundaries and residual risks.
+- [Podman isolation](podman-isolation.md): Tier-2 rootless Podman worker isolation policy and standalone launcher.
+- [Podman worker threat model](podman-threat-model.md): living OWASP Threat Dragon v2 threat model (`P01`-`P14`) with CIA, STRIDE, MITRE ATT&CK, and MITRE ATLAS traceability.
+- [Podman Stage 2 architecture](podman-stage2-architecture.md): portable implementation specification for Phases 2B-2D (hardened OCI image, configurable host auth/egress proxy, opt-in launcher wiring, and rollback contract).
 - [Pre-PR review gate](review-gate.md): enforce adversarial review evidence before PR creation.
 - [Pre-clone guard](clone-guard.md) explains how to configure trusted hosts, repository owners and a scanner.
 

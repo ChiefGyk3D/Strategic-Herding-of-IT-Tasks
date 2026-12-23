@@ -31,6 +31,7 @@ MIB = 1024 * 1024
 AMBIENT_TARGET_ENV = frozenset(
     {
         "GH_REPO",
+        "GH_HOST",
         "CDPATH",
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -503,8 +504,130 @@ def _ambiguous_wrapped_command(text: str) -> bool:
     return _has_http_pr_url(inner, text) or _ambiguous_pr_subcommand(text)
 
 
+_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$"
+)
+_REPO_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _checked_repo_segment(value: str, label: str) -> str:
+    if (
+        not value
+        or value in (".", "..")
+        or value.startswith("-")
+        or not _REPO_SEGMENT_RE.fullmatch(value)
+    ):
+        raise ValueError(f"invalid {label}")
+    return value
+
+
+def _parse_repo_spec(spec: str) -> tuple[str | None, str, str]:
+    """Parse a literal [HOST/]OWNER/REPO specification."""
+    if (
+        not isinstance(spec, str)
+        or not spec
+        or any(ch in spec for ch in " \t\r\n\0?#@\\")
+        or "://" in spec
+        or ".." in spec
+    ):
+        raise ValueError("invalid repository specification")
+    parts = spec.split("/")
+    if len(parts) == 2:
+        host = None
+        owner, repo = parts
+    elif len(parts) == 3:
+        raw_host, owner, repo = parts
+        if not _HOST_RE.fullmatch(raw_host):
+            raise ValueError("invalid repository host")
+        host = raw_host.lower()
+    else:
+        raise ValueError("invalid repository specification")
+    owner = _checked_repo_segment(owner, "repository owner")
+    repo = _checked_repo_segment(repo, "repository name")
+    if repo.endswith(".git"):
+        raise ValueError("repository specification must not end with .git")
+    return host, owner, repo
+
+
+def parse_remote_repo(url: str) -> str:
+    """Normalize a Git HTTPS, ssh://, or SCP-style SSH remote URL to host/owner/repo."""
+    if (
+        not isinstance(url, str)
+        or not url
+        or any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in url)
+        or any(ch in url for ch in "?#\\")
+        or ".." in url
+    ):
+        raise ValueError("invalid remote URL")
+    if "://" in url:
+        sp = _split_url(url)
+        if sp.scheme not in ("https", "ssh") or not sp.netloc or not sp.path:
+            raise ValueError("unsupported remote URL scheme")
+        hostport = sp.netloc.rpartition("@")[2]
+        if not hostport or "@" in hostport or "[" in hostport or "]" in hostport:
+            raise ValueError("invalid remote authority")
+        if ":" in hostport:
+            host, port = hostport.rsplit(":", 1)
+            if (sp.scheme == "https" and port != "443") or (
+                sp.scheme == "ssh" and port != "22"
+            ):
+                raise ValueError("non-standard remote port")
+        else:
+            host = hostport
+        if not sp.path.startswith("/") or sp.path.startswith("//"):
+            raise ValueError("invalid remote path")
+        rel_path = sp.path[1:]
+    else:
+        match = re.fullmatch(r"(?:[A-Za-z0-9._-]+@)?([A-Za-z0-9.-]+):([^/].*)", url)
+        if not match:
+            raise ValueError("unsupported remote URL format")
+        host, rel_path = match.groups()
+        if rel_path.startswith("~"):
+            raise ValueError("unsupported remote path")
+    if not _HOST_RE.fullmatch(host):
+        raise ValueError("invalid remote host")
+    segments = rel_path.split("/")
+    if len(segments) != 2:
+        raise ValueError("remote URL must point to owner/repo")
+    owner = _checked_repo_segment(segments[0], "repository owner")
+    raw_repo = segments[1].removesuffix(".git")
+    repo = _checked_repo_segment(raw_repo, "repository name")
+    if repo.endswith(".git"):
+        raise ValueError("invalid repository name")
+    return f"{host.lower()}/{owner}/{repo}"
+
+
+def _checked_head_branch(branch: str) -> str:
+    checked = checked_base(branch)
+    if checked == "HEAD" or checked.startswith("refs/"):
+        raise ValueError("use one literal head branch")
+    return checked
+
+
+def _matches_expected_repo(repo_arg: str, expected_repo: str | None) -> bool:
+    if expected_repo is None:
+        return False
+    try:
+        exp_host, exp_owner, exp_repo = _parse_repo_spec(expected_repo)
+        arg_host, arg_owner, arg_repo = _parse_repo_spec(repo_arg)
+    except ValueError:
+        return False
+    if (arg_owner, arg_repo) != (exp_owner, exp_repo):
+        return False
+    if exp_host is None:
+        return arg_host is None
+    if arg_host is not None:
+        return arg_host == exp_host
+    return exp_host == "github.com"
+
+
 def classify_pr_command(
-    command: str, patterns: Sequence[str] = ()
+    command: str,
+    patterns: Sequence[str] = (),
+    *,
+    expected_head: str | None = None,
+    expected_repo: str | None = None,
 ) -> tuple[bool, str | None]:
     """Allow only a single direct literal PR/MR create command; fail closed on wrappers, nested shells, or spoofed flags."""
     if not command.strip() or "\0" in command:
@@ -597,7 +720,7 @@ def classify_pr_command(
     if _has_unquoted_glob(raw):
         raise ValueError("unquoted shell glob in PR command is not allowed")
     if (
-        re.search(r"\b(?:GH_REPO|GIT_\w+|CDPATH)=", raw)
+        re.search(r"\b(?:GH_REPO|GH_HOST|GIT_\w+|CDPATH)=", raw)
         or any(os.environ.get(name) for name in AMBIENT_TARGET_ENV)
         or any(k.startswith("GIT_CONFIG") and v for k, v in os.environ.items())
     ):
@@ -620,15 +743,60 @@ def classify_pr_command(
     if merge_request or hub_create or tea_create:
         flags += ("-b",)
     bases: list[str] = []
+    heads: list[str] = []
+    repos: list[str] = []
+    gh_create = prog == "gh" and tokens[1:3] == ["pr", "create"]
     args = tokens[2:] if hub_create else tokens[3:]
     i = 0
     while i < len(args):
         token = args[i]
         if token == "--":
             break
+        if gh_create and (
+            token in ("--head", "-H")
+            or token.startswith("--head=")
+            or (token.startswith("-H") and len(token) > 2)
+        ):
+            if token in ("--head", "-H"):
+                if i + 1 >= len(args):
+                    raise ValueError("missing head option value")
+                head_val = args[i + 1]
+                i += 2
+            elif token.startswith("--head="):
+                head_val = token.split("=", 1)[1]
+                i += 1
+            else:
+                head_val = token[2:]
+                i += 1
+            if expected_head is None or _checked_head_branch(
+                head_val
+            ) != _checked_head_branch(expected_head):
+                raise ValueError("repository or head override flags are not allowed")
+            heads.append(head_val)
+            continue
+        if gh_create and (
+            token in ("--repo", "-R")
+            or token.startswith("--repo=")
+            or (token.startswith("-R") and len(token) > 2)
+        ):
+            if token in ("--repo", "-R"):
+                if i + 1 >= len(args):
+                    raise ValueError("missing repository option value")
+                repo_val = args[i + 1]
+                i += 2
+            elif token.startswith("--repo="):
+                repo_val = token.split("=", 1)[1]
+                i += 1
+            else:
+                repo_val = token[2:]
+                i += 1
+            if not _matches_expected_repo(repo_val, expected_repo):
+                raise ValueError("repository or head override flags are not allowed")
+            repos.append(repo_val)
+            continue
         if (
             token in _DISALLOWED_PR_FLAGS
-            or token.startswith(("--repo=", "--head=", "--source-branch=", "-R", "-H"))
+            or token.startswith(("--repo", "--head", "--source-branch=", "-R", "-H"))
             or (
                 (hub_create or tea_create)
                 and re.match(r"^-[a-zA-Z]*h", token)
@@ -657,6 +825,10 @@ def classify_pr_command(
         i += 1
     if len(bases) > 1:
         raise ValueError("ambiguous base option")
+    if len(heads) > 1:
+        raise ValueError("ambiguous head option")
+    if len(repos) > 1:
+        raise ValueError("ambiguous repository option")
     return True, bases[0] if bases else None
 
 
@@ -761,31 +933,40 @@ _NOT_COVERED_RE = re.compile(r"^NOT\s+COVERED\s*:\s*(.*)$", re.IGNORECASE)
 _BIND_RE = re.compile(
     r"^(?:Reviewed-)?(Commit|Tree)\s*:\s*([0-9a-f]{40}|[0-9a-f]{64})$"
 )
-_OPEN_SEV_ROW_RE = re.compile(r"\|\s*(Critical|High)\s*\|", re.IGNORECASE)
 _TABLE_SEP_RE = re.compile(r"^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?$")
-_PROSE_SEV_RE = re.compile(
-    r"(?:(?:^|[:;,-])\s*(?:[-*+]|\d+[.)]|#{1,6})?\s*(?:Critical|High)\b|"
-    r"[\(\[]\s*(?:Critical|High)\s*[\)\]]|"
-    r"\b(?:Critical|High)\s*[:-]|"
-    r"\bSeverity\s*:\s*(?:Critical|High)\b)",
+_EMPTY_TABLE_SENTINEL_RE = re.compile(
+    r"^(?:None|No\s+(?:open\s+)?findings)\.?$",
     re.IGNORECASE,
 )
-_PROSE_ANY_SEV_RE = re.compile(
-    r"(?:(?:^|[:;,-])\s*(?:[-*+]|\d+[.)]|#{1,6})?\s*(?:Critical|High|Medium|Low)\b|"
-    r"[\(\[]\s*(?:Critical|High|Medium|Low)\s*[\)\]]|"
-    r"\b(?:Critical|High|Medium|Low)\s*[:-]|"
-    r"\bSeverity\s*:\s*(?:Critical|High|Medium|Low)\b)",
+_STANDALONE_NO_FINDINGS_RE = re.compile(
+    r"^No\s+(?:open\s+)?findings\.?$",
     re.IGNORECASE,
 )
-_CLEAN_SUMMARY_RE = re.compile(
-    r"^(?:(?:open\s+findings?\s*:\s*)?(?:no|zero|0)\s+(?:open\s+)?(?:(?:critical|high|medium|low)(?:\s*(?:,|or|and)\s*(?:(?:no|zero|0)\s+)?(?:critical|high|medium|low))*\s+)?(?:findings?|issues?)?\.?|"
-    r"open_(?:critical|high|medium|low)\s*[:=]\s*0(?:\s*,\s*open_(?:critical|high|medium|low)\s*[:=]\s*0)*\.?)$",
-    re.IGNORECASE,
+_EMPTY_ROW_SENTINEL_CELLS = frozenset(
+    {
+        "none",
+        "none.",
+        "no findings",
+        "no findings.",
+        "no open findings",
+        "no open findings.",
+    }
 )
+_EMPTY_ROW_ALLOWED_CELLS = _EMPTY_ROW_SENTINEL_CELLS | frozenset(
+    {"", "-", "--", "---", "n/a"}
+)
+
+
+def _is_empty_placeholder_row(cells: Sequence[str]) -> bool:
+    return (
+        bool(cells)
+        and all(cell in _EMPTY_ROW_ALLOWED_CELLS for cell in cells)
+        and any(cell in _EMPTY_ROW_SENTINEL_CELLS for cell in cells)
+    )
 
 
 def _normalize_md_line(raw: str) -> str:
-    line = raw.strip()
+    line = unicodedata.normalize("NFKC", raw).strip()
     for _ in range(4):
         updated = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", line)
         updated = re.sub(r"!?\[([^\]]*)\]\[[^\]]*\]", r"\1", updated)
@@ -824,7 +1005,16 @@ def validate_review_artifact(
     stop_rule: str | None = None
     covered_text: str | None = None
     not_covered_seen = False
-    raw_lines = [raw.strip() for raw in text.splitlines()]
+    metadata_footer_seen = False
+    table_header_cols: int | None = None
+    table_separated = False
+    table_closed = False
+    table_rows = 0
+    empty_sentinel_seen = False
+    clean_summary_seen = False
+    raw_lines = [
+        unicodedata.normalize("NFKC", raw).strip() for raw in text.splitlines()
+    ]
     norm_lines = [_normalize_md_line(raw) for raw in raw_lines]
     sev_pat = (
         r"\b(?:critical|high|medium|low|info|informational)\b"
@@ -842,6 +1032,8 @@ def validate_review_artifact(
                 "markdown links and inline HTML are not allowed in review artifacts"
             )
         if not line:
+            if table_separated:
+                table_closed = True
             continue
         if re.match(r"(?i)^(?:Reviewed-)?(?:Commit|Tree)\s*:", line):
             bm = _BIND_RE.fullmatch(line)
@@ -862,6 +1054,9 @@ def validate_review_artifact(
             if stop_rule is not None:
                 raise ValueError("duplicate stop rule in artifact")
             stop_rule = sm.group(1).upper()
+            metadata_footer_seen = True
+            if table_separated:
+                table_closed = True
             continue
         cm = _COVERED_RE.match(line)
         if cm:
@@ -873,6 +1068,9 @@ def validate_review_artifact(
             if re.search(sev_pat, val, re.IGNORECASE):
                 raise ValueError("artifact metadata line contains forbidden severity")
             covered_text = val
+            metadata_footer_seen = True
+            if table_separated:
+                table_closed = True
             continue
         ncm = _NOT_COVERED_RE.match(line)
         if ncm:
@@ -881,46 +1079,90 @@ def validate_review_artifact(
             if re.search(sev_pat, line, re.IGNORECASE):
                 raise ValueError("artifact metadata line contains forbidden severity")
             not_covered_seen = True
+            metadata_footer_seen = True
+            if table_separated:
+                table_closed = True
             val = ncm.group(1).strip().rstrip(".").lower()
             if val and val not in ("none", "n/a", "empty"):
                 raise ValueError("incomplete coverage in artifact")
             continue
-        if expected_stop_rule == "S1":
-            # S1 guarantees zero findings of any severity: only strict zero-finding summary lines
-            # are permitted outside required structural metadata.
-            if not _CLEAN_SUMMARY_RE.fullmatch(line):
-                raise ValueError(
-                    "S1 artifact permits only structural metadata and zero-finding summary lines"
-                )
-            continue
-        if (
-            "|" not in line
-            and re.search(sev_pat, line, re.IGNORECASE)
-            and (
-                re.search(r"\b[1-9]\d*\b", line)
-                or not _CLEAN_SUMMARY_RE.fullmatch(line)
-            )
-        ):
-            raise ValueError("artifact contains open prose finding violating stop rule")
         if "|" in line:
+            if metadata_footer_seen or clean_summary_seen:
+                raise ValueError(
+                    "unexpected table after summary, coverage, or stop rule"
+                )
             if _TABLE_SEP_RE.fullmatch(line):
+                sep_cells = [c.strip() for c in line.strip("|").split("|")]
+                if (
+                    table_header_cols is None
+                    or table_separated
+                    or len(sep_cells) != table_header_cols
+                ):
+                    raise ValueError("malformed findings table separator")
+                table_separated = True
                 continue
             cells = [c.strip().lower() for c in line.strip("|").split("|")]
             next_line = norm_lines[idx + 1] if idx + 1 < len(norm_lines) else ""
-            if bool(_TABLE_SEP_RE.fullmatch(next_line)):
-                is_sev_header = any(
-                    c in ("severity", "sev") for c in cells
-                ) and not any(
+            if (
+                table_header_cols is None
+                and _TABLE_SEP_RE.fullmatch(next_line)
+                and sum(c in ("severity", "sev") for c in cells) == 1
+                and all(cells)
+                and len(set(cells)) == len(cells)
+                and not any(
                     re.search(
                         r"\b(?:critical|high|medium|low|info|informational|open|unresolved)\b",
                         c,
                     )
                     for c in cells
                 )
-                if is_sev_header:
-                    continue
+            ):
+                table_header_cols = len(cells)
+                continue
+            if (
+                not table_separated
+                or table_closed
+                or empty_sentinel_seen
+                or len(cells) != table_header_cols
+            ):
+                raise ValueError("unexpected or malformed findings table row")
+            if _is_empty_placeholder_row(cells):
+                if table_rows > 0:
+                    raise ValueError("empty-table placeholder row after finding row")
+                empty_sentinel_seen = True
+                table_closed = True
+                continue
+            if expected_stop_rule == "S1":
+                raise ValueError("S1 artifact cannot contain findings table rows")
             if any(re.search(sev_pat, c) for c in cells):
                 raise ValueError("artifact contains finding row violating stop rule")
+            table_rows += 1
+            continue
+        if (
+            table_separated
+            and table_rows == 0
+            and not empty_sentinel_seen
+            and not metadata_footer_seen
+            and _EMPTY_TABLE_SENTINEL_RE.fullmatch(line)
+        ):
+            empty_sentinel_seen = True
+            table_closed = True
+            continue
+        if (
+            expected_stop_rule == "S1"
+            and not table_separated
+            and table_header_cols is None
+            and not clean_summary_seen
+            and not metadata_footer_seen
+            and _STANDALONE_NO_FINDINGS_RE.fullmatch(line)
+        ):
+            clean_summary_seen = True
+            continue
+        raise ValueError(
+            "artifact permits only structural metadata, findings table, and exact empty-table sentinel"
+        )
+    if not table_separated and not clean_summary_seen:
+        raise ValueError("artifact missing findings table or zero-finding summary")
     if bound_commit is None or bound_tree is None:
         raise ValueError("missing commit or tree binding in artifact")
     if stop_rule is None or stop_rule != expected_stop_rule:

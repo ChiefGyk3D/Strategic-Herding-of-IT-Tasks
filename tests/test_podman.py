@@ -8,6 +8,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import FrozenInstanceError
@@ -420,11 +421,12 @@ class ClientTests(unittest.TestCase):
 
 
 class _FakeProc:
-    def __init__(self, returncode=0, stdout=b"", *, wait_exc=None):
-        self.returncode = returncode
+    def __init__(self, returncode=0, stdout=b""):
+        self.returncode = None
+        self._exit_status = returncode
+        self._waitpid_lock = threading.Lock()
         self.pid = 424242
         self.args = ["podman"]
-        self._wait_exc = wait_exc
         self.stderr = None
         self.stdout = None
         if stdout is not None:
@@ -433,15 +435,9 @@ class _FakeProc:
             buf.seek(0)
             self.stdout = buf
 
-    def poll(self):
-        return self.returncode
-
     def wait(self, timeout=None):
         self.last_timeout = timeout
-        if self._wait_exc is not None:
-            exc = self._wait_exc
-            self._wait_exc = None
-            raise exc
+        self.returncode = self._exit_status
         return self.returncode
 
 
@@ -534,6 +530,11 @@ class CliTests(unittest.TestCase):
                 return check(env)
 
         self.enterContext(patch.object(podman_run, "_check", probe))
+        # waitid observes an exited child. Only wait() collects its status.
+        self.enterContext(patch("os.waitid", return_value=object()))
+        self.wait_unreaped = self.enterContext(
+            patch.object(podman_run, "wait_unreaped", wraps=podman_run.wait_unreaped)
+        )
         self.killpg = self.enterContext(patch("os.killpg"))
         self.popen = self.enterContext(patch("subprocess.Popen"))
         self.popen.side_effect = lambda *a, **kw: _FakeProc(0, INFO.encode())
@@ -611,19 +612,20 @@ class CliTests(unittest.TestCase):
         self.popen.assert_not_called()
 
     def test_info_timeout(self):
-        proc = _FakeProc(0, b"", wait_exc=subprocess.TimeoutExpired("podman", 10))
+        proc = _FakeProc(0, b"")
         self.popen.side_effect = [proc]
         with patch.object(podman_run, "time") as clock:
             clock.monotonic.return_value = 0
-            original_wait = proc.wait
 
-            def wait(timeout):
+            def wait_timeout(*args, **kwargs):
                 clock.monotonic.return_value = 11
-                return original_wait(timeout)
+                raise TimeoutError
 
-            proc.wait = wait
+            self.wait_unreaped.side_effect = wait_timeout
             self.assertEqual(podman_run.main(["--check", "--json"]), 2)
-        self.assertIs(json.loads(self.out.getvalue())["ready"], False)
+        result = json.loads(self.out.getvalue())
+        self.assertIs(result["ready"], False)
+        self.assertEqual(result["error"], "Podman info timed out")
         self.killpg.assert_called_once_with(424242, signal.SIGKILL)
         self.assertTrue(proc.stdout.closed)
 
@@ -734,9 +736,7 @@ class CliTests(unittest.TestCase):
 
     def test_run_timeout_and_options(self):
         tree = self.enterContext(TemporaryDirectory())
-        run_proc = _FakeProc(
-            0, b"", wait_exc=subprocess.TimeoutExpired("private-value", 6)
-        )
+        run_proc = _FakeProc(0, b"")
         run_proc.stderr = self.enterContext(TemporaryFile())
         self.popen.side_effect = [_FakeProc(0, INFO.encode()), run_proc]
         args = [
@@ -763,19 +763,21 @@ class CliTests(unittest.TestCase):
             "--",
             "build",
         ]
-        # Simulate the full deadline passing during the first wait slice.
+        # Simulate the full deadline passing during the run wait slice.
+        real_wait = self.wait_unreaped._mock_wraps
         with patch.object(podman_run, "time") as clock:
             clock.monotonic.return_value = 0
-            original_wait = run_proc.wait
 
-            def wait(timeout):
-                clock.monotonic.return_value = 6
-                return original_wait(timeout)
+            def wait_for_proc(proc, timeout):
+                if proc is run_proc:
+                    clock.monotonic.return_value = 6
+                    raise TimeoutError("private-value")
+                return real_wait(proc, timeout)
 
-            run_proc.wait = wait
+            self.wait_unreaped.side_effect = wait_for_proc
             self.assertEqual(podman_run.main(args), 124)
-        self.assertEqual(run_proc.last_timeout, 5)
-        self.killpg.assert_called()
+        self.assertGreater(run_proc.last_timeout, 0)
+        self.assertLessEqual(run_proc.last_timeout, 5)
         call = self.popen.call_args
         self.assertIs(call.kwargs["start_new_session"], True)
         for arg in (
@@ -802,7 +804,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(call.args[0], [args[0], "rm", "-f", "-t", "0", name])
         self.assertEqual(call.kwargs["env"], run.kwargs["env"])
         self.assertTrue(0 < call.kwargs["timeout"] <= 10)
-        self.killpg.assert_called_once_with(424242, signal.SIGKILL)
+        self.assertEqual(self.killpg.call_count, 2)
+        self.killpg.assert_called_with(424242, signal.SIGKILL)
 
     def test_failed_removal_precedes_client_cleanup(self):
         tree = self.enterContext(TemporaryDirectory())
@@ -816,7 +819,7 @@ class CliTests(unittest.TestCase):
                 self.subTest(failure=type(failure).__name__),
                 patch.object(podman_run, "_remove", wraps=podman_run._remove) as remove,
                 patch.object(
-                    podman_run, "_kill_group", wraps=podman_run._kill_group
+                    podman_run, "kill_and_reap", wraps=podman_run.kill_and_reap
                 ) as kill,
                 patch.object(
                     podman_run,
@@ -828,8 +831,9 @@ class CliTests(unittest.TestCase):
                 cleanup = Mock()
                 cleanup.attach_mock(remove, "remove")
                 cleanup.attach_mock(kill, "kill")
+                info_proc = _FakeProc(0, INFO.encode())
                 proc = _FakeProc()
-                self.popen.side_effect = [_FakeProc(0, INFO.encode()), proc]
+                self.popen.side_effect = [info_proc, proc]
                 self.remove.side_effect = failure
                 self.assertEqual(podman_run.main(args), 124)
                 run = self.popen.call_args
@@ -838,6 +842,7 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(
                     cleanup.mock_calls,
                     [
+                        unittest.mock.call.kill(info_proc),
                         unittest.mock.call.remove(argv[0], name, run.kwargs["env"]),
                         unittest.mock.call.kill(proc),
                     ],
