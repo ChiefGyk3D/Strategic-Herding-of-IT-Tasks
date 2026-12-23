@@ -13,12 +13,15 @@ From a trusted copy of the repository, as the intended non-root worker user,
 run either command.
 
 ```sh
-python3 scripts/podman_run.py --check
-python3 scripts/podman_run.py --check --json
+/usr/bin/python3 -I scripts/podman_run.py --check
+/usr/bin/python3 -I scripts/podman_run.py --check --json
 ```
 
-The launcher rejects real or effective UID 0. It resolves Podman on the
-operator's PATH and runs `podman info --format json` with a ten-second
+The launcher rejects real or effective UID 0. It searches only
+`/usr/local/bin`, `/usr/bin`, and `/bin`, in order. The regular executable
+and each directory up to the root must have UID 0 and allow execution or
+directory traversal. Symlinks, group or other write access, and setuid or
+setgid bits cause refusal. The launcher runs `podman info --format json` with a ten-second
 timeout. Exit 0 requires a successful command and a JSON object with
 `host.security.rootless` set to boolean `true`. Missing executables, command
 errors, timeouts, oversized responses (over 1 MiB), malformed JSON, duplicate
@@ -34,7 +37,7 @@ to an absolute path to a disposable checkout. For an image that provides
 Python and a checkout with a unittest suite, an example invocation is
 
 ```sh
-python3 scripts/podman_run.py --image "$IMAGE" --require-digest \
+/usr/bin/python3 -I scripts/podman_run.py --image "$IMAGE" --require-digest \
   --worktree "$WORKTREE" --timeout 900 --env BUILD_MODE=test \
   -- python3 -m unittest discover -s tests
 ```
@@ -52,34 +55,41 @@ is opened relative to a directory descriptor with no symlink following.
 Shared writable parents are refused except for system-owned sticky directories
 and group writes by a verified user-private group. The filesystem root, the
 user's home, parent traversal, commas, and double quotes are refused.
-The launcher rechecks the source before use. Podman opens the source by
-name, so keep same-account processes that could replace it out of the worker
-account. Keep secrets, host sockets, and sensitive files out of the checkout.
+The launcher refuses hardlinked regular files and special entries (such as
+FIFOs, Unix sockets, and device nodes), and rechecks the directory identity
+before launch. Read the [worktree mount boundary](podman.md)
+before sharing a worker account. Keep secrets, host sockets, and sensitive files out of the checkout.
 
 ## Mandatory controls
 
 | Purpose | Podman arguments |
 | --- | --- |
-| Lifetime and process handling | `--rm --init` |
+| Lifetime and process handling | `--rm --name shit-podman-<hex> --init` |
 | Privileges | `--read-only --cap-drop=ALL --security-opt=no-new-privileges:true --userns=keep-id` |
 | Connectivity | `--network=none` by default |
 | Resource limits | `--pids-limit=256 --cpus=2 --memory=2048m` by default |
 | Temporary storage | `--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m` by default |
 | Writable checkout | `--mount=type=bind,src=SOURCE,dst=/work,rw --workdir=/work` with both destinations set by `--container-workdir` |
-| Environment and arguments | `--env-host=false`, explicit `-e KEY=VAL` pairs, then `--`, image and command arguments |
+| Environment and arguments | `--env-host=false`, `--env-file PATH` (mode `0600` temporary file under `/tmp` when `--env` is given), then `--`, image and command arguments |
 
 The CPU range is 0.25 to 16. Memory accepts 128 to 65536 MiB, temporary
 storage 16 to 4096 MiB, and the PID limit 16 to 4096. The client timeout
-accepts 5 to 7200 seconds and defaults to 900. The launcher passes through
-the run exit status and returns 124 on a run timeout. A timeout stops the
-client. It does not confirm container removal.
+accepts 5 to 7200 seconds and defaults to 900. The launcher caps each
+forwarded stream (stdout and stderr) at 1 MiB, passes through the run exit
+status, returns 124 on a run timeout, and returns 128 plus the signal number
+on `SIGINT` or `SIGTERM`. On timeout, interruption, or output-limit failure,
+it attempts forced container removal (`podman rm -f -t 0`) before terminating
+the client process group, and logs to stderr if removal fails.
 
 ## Security tradeoffs
 
-- **Confidentiality.** The client inherits only PATH, HOME, and XDG_RUNTIME_DIR
-  when available. Trust the local executable and account configuration.
+- **Confidentiality.** The client inherits only HOME and XDG_RUNTIME_DIR
+  when available. It uses a fixed PATH of `/usr/local/bin:/usr/bin:/bin`.
+  Trust the local executable and account configuration.
   Use `--env` for nonsecret values only. Common credential keys are refused,
-  but values appear in process arguments and worker output is passed through.
+  values are passed to Podman through a mode `0600` temporary `--env-file`
+  (though they still appear in the launcher's own process arguments), and
+  worker output is passed through up to 1 MiB per stream.
 - **Integrity.** The launcher uses an argument list without a shell and closes
   standard input. The image filesystem is read-only. The worker can change
   every file in its checkout, so review the resulting diff before promotion.

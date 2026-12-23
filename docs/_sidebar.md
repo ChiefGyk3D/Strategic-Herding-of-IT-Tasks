@@ -69,6 +69,7 @@
 - [Fail-closed hook wrapper](failclosed.md)
 - [Pre-PR review gate](review-gate.md)
 - [Podman isolation](podman-isolation.md)
+- [Podman worktree mount boundary](podman.md)
 - [Podman worker threat model](podman-threat-model.md)
 - [Podman Stage 2 architecture](podman-stage2-architecture.md)
 - [Pre-clone guard](clone-guard.md)
