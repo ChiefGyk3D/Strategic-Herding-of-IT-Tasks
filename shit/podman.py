@@ -149,14 +149,24 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     uid = os.getuid()
     try:
-        homes = (Path.home(), Path(pwd.getpwuid(uid).pw_dir))
-        if path in homes:
-            raise PodmanError("unsafe worktree")
+        raw_homes = (Path.home(), Path(pwd.getpwuid(uid).pw_dir))
+        homes: list[Path] = []
+        for candidate in raw_homes:
+            for home in (candidate, candidate.resolve()):
+                if home not in homes:
+                    homes.append(home)
+        sensitive_stats: list[os.stat_result] = []
         for home in homes:
+            if path == home or path in home.parents:
+                raise PodmanError("unsafe worktree")
             for subdir in _SENSITIVE_HOME_DIRS:
                 blocked = home / subdir
                 if path == blocked or blocked in path.parents:
                     raise PodmanError("unsafe worktree")
+                try:
+                    sensitive_stats.append(blocked.stat())
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
         fd = os.open("/", flags)
         try:
             # The filesystem root may have a mapped owner in a user namespace.
@@ -180,6 +190,8 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
                     raise PodmanError("unsafe worktree")
                 elif mode & stat.S_ISVTX and info.st_uid in (0, root_uid):
                     # A system temporary directory protects user-owned entries.
+                    if any(os.path.samestat(info, s) for s in sensitive_stats):
+                        raise PodmanError("unsafe worktree")
                     continue
                 elif mode & 0o002:
                     raise PodmanError("unsafe worktree")
@@ -187,9 +199,16 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
                     info.st_gid
                 ):
                     raise PodmanError("unsafe worktree")
-            for home in homes:
-                if home.exists() and os.path.samestat(info, home.stat()):
+                if any(os.path.samestat(info, s) for s in sensitive_stats):
                     raise PodmanError("unsafe worktree")
+            for home in homes:
+                for anc in (home, *home.parents):
+                    try:
+                        anc_info = anc.stat()
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    if os.path.samestat(info, anc_info):
+                        raise PodmanError("unsafe worktree")
             if scan:
                 _scan_worktree(fd, _MAX_WORKTREE_ENTRIES)
             return info.st_dev, info.st_ino

@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import pwd
 import signal
 import socket
 import stat
@@ -473,6 +474,65 @@ class PolicyTests(unittest.TestCase):
 
         with patch("shit.podman.os.fstat", side_effect=foreign):
             self.refuse(worktree=child)
+
+    def test_home_ancestor_worktree_refused(self):
+        nested_home = self.tree / "nested" / "home"
+        nested_home.mkdir(parents=True, mode=0o700)
+        sibling = self.tree / "work"
+        sibling.mkdir(mode=0o700)
+
+        # User-owned ancestor of Path.home() (direct and multi-level) is refused,
+        # while a sibling directory under the same parent remains allowed.
+        for home_dir in (self.tree / "nested", nested_home):
+            with (
+                self.subTest(home_dir=home_dir),
+                patch.object(Path, "home", return_value=home_dir),
+            ):
+                with self.assertRaisesRegex(PodmanError, "^unsafe worktree$"):
+                    self.config(worktree=self.tree)
+                self.config(worktree=sibling)
+
+        # User-owned ancestor of pwd.getpwuid(uid).pw_dir is also refused.
+        real_pw = pwd.getpwuid(os.getuid())
+        fake_pw = SimpleNamespace(
+            pw_name=real_pw.pw_name,
+            pw_uid=real_pw.pw_uid,
+            pw_gid=real_pw.pw_gid,
+            pw_dir=str(nested_home),
+        )
+        with patch("shit.podman.pwd.getpwuid", return_value=fake_pw):
+            with self.assertRaisesRegex(PodmanError, "^unsafe worktree$"):
+                self.config(worktree=self.tree)
+            self.config(worktree=sibling)
+
+        # A symlinked HOME whose resolved path lies under the worktree is refused.
+        with TemporaryDirectory() as outside:
+            link_home = Path(outside) / "home-link"
+            link_home.symlink_to(nested_home, target_is_directory=True)
+            with (
+                patch.object(Path, "home", return_value=link_home),
+                self.assertRaisesRegex(PodmanError, "^unsafe worktree$"),
+            ):
+                self.config(worktree=self.tree)
+
+        # A bind-mount style alias where an unrelated lexical path shares the
+        # worktree inode with a HOME ancestor is refused via samestat.
+        alias_root = Path("/nonexistent-alias-root")
+        alias_home = alias_root / "user"
+        tree_stat = self.tree.stat()
+        real_path_stat = Path.stat
+
+        def alias_stat(path_self, *args, **kwargs):
+            if path_self == alias_root:
+                return tree_stat
+            return real_path_stat(path_self, *args, **kwargs)
+
+        with (
+            patch.object(Path, "home", return_value=alias_home),
+            patch.object(Path, "stat", alias_stat),
+            self.assertRaisesRegex(PodmanError, "^unsafe worktree$"),
+        ):
+            self.config(worktree=self.tree)
 
     def test_private_group_membership(self):
         user = SimpleNamespace(pw_gid=20, pw_uid=42, pw_name="worker")
