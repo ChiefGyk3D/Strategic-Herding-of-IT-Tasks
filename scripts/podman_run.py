@@ -490,7 +490,7 @@ def _run(
             )
             podman.parse_inspect_mounts(inspect_raw, config)
 
-            podman.verify_worktree(config)
+            podman.verify_worktree(config, scan=True)
             check_signal()
             start_args = podman.build_start_command(name, binary=binary)
             _remaining_timeout(deadline, start_args, float(config.timeout_s))

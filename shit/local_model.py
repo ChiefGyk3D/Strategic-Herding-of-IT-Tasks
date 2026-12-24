@@ -322,7 +322,16 @@ def _post(parts, body, timeout, limit):
         if declared:
             if not (declared.isascii() and declared.isdigit()):
                 raise LocalModelError("bad-response")
-            if int(declared) > limit:
+            trimmed = declared.lstrip("0") or "0"
+            if len(trimmed) > len(str(max(limit, 0))):
+                raise LocalModelError("response-too-large")
+            if len(declared) > 64:
+                raise LocalModelError("bad-response")
+            try:
+                declared_len = int(trimmed)
+            except ValueError:
+                raise LocalModelError("bad-response") from None
+            if declared_len > limit:
                 raise LocalModelError("response-too-large")
         chunks, size = [], 0
         while True:

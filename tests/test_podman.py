@@ -135,6 +135,10 @@ class PolicyTests(unittest.TestCase):
 
     def test_parse_and_verify_inspect_mounts(self):
         cfg = self.config()
+        valid_tmpfs = {
+            "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=256m,rprivate,tmpcopyup"}
+        }
+        # Real Podman inspect omits tmpfs from Mounts and reports it in HostConfig.Tmpfs.
         valid = json.dumps(
             [
                 {
@@ -143,29 +147,43 @@ class PolicyTests(unittest.TestCase):
                             "Type": "bind",
                             "Source": str(self.tree),
                             "Destination": "/work",
-                        },
-                        {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
-                    ]
+                        }
+                    ],
+                    "HostConfig": valid_tmpfs,
                 }
             ]
         )
         parse_inspect_mounts(valid, cfg)
         parse_inspect_mounts(valid.encode("utf-8"), cfg)
 
-        # Extra, duplicate, mismatched, or missing mounts must be rejected.
+        # Byte-normalized size and an engine that also echoes /tmp in Mounts are accepted.
+        verify_mounts(
+            cfg,
+            {
+                "Mounts": [
+                    {"Type": "bind", "Source": str(self.tree), "Destination": "/work"},
+                    {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
+                ],
+                "HostConfig": {
+                    "Tmpfs": {
+                        "/tmp": f"rw,noexec,nosuid,nodev,size={256 * 1024 * 1024}"
+                    },
+                    "VolumesFrom": None,
+                },
+            },
+        )
+
+        # Extra, duplicate, mismatched, or missing bind mounts must be rejected.
         bad_mount_lists = [
             [],
-            [{"Type": "bind", "Source": str(self.tree), "Destination": "/work"}],
             [{"Type": "tmpfs", "Source": "", "Destination": "/tmp"}],
             [
                 {"Type": "bind", "Source": str(self.tree), "Destination": "/work"},
-                {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
                 {"Type": "bind", "Source": "/etc", "Destination": "/host-etc"},
             ],
             [
                 {"Type": "bind", "Source": str(self.tree), "Destination": "/work"},
                 {"Type": "bind", "Source": str(self.tree), "Destination": "/work"},
-                {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
             ],
             [
                 {
@@ -173,7 +191,6 @@ class PolicyTests(unittest.TestCase):
                     "Source": str(self.tree / "sub"),
                     "Destination": "/work",
                 },
-                {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
             ],
             [
                 {"Type": "bind", "Source": str(self.tree), "Destination": "/work"},
@@ -185,7 +202,46 @@ class PolicyTests(unittest.TestCase):
                 self.subTest(mounts=mounts),
                 self.assertRaisesRegex(PodmanError, "^unexpected container mount$"),
             ):
-                verify_mounts(cfg, {"Mounts": mounts})
+                verify_mounts(cfg, {"Mounts": mounts, "HostConfig": valid_tmpfs})
+
+        # Missing, extra, weakened, or mismatched HostConfig.Tmpfs / VolumesFrom must be rejected.
+        valid_bind = [
+            {"Type": "bind", "Source": str(self.tree), "Destination": "/work"}
+        ]
+        bad_host_configs = [
+            None,
+            {},
+            {"Tmpfs": None},
+            {"Tmpfs": {}},
+            {
+                "Tmpfs": {
+                    "/tmp": "rw,noexec,nosuid,nodev,size=256m",
+                    "/var/tmp": "rw,noexec,nosuid,nodev,size=16m",
+                }
+            },
+            {"Tmpfs": {"/tmp": 123}},
+            {"Tmpfs": {"/tmp": "rw,nosuid,nodev,size=256m"}},
+            {"Tmpfs": {"/tmp": "rw,noexec,nodev,size=256m"}},
+            {"Tmpfs": {"/tmp": "rw,noexec,nosuid,size=256m"}},
+            {"Tmpfs": {"/tmp": "ro,noexec,nosuid,nodev,size=256m"}},
+            {"Tmpfs": {"/tmp": "rw,noexec,exec,nosuid,nodev,size=256m"}},
+            {"Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev"}},
+            {"Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=512m"}},
+            {"Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=256m,size=512m"}},
+            {
+                "Tmpfs": {"/tmp": "rw,noexec,nosuid,nodev,size=256m"},
+                "VolumesFrom": ["other"],
+            },
+        ]
+        for host_cfg in bad_host_configs:
+            container = {"Mounts": valid_bind}
+            if host_cfg is not None:
+                container["HostConfig"] = host_cfg
+            with (
+                self.subTest(host_cfg=host_cfg),
+                self.assertRaisesRegex(PodmanError, "^unexpected container mount$"),
+            ):
+                verify_mounts(cfg, container)
 
         for payload in (
             "[]",
@@ -793,14 +849,20 @@ def _inspect_bytes(
     tree: str | Path,
     *,
     workdir: str = "/work",
+    tmpfs_mb: int = 256,
     extra: list[dict[str, str]] | None = None,
 ) -> bytes:
     mounts = [
         {"Type": "bind", "Source": str(tree), "Destination": workdir},
-        {"Type": "tmpfs", "Source": "", "Destination": "/tmp"},
         *(extra or []),
     ]
-    return json.dumps([{"Mounts": mounts}]).encode("utf-8")
+    host_config = {
+        "Tmpfs": {
+            "/tmp": f"rw,noexec,nosuid,nodev,size={tmpfs_mb}m,rprivate,tmpcopyup"
+        },
+        "VolumesFrom": None,
+    }
+    return json.dumps([{"Mounts": mounts, "HostConfig": host_config}]).encode("utf-8")
 
 
 def _cleanup_run(argv, **kwargs):
@@ -1046,7 +1108,7 @@ class CliTests(unittest.TestCase):
         self.popen.side_effect = [
             _FakeProc(0, INFO.encode()),
             _FakeProc(0, b"cid\n"),
-            _FakeProc(0, _inspect_bytes(tree)),
+            _FakeProc(0, _inspect_bytes(tree, tmpfs_mb=32)),
             run_proc,
         ]
         args = [
@@ -1496,6 +1558,33 @@ class CliTests(unittest.TestCase):
         verbs = [_podman_verb(call.args[0]) for call in self.popen.call_args_list]
         self.assertEqual(verbs, ["info", "create", "inspect"])
         self.assertIn("unexpected container mount", self.err.getvalue())
+        self.assert_removed(self.popen.call_args_list[1], abnormal=True)
+
+    def test_run_rescans_worktree_before_start_after_inspect(self):
+        parent = Path(self.enterContext(TemporaryDirectory())).resolve()
+        tree = parent / "checkout"
+        tree.mkdir(mode=0o700)
+        outside = parent / "secret"
+        outside.write_text("sensitive", encoding="utf-8")
+
+        def launch(argv, **kwargs):
+            verb = _podman_verb(argv)
+            if verb == "info":
+                return _FakeProc(0, INFO.encode())
+            if verb == "create":
+                return _FakeProc(0, b"cid\n")
+            if verb == "inspect":
+                # Plant an external hardlink inside the worktree after create's scan.
+                (tree / "alias").hardlink_to(outside)
+                return _FakeProc(0, _inspect_bytes(tree))
+            raise AssertionError(f"unexpected verb after tampered worktree: {verb}")
+
+        self.popen.side_effect = launch
+        args = ["--image", IMAGE, "--worktree", str(tree), "--", "build"]
+        self.assertEqual(podman_run.main(args), 2)
+        verbs = [_podman_verb(call.args[0]) for call in self.popen.call_args_list]
+        self.assertEqual(verbs, ["info", "create", "inspect"])
+        self.assertIn("unsafe worktree", self.err.getvalue())
         self.assert_removed(self.popen.call_args_list[1], abnormal=True)
 
     def test_run_cleans_up_on_nonzero_create_or_inspect_failure(self):

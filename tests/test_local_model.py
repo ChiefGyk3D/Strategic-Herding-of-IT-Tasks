@@ -208,7 +208,13 @@ class Calls(Base):
         )
 
     def test_non_ascii_or_malformed_content_length_is_refused_cleanly(self):
-        for header_val in ("\u00b2", "abc", "-1"):
+        for header_val in (
+            "\u00b2",
+            "abc",
+            "-1",
+            "0" * 5000,
+            "0" * 5000 + "10",
+        ):
             server = self.serve(
                 lambda req, srv, val=header_val: (
                     200,
@@ -216,8 +222,22 @@ class Calls(Base):
                     reply()[2],
                 )
             )
-            with self.subTest(header_val=header_val):
+            with self.subTest(header_val=header_val[:16]):
                 self.assertEqual(self.reason("x", settings(server.url)), "bad-response")
+
+    def test_huge_decimal_content_length_does_not_leak_value_error(self):
+        for header_val in ("9" * 5000, "1" + "0" * 5000):
+            server = self.serve(
+                lambda req, srv, val=header_val: (
+                    200,
+                    {"Content-Length": val},
+                    reply()[2],
+                )
+            )
+            with self.subTest(digits=len(header_val)):
+                self.assertEqual(
+                    self.reason("x", settings(server.url)), "response-too-large"
+                )
 
     def test_a_reply_cut_short_is_a_bad_response(self):
         short = self.serve(lambda req, srv: (200, {"Content-Length": "100"}, b"{}"))

@@ -154,7 +154,7 @@ def _scan_worktree(
     remaining: int,
     *,
     root_dev: int,
-    blocked_stats: Sequence[os.stat_result],
+    blocked_ids: frozenset[tuple[int, int]],
     depth: int = 0,
 ) -> int:
     """Share one entry budget across all directories without following links."""
@@ -171,7 +171,7 @@ def _scan_worktree(
                 if (
                     info.st_nlink > 1
                     or info.st_dev != root_dev
-                    or any(os.path.samestat(info, s) for s in blocked_stats)
+                    or (info.st_dev, info.st_ino) in blocked_ids
                 ):
                     raise PodmanError("unsafe worktree")
             elif stat.S_ISDIR(mode):
@@ -180,15 +180,16 @@ def _scan_worktree(
                 )
                 try:
                     child_info = os.fstat(child)
-                    if child_info.st_dev != root_dev or any(
-                        os.path.samestat(child_info, s) for s in blocked_stats
+                    if (
+                        child_info.st_dev != root_dev
+                        or (child_info.st_dev, child_info.st_ino) in blocked_ids
                     ):
                         raise PodmanError("unsafe worktree")
                     remaining = _scan_worktree(
                         child,
                         remaining,
                         root_dev=root_dev,
-                        blocked_stats=blocked_stats,
+                        blocked_ids=blocked_ids,
                         depth=depth + 1,
                     )
                 finally:
@@ -210,24 +211,26 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
             for home in (candidate, candidate.resolve()):
                 if home not in homes:
                     homes.append(home)
-        sensitive_stats: list[os.stat_result] = []
-        home_ancestor_stats: list[os.stat_result] = []
+        sensitive_ids: set[tuple[int, int]] = set()
+        home_ancestor_ids: set[tuple[int, int]] = set()
         for home in homes:
             if path == home or path in home.parents:
                 raise PodmanError("unsafe worktree")
             for anc in (home, *home.parents):
                 try:
-                    home_ancestor_stats.append(anc.stat())
+                    anc_info = anc.stat()
                 except (FileNotFoundError, NotADirectoryError):
                     continue
+                home_ancestor_ids.add((anc_info.st_dev, anc_info.st_ino))
             for subdir in _SENSITIVE_HOME_DIRS:
                 blocked = home / subdir
                 if path == blocked or blocked in path.parents:
                     raise PodmanError("unsafe worktree")
                 try:
-                    sensitive_stats.append(blocked.stat())
+                    blocked_info = blocked.stat()
                 except (FileNotFoundError, NotADirectoryError):
                     continue
+                sensitive_ids.add((blocked_info.st_dev, blocked_info.st_ino))
         fd = os.open("/", flags)
         try:
             # The filesystem root may have a mapped owner in a user namespace.
@@ -251,7 +254,7 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
                     raise PodmanError("unsafe worktree")
                 elif mode & stat.S_ISVTX and info.st_uid in (0, root_uid):
                     # A system temporary directory protects user-owned entries.
-                    if any(os.path.samestat(info, s) for s in sensitive_stats):
+                    if (info.st_dev, info.st_ino) in sensitive_ids:
                         raise PodmanError("unsafe worktree")
                     continue
                 elif mode & 0o002:
@@ -260,9 +263,9 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
                     info.st_gid
                 ):
                     raise PodmanError("unsafe worktree")
-                if any(os.path.samestat(info, s) for s in sensitive_stats):
+                if (info.st_dev, info.st_ino) in sensitive_ids:
                     raise PodmanError("unsafe worktree")
-            if any(os.path.samestat(info, s) for s in home_ancestor_stats):
+            if (info.st_dev, info.st_ino) in home_ancestor_ids:
                 raise PodmanError("unsafe worktree")
             _check_nested_mounts(path)
             if scan:
@@ -270,7 +273,7 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
                     fd,
                     _MAX_WORKTREE_ENTRIES,
                     root_dev=info.st_dev,
-                    blocked_stats=(*sensitive_stats, *home_ancestor_stats),
+                    blocked_ids=frozenset(sensitive_ids | home_ancestor_ids),
                 )
             return info.st_dev, info.st_ino
         finally:
@@ -464,15 +467,43 @@ def _field(entry: Mapping[str, object], key: str) -> object:
     return entry.get(key, entry.get(key.lower()))
 
 
+def _verify_tmpfs(config: PodmanConfig, host_config: object) -> None:
+    """Confirm HostConfig.Tmpfs defines only the bounded, hardened /tmp mount."""
+    if not isinstance(host_config, Mapping):
+        raise PodmanError("unexpected container mount")
+    volumes_from = _field(host_config, "VolumesFrom")
+    if volumes_from is not None and volumes_from != []:
+        raise PodmanError("unexpected container mount")
+    tmpfs = _field(host_config, "Tmpfs")
+    if not isinstance(tmpfs, Mapping) or len(tmpfs) != 1 or "/tmp" not in tmpfs:
+        raise PodmanError("unexpected container mount")
+    raw_opts = tmpfs["/tmp"]
+    if not isinstance(raw_opts, str):
+        raise PodmanError("unexpected container mount")
+    opts = [part.strip() for part in raw_opts.split(",") if part.strip()]
+    opt_set = set(opts)
+    if not {"rw", "noexec", "nosuid", "nodev"}.issubset(opt_set):
+        raise PodmanError("unexpected container mount")
+    if not opt_set.isdisjoint({"exec", "suid", "dev", "ro"}):
+        raise PodmanError("unexpected container mount")
+    expected_sizes = {f"{config.tmpfs_mb}m", str(config.tmpfs_mb * 1024 * 1024)}
+    size_opts = [opt[5:] for opt in opts if opt.lower().startswith("size=")]
+    if len(size_opts) != 1 or size_opts[0].lower() not in expected_sizes:
+        raise PodmanError("unexpected container mount")
+
+
 def verify_mounts(config: PodmanConfig, container: object) -> None:
-    """Confirm the container mounts only the configured worktree bind and /tmp tmpfs."""
+    """Confirm the container mounts only the configured worktree bind and /tmp tmpfs.
+
+    Podman omits tmpfs mounts from `Mounts` and reports them under `HostConfig.Tmpfs`.
+    """
     if not isinstance(config, PodmanConfig) or not isinstance(container, Mapping):
         raise PodmanError("unexpected container mount")
     mounts = _field(container, "Mounts")
     if not isinstance(mounts, list):
         raise PodmanError("unexpected container mount")
     seen_bind = False
-    seen_tmpfs = False
+    seen_tmpfs_mount = False
     for mount in mounts:
         if not isinstance(mount, Mapping):
             raise PodmanError("unexpected container mount")
@@ -488,15 +519,16 @@ def verify_mounts(config: PodmanConfig, container: object) -> None:
             seen_bind = True
         elif (
             kind == "tmpfs"
-            and not seen_tmpfs
+            and not seen_tmpfs_mount
             and dest == "/tmp"
             and source in (None, "", "tmpfs")
         ):
-            seen_tmpfs = True
+            seen_tmpfs_mount = True
         else:
             raise PodmanError("unexpected container mount")
-    if not (seen_bind and seen_tmpfs):
+    if not seen_bind:
         raise PodmanError("unexpected container mount")
+    _verify_tmpfs(config, _field(container, "HostConfig"))
 
 
 def parse_inspect_mounts(raw: str | bytes, config: PodmanConfig) -> None:
