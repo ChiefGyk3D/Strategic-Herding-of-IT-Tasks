@@ -597,6 +597,8 @@ class Trust(Base):
             "127.0.0.1:",
             "127.0.0.1:0",
             "127.0.0.1:65536",
+            "127.0.0.1:" + "9" * 5000,
+            "[::1]:" + "0" * 5000 + "80",
             "127.0.0.1:-1",
             "127.0.0.1:1e3",
             "::1:11434",  # an IPv6 address needs brackets
@@ -612,6 +614,17 @@ class Trust(Base):
                 for host in ("127.0.0.1", "localhost", "::1"):
                     for port in (1, 80, 11434, 65535):
                         self.assertFalse(local_model._trusted(host, port, env))
+
+        for entry in (
+            "127.0.0.1:" + "9" * 5000,
+            "[::1]:" + "0" * 5000 + "80",
+        ):
+            with self.subTest(generate_entry=entry[:20]):
+                env = {local_model.ENV_HOSTS: entry}
+                self.assertEqual(
+                    self.reason("x", settings("http://127.0.0.1:11434"), env=env),
+                    "endpoint-not-trusted",
+                )
 
     def test_an_untrusted_endpoint_from_the_repo_is_refused_before_any_connection(self):
         guard = _netguard.NetGuard()

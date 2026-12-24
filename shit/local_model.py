@@ -184,7 +184,12 @@ def _entry(item):
         host, _, port = item.rpartition(":")
         if ":" in host:  # an IPv6 address must be in brackets
             return None
-    if not port.isascii() or not port.isdigit() or not 1 <= int(port) <= 65535:
+    if (
+        not port.isascii()
+        or not port.isdigit()
+        or len(port) > 5
+        or not 1 <= int(port) <= 65535
+    ):
         return None
     if host.lower() == "localhost":
         return "localhost", int(port)
