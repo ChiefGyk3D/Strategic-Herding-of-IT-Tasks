@@ -73,6 +73,8 @@ _SECRET = frozenset(
 )
 _MAX_WORKTREE_ENTRIES = 100_000
 _MAX_WORKTREE_DEPTH = 128
+_MOUNTINFO_MAX_BYTES = 4 * 1024 * 1024
+_MOUNTINFO_ESCAPE = re.compile(r"\\([0-7]{3})")
 _CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 DEFAULT_MOUNTS_FLAG = "--default-mounts-file=/dev/null"
 _SENSITIVE_HOME_DIRS = (
@@ -116,7 +118,45 @@ def _mount_path(path: str) -> bool:
     )
 
 
-def _scan_worktree(fd: int, remaining: int, depth: int = 0) -> int:
+def _unescape_mountinfo(field: str) -> str:
+    return _MOUNTINFO_ESCAPE.sub(lambda m: chr(int(m.group(1), 8)), field)
+
+
+def _read_mountinfo() -> bytes:
+    fd = os.open("/proc/self/mountinfo", os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        raw = handle.read(_MOUNTINFO_MAX_BYTES + 1)
+    if not raw or len(raw) > _MOUNTINFO_MAX_BYTES:
+        raise PodmanError("unsafe worktree")
+    return raw
+
+
+def _check_nested_mounts(worktree: Path) -> None:
+    """Reject nested mounts inside the worktree and sub-root mounts onto it."""
+    if sys.platform != "linux":
+        return
+    raw = _read_mountinfo()
+    lines = raw.decode("utf-8", errors="surrogateescape").splitlines()
+    if not lines:
+        raise PodmanError("unsafe worktree")
+    for line in lines:
+        parts = line.split(" ")
+        if len(parts) < 5:
+            raise PodmanError("unsafe worktree")
+        root = _unescape_mountinfo(parts[3])
+        mount_point = Path(_unescape_mountinfo(parts[4]))
+        if worktree in mount_point.parents or (mount_point == worktree and root != "/"):
+            raise PodmanError("unsafe worktree")
+
+
+def _scan_worktree(
+    fd: int,
+    remaining: int,
+    *,
+    root_dev: int,
+    blocked_stats: Sequence[os.stat_result],
+    depth: int = 0,
+) -> int:
     """Share one entry budget across all directories without following links."""
     if depth > _MAX_WORKTREE_DEPTH:
         raise PodmanError("unsafe worktree")
@@ -128,14 +168,29 @@ def _scan_worktree(fd: int, remaining: int, depth: int = 0) -> int:
             info = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
             mode = info.st_mode
             if stat.S_ISREG(mode):
-                if info.st_nlink > 1:
+                if (
+                    info.st_nlink > 1
+                    or info.st_dev != root_dev
+                    or any(os.path.samestat(info, s) for s in blocked_stats)
+                ):
                     raise PodmanError("unsafe worktree")
             elif stat.S_ISDIR(mode):
                 child = os.open(
                     entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd
                 )
                 try:
-                    remaining = _scan_worktree(child, remaining, depth + 1)
+                    child_info = os.fstat(child)
+                    if child_info.st_dev != root_dev or any(
+                        os.path.samestat(child_info, s) for s in blocked_stats
+                    ):
+                        raise PodmanError("unsafe worktree")
+                    remaining = _scan_worktree(
+                        child,
+                        remaining,
+                        root_dev=root_dev,
+                        blocked_stats=blocked_stats,
+                        depth=depth + 1,
+                    )
                 finally:
                     os.close(child)
             elif not stat.S_ISLNK(mode):
@@ -156,9 +211,15 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
                 if home not in homes:
                     homes.append(home)
         sensitive_stats: list[os.stat_result] = []
+        home_ancestor_stats: list[os.stat_result] = []
         for home in homes:
             if path == home or path in home.parents:
                 raise PodmanError("unsafe worktree")
+            for anc in (home, *home.parents):
+                try:
+                    home_ancestor_stats.append(anc.stat())
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
             for subdir in _SENSITIVE_HOME_DIRS:
                 blocked = home / subdir
                 if path == blocked or blocked in path.parents:
@@ -201,16 +262,16 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
                     raise PodmanError("unsafe worktree")
                 if any(os.path.samestat(info, s) for s in sensitive_stats):
                     raise PodmanError("unsafe worktree")
-            for home in homes:
-                for anc in (home, *home.parents):
-                    try:
-                        anc_info = anc.stat()
-                    except (FileNotFoundError, NotADirectoryError):
-                        continue
-                    if os.path.samestat(info, anc_info):
-                        raise PodmanError("unsafe worktree")
+            if any(os.path.samestat(info, s) for s in home_ancestor_stats):
+                raise PodmanError("unsafe worktree")
+            _check_nested_mounts(path)
             if scan:
-                _scan_worktree(fd, _MAX_WORKTREE_ENTRIES)
+                _scan_worktree(
+                    fd,
+                    _MAX_WORKTREE_ENTRIES,
+                    root_dev=info.st_dev,
+                    blocked_stats=(*sensitive_stats, *home_ancestor_stats),
+                )
             return info.st_dev, info.st_ino
         finally:
             os.close(fd)

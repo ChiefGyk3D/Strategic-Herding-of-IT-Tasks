@@ -534,6 +534,99 @@ class PolicyTests(unittest.TestCase):
         ):
             self.config(worktree=self.tree)
 
+    def test_nested_mount_aliases_refused(self):
+        alias_dir = self.tree / "alias"
+        alias_dir.mkdir(mode=0o700)
+        alias_ino = alias_dir.stat().st_ino
+        real_fstat = podman.os.fstat
+
+        # A nested directory whose inode matches a sensitive home directory is refused.
+        with TemporaryDirectory() as fake_home_dir:
+            fake_home = Path(fake_home_dir).resolve()
+            ssh_dir = fake_home / ".ssh"
+            ssh_dir.mkdir(mode=0o700)
+            ssh_stat = ssh_dir.stat()
+
+            def ssh_alias_fstat(fd):
+                info = real_fstat(fd)
+                if info.st_ino == alias_ino:
+                    return ssh_stat
+                return info
+
+            with (
+                patch.object(Path, "home", return_value=fake_home),
+                patch("shit.podman.os.fstat", side_effect=ssh_alias_fstat),
+                self.assertRaisesRegex(PodmanError, "^unsafe worktree$"),
+            ):
+                self.config(worktree=self.tree)
+
+        # A nested directory on a different device (cross-filesystem mount) is refused.
+        def other_dev_fstat(fd):
+            info = real_fstat(fd)
+            if info.st_ino == alias_ino:
+                return SimpleNamespace(
+                    st_mode=info.st_mode,
+                    st_dev=info.st_dev + 1,
+                    st_ino=info.st_ino,
+                    st_uid=info.st_uid,
+                    st_gid=info.st_gid,
+                )
+            return info
+
+        with (
+            patch("shit.podman.os.fstat", side_effect=other_dev_fstat),
+            self.assertRaisesRegex(PodmanError, "^unsafe worktree$"),
+        ):
+            self.config(worktree=self.tree)
+
+        # /proc/self/mountinfo rejects nested mounts (including escaped spaces),
+        # sub-root mounts directly onto the worktree, and malformed/empty data.
+        tree_str = str(self.tree)
+        parent_str = str(self.tree.parent)
+        benign = (
+            f"20 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+            f"21 20 0:25 / {parent_str} rw - tmpfs tmpfs rw\n"
+        ).encode()
+        with (
+            patch("shit.podman.sys.platform", "linux"),
+            patch("shit.podman._read_mountinfo", return_value=benign),
+        ):
+            self.config(worktree=self.tree)
+
+        for label, mountinfo in (
+            (
+                "nested-bind",
+                benign
+                + f"99 21 8:1 /home/user/.ssh {tree_str}/alias rw - ext4 /dev/sda1 rw\n".encode(),
+            ),
+            (
+                "nested-escaped-space",
+                benign
+                + f"99 21 8:1 /home/user/.ssh {tree_str}/my\\040alias rw - ext4 /dev/sda1 rw\n".encode(),
+            ),
+            (
+                "subroot-on-worktree",
+                benign
+                + f"99 21 8:1 /home/user/.ssh/sub {tree_str} rw - ext4 /dev/sda1 rw\n".encode(),
+            ),
+            ("empty", b""),
+            ("malformed", b"bad line\n"),
+        ):
+            with (
+                self.subTest(label=label),
+                patch("shit.podman.sys.platform", "linux"),
+                patch("shit.podman._read_mountinfo", return_value=mountinfo),
+                self.assertRaisesRegex(PodmanError, "^unsafe worktree$"),
+            ):
+                self.config(worktree=self.tree)
+
+        with (
+            patch("shit.podman.sys.platform", "linux"),
+            patch("shit.podman._read_mountinfo", side_effect=OSError("unreadable")),
+            self.assertRaisesRegex(PodmanError, "^unsafe worktree$"),
+        ):
+            self.config(worktree=self.tree)
+
     def test_private_group_membership(self):
         user = SimpleNamespace(pw_gid=20, pw_uid=42, pw_name="worker")
         group = SimpleNamespace(gr_name="worker", gr_mem=[])
