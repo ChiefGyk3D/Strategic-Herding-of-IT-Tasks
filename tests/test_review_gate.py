@@ -1152,6 +1152,8 @@ class ReviewGateTests(unittest.TestCase):
             "gh pr create --repo",
             "gh pr create -R",
             "gh pr create -dR Owner/Repo",
+            "gh pr create -- --repo Other/Repo",
+            "gh pr create -C /tmp",
             "GH_HOST=evil.example gh pr create --repo Owner/Repo",
             "glab mr create --head topic",
             "glab mr create --repo Owner/Repo",
@@ -1182,6 +1184,27 @@ class ReviewGateTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             gate.classify_pr_command("gh pr create --head HEAD", expected_head="HEAD")
+
+        # Valid Unicode word characters are allowed on exact UTF-8 match; homoglyphs and controls are refused.
+        self.assertEqual(
+            gate.classify_pr_command(
+                "gh pr create --head feat/caf\u00e9",
+                expected_head="feat/caf\u00e9",
+                expected_repo="github.com/Owner/Repo",
+            ),
+            (True, None),
+        )
+        for bad_head, expected in (
+            ("t\u043epic", "topic"),
+            ("feat/\u202etopic", "feat/\u202etopic"),
+            ("feat/\u200btopic", "feat/\u200btopic"),
+        ):
+            with self.subTest(bad_head=bad_head), self.assertRaises(ValueError):
+                gate.classify_pr_command(
+                    f"gh pr create --head {bad_head}",
+                    expected_head=expected,
+                    expected_repo="github.com/Owner/Repo",
+                )
 
     def test_issue_404_hook_head_repo_and_unset_origin_head(self):
         repo = make_repo(self.temporary_root())
@@ -1351,6 +1374,7 @@ class ReviewGateTests(unittest.TestCase):
             "| No findings. | | | | | | | |\n",
             "| None | - | - | - | - | - | - | - |\n",
             "| - | None | - | - | - | - | n/a | - |\n",
+            "| None | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 | \u2014 |\n",
             "| **None** | - | - | - | - | - | - | - |\n",
         ):
             with self.subTest(sentinel=sentinel):
@@ -1363,7 +1387,7 @@ class ReviewGateTests(unittest.TestCase):
             root,
             header
             + "| None | - | - | - | - | - | - | - |\n"
-            + "COVERED: security\nNOT COVERED: None\nStop rule: S2\n",
+            + "COVERED: security\nNOT COVERED: []\nStop rule: S2\n",
             "S2",
             accepted=True,
         )

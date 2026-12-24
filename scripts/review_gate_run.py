@@ -91,30 +91,38 @@ def git(*args, optional=False):
 
 
 def worktree_identity():
+    raw_head = git("symbolic-ref", "--quiet", "HEAD", optional=True).strip()
+    if not raw_head.startswith(b"refs/heads/"):
+        return None, None
     try:
-        head_raw = (
-            git("symbolic-ref", "--short", "HEAD", optional=True)
-            .decode("utf-8")
-            .strip()
+        expected_head = raw_head.removeprefix(b"refs/heads/").decode("utf-8")
+    except UnicodeDecodeError:
+        return None, None
+    if not expected_head:
+        return None, None
+    raw_fetch = git("config", "--get-all", "-z", "remote.origin.url", optional=True)
+    if not raw_fetch or not raw_fetch.endswith(b"\0"):
+        return None, None
+    raw_push = git("config", "--get-all", "-z", "remote.origin.pushurl", optional=True)
+    if raw_push and not raw_push.endswith(b"\0"):
+        return None, None
+    try:
+        fetch_urls = [
+            entry.decode("utf-8").strip()
+            for entry in raw_fetch[:-1].split(b"\0")
+            if entry.strip()
+        ]
+        push_urls = (
+            [
+                entry.decode("utf-8").strip()
+                for entry in raw_push[:-1].split(b"\0")
+                if entry.strip()
+            ]
+            if raw_push
+            else []
         )
     except UnicodeDecodeError:
-        head_raw = ""
-    expected_head = head_raw or None
-    try:
-        fetch_lines = (
-            git("remote", "get-url", "--all", "origin", optional=True)
-            .decode("utf-8")
-            .splitlines()
-        )
-        push_lines = (
-            git("remote", "get-url", "--all", "--push", "origin", optional=True)
-            .decode("utf-8")
-            .splitlines()
-        )
-    except UnicodeDecodeError:
-        fetch_lines = push_lines = []
-    fetch_urls = [line.strip() for line in fetch_lines if line.strip()]
-    push_urls = [line.strip() for line in push_lines if line.strip()]
+        return None, None
     expected_repo = None
     if len(fetch_urls) == 1:
         try:
@@ -126,7 +134,7 @@ def worktree_identity():
                 expected_repo = fetch_repo
         except ValueError:
             expected_repo = None
-    if expected_head is None or expected_repo is None:
+    if expected_repo is None:
         return None, None
     return expected_head, expected_repo
 
@@ -134,12 +142,14 @@ def worktree_identity():
 def resolve_default_base(configured_base):
     if configured_base is not None:
         return gate.checked_base(configured_base)
-    origin_head = git("symbolic-ref", "refs/remotes/origin/HEAD", optional=True).strip()
+    origin_head = git(
+        "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", optional=True
+    ).strip()
     if origin_head:
         if origin_head != b"refs/remotes/origin/main":
             return None
         return "main"
-    if git("remote", "get-url", "origin", optional=True).strip():
+    if git("config", "--get-all", "-z", "remote.origin.url", optional=True).strip():
         return None
     return "main"
 

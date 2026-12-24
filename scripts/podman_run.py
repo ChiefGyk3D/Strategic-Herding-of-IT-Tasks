@@ -23,6 +23,7 @@ if __name__ == "__main__":
 import argparse
 import contextlib
 import json
+import secrets
 import select
 import selectors
 import signal
@@ -46,6 +47,15 @@ from shit import podman
 
 MAX_OUTPUT_BYTES = 1_048_576
 _MAX_INFO_BYTES = 1024 * 1024
+_CLEANUP_TIMEOUT_S = 5
+_INSPECT_TIMEOUT_S = 30.0
+
+
+def _remaining_timeout(deadline: float, args: Sequence[str], timeout_s: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(args, timeout_s)
+    return remaining
 
 
 class _CliError(Exception):
@@ -63,12 +73,16 @@ def _read_bounded(
     limit: int,
     timeout_s: float,
     check_signal: Callable[[], None],
+    *,
+    label: str = "Podman info",
+    deadline: float | None = None,
 ) -> bytes:
-    """Read stdout up to `limit` bytes within `timeout_s`, checking signals."""
+    """Read stdout up to `limit` bytes within `timeout_s` or `deadline`, checking signals."""
     assert proc.stdout is not None
     fd = proc.stdout.fileno()
     os.set_blocking(fd, False)
-    deadline = time.monotonic() + timeout_s
+    if deadline is None:
+        deadline = time.monotonic() + timeout_s
     chunks: list[bytes] = []
     total = 0
 
@@ -99,7 +113,7 @@ def _read_bounded(
                 break
             total += len(chunk)
             if total > limit:
-                raise _CliError("Podman info output exceeded size limit")
+                raise _CliError(f"{label} output exceeded size limit")
             chunks.append(chunk)
     while True:
         wait_slice = interval()
@@ -258,10 +272,15 @@ class _Interrupted(Exception):
 
 
 def _forward(
-    proc: subprocess.Popen[bytes], timeout: int, check_signal: Callable[[], None]
+    proc: subprocess.Popen[bytes],
+    timeout: float,
+    check_signal: Callable[[], None],
+    *,
+    deadline: float | None = None,
 ) -> None:
     assert proc.stdout is not None and proc.stderr is not None
-    deadline = time.monotonic() + timeout
+    if deadline is None:
+        deadline = time.monotonic() + timeout
 
     def interval() -> float:
         check_signal()
@@ -312,7 +331,66 @@ def _forward(
             continue
 
 
-def _remove(binary: str, name: str, env: dict[str, str]) -> None:
+def _run_bounded_command(
+    args: list[str],
+    env: dict[str, str],
+    timeout_s: float,
+    limit: int,
+    check_signal: Callable[[], None],
+    *,
+    label: str,
+    fail_message: str,
+    deadline: float | None = None,
+    on_launch: Callable[[], None] | None = None,
+) -> bytes:
+    if deadline is not None:
+        _remaining_timeout(deadline, args, timeout_s)
+    proc = subprocess.Popen(
+        args,
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+        start_new_session=True,
+    )
+    if on_launch is not None:
+        on_launch()
+    manage(proc)
+    try:
+        raw = _read_bounded(
+            proc, limit, timeout_s, check_signal, label=label, deadline=deadline
+        )
+        check_signal()
+    finally:
+        try:
+            kill_and_reap(proc)
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+    if proc.returncode:
+        raise _CliError(fail_message)
+    return raw
+
+
+def _remove(
+    binary: str, name: str, env: dict[str, str], *, abnormal: bool = True
+) -> bool:
+    """Stop (when abnormal) and remove a container, then confirm with `container exists`."""
+    if abnormal:
+        try:
+            subprocess.run(
+                [binary, "kill", name],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+                start_new_session=True,
+                timeout=_CLEANUP_TIMEOUT_S,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
     try:
         subprocess.run(
             [binary, "rm", "-f", "-t", "0", name],
@@ -321,11 +399,29 @@ def _remove(binary: str, name: str, env: dict[str, str]) -> None:
             stderr=subprocess.DEVNULL,
             env=env,
             start_new_session=True,
-            timeout=5,
+            timeout=_CLEANUP_TIMEOUT_S,
             check=True,
         )
     except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        # Podman `container exists`: 0 = exists, 1 = does not exist, 125/other = engine error.
+        exists = subprocess.run(
+            [binary, "container", "exists", name],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            timeout=_CLEANUP_TIMEOUT_S,
+            check=False,
+        )
+        gone = exists.returncode == 1
+    except (OSError, subprocess.SubprocessError):
+        gone = False
+    if not gone:
         print("podman_run: container removal failed", file=sys.stderr)
+    return gone
 
 
 def _run(
@@ -335,45 +431,108 @@ def _run(
         prepare_sigchld()
     except RuntimeError:
         raise _CliError("Podman invocation failed") from None
-    with contextlib.ExitStack() as stack:
-        check_signal = stack.enter_context(_defer_signals())
-        path = stack.enter_context(_environment_file(config))
-        args = podman.build_command(config, command, binary=binary, env_file=path)
-        name = args[args.index("--name") + 1]
-        podman.verify_worktree(config)
-        check_signal()
-        proc = subprocess.Popen(  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-            args,  # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args
-            shell=False,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            env=env,
-            start_new_session=True,
-        )
-        manage(proc)
-        failed = False
+    name = f"shit-podman-{secrets.token_hex(16)}"
+    created = False
+    abnormal = True
+    cleaned = False
+
+    def mark_created() -> None:
+        nonlocal created
+        created = True
+
+    with _defer_signals() as check_signal:
+        # Share one monotonic wall-clock deadline across create, inspect, and start.
+        deadline = time.monotonic() + config.timeout_s
         try:
-            _forward(proc, config.timeout_s, check_signal)
+            with _environment_file(config) as path:
+                create_args = podman.build_create_command(
+                    config, command, name, binary=binary, env_file=path
+                )
+                podman.verify_worktree(config)
+                check_signal()
+                _run_bounded_command(
+                    create_args,
+                    env,
+                    float(config.timeout_s),
+                    _MAX_INFO_BYTES,
+                    check_signal,
+                    label="Podman create",
+                    fail_message="Podman create failed",
+                    deadline=deadline,
+                    on_launch=mark_created,
+                )
+
+            podman.verify_worktree(config)
             check_signal()
-        except BaseException:
-            failed = True
-            raise
-        finally:
+            inspect_args = [
+                binary,
+                podman.DEFAULT_MOUNTS_FLAG,
+                "inspect",
+                "--format",
+                "json",
+                name,
+            ]
+            now = time.monotonic()
+            inspect_remaining = deadline - now
+            if inspect_remaining <= 0:
+                raise subprocess.TimeoutExpired(inspect_args, float(config.timeout_s))
+            inspect_timeout = min(inspect_remaining, _INSPECT_TIMEOUT_S)
+            inspect_deadline = now + inspect_timeout
+            inspect_raw = _run_bounded_command(
+                inspect_args,
+                env,
+                inspect_timeout,
+                _MAX_INFO_BYTES,
+                check_signal,
+                label="Podman inspect",
+                fail_message="Podman inspect failed",
+                deadline=inspect_deadline,
+            )
+            podman.parse_inspect_mounts(inspect_raw, config)
+
+            podman.verify_worktree(config, scan=True)
+            check_signal()
+            start_args = podman.build_start_command(name, binary=binary)
+            _remaining_timeout(deadline, start_args, float(config.timeout_s))
+            proc = subprocess.Popen(
+                start_args,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+            )
+            manage(proc)
+            failed = False
             try:
-                if failed:
-                    _remove(binary, name, env)
+                _forward(proc, float(config.timeout_s), check_signal, deadline=deadline)
+                check_signal()
+            except BaseException:
+                failed = True
+                raise
             finally:
                 try:
-                    kill_and_reap(proc)
+                    if failed:
+                        cleaned = True
+                        _remove(binary, name, env, abnormal=True)
                 finally:
-                    for pipe in (proc.stdout, proc.stderr):
-                        if pipe is not None:
-                            pipe.close()
-        rc = proc.returncode
-        if rc is None:
-            raise _CliError("Podman exit status unavailable")
-        return rc if rc >= 0 else 128 - rc
+                    try:
+                        kill_and_reap(proc)
+                    finally:
+                        for pipe in (proc.stdout, proc.stderr):
+                            if pipe is not None:
+                                pipe.close()
+            rc = proc.returncode
+            if rc is None:
+                raise _CliError("Podman exit status unavailable")
+            abnormal = False
+            return rc if rc >= 0 else 128 - rc
+        finally:
+            if created and not cleaned:
+                gone = _remove(binary, name, env, abnormal=abnormal)
+                if not abnormal and not gone:
+                    raise _CliError("could not verify container cleanup")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

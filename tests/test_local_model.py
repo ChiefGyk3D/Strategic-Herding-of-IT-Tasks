@@ -207,6 +207,38 @@ class Calls(Base):
             "response-too-large",
         )
 
+    def test_non_ascii_or_malformed_content_length_is_refused_cleanly(self):
+        for header_val in (
+            "\u00b2",
+            "abc",
+            "-1",
+            "0" * 5000,
+            "0" * 5000 + "10",
+        ):
+            server = self.serve(
+                lambda req, srv, val=header_val: (
+                    200,
+                    {"Content-Length": val},
+                    reply()[2],
+                )
+            )
+            with self.subTest(header_val=header_val[:16]):
+                self.assertEqual(self.reason("x", settings(server.url)), "bad-response")
+
+    def test_huge_decimal_content_length_does_not_leak_value_error(self):
+        for header_val in ("9" * 5000, "1" + "0" * 5000):
+            server = self.serve(
+                lambda req, srv, val=header_val: (
+                    200,
+                    {"Content-Length": val},
+                    reply()[2],
+                )
+            )
+            with self.subTest(digits=len(header_val)):
+                self.assertEqual(
+                    self.reason("x", settings(server.url)), "response-too-large"
+                )
+
     def test_a_reply_cut_short_is_a_bad_response(self):
         short = self.serve(lambda req, srv: (200, {"Content-Length": "100"}, b"{}"))
         self.assertEqual(self.reason("x", settings(short.url)), "bad-response")
@@ -324,7 +356,9 @@ class Calls(Base):
                 self.assertEqual(self.reason("x", settings(bad)), "endpoint-invalid")
 
     def test_cleartext_to_another_host_needs_an_explicit_opt_in(self):
-        env = {local_model.ENV_HOSTS: "192.0.2.7:11434"}  # the user trusts this host and port
+        env = {
+            local_model.ENV_HOSTS: "192.0.2.7:11434"
+        }  # the user trusts this host and port
         guard = _netguard.NetGuard()
         guard.install()
         try:
@@ -505,6 +539,9 @@ class Trust(Base):
         "2001:0:4136:e378:8000:63bf:3fff:fdd2",
         "64:ff9b::7f00:1",
         "64:ff9b::a00:1",
+        "64:ff9b:1::7f00:1",
+        "64:ff9b:1::a9fe:a9fe",
+        "::ffff:0:127.0.0.1",
         "2130706433",
         "0177.0.0.1",
         "0x7f.0.0.1",
@@ -548,14 +585,10 @@ class Trust(Base):
         server = self.serve(lambda req, srv: reply())
         other = self.serve(lambda req, srv: reply())
         os.environ[local_model.ENV_HOSTS] = other.url.split("//", 1)[1]
-        self.assertEqual(
-            self.reason("x", settings(server.url)), "endpoint-not-trusted"
-        )
+        self.assertEqual(self.reason("x", settings(server.url)), "endpoint-not-trusted")
         self.assertEqual(server.requests, [])
         os.environ.pop(local_model.ENV_HOSTS)
-        self.assertEqual(
-            self.reason("x", settings(server.url)), "endpoint-not-trusted"
-        )
+        self.assertEqual(self.reason("x", settings(server.url)), "endpoint-not-trusted")
         self.assertEqual(server.requests, [])
 
     def test_malformed_listing_entries_trust_nothing(self):
@@ -564,6 +597,8 @@ class Trust(Base):
             "127.0.0.1:",
             "127.0.0.1:0",
             "127.0.0.1:65536",
+            "127.0.0.1:" + "9" * 5000,
+            "[::1]:" + "0" * 5000 + "80",
             "127.0.0.1:-1",
             "127.0.0.1:1e3",
             "::1:11434",  # an IPv6 address needs brackets
@@ -579,6 +614,17 @@ class Trust(Base):
                 for host in ("127.0.0.1", "localhost", "::1"):
                     for port in (1, 80, 11434, 65535):
                         self.assertFalse(local_model._trusted(host, port, env))
+
+        for entry in (
+            "127.0.0.1:" + "9" * 5000,
+            "[::1]:" + "0" * 5000 + "80",
+        ):
+            with self.subTest(generate_entry=entry[:20]):
+                env = {local_model.ENV_HOSTS: entry}
+                self.assertEqual(
+                    self.reason("x", settings("http://127.0.0.1:11434"), env=env),
+                    "endpoint-not-trusted",
+                )
 
     def test_an_untrusted_endpoint_from_the_repo_is_refused_before_any_connection(self):
         guard = _netguard.NetGuard()
@@ -639,6 +685,48 @@ class Trust(Base):
                 self.reason("x", settings("https://192.0.2.10"), env=env),
                 "endpoint-not-trusted",
             )
+        finally:
+            guard.uninstall()
+
+    def test_metadata_link_local_multicast_and_unspecified_are_never_trusted(self):
+        blocked = (
+            "169.254.169.254",
+            "169.254.1.1",
+            "100.100.100.200",
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "fe80::1",
+            "fd00:ec2::254",
+            "ff02::1",
+            "::",
+            "::ffff:169.254.169.254",
+            "::ffff:100.100.100.200",
+            "::ffff:0.0.0.0",
+            "2002:a9fe:a9fe::1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::a9fe:a9fe",
+            "64:ff9b:1::169.254.169.254",
+            "64:ff9b:1:a9fe:a9:fe00:101:101",
+            "64:ff9b:1::192.0.2.1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:100.100.100.200",
+            "::169.254.169.254",
+        )
+        guard = _netguard.NetGuard()
+        guard.install()
+        try:
+            for host in blocked:
+                shown = f"[{host}]" if ":" in host else host
+                env = {local_model.ENV_HOSTS: f"{shown}:11434"}
+                with self.subTest(host=host):
+                    self.assertFalse(local_model._trusted(host, 11434, env))
+                    cfg = settings(f"http://{shown}:11434", allow_cleartext=True)
+                    self.assertEqual(
+                        self.reason("x", cfg, env=env), "endpoint-not-trusted"
+                    )
+            self.assertEqual(guard.attempts, [])
         finally:
             guard.uninstall()
 
@@ -836,7 +924,9 @@ class Resolve(unittest.TestCase):
 
     def test_off_by_default_and_nothing_to_report(self):
         self.assertEqual(local_model.resolve(self.section(), {}), (None, ()))
-        self.assertEqual(local_model.resolve(config.parse(GOOD)["local_model"], {}), (None, ()))
+        self.assertEqual(
+            local_model.resolve(config.parse(GOOD)["local_model"], {}), (None, ())
+        )
 
     def test_a_repository_cannot_enable_the_tier_or_choose_the_endpoint(self):
         repo = self.section(
@@ -871,12 +961,17 @@ class Resolve(unittest.TestCase):
         self.assertIs(found["allow_cleartext"], False)  # the user did not opt in
         self.assertEqual(ignored, ("enabled", "endpoint", "allow_cleartext"))
         env[local_model.ENV_CLEARTEXT] = "1"
-        self.assertIs(local_model.resolve(self.section(), env)[0]["allow_cleartext"], True)
+        self.assertIs(
+            local_model.resolve(self.section(), env)[0]["allow_cleartext"], True
+        )
 
     def test_only_an_exact_one_enables_the_tier(self):
         for value in ("", "0", "true", "yes", "on", "11", " 1"):
             with self.subTest(value=value):
-                env = {local_model.ENV_ENABLED: value, local_model.ENV_ENDPOINT: "http://[::1]:1"}
+                env = {
+                    local_model.ENV_ENABLED: value,
+                    local_model.ENV_ENDPOINT: "http://[::1]:1",
+                }
                 self.assertIsNone(local_model.resolve(self.section(), env)[0])
                 env = {local_model.ENV_ENABLED: "1", local_model.ENV_CLEARTEXT: value}
                 self.assertIs(
@@ -898,10 +993,15 @@ class Resolve(unittest.TestCase):
 
     def test_enabled_without_a_model_sends_nothing(self):
         env = {local_model.ENV_ENABLED: "1", local_model.ENV_ENDPOINT: "http://[::1]:1"}
-        self.assertIsNone(local_model.resolve(config.parse(GOOD)["local_model"], env)[0])
+        self.assertIsNone(
+            local_model.resolve(config.parse(GOOD)["local_model"], env)[0]
+        )
 
     def test_an_endpoint_the_user_did_not_list_is_still_refused(self):
-        env = {local_model.ENV_ENABLED: "1", local_model.ENV_ENDPOINT: "http://127.0.0.1:9"}
+        env = {
+            local_model.ENV_ENABLED: "1",
+            local_model.ENV_ENDPOINT: "http://127.0.0.1:9",
+        }
         found, _ = local_model.resolve(self.section(), env)
         with self.assertRaises(local_model.LocalModelError) as caught:
             local_model.generate("x", found, env=env)
