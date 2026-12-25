@@ -265,6 +265,8 @@ SCHEMA = {
         "log_path": "log",
         "pace_file": "ready",
         "max_age_seconds": "pace_age",
+        "min_elapsed_percent": "percent",
+        "min_used_percent": "percent",
         "log_max_bytes": "limit",
     },
     "text_guard": {
@@ -390,6 +392,8 @@ DEFAULTS = {
     "pace_guard": {
         "enabled": False,
         "max_age_seconds": 1800,
+        "min_elapsed_percent": 14.2857,
+        "min_used_percent": 0.0,
         "shift_threshold": 1.0,
         "lean_threshold": 2.0,
         "hard_threshold": 3.0,
@@ -650,6 +654,17 @@ def _check_value(kind, value):
             or not math.isfinite(value)
         ):
             raise rejected("pace_guard: threshold must be a non-negative finite number")
+        return value
+    if kind == "percent":
+        if (
+            type(value) not in (int, float)
+            or (type(value) is float and not math.isfinite(value))
+            or not 0 <= value <= 100
+        ):
+            raise rejected(
+                "pace_guard: min_elapsed_percent and min_used_percent must be "
+                "finite numbers from 0 to 100"
+            )
         return value
     if kind == "guard_mode":
         if value not in ("warn", "block"):

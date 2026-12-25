@@ -212,6 +212,8 @@ Optional advisory hook; see [pace-guard.md](pace-guard.md).
 | `pace_file` | none | Optional JSON source under `.shit/`; must resolve to a different path from `log_path`. |
 | `log_max_bytes` | `1048576` | Maximum log size in bytes (1 to 10000000). Logging stops at the cap; advice continues. Existing logs must have owner-only permissions. |
 | `max_age_seconds` | `1800` | Maximum age of the source in seconds, an integer from 0 to 10000000. |
+| `min_elapsed_percent` | `14.2857` | Lower clamp on the effective elapsed percent used for post-reset pace damping (0 to 100). |
+| `min_used_percent` | `0.0` | Minimum used percent floor; below it, pace reads `0.0` (0 to 100). |
 
 ## `[context_rot]`
 
