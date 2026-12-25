@@ -70,9 +70,22 @@ def read_pace(proj, cfg):
         ):
             return None
         age = time.time() - updated
-        if used < 0 or elapsed <= 0 or age < 0 or age > cfg["max_age_seconds"]:
+        if (
+            used < 0
+            or elapsed < 0
+            or elapsed > 100
+            or age < 0
+            or age > cfg["max_age_seconds"]
+        ):
             return None
-        pace = used / elapsed
+        # Damping: right after a window reset a tiny elapsed_percent inflates
+        # used / elapsed, so the elapsed side is floored at a configured minimum.
+        effective = max(elapsed, cfg.get("min_elapsed_percent", 0.0))
+        if used < cfg.get("min_used_percent", 0.0):
+            return 0.0
+        if effective <= 0:
+            return None
+        pace = used / effective
         return pace if math.isfinite(pace) else None
     except Exception:  # noqa: BLE001 - unavailable input means unknown pace
         return None

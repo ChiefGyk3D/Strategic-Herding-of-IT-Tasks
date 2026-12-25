@@ -71,6 +71,7 @@ def test_file_inputs(tmp_path, monkeypatch):
     p = project.Project.init(str(tmp_path))
     cfg = pace_guard.defaults()
     cfg["pace_file"] = ".shit/pace.json"
+    cfg["min_elapsed_percent"] = 0
     path = tmp_path / ".shit" / "pace.json"
     monkeypatch.setattr(pace_guard.time, "time", lambda: 10000)
     try:
@@ -127,6 +128,88 @@ def test_config_rejects_huge_threshold_and_matching_paths():
             config.parse(GOOD + "\n[pace_guard]\n" + settings)
 
 
+def _pace(tmp_path, monkeypatch, used, elapsed, **overrides):
+    import subprocess
+
+    from shit import project
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    p = project.Project.init(str(tmp_path))
+    cfg = pace_guard.defaults()
+    cfg["pace_file"] = ".shit/pace.json"
+    cfg.update(overrides)
+    monkeypatch.setattr(pace_guard.time, "time", lambda: 10000)
+    (tmp_path / ".shit" / "pace.json").write_text(
+        json.dumps(
+            {"used_percent": used, "elapsed_percent": elapsed, "updated_at": 10000}
+        )
+    )
+    try:
+        return pace_guard.read_pace(p, cfg)
+    finally:
+        p.close()
+
+
+def test_damping_post_reset_small_elapsed(tmp_path, monkeypatch):
+    pace = _pace(tmp_path, monkeypatch, 9, 9)
+    assert pace is not None and pace < 1.0
+
+
+def test_damping_zero_elapsed_with_floor(tmp_path, monkeypatch):
+    assert _pace(tmp_path, monkeypatch, 0, 0) == 0.0
+
+
+def test_damping_zero_elapsed_used_positive_is_damped(tmp_path, monkeypatch):
+    pace = _pace(tmp_path, monkeypatch, 5, 0)
+    assert pace is not None and pace < 1.0
+
+
+def test_damping_day_one_runaway_still_flags(tmp_path, monkeypatch):
+    pace = _pace(tmp_path, monkeypatch, 15, 1)
+    assert pace is not None and pace >= 1.0
+
+
+def test_damping_disabled_restores_raw_ratio(tmp_path, monkeypatch):
+    assert _pace(tmp_path, monkeypatch, 9, 9, min_elapsed_percent=0) == 1.0
+    assert _pace(tmp_path, monkeypatch, 2, 1, min_elapsed_percent=0) == 2.0
+    assert _pace(tmp_path, monkeypatch, 1, 0, min_elapsed_percent=0) is None
+    assert _pace(tmp_path, monkeypatch, 0, 0, min_elapsed_percent=0) is None
+
+
+def test_min_used_percent(tmp_path, monkeypatch):
+    assert _pace(tmp_path, monkeypatch, 3, 1, min_used_percent=5) == 0.0
+    pace = _pace(tmp_path, monkeypatch, 15, 1, min_used_percent=5)
+    assert pace is not None and pace >= 1.0
+
+
+def test_negative_elapsed_unknown(tmp_path, monkeypatch):
+    assert _pace(tmp_path, monkeypatch, 1, -1) is None
+
+
+def test_elapsed_over_100_unknown(tmp_path, monkeypatch):
+    assert _pace(tmp_path, monkeypatch, 100, 101) is None
+
+
+def test_config_validates_damping_bounds():
+    import pytest
+
+    from shit import config
+    from shit.errors import ContractError
+
+    for key in ("min_elapsed_percent", "min_used_percent"):
+        for bad in ("-1", "100.5", "nan", "inf", '"x"', "true"):
+            with pytest.raises(ContractError):
+                config.parse(GOOD + f"\n[pace_guard]\n{key} = {bad}\n")
+        with pytest.raises(ContractError):
+            config.parse(GOOD + f"\n[pace_guard]\n{key} = {10**400}\n")
+        for ok in ("0", "0.0", "14.3", "100"):
+            out = config.parse(GOOD + f"\n[pace_guard]\n{key} = {ok}\n")
+            assert out["pace_guard"][key] == float(ok)
+    out = config.parse(GOOD)
+    assert out["pace_guard"]["min_elapsed_percent"] == 14.2857
+    assert out["pace_guard"]["min_used_percent"] == 0.0
+
+
 def test_main_end_to_end(tmp_path, monkeypatch, capsys):
     import subprocess
     import time
@@ -158,7 +241,7 @@ def test_main_end_to_end(tmp_path, monkeypatch, capsys):
     assert not log.exists()
     config_path.write_text(
         GOOD
-        + '\n[pace_guard]\nenabled = true\npace_file = ".shit/pace.json"\nlog_max_bytes = 1048576\n'
+        + '\n[pace_guard]\nenabled = true\npace_file = ".shit/pace.json"\nmin_elapsed_percent = 0\nlog_max_bytes = 1048576\n'
     )
     assert pace_guard.WARNING in run("internal-text")
     assert run("security-review") == ""
@@ -189,7 +272,7 @@ def test_logging_cap_and_permissions_do_not_suppress_advice(
     config_path = tmp_path / "config.toml"
     config_path.write_text(
         GOOD
-        + '\n[pace_guard]\nenabled = true\npace_file = ".shit/pace.json"\nlog_max_bytes = 1\n'
+        + '\n[pace_guard]\nenabled = true\npace_file = ".shit/pace.json"\nmin_elapsed_percent = 0\nlog_max_bytes = 1\n'
     )
     log = tmp_path / ".shit" / "pace-guard.jsonl"
 
