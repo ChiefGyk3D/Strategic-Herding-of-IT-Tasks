@@ -84,15 +84,25 @@ The proposed reviewer-provider registry is separate pending a design decision on
 
 | Key | Default | Effect |
 |---|---|---|
-| `context_tokens` | none, required | `32768` or `65536`. Must match the window the local server actually loaded. Sent as `num_ctx` on each call. See [local-models.md](local-models.md). |
+| `context_tokens` | none, required | `32768` or `65536`. Must match the window the local server actually loaded. Ollama receives `num_ctx` on each call. See [local-models.md](local-models.md). |
 | `enabled` | `false` | Validated only; **ignored from this file**. The tier is turned on only by the user's environment variable `SHIT_LOCAL_MODEL_ENABLED=1` (see [Environment variables](#environment-variables)). A repository that sets it gets no model call and a visible note (below). Off means nothing is ever sent and no connection is made. A file that sets `true` is accepted and ignored (a wrong type is still refused with exit 3). |
-| `endpoint` | `""` | Validated only; **ignored from this file**. The endpoint is read only from the user's `SHIT_LOCAL_MODEL_ENDPOINT`: the base URL of an Ollama-compatible server, for example `http://localhost:11434`. Plain `http` or `https`; no user name, password, query or fragment. A repository is not trusted and could aim the text at any service on this machine or elsewhere, so the exact host and port must also be listed by you in `SHIT_LOCAL_MODEL_HOSTS`, or the call is refused (`endpoint-not-trusted`). Nothing is trusted by default, not even loopback. Names are never looked up: `localhost` is dialed as `127.0.0.1` but keeps its name for the Host header and for certificate verification (a certificate for `localhost` verifies; verification is never turned off), and any other name is refused, listed or not. For TLS to a listed address, the certificate must name that IP address. |
-| `model` | `""` | Model name as the server knows it (letters, digits, `.`, `_`, `:`, `/`, `-`; up to 100 characters). May be set here. With no model the tier stays off. |
+| `endpoint` | `""` | Validated only; **ignored from this file**. Set the server base URL in your environment using `SHIT_LOCAL_MODEL_ENDPOINT` or the per-node variables below. Plain `http` or `https`; no user name, password, query or fragment. A repository is not trusted and could aim the text at any service on this machine or elsewhere, so the exact host and port must also be listed by you in `SHIT_LOCAL_MODEL_HOSTS`, or the call is refused (`endpoint-not-trusted`). Nothing is trusted by default, not even loopback. The client skips DNS. It connects to IPv4 loopback for the reserved loopback alias and keeps the alias in the Host header and for TLS certificate verification. It refuses every other name, even if listed. For TLS to a listed address, the certificate must name that IP address. |
+| `model` | `""` | Model name as the server knows it (letters, digits, `.`, `_`, `:`, `/`, `-`; up to 100 characters). Each node must specify or inherit a model. Without nodes or a model the tier stays off. |
+| `backend` | `"ollama"` | Choose `ollama`, `llama-cpp` or `llama-swap`. |
+| `nodes` | `[]` | Up to 16 ordered `[[local_model.nodes]]` tables. An empty list uses the single server. |
 | `allow_cleartext` | `false` | Validated only; **ignored from this file**. Plain `http` to a host other than this machine is refused unless the user's `SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT=1` is set. Text then crosses the network unencrypted. |
-| `timeout_seconds` | `30` | Integer from 1 to 300. Wall-clock limit for the whole call (connect, headers and body, however slowly the server sends them; no name lookup happens); a slower server is treated as down. |
+| `timeout_seconds` | `30` | Integer from 1 to 300. Base wall-clock limit for a request, including connection, headers and body. |
+| `cold_load_timeout_seconds` | `0` | Integer from 0 to 3600. Allow extra time to load a model. Zero uses the base timeout. |
+| `ram_offload_timeout_seconds` | `0` | Integer from 0 to 3600. Allow extra time for inference using system RAM. Zero uses the base timeout. |
+| `thinking_off` | `false` | Set to `true` to request that llama-cpp or llama-swap disable thinking. Ollama ignores this setting. |
+| `unload_path` | `""` | Optional route for explicit llama-swap unload only. Empty disables that route. A literal `/unload` path can include slash-separated segments matching `[A-Za-z0-9][A-Za-z0-9._:-]*`. Maximum 200 characters. |
 | `max_prompt_bytes` | `16384` | Integer from 1 to 1048576. Larger text is never sent. Must not exceed `context_tokens` minus `max_output_tokens`. |
 | `max_response_bytes` | `65536` | Integer from 1024 to 1048576. The most reply bytes read; more is refused. |
-| `max_output_tokens` | `512` | Integer from 16 to 4096. Sent as `num_predict`; a reply cut at this limit is refused. |
+| `max_output_tokens` | `512` | Integer from 16 to 4096. Sent as `num_predict` to Ollama or `max_tokens` to the other backends. A reply cut at this limit is refused. |
+
+Generation uses the largest of the three timeouts. Each probe or explicit unload uses `timeout_seconds`. No model is unloaded automatically.
+
+Each node needs a unique `id` matching `[A-Z][A-Z0-9_]{0,31}`. It inherits `model`, `backend`, all three timeouts, `thinking_off` and `unload_path` from `[local_model]` unless it sets them explicitly. No other node keys are accepted. See [local models](local-models.md) for examples.
 
 The settings that grant trust come from your environment, never from the repository: whether the tier is on, the endpoint, which host and port are trusted, and the cleartext opt-in. `context_tokens`, `model` and the limits may be set in the file. If the file sets `enabled`, `endpoint` or `allow_cleartext` to anything but its default, the value is not used, and in `mode = "local"` `shit digest` prints one fixed line on standard error naming the keys (never the values). Unless you enabled the tier yourself, the header says `requested=local fallback=repo-settings-ignored` and nothing is sent.
 
@@ -190,7 +200,8 @@ Optional task-to-model routing; routing is off when the table is absent. Names a
 |---|---|
 | `SHIT_DENY_FILE` | Path of the private deny list for `shit privacy-scan`, used when `--deny-file` is not given. See [privacy-scan.md](privacy-scan.md). |
 | `SHIT_LOCAL_MODEL_ENABLED` | Exactly `1` turns the local model tier on (see `[local_model]`). Any other value, or unset, leaves it off. |
-| `SHIT_LOCAL_MODEL_ENDPOINT` | The local model server's base URL, for example `http://127.0.0.1:11434`. |
+| `SHIT_LOCAL_MODEL_ENDPOINT` | The base URL for a single server when there are no nodes. |
+| `SHIT_LOCAL_MODEL_ENDPOINT_<ID>` | The base URL for the node with the matching `id`. For example, `id = "PRIMARY"` uses `SHIT_LOCAL_MODEL_ENDPOINT_PRIMARY`. Each endpoint still needs a matching entry in `SHIT_LOCAL_MODEL_HOSTS`. |
 | `SHIT_LOCAL_MODEL_HOSTS` | Comma-separated `host:port` entries you trust, exact: an IP address or `localhost`, and the port (IPv6 in brackets, for example `[::1]:11434`). The endpoint must match one entry on host and port. An entry without a port, or with another name, trusts nothing. |
 | `SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT` | Exactly `1` allows plain `http` to a host other than this machine. |
 

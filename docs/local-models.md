@@ -69,7 +69,7 @@ proof that the chosen window fits in available memory.
 
 ### Point this edition at Ollama
 
-Today, `config.toml` has one local-model setting:
+Ollama is the default backend. Start with the required context setting.
 
 ```toml
 [local_model]
@@ -105,7 +105,7 @@ sets `enabled`, `endpoint` or `allow_cleartext`, the value is ignored and
 `shit digest` says so on standard error (key names only) and, unless you enabled
 the tier yourself, reports `requested=local fallback=repo-settings-ignored`.
 
-The client posts to `/api/generate` with `stream` false and the options
+For Ollama, the client posts to `/api/generate` with `stream` false and the options
 `num_ctx` and `num_predict` (Ollama API documentation, read 2026-12-11).
 Used today only by `shit digest` with `mode = "local"`. A down, slow or
 refusing server is not an error: you get the plain digest and the header says
@@ -113,6 +113,119 @@ why. The full key list is in [config](config.md), the rules in the
 [design](design/local-model-tier.md). Plain `http` to a host other than this
 machine needs `SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT=1` in your environment; prefer a
 TLS front end.
+
+## llama.cpp and llama-swap
+
+Use one of the following examples in place of the existing `[local_model]`
+table. Replace the model ID with the exact name advertised by your server and
+use the port you control. These examples describe the SHIT client contract.
+Check compatibility with your deployment before sending project data.
+
+For a single llama.cpp server (`llama-server`), set `PRIMARY_PORT` to its
+listening port and use the base URL without `/v1`.
+
+```console
+export SHIT_LOCAL_MODEL_ENABLED=1
+export SHIT_LOCAL_MODEL_ENDPOINT=http://127.0.0.1:${PRIMARY_PORT}
+export SHIT_LOCAL_MODEL_HOSTS=127.0.0.1:${PRIMARY_PORT}
+```
+
+```toml
+[local_model]
+backend = "llama-cpp"
+model = "draft"
+context_tokens = 32768
+timeout_seconds = 30
+```
+
+For a single llama-swap endpoint, set `backend = "llama-swap"` and use its
+advertised model ID. Both backends use a non-streaming
+`POST /v1/chat/completions` with one user message. The client requires a
+single complete answer with `finish_reason = "stop"` and a nonnegative
+integer `usage.prompt_tokens`. For compatible templates, `thinking_off = true`
+requests `chat_template_kwargs.enable_thinking = false`. Leave it off unless
+you have verified the template honors it.
+
+### Ordered fallback across servers
+
+Set `PRIMARY_PORT` to the llama-swap port and `BACKUP_PORT` to the Ollama
+port. This pool tries llama-swap first and Ollama second. It looks up each
+endpoint by its uppercase node ID in the environment. The single-server
+endpoint cannot fill in for a missing node endpoint. Each node inherits the
+table settings unless it overrides them.
+
+```console
+export SHIT_LOCAL_MODEL_ENABLED=1
+export SHIT_LOCAL_MODEL_ENDPOINT_PRIMARY=http://127.0.0.1:${PRIMARY_PORT}
+export SHIT_LOCAL_MODEL_ENDPOINT_BACKUP=http://127.0.0.1:${BACKUP_PORT}
+export SHIT_LOCAL_MODEL_HOSTS=127.0.0.1:${PRIMARY_PORT},127.0.0.1:${BACKUP_PORT}
+```
+
+```toml
+[local_model]
+context_tokens = 32768
+timeout_seconds = 30
+
+[[local_model.nodes]]
+id = "PRIMARY"
+backend = "llama-swap"
+model = "draft"
+cold_load_timeout_seconds = 120
+ram_offload_timeout_seconds = 180
+
+[[local_model.nodes]]
+id = "BACKUP"
+backend = "ollama"
+model = "draft:latest"
+```
+
+The pool probes in order without sending a prompt. llama.cpp and llama-swap
+must answer `GET /health` and `GET /v1/models`. llama-swap also supplies
+`GET /running`. Ollama supplies `GET /api/tags` and `GET /api/ps`. The model
+must be advertised but may be cold. A failed probe, missing model or failed
+connection before sending lets the next node try. Once the prompt might have
+been sent, the client stops to avoid duplicate work. A single endpoint skips
+the pool probes.
+
+Each probe request gets `timeout_seconds`. Generation gets the largest of
+the three timeout settings. In the example the primary gets 180 seconds even
+on a warm request. The two optional allowances default to zero. Set them from
+measured cold starts and RAM offload times. Slow probes across multiple
+servers can add up.
+
+The new backends, pool, probes and unload operations accept only loopback,
+RFC 1918 IPv4 or unique local IPv6 destinations. Each address and port still
+needs explicit trust. Use HTTPS off the machine. The client ignores proxies
+and refuses redirects.
+
+### Context and memory
+
+Set the server's effective per-request context to match `context_tokens`.
+The chat request limits output with `max_tokens`. It cannot enlarge the
+server's context. Leave room for the template, prompt and reply. If a
+chat prompt leaves too little space for the full reply budget or a server
+reports truncation, the digest falls back to plain text. Shorten the input
+or reduce the reply budget before increasing context.
+
+Budget VRAM for model weights, working buffers and the key/value (KV) cache
+at the longest context and concurrency you plan to use. If the deployment
+supports KV cache quantization, compare memory use, latency and answer
+quality with the unquantized cache on the same workload. Quantizing weights
+alone does not establish the cache size. If the workload overflows VRAM,
+reduce concurrency, context or model size. Measure RAM offload separately
+before increasing timeouts.
+
+### Releasing models
+
+Prefer the server's idle timeout (TTL). Normal digests never trigger an
+explicit unload. Before using the Python helper `local_model.unload(cfg)`,
+stop new requests and drain all clients of the affected server. The helper
+checks for active generation only in its own process. Pass one resolved
+node. Ollama receives `keep_alive = 0`. For llama-swap, configure
+`unload_path` only after checking the scope of the route in your deployment.
+For example, `unload_path = "/unload/draft"` sends a GET to that path.
+Check whether `/unload` affects every model before selecting it. Without a
+configured route, or for plain llama.cpp, use server-side idle management.
 
 ## macOS with Ollama
 
