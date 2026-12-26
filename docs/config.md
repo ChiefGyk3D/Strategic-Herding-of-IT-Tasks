@@ -95,12 +95,12 @@ The proposed reviewer-provider registry is separate pending a design decision on
 | `cold_load_timeout_seconds` | `0` | Integer from 0 to 3600. Allow extra time to load a model. Zero uses the base timeout. |
 | `ram_offload_timeout_seconds` | `0` | Integer from 0 to 3600. Allow extra time for inference using system RAM. Zero uses the base timeout. |
 | `thinking_off` | `false` | Set to `true` to request that llama-cpp or llama-swap disable thinking. Ollama ignores this setting. |
-| `unload_path` | `""` | Optional route for explicit llama-swap unload only. Empty disables that route. A literal `/unload` path can include slash-separated segments matching `[A-Za-z0-9][A-Za-z0-9._:-]*`. Maximum 200 characters. |
+| `unload_path` | `""` | Optional llama-swap POST route `/api/models/unload/<model>`. The final segment must match the effective model exactly and satisfy `[A-Za-z0-9][A-Za-z0-9._:-]{0,99}`. Empty disables the route. |
 | `max_prompt_bytes` | `16384` | Integer from 1 to 1048576. Larger text is never sent. Must not exceed `context_tokens` minus `max_output_tokens`. |
 | `max_response_bytes` | `65536` | Integer from 1024 to 1048576. The most reply bytes read; more is refused. |
 | `max_output_tokens` | `512` | Integer from 16 to 4096. Sent as `num_predict` to Ollama or `max_tokens` to the other backends. A reply cut at this limit is refused. |
 
-Generation uses the largest of the three timeouts. Each probe or explicit unload uses `timeout_seconds`. No model is unloaded automatically.
+Generation uses the largest of the three timeouts. All pool probes share the top-level `timeout_seconds` budget. Each probe request is also capped by the node's `timeout_seconds`. Explicit unload uses the node's `timeout_seconds`. No model is unloaded automatically.
 
 Each node needs a unique `id` matching `[A-Z][A-Z0-9_]{0,31}`. It inherits `model`, `backend`, all three timeouts, `thinking_off` and `unload_path` from `[local_model]` unless it sets them explicitly. No other node keys are accepted. See [local models](local-models.md) for examples.
 

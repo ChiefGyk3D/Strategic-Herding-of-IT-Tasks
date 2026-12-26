@@ -555,12 +555,14 @@ def overflow_settings(section):
     }
 
 
-def valid_unload_path(value):
-    """Allow only a literal unload route with optional model name segments."""
+def valid_unload_path(value, model):
+    """Bind the route to one literal model identifier, never a path."""
     return (
-        isinstance(value, str)
-        and len(value) <= 200
-        and re.fullmatch(r"/unload(?:/[A-Za-z0-9][A-Za-z0-9._:-]*)*", value) is not None
+        type(value) is str
+        and type(model) is str
+        and _MODEL_NAME.fullmatch(model) is not None
+        and "/" not in model
+        and value == f"/api/models/unload/{model}"
     )
 
 
@@ -816,7 +818,7 @@ def _check_value(kind, value):
             )
         return value
     if kind == "local_unload_path":
-        if value != "" and not valid_unload_path(value):
+        if type(value) is not str:
             raise rejected("local_model: invalid unload_path")
         return value
     if kind == "local_extended_timeout":
@@ -1420,6 +1422,10 @@ def parse(text, *, dispatch_defaults=True):
     local = out["local_model"]
     if not local["model"] and any("model" not in node for node in local["nodes"]):
         raise rejected("local_model: each node must specify or inherit a model")
+    for node in [local, *local["nodes"]]:
+        path = node.get("unload_path", local["unload_path"])
+        if path and not valid_unload_path(path, node.get("model", local["model"])):
+            raise rejected("local_model: unload_path must target the configured model")
     # `enabled`, `endpoint` and `allow_cleartext` are not used from a file (shit/local_model.py `resolve`), so
     # a file that sets `enabled = true` without an endpoint is accepted here and ignored by the digest.
     # One byte is at least one token, so a byte cap under the window minus the reply can never overflow it.

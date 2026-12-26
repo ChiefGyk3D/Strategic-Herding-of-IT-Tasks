@@ -29,13 +29,17 @@ Rules this module enforces, each with a test:
 The returned text is model output: data, never executed, never trusted as an instruction.
 """
 
+import fcntl
+import hashlib
 import http.client
 import ipaddress
 import json
 import os
+import stat
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 from . import config, modelout, privacy
 from .errors import ShitError
@@ -57,6 +61,7 @@ REASONS = (
     "truncated",
     "bad-output",
     "busy",
+    "lock-unavailable",
     "unload-disabled",
     "model-unavailable",
 )
@@ -468,7 +473,7 @@ def _names(payload, key, field):
     return names
 
 
-def probe(cfg, *, env=None):
+def probe(cfg, *, env=None, deadline=None):
     """Read availability and residency for one resolved node. No prompt or warm-up."""
     env = os.environ if env is None else env
     if cfg.get("nodes"):
@@ -476,12 +481,13 @@ def probe(cfg, *, env=None):
     backend = _backend(cfg)
 
     def read(route):
-        return _post(
-            _parts(cfg, env, route),
-            None,
-            cfg["timeout_seconds"],
-            cfg["max_response_bytes"],
-        )
+        parts = _parts(cfg, env, route)
+        timeout = cfg["timeout_seconds"]
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise LocalModelError("timeout")
+        return _post(parts, None, timeout, cfg["max_response_bytes"])
 
     if backend == "ollama":
         models = _names(_parse(read("/api/tags"), cfg, _OBJECT), "models", "name")
@@ -500,33 +506,79 @@ def probe(cfg, *, env=None):
     return {"models": models, "running": running}
 
 
-# Coordinate threads in this process. Only the operator can drain other clients.
-_activity = threading.Condition()
-_generating = 0
-_unloading = False
+def _node_lock(parts):
+    """Open a stable, private inode for the dial target, independent of model or path."""
+    scheme, host, port, _, override = parts
+    address = ipaddress.ip_address(override or host)
+    identity = f"{scheme}://[{address}]:{port}"
+    name = hashlib.sha256(identity.encode()).hexdigest() + ".lock"
+    base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    path = Path(base) / "shit" / "local-model-locks"
+    if not path.is_absolute() or ".." in path.parts:
+        raise LocalModelError("lock-unavailable")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(os.sep, flags)
+    try:
+        root_uid = os.fstat(directory).st_uid
+        for part in path.parts[1:]:
+            info = os.fstat(directory)
+            if info.st_uid not in (root_uid, os.geteuid()) or (
+                info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            ):
+                raise LocalModelError("lock-unavailable")
+            try:
+                os.mkdir(part, 0o700, dir_fd=directory)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise LocalModelError("lock-unavailable")
+        return os.open(
+            name,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory,
+        )
+    finally:
+        os.close(directory)
 
 
 @contextmanager
-def _operation(*, unload=False, timeout=None):
-    global _generating, _unloading
-    with _activity:
-        if unload:
-            if _unloading or _generating:
-                raise LocalModelError("busy")
-            _unloading = True
-        else:
-            if not _activity.wait_for(lambda: not _unloading, timeout):
-                raise LocalModelError("busy")
-            _generating += 1
+def _operation(parts, *, unload=False, timeout=0):
+    # Unload refuses immediately. Generation may wait for an unload to finish.
     try:
+        fd = _node_lock(parts)
+    except (OSError, ValueError, RuntimeError):
+        raise LocalModelError("lock-unavailable") from None
+    try:
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+            ):
+                raise LocalModelError("lock-unavailable")
+            mode = fcntl.LOCK_EX if unload else fcntl.LOCK_SH
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise LocalModelError("busy") from None
+                    time.sleep(min(remaining, 0.01))
+        except OSError:
+            raise LocalModelError("lock-unavailable") from None
         yield
     finally:
-        with _activity:
-            if unload:
-                _unloading = False
-                _activity.notify_all()
-            else:
-                _generating -= 1
+        os.close(fd)
 
 
 def unload(cfg, *, env=None):
@@ -540,13 +592,15 @@ def unload(cfg, *, env=None):
         body = json.dumps(
             {"model": cfg["model"], "keep_alive": 0, "stream": False}
         ).encode()
-    elif backend == "llama-swap" and config.valid_unload_path(cfg.get("unload_path")):
-        route = cfg["unload_path"]
-        body = None
+    elif backend == "llama-swap":
+        route = cfg.get("unload_path")
+        if not config.valid_unload_path(route, cfg.get("model")):
+            raise LocalModelError("unload-disabled")
+        body = b""
     else:
         raise LocalModelError("unload-disabled")
-    with _operation(unload=True):
-        parts = _parts(cfg, env, route)
+    parts = _parts(cfg, env, route)
+    with _operation(parts, unload=True):
         data = _post(parts, body, cfg["timeout_seconds"], cfg["max_response_bytes"])
         if backend == "ollama":
             reply = _parse(data, cfg, _OBJECT)
@@ -570,24 +624,28 @@ def generate(prompt, cfg, *, raw=None, repo=None, env=None):
     if not data.strip() or len(data) > cfg["max_prompt_bytes"]:
         raise LocalModelError("prompt-too-large")
     _screen(prompt, raw, cfg, repo, env)
-    with _operation(timeout=cfg["timeout_seconds"]):
-        if not cfg.get("nodes"):
-            return _generate_one(prompt, cfg, env)
-        reason = "model-unavailable"
-        for node in cfg["nodes"]:
-            try:
-                available = probe(node, env=env)
-            except LocalModelError as exc:
-                reason = exc.reason
-                continue
-            if node["model"] not in available["models"]:
-                reason = "model-unavailable"
-                continue
-            try:
-                return _generate_one(prompt, node, env)
-            except _BeforeSend as exc:
-                reason = exc.reason
-        raise LocalModelError(reason)
+    if not cfg.get("nodes"):
+        return _generate_one(prompt, cfg, env)
+    deadline = time.monotonic() + cfg["timeout_seconds"]
+    reason = "model-unavailable"
+    for node in cfg["nodes"]:
+        try:
+            available = probe(node, env=env, deadline=deadline)
+        except LocalModelError as exc:
+            reason = exc.reason
+            available = None
+        if time.monotonic() >= deadline:
+            raise LocalModelError("timeout")
+        if available is None:
+            continue
+        if node["model"] not in available["models"]:
+            reason = "model-unavailable"
+            continue
+        try:
+            return _generate_one(prompt, node, env)
+        except _BeforeSend as exc:
+            reason = exc.reason
+    raise LocalModelError(reason)
 
 
 def _generate_one(prompt, cfg, env):
@@ -621,9 +679,10 @@ def _generate_one(prompt, cfg, env):
         cfg.get("cold_load_timeout_seconds", 0),
         cfg.get("ram_offload_timeout_seconds", 0),
     )
-    data = _post(
-        parts, json.dumps(request).encode(), timeout, cfg["max_response_bytes"]
-    )
+    with _operation(parts, timeout=cfg["timeout_seconds"]):
+        data = _post(
+            parts, json.dumps(request).encode(), timeout, cfg["max_response_bytes"]
+        )
     if ollama:
         reply = _parse(data, cfg, _ENVELOPE)
         if reply["done"] is not True:

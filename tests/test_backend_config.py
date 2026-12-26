@@ -38,7 +38,7 @@ thinking_off = false
 cold_load_timeout_seconds = 0
 ram_offload_timeout_seconds = 120
 timeout_seconds = 10
-unload_path = "/unload/group/other-1.2"
+unload_path = "/api/models/unload/other"
 """)
         first, second = section["nodes"]
         self.assertEqual(first, {"id": "PRIMARY_1"})
@@ -48,7 +48,7 @@ unload_path = "/unload/group/other-1.2"
         self.assertEqual(second["cold_load_timeout_seconds"], 0)
         self.assertEqual(second["ram_offload_timeout_seconds"], 120)
         self.assertEqual(second["timeout_seconds"], 10)
-        self.assertEqual(second["unload_path"], "/unload/group/other-1.2")
+        self.assertEqual(second["unload_path"], "/api/models/unload/other")
 
     def test_each_node_can_supply_its_own_model(self):
         section = local('nodes = [{id="A", model="one"}, {id="B", model="two"}]')
@@ -93,14 +93,14 @@ unload_path = "/unload/group/other-1.2"
             "cold_load_timeout_seconds = true",
             "ram_offload_timeout_seconds = -1",
             "cold_load_timeout_seconds = 3601",
-            'unload_path = "/other"',
-            'unload_path = "/unload/.."',
-            'unload_path = "/unload/%2f"',
-            'unload_path = "/unload?x"',
-            'unload_path = "/unload//other"',
-            'unload_path = "/unload/a#b"',
-            'unload_path = "/unload/"',
-            'unload_path = "/unload/' + "x" * 193 + '"',
+            'unload_path = "/unload"',
+            'unload_path = "/unload/shared"',
+            'unload_path = "/api/models/unload/other"',
+            'unload_path = "/api/models/unload/"',
+            'unload_path = "/api/models/unload/shared?x"',
+            'unload_path = "/api/models/unload/shared#x"',
+            'unload_path = "/api/models/unload/shared%2f"',
+            "unload_path = false",
         ):
             for scope in ("", '[[local_model.nodes]]\nid = "A"\n'):
                 with (
@@ -110,20 +110,28 @@ unload_path = "/unload/group/other-1.2"
                     local(f'model = "shared"\n{scope}{field}')
 
     def test_inclusive_limits(self):
-        path = "/unload/" + "x" * 192
+        model = "x" * 100
+        path = f"/api/models/unload/{model}"
         prefix = "X" * 30
         nodes = ",".join(f'{{id="{prefix}{i:02}"}}' for i in range(16))
         section = local(
-            f'model = "shared"\nunload_path = "{path}"\n'
+            f'model = "{model}"\nunload_path = "{path}"\n'
             f"ram_offload_timeout_seconds = 3600\nnodes = [{nodes}]"
         )
         self.assertEqual(len(section["nodes"]), 16)
         self.assertEqual(section["unload_path"], path)
         self.assertEqual(section["ram_offload_timeout_seconds"], 3600)
 
-    def test_unload_can_be_disabled_per_node(self):
-        section = local(
-            'model = "shared"\nunload_path = "/unload"\nnodes = [{id="A", unload_path=""}]'
-        )
-        self.assertEqual(section["unload_path"], "/unload")
+    def test_unload_path_must_match_inherited_model(self):
+        base = 'model = "shared"\nunload_path = "/api/models/unload/shared"\n'
+        with self.assertRaises(ContractError):
+            local(base + 'nodes = [{id="A", model="other"}]')
+        section = local(base + 'nodes = [{id="A", model="other", unload_path=""}]')
+        self.assertEqual(section["unload_path"], "/api/models/unload/shared")
         self.assertEqual(section["nodes"][0]["unload_path"], "")
+
+    def test_unload_requires_a_single_model_segment(self):
+        with self.assertRaises(ContractError):
+            local(
+                'model = "group/draft"\nunload_path = "/api/models/unload/group/draft"'
+            )

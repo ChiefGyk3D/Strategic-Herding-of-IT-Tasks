@@ -2,10 +2,13 @@
 
 import io
 import json
+import multiprocessing
 import os
+import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest import mock
 
 import _bootstrap  # noqa: F401
@@ -41,8 +44,21 @@ class Response(io.BytesIO):
         return self.length if key == "Content-Length" else None
 
 
+def _hold_generation(cfg, env, ready, release):
+    def reply(*args):
+        ready.send(True)
+        if not release.poll(5) or not release.recv():
+            raise TimeoutError
+        return json.dumps(chat()).encode()
+
+    with mock.patch.object(lm, "_post", side_effect=reply):
+        lm.generate("digest", cfg, env=env)
+
+
 class Backends(unittest.TestCase):
     def setUp(self):
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(mock.patch.dict(os.environ, XDG_STATE_HOME=str(self.state)))
         self.env = {
             lm.ENV_ENABLED: "1",
             lm.ENV_HOSTS: "127.0.0.1:9001,127.0.0.1:9002",
@@ -192,7 +208,7 @@ class Backends(unittest.TestCase):
     def test_public_address_refused_even_when_listed(self):
         self.env[lm.ENV_HOSTS] = "8.8.8.8:443"
         self.env[lm.ENV_ENDPOINT] = "https://8.8.8.8:443"
-        cfg = self.settings("llama-swap", unload_path="/unload")
+        cfg = self.settings("llama-swap", unload_path="/api/models/unload/draft")
         for operation, args in (
             (lm.probe, ()),
             (lm.generate, ("draft",)),
@@ -227,6 +243,57 @@ class Backends(unittest.TestCase):
             with self.assertRaisesRegex(lm.LocalModelError, f"^{reason}$"):
                 lm.generate(prompt, cfg, env=self.env, raw=raw)
         self.connect.assert_not_called()
+
+    def timed_replies(self, clock, *values):
+        clock.monotonic.return_value = 100
+        replies = iter(values)
+
+        def receive():
+            self.assertLessEqual(self.conn.request.call_count, len(values))
+            elapsed, reply = next(replies)
+            clock.monotonic.return_value += elapsed
+            return reply
+
+        self.conn.request.reset_mock()
+        self.conn.getresponse.side_effect = receive
+
+    def test_pool_shares_one_deadline_across_nodes_and_requests(self):
+        cfg = self.pool()
+        cfg["timeout_seconds"] = 4
+        cfg["nodes"][0]["timeout_seconds"] = 1
+        with mock.patch.object(lm, "time") as clock:
+            self.timed_replies(
+                clock,
+                (1, Response({"models": []})),
+                (1, Response({"models": []})),
+                (2, Response(HEALTH)),
+            )
+            with self.assertRaisesRegex(lm.LocalModelError, "^timeout$"):
+                lm.generate("digest", cfg, env=self.env)
+        self.assertEqual(
+            [call.kwargs["timeout"] for call in self.connect.call_args_list],
+            [1, 1, 2],
+        )
+        self.assertEqual(
+            self.requests(),
+            [("GET", "/api/tags"), ("GET", "/api/ps"), ("GET", "/health")],
+        )
+
+    def test_pool_stops_at_deadline_even_if_probe_finishes(self):
+        cfg = self.pool()
+        cfg["timeout_seconds"] = 2
+        for status in (200, 503):
+            with self.subTest(status=status), mock.patch.object(lm, "time") as clock:
+                self.timed_replies(
+                    clock,
+                    (1, Response({"models": [{"name": "draft"}]})),
+                    (1, Response({"models": []}, status)),
+                )
+                with self.assertRaisesRegex(lm.LocalModelError, "^timeout$"):
+                    lm.generate("digest", cfg, env=self.env)
+                self.assertEqual(
+                    self.requests(), [("GET", "/api/tags"), ("GET", "/api/ps")]
+                )
 
     def test_pool_skips_wrong_model_and_uses_second_node(self):
         self.replies(
@@ -292,17 +359,122 @@ class Backends(unittest.TestCase):
                 lm.unload(cfg, env=self.env)
         self.connect.assert_not_called()
 
+    def test_unload_refuses_invalid_or_mismatched_routes(self):
+        for route in ("/unload", "/unload/draft", "/api/models/unload/Draft"):
+            cfg = self.settings("llama-swap", unload_path=route)
+            with (
+                self.subTest(route=route),
+                self.assertRaisesRegex(lm.LocalModelError, "^unload-disabled$"),
+            ):
+                lm.unload(cfg, env=self.env)
+        for model in (
+            ".",
+            "..",
+            "a/../b",
+            "a/b",
+            "a\\b",
+            "a%2fb",
+            "a?x",
+            "a#x",
+            "a\n",
+            "a\r",
+            "a\x00",
+            "x" * 101,
+        ):
+            cfg = self.settings(
+                "llama-swap", model=model, unload_path=f"/api/models/unload/{model}"
+            )
+            with (
+                self.subTest(model=model),
+                self.assertRaisesRegex(lm.LocalModelError, "^unload-disabled$"),
+            ):
+                lm.unload(cfg, env=self.env)
+        self.connect.assert_not_called()
+
     def test_explicit_unload_only(self):
         self.replies({"done": True, "done_reason": "unload", "response": ""}, b"OK")
         lm.unload(self.settings("ollama"), env=self.env)
         self.assertEqual(self.payload()["model"], "draft")
         self.assertEqual(self.payload()["keep_alive"], 0)
         lm.unload(
-            self.settings("llama-swap", unload_path="/unload/draft"), env=self.env
+            self.settings("llama-swap", unload_path="/api/models/unload/draft"),
+            env=self.env,
         )
         self.assertEqual(
-            self.requests(), [("POST", "/api/generate"), ("GET", "/unload/draft")]
+            self.requests(),
+            [("POST", "/api/generate"), ("POST", "/api/models/unload/draft")],
         )
+
+    def test_unload_refused_until_another_process_finishes_on_same_node(self):
+        cfg = self.settings("llama-swap", unload_path="/api/models/unload/draft")
+        other = self.pool()["nodes"][1]["endpoint"]
+        context = multiprocessing.get_context("spawn")
+        ready, started = context.Pipe(duplex=False)
+        wait, release = context.Pipe(duplex=False)
+        for pipe in (ready, started, wait, release):
+            self.addCleanup(pipe.close)
+        process = context.Process(
+            target=_hold_generation, args=(cfg, self.env, started, wait)
+        )
+        process.start()
+        self.replies(chat(), b"OK", b"OK")
+        try:
+            self.assertTrue(ready.poll(5) and ready.recv())
+            with self.assertRaisesRegex(lm.LocalModelError, "^busy$"):
+                lm.unload(
+                    {**cfg, "endpoint": cfg["endpoint"] + "/prefix"}, env=self.env
+                )
+            self.connect.assert_not_called()
+            self.assertEqual(lm.generate("digest", cfg, env=self.env), "Summary")
+            lm.unload({**cfg, "endpoint": other}, env=self.env)
+        finally:
+            release.send(True)
+            process.join(5)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+        self.assertEqual(process.exitcode, 0)
+        lm.unload(cfg, env=self.env)
+        self.assertEqual(
+            self.requests(),
+            [("POST", "/v1/chat/completions")]
+            + [("POST", "/api/models/unload/draft")] * 2,
+        )
+
+    def test_generation_wait_is_bounded_during_unload(self):
+        cfg = self.settings("llama-swap", unload_path="/api/models/unload/draft")
+
+        def during_unload():
+            with self.assertRaisesRegex(lm.LocalModelError, "^busy$"):
+                lm.generate("digest", {**cfg, "timeout_seconds": 0.02}, env=self.env)
+            return Response(b"OK")
+
+        self.conn.getresponse.side_effect = during_unload
+        lm.unload(cfg, env=self.env)
+        self.assertEqual(self.requests(), [("POST", "/api/models/unload/draft")])
+
+    def test_private_node_lock_required(self):
+        cfg = self.settings("ollama")
+        self.replies({"done": True, "done_reason": "unload"})
+        lm.unload(cfg, env=self.env)
+        (lock,) = self.state.rglob("*.lock")
+        self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(lock.parent.stat().st_mode & 0o777, 0o700)
+        for path in (lock, lock.parent):
+            mode = path.stat().st_mode
+            path.chmod(mode | 0o004)
+            with self.assertRaisesRegex(lm.LocalModelError, "^lock-unavailable$"):
+                lm.generate("digest", cfg, env=self.env)
+            path.chmod(mode)
+        alias = self.state / "alias"
+        alias.hardlink_to(lock)
+        with self.assertRaisesRegex(lm.LocalModelError, "^lock-unavailable$"):
+            lm.unload(cfg, env=self.env)
+        lock.unlink()
+        lock.symlink_to(alias)
+        with self.assertRaisesRegex(lm.LocalModelError, "^lock-unavailable$"):
+            lm.unload(cfg, env=self.env)
+        self.assertEqual(self.requests(), [("POST", "/api/generate")])
 
     def test_unload_refuses_while_generation_is_in_flight(self):
         entered, release = threading.Event(), threading.Event()
@@ -313,7 +485,7 @@ class Backends(unittest.TestCase):
             return Response(chat())
 
         self.conn.getresponse.side_effect = blocked_reply
-        cfg = self.settings("llama-swap", unload_path="/unload")
+        cfg = self.settings("llama-swap", unload_path="/api/models/unload/draft")
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(lm.generate, "digest", cfg, env=self.env)
             try:

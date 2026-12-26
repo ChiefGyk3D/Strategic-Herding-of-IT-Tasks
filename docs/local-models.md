@@ -187,11 +187,13 @@ connection before sending lets the next node try. Once the prompt might have
 been sent, the client stops to avoid duplicate work. A single endpoint skips
 the pool probes.
 
-Each probe request gets `timeout_seconds`. Generation gets the largest of
+The pool shares one deadline across all nodes, starting at the first probe
+and lasting for the top-level `timeout_seconds`. Each probe request gets
+the smaller of the node's `timeout_seconds` and the time left. Once the
+deadline expires, the pool stops trying nodes. Generation gets the largest of
 the three timeout settings. In the example the primary gets 180 seconds even
 on a warm request. The two optional allowances default to zero. Set them from
-measured cold starts and RAM offload times. Slow probes across multiple
-servers can add up.
+measured cold starts and RAM offload times.
 
 The new backends, pool, probes and unload operations accept only loopback,
 RFC 1918 IPv4 or unique local IPv6 destinations. Each address and port still
@@ -219,13 +221,22 @@ before increasing timeouts.
 
 Prefer the server's idle timeout (TTL). Normal digests never trigger an
 explicit unload. Before using the Python helper `local_model.unload(cfg)`,
-stop new requests and drain all clients of the affected server. The helper
-checks for active generation only in its own process. Pass one resolved
-node. Ollama receives `keep_alive = 0`. For llama-swap, configure
-`unload_path` only after checking the scope of the route in your deployment.
-For example, `unload_path = "/unload/draft"` sends a GET to that path.
-Check whether `/unload` affects every model before selecting it. Without a
-configured route, or for plain llama.cpp, use server-side idle management.
+stop new requests and drain all clients of the affected server. SHIT processes
+sharing a user state directory coordinate by scheme, dial address, and port
+across models and URL prefixes. Generation holds a shared lock during HTTP
+and waits up to `timeout_seconds` for an active unload. Unload requires an
+exclusive lock and returns `busy` immediately on contention. Other clients
+and users are outside this protection.
+
+The empty lock files (0600) stay in `$XDG_STATE_HOME/shit/local-model-locks`
+(0700), using `~/.local/state` by default. If SHIT cannot safely open a lock,
+it refuses the request with `lock-unavailable`. Pass one resolved
+node. Ollama receives `keep_alive = 0`. For llama-swap with `model = "draft"`,
+set `unload_path = "/api/models/unload/draft"` to send a POST to that path.
+The helper rejects global `/unload` and model names containing slashes.
+If a node overrides the parent model, update its inherited route to match
+or set `unload_path = ""` to disable it. Without a configured route, or for
+plain llama.cpp, use server-side idle management.
 
 ## macOS with Ollama
 
