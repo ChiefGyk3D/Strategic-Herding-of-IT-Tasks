@@ -195,6 +195,18 @@ OVERFLOW_LIMITS = {
 # Only public prompts may ever leave the machine. Any other label fails validation.
 OVERFLOW_SENSITIVITY = ("public",)
 
+LOCAL_BACKENDS = ("ollama", "llama-cpp", "llama-swap")
+# Nodes can override model behavior only. Connection trust stays in the environment.
+_NODE_SETTINGS = {
+    "model": "model_name",
+    "backend": "local_backend",
+    "timeout_seconds": "local_timeout",
+    "cold_load_timeout_seconds": "local_extended_timeout",
+    "ram_offload_timeout_seconds": "local_extended_timeout",
+    "thinking_off": "bool",
+    "unload_path": "local_unload_path",
+}
+
 # table -> {key: kind}. Kinds: "int1" exact schema version, "text" bounded string, "line" bounded single-line string, "slug" lowercase slug,
 # "repo" owner/repo reference, "host" code host name, "log" path under .shit, "root" the fixed storage root, "bool", "window"
 # context size in tokens, "slugs" list of slugs, "weight" integer 0 to 1000, "limit" positive int up to 10 million,
@@ -215,9 +227,9 @@ SCHEMA = {
         "context_tokens": "window",
         "enabled": "bool",
         "endpoint": "endpoint",
-        "model": "model_name",
+        **_NODE_SETTINGS,
+        "nodes": "local_nodes",
         "allow_cleartext": "bool",
-        "timeout_seconds": "local_timeout",
         "max_prompt_bytes": "local_prompt",
         "max_response_bytes": "local_response",
         "max_output_tokens": "local_output",
@@ -340,6 +352,12 @@ DEFAULTS = {
         "enabled": False,
         "endpoint": "",
         "model": "",
+        "backend": "ollama",
+        "nodes": [],
+        "cold_load_timeout_seconds": 0,
+        "ram_offload_timeout_seconds": 0,
+        "thinking_off": False,
+        "unload_path": "",
         "allow_cleartext": False,
         "timeout_seconds": 30,
         "max_prompt_bytes": 16384,
@@ -535,6 +553,42 @@ def overflow_settings(section):
         key: _overflow_value(key, section.get(key, default))
         for key, default in OVERFLOW_DEFAULTS.items()
     }
+
+
+def valid_unload_path(value, model):
+    """Bind the route to one literal model identifier, never a path."""
+    return (
+        type(value) is str
+        and type(model) is str
+        and _MODEL_NAME.fullmatch(model) is not None
+        and "/" not in model
+        and value == f"/api/models/unload/{model}"
+    )
+
+
+def _check_local_nodes(value):
+    if not isinstance(value, list) or len(value) > 16:
+        raise rejected("local_model: nodes must be a list of up to 16 tables")
+    seen = set()
+    nodes = []
+    for node in value:
+        if not isinstance(node, dict) or node.keys() - _NODE_SETTINGS.keys() - {"id"}:
+            raise rejected("local_model: invalid node settings")
+        name = node.get("id")
+        if (
+            not isinstance(name, str)
+            or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,31}", name)
+            or name in seen
+        ):
+            raise rejected("local_model: invalid or duplicate node id")
+        seen.add(name)
+        # Preserve omissions so the client can inherit the parent settings.
+        clean = {"id": name}
+        for key, kind in _NODE_SETTINGS.items():
+            if key in node:
+                clean[key] = _check_value(kind, node[key])
+        nodes.append(clean)
+    return nodes
 
 
 def _check_value(kind, value):
@@ -754,6 +808,24 @@ def _check_value(kind, value):
     if kind == "endpoint":
         if value != "" and parse_endpoint(value) is None:
             raise rejected("local_model: endpoint must be a plain http or https URL")
+        return value
+    if kind == "local_nodes":
+        return _check_local_nodes(value)
+    if kind == "local_backend":
+        if value not in LOCAL_BACKENDS:
+            raise rejected(
+                "local_model: backend must be ollama, llama-cpp or llama-swap"
+            )
+        return value
+    if kind == "local_unload_path":
+        if type(value) is not str:
+            raise rejected("local_model: invalid unload_path")
+        return value
+    if kind == "local_extended_timeout":
+        if type(value) is not int or not 0 <= value <= 3600:
+            raise rejected(
+                "local_model: extended timeout must be an integer from 0 to 3600"
+            )
         return value
     if kind == "model_name":
         if type(value) is not str or not _MODEL_NAME.fullmatch(value):
@@ -1348,6 +1420,12 @@ def parse(text, *, dispatch_defaults=True):
     if out["digest"]["threshold_bytes"] > out["digest"]["max_output_bytes"]:
         raise rejected("digest: threshold_bytes must not exceed max_output_bytes")
     local = out["local_model"]
+    if not local["model"] and any("model" not in node for node in local["nodes"]):
+        raise rejected("local_model: each node must specify or inherit a model")
+    for node in [local, *local["nodes"]]:
+        path = node.get("unload_path", local["unload_path"])
+        if path and not valid_unload_path(path, node.get("model", local["model"])):
+            raise rejected("local_model: unload_path must target the configured model")
     # `enabled`, `endpoint` and `allow_cleartext` are not used from a file (shit/local_model.py `resolve`), so
     # a file that sets `enabled = true` without an endpoint is accepted here and ignored by the digest.
     # One byte is at least one token, so a byte cap under the window minus the reply can never overflow it.

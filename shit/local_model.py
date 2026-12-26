@@ -1,4 +1,4 @@
-"""Client for an optional, self-hosted, Ollama-compatible local model (issue #25, docs/design/local-model-tier.md).
+"""Client for an optional, self-hosted, local model (issue #25, docs/design/local-model-tier.md).
 
 The product works with no local model at all. This module is used only when `[local_model] enabled = true`
 and a caller asks for it (today: `shit digest` with mode `local`). Every call is bounded and fails closed:
@@ -29,12 +29,17 @@ Rules this module enforces, each with a test:
 The returned text is model output: data, never executed, never trusted as an instruction.
 """
 
+import fcntl
+import hashlib
 import http.client
 import ipaddress
 import json
 import os
+import stat
 import threading
 import time
+from contextlib import contextmanager
+from pathlib import Path
 
 from . import config, modelout, privacy
 from .errors import ShitError
@@ -55,8 +60,21 @@ REASONS = (
     "bad-response",
     "truncated",
     "bad-output",
+    "busy",
+    "lock-unavailable",
+    "unload-disabled",
+    "model-unavailable",
 )
 PATH = "/api/generate"
+CHAT_PATH = "/v1/chat/completions"
+# RFC 1918 private networks and RFC 4193 unique local addresses only.
+_LAN = (
+    ipaddress.IPv4Network((0x0A000000, 8)),
+    ipaddress.IPv4Network((0xAC100000, 12)),
+    ipaddress.IPv4Network((0xC0A80000, 16)),
+    ipaddress.IPv6Network((0xFC << 120, 7)),
+)
+
 ENV_HOSTS = "SHIT_LOCAL_MODEL_HOSTS"
 ENV_ENABLED = "SHIT_LOCAL_MODEL_ENABLED"
 ENV_ENDPOINT = "SHIT_LOCAL_MODEL_ENDPOINT"
@@ -246,29 +264,56 @@ def resolve(section, env=None):
     env = os.environ if env is None else env
     defaults = config.DEFAULTS["local_model"]
     ignored = tuple(key for key in TRUST_KEYS if section.get(key) != defaults[key])
-    if env.get(ENV_ENABLED) != "1" or not section.get("model"):
+    nodes = section.get("nodes", [])
+    if env.get(ENV_ENABLED) != "1" or not (section.get("model") or nodes):
         return None, ignored
     effective = dict(section)
     effective["enabled"] = True
     effective["endpoint"] = env.get(ENV_ENDPOINT, "")
     effective["allow_cleartext"] = env.get(ENV_CLEARTEXT) == "1"
+    if nodes:
+        defaults = {k: v for k, v in effective.items() if k != "nodes"}
+        effective["nodes"] = [
+            {
+                **defaults,
+                **node,
+                "endpoint": env.get(f"{ENV_ENDPOINT}_{node['id']}", ""),
+            }
+            for node in nodes
+        ]
     return effective, ignored
 
 
-def _parts(cfg, env):
+def _backend(cfg):
+    backend = cfg.get("backend", "ollama")
+    if backend not in config.LOCAL_BACKENDS:
+        raise LocalModelError("endpoint-invalid")
+    return backend
+
+
+def _parts(cfg, env, route=PATH, *, local_only=True):
+    if not cfg.get("enabled"):
+        raise LocalModelError("disabled")
     parts = config.parse_endpoint(cfg.get("endpoint"))
     if parts is None:
         raise LocalModelError("endpoint-invalid")
     scheme, host, port, path = parts
     if _is_blocked_address(host) or not _trusted(host, port, env):
         raise LocalModelError("endpoint-not-trusted")
+    # Preserve legacy single-server Ollama generation. New operations are LAN-only.
+    if (
+        local_only
+        and not _is_loopback(host)
+        and not any(ipaddress.ip_address(host) in net for net in _LAN)
+    ):
+        raise LocalModelError("endpoint-not-trusted")
     if scheme == "http" and not _is_loopback(host) and not cfg.get("allow_cleartext"):
         raise LocalModelError("cleartext-remote")
     if host.lower() == "localhost":
         # Never look the name up: dial the literal loopback address, but keep the name for the Host header
         # and for certificate verification, so a certificate for `localhost` verifies in full.
-        return scheme, host, port, path + PATH, "127.0.0.1"
-    return scheme, host, port, path + PATH, None
+        return scheme, host, port, path + route, "127.0.0.1"
+    return scheme, host, port, path + route, None
 
 
 def _expire(conn, expired):
@@ -284,8 +329,12 @@ def _expire(conn, expired):
             pass
 
 
+class _BeforeSend(LocalModelError):
+    """Connection failed before the first request byte could be sent."""
+
+
 def _post(parts, body, timeout, limit):
-    """POST `body`; return at most `limit` reply bytes. The only function here that touches the network.
+    """POST `body` or GET for None. Return at most `limit` reply bytes. The only function here that touches the network.
 
     One wall-clock deadline covers the whole exchange: connecting, sending, the status line and headers
     and the body, however slowly the server sends them. No name is ever looked up (the host is an IP
@@ -309,11 +358,18 @@ def _post(parts, body, timeout, limit):
     timer.daemon = True
     timer.start()
     try:
-        conn.connect()
+        try:
+            conn.connect()
+        except TimeoutError:
+            raise _BeforeSend("timeout") from None
+        except (OSError, http.client.HTTPException):
+            raise _BeforeSend(
+                "timeout" if expired.is_set() else "unreachable"
+            ) from None
         if expired.is_set():
             raise LocalModelError("timeout")
         conn.request(
-            "POST",
+            "GET" if body is None else "POST",
             path,
             body=body,
             headers=headers,
@@ -346,6 +402,8 @@ def _post(parts, body, timeout, limit):
             if not block:
                 if expired.is_set():
                     raise LocalModelError("timeout")
+                if declared and size != declared_len:
+                    raise LocalModelError("bad-response")
                 return b"".join(chunks)
             size += len(block)
             if size > limit:
@@ -386,6 +444,170 @@ def _screen(prompt, raw, cfg, repo, env):
             raise LocalModelError("sensitive-text")
 
 
+def _parse(data, cfg, schema):
+    try:
+        return modelout.parse_json_reply(
+            data.decode("utf-8"), schema=schema, max_bytes=cfg["max_response_bytes"]
+        )
+    except ValueError:
+        # Includes Unicode errors, schema errors and oversized JSON integers.
+        raise LocalModelError("bad-response") from None
+
+
+_OBJECT = modelout.Schema.object(allow_extra=True)
+
+
+def _names(payload, key, field):
+    rows = payload.get(key)
+    if not isinstance(rows, list):
+        raise LocalModelError("bad-response")
+    names = []
+    for row in rows:
+        name = row.get(field) if isinstance(row, dict) else None
+        if not isinstance(name, str) or not name.strip():
+            raise LocalModelError("bad-response")
+        try:
+            names.append(modelout.bounded_text(name, 512, allow_links=True))
+        except modelout.ModelOutputRejected:
+            raise LocalModelError("bad-response") from None
+    return names
+
+
+def probe(cfg, *, env=None, deadline=None):
+    """Read availability and residency for one resolved node. No prompt or warm-up."""
+    env = os.environ if env is None else env
+    if cfg.get("nodes"):
+        raise LocalModelError("endpoint-invalid")
+    backend = _backend(cfg)
+
+    def read(route):
+        parts = _parts(cfg, env, route)
+        timeout = cfg["timeout_seconds"]
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise LocalModelError("timeout")
+        return _post(parts, None, timeout, cfg["max_response_bytes"])
+
+    if backend == "ollama":
+        models = _names(_parse(read("/api/tags"), cfg, _OBJECT), "models", "name")
+        running = _names(_parse(read("/api/ps"), cfg, _OBJECT), "models", "name")
+    else:
+        health = read("/health")
+        if (
+            health.strip().lower() != b"ok"
+            and _parse(health, cfg, _OBJECT).get("status") != "ok"
+        ):
+            raise LocalModelError("bad-response")
+        models = _names(_parse(read("/v1/models"), cfg, _OBJECT), "data", "id")
+        running = []
+        if backend == "llama-swap":
+            running = _names(_parse(read("/running"), cfg, _OBJECT), "running", "model")
+    return {"models": models, "running": running}
+
+
+def _node_lock(parts):
+    """Open a stable, private inode for the dial target, independent of model or path."""
+    scheme, host, port, _, override = parts
+    address = ipaddress.ip_address(override or host)
+    identity = f"{scheme}://[{address}]:{port}"
+    name = hashlib.sha256(identity.encode()).hexdigest() + ".lock"
+    base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    path = Path(base) / "shit" / "local-model-locks"
+    if not path.is_absolute() or ".." in path.parts:
+        raise LocalModelError("lock-unavailable")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory = os.open(os.sep, flags)
+    try:
+        root_uid = os.fstat(directory).st_uid
+        for part in path.parts[1:]:
+            info = os.fstat(directory)
+            if info.st_uid not in (root_uid, os.geteuid()) or (
+                info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            ):
+                raise LocalModelError("lock-unavailable")
+            try:
+                os.mkdir(part, 0o700, dir_fd=directory)
+            except FileExistsError:
+                pass
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        info = os.fstat(directory)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise LocalModelError("lock-unavailable")
+        return os.open(
+            name,
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory,
+        )
+    finally:
+        os.close(directory)
+
+
+@contextmanager
+def _operation(parts, *, unload=False, timeout=0):
+    # Unload refuses immediately. Generation may wait for an unload to finish.
+    try:
+        fd = _node_lock(parts)
+    except (OSError, ValueError, RuntimeError):
+        raise LocalModelError("lock-unavailable") from None
+    try:
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+            ):
+                raise LocalModelError("lock-unavailable")
+            mode = fcntl.LOCK_EX if unload else fcntl.LOCK_SH
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise LocalModelError("busy") from None
+                    time.sleep(min(remaining, 0.01))
+        except OSError:
+            raise LocalModelError("lock-unavailable") from None
+        yield
+    finally:
+        os.close(fd)
+
+
+def unload(cfg, *, env=None):
+    """Explicitly unload one resolved node after the operator drains other clients."""
+    env = os.environ if env is None else env
+    backend = _backend(cfg)
+    if cfg.get("nodes"):
+        raise LocalModelError("unload-disabled")
+    if backend == "ollama":
+        route = PATH
+        body = json.dumps(
+            {"model": cfg["model"], "keep_alive": 0, "stream": False}
+        ).encode()
+    elif backend == "llama-swap":
+        route = cfg.get("unload_path")
+        if not config.valid_unload_path(route, cfg.get("model")):
+            raise LocalModelError("unload-disabled")
+        body = b""
+    else:
+        raise LocalModelError("unload-disabled")
+    parts = _parts(cfg, env, route)
+    with _operation(parts, unload=True):
+        data = _post(parts, body, cfg["timeout_seconds"], cfg["max_response_bytes"])
+        if backend == "ollama":
+            reply = _parse(data, cfg, _OBJECT)
+            if reply.get("done") is not True or reply.get("done_reason") != "unload":
+                raise LocalModelError("bad-response")
+
+
 def generate(prompt, cfg, *, raw=None, repo=None, env=None):
     """Send `prompt` to the configured model and return its reply text, or raise LocalModelError.
 
@@ -401,10 +623,38 @@ def generate(prompt, cfg, *, raw=None, repo=None, env=None):
     data = prompt.encode("utf-8", "replace")
     if not data.strip() or len(data) > cfg["max_prompt_bytes"]:
         raise LocalModelError("prompt-too-large")
-    parts = _parts(cfg, env)
     _screen(prompt, raw, cfg, repo, env)
-    body = json.dumps(
-        {
+    if not cfg.get("nodes"):
+        return _generate_one(prompt, cfg, env)
+    deadline = time.monotonic() + cfg["timeout_seconds"]
+    reason = "model-unavailable"
+    for node in cfg["nodes"]:
+        try:
+            available = probe(node, env=env, deadline=deadline)
+        except LocalModelError as exc:
+            reason = exc.reason
+            available = None
+        if time.monotonic() >= deadline:
+            raise LocalModelError("timeout")
+        if available is None:
+            continue
+        if node["model"] not in available["models"]:
+            reason = "model-unavailable"
+            continue
+        try:
+            return _generate_one(prompt, node, env)
+        except _BeforeSend as exc:
+            reason = exc.reason
+    raise LocalModelError(reason)
+
+
+def _generate_one(prompt, cfg, env):
+    ollama = _backend(cfg) == "ollama"
+    parts = _parts(
+        cfg, env, PATH if ollama else CHAT_PATH, local_only=not ollama or "id" in cfg
+    )
+    if ollama:
+        request = {
             "model": cfg["model"],
             "prompt": prompt,
             "stream": False,
@@ -414,30 +664,44 @@ def generate(prompt, cfg, *, raw=None, repo=None, env=None):
                 "temperature": 0,
             },
         }
-    ).encode("utf-8")
-    reply_bytes = _post(parts, body, cfg["timeout_seconds"], cfg["max_response_bytes"])
-    try:
-        reply = modelout.parse_json_reply(
-            reply_bytes.decode("utf-8"),
-            schema=_ENVELOPE,
-            max_bytes=cfg["max_response_bytes"],
+    else:
+        request = {
+            "model": cfg["model"],
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "max_tokens": cfg["max_output_tokens"],
+            "temperature": 0,
+        }
+        if cfg.get("thinking_off"):
+            request["chat_template_kwargs"] = {"enable_thinking": False}
+    timeout = max(
+        cfg["timeout_seconds"],
+        cfg.get("cold_load_timeout_seconds", 0),
+        cfg.get("ram_offload_timeout_seconds", 0),
+    )
+    with _operation(parts, timeout=cfg["timeout_seconds"]):
+        data = _post(
+            parts, json.dumps(request).encode(), timeout, cfg["max_response_bytes"]
         )
-    except (modelout.ModelOutputRejected, UnicodeDecodeError):
-        raise LocalModelError("bad-response") from None
-    if reply["done"] is not True:
-        raise LocalModelError("bad-response")
-    # A reply cut at the output limit, or a prompt that filled the window (the server may then have kept
-    # only the tail of it), is not a usable answer.
-    if reply.get("done_reason") == "length":
-        raise LocalModelError("truncated")
-    # The count is optional in the envelope schema but required here: without it the window guard cannot
-    # work, so a missing, null, non-integer (a bool is not one) or negative count is an unusable reply.
-    count = reply.get("prompt_eval_count")
+    if ollama:
+        reply = _parse(data, cfg, _ENVELOPE)
+        if reply["done"] is not True:
+            raise LocalModelError("bad-response")
+        if reply.get("done_reason") == "length":
+            raise LocalModelError("truncated")
+        count = reply.get("prompt_eval_count")
+        content = reply["response"]
+    else:
+        count, content = _chat_reply(data, cfg)
+    # Without a trustworthy count we cannot enforce the context window.
     if type(count) is not int or count < 0:
         raise LocalModelError("bad-response")
+    # Chat templates add tokens outside the submitted prompt.
+    if not ollama and count + cfg["max_output_tokens"] > cfg["context_tokens"]:
+        raise LocalModelError("truncated")
     if count >= cfg["context_tokens"]:
         raise LocalModelError("truncated")
-    text = reply["response"].strip()
+    text = content.strip()
     if not text:
         raise LocalModelError("bad-output")
     try:
@@ -451,3 +715,36 @@ def generate(prompt, cfg, *, raw=None, repo=None, env=None):
         )
     except modelout.ModelOutputRejected:
         raise LocalModelError("bad-output") from None
+
+
+def _chat_reply(data, cfg):
+    reply = _parse(data, cfg, _OBJECT)
+    choices = reply.get("choices")
+    if (
+        not isinstance(choices, list)
+        or len(choices) != 1
+        or not isinstance(choices[0], dict)
+    ):
+        raise LocalModelError("bad-response")
+    choice = choices[0]
+    if choice.get("finish_reason") == "length":
+        raise LocalModelError("truncated")
+    if choice.get("finish_reason") != "stop":
+        raise LocalModelError("bad-response")
+    message = choice.get("message")
+    usage = reply.get("usage")
+    if not isinstance(message, dict) or not isinstance(usage, dict):
+        raise LocalModelError("bad-response")
+    count = usage.get("prompt_tokens")
+    content = message.get("content")
+    if not isinstance(content, str):
+        raise LocalModelError("bad-response")
+    if any(item.get("truncated", False) is not False for item in (reply, choice)):
+        raise LocalModelError("truncated")
+    if "completion_tokens" in usage:
+        tokens = usage["completion_tokens"]
+        if type(tokens) is not int or tokens < 0:
+            raise LocalModelError("bad-response")
+        if tokens > cfg["max_output_tokens"]:
+            raise LocalModelError("truncated")
+    return count, content
