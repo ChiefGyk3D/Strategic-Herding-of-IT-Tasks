@@ -22,6 +22,9 @@
 - [run](run.md)
 - [Dispatch check](dispatch-check.md)
 - [Pool guard](pool-guard.md)
+- [Pace guard](pace-guard.md)
+- [Text guard](text-guard.md)
+- [Digest wrapper](digest.md)
 - [External launcher](launcher.md)
 - [Records](records.md)
 - [close](close.md)
@@ -54,6 +57,8 @@
 - [Optional overflow provider](overflow.md)
 - [Routing](routing.md)
 - [Multi-pool load balancing](pool-balance.md)
+- [Weekly quota meter](quota.md)
+- [Context pressure and handoff](context-rot.md)
 - [Adapters](adapters.md)
 - [Reviewer tiers](reviewer-tiers.md)
 - [Model-output validation](model-output-validation.md)
@@ -68,26 +73,12 @@
 - [Hostile revert proofs](hostile-revert-proofs.md)
 - [Fail-closed hook wrapper](failclosed.md)
 - [Pre-PR review gate](review-gate.md)
+- [Merge watcher](merge-watch.md)
+- [GitHub merge watcher adapter](merge-watch-github.md)
 - [Podman isolation](podman-isolation.md)
 - [Podman worktree mount boundary](podman.md)
 - [Podman worker threat model](podman-threat-model.md)
 - [Podman Stage 2 architecture](podman-stage2-architecture.md)
 - [Pre-clone guard](clone-guard.md)
-
-- [Pace guard](pace-guard.md)
-
-- [Context pressure and handoff](context-rot.md)
-
-- [Text guard](text-guard.md)
-
-- [Weekly quota meter](quota.md)
-
-- [Digest wrapper](digest.md)
-
-- [Merge watcher](merge-watch.md)
-
-- [GitHub merge watcher adapter](merge-watch-github.md)
-
-
 - [Approval tier record](approval.md)
 - [Key approval UX](key-approval-ux.md)

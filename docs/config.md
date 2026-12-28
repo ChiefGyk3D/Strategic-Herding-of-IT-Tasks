@@ -80,6 +80,8 @@ The proposed reviewer-provider registry is separate pending a design decision on
 |---|---|---|
 | `scan` | `true` | `true` or `false`. Fails closed: absent means on. Validated only; `shit privacy-scan` always scans when you run it, see [privacy-scan.md](privacy-scan.md). |
 
+Today, privacy and DLP checks are split across four live mechanisms: `[privacy] scan` (validated only in `config.toml`; `shit privacy-scan` and the optional `shit init --hooks` pre-commit hook always run when invoked), `[dispatch_check] privacy_scan` (enforced fail-closed on worker briefs by `shit dispatch-check` and optionally `shit run`), `SHIT_DENY_FILE` (user-owned mode `0600` private deny list checked by `shit privacy-scan`, `[local_model]`, and `[overflow]`), and `[overflow] allowed_sensitivity` (fixed to `["public"]`). A unified 3-axis `[dlp]` policy is planned under `#425` and `#111`; see [Planned configuration extensions](#planned-configuration-extensions).
+
 ## `[local_model]`
 
 | Key | Default | Effect |
@@ -196,16 +198,25 @@ Optional task-to-model routing; routing is off when the table is absent. Names a
 
 ## Environment variables
 
+Trust-granting settings and operator overrides live in the user's environment, outside any repository.
+
 | Variable | Effect |
 |---|---|
-| `SHIT_DENY_FILE` | Path of the private deny list for `shit privacy-scan`, used when `--deny-file` is not given. See [privacy-scan.md](privacy-scan.md). |
+| `SHIT_DENY_FILE` | Path of the private deny list for `shit privacy-scan`, `[local_model]`, and `[overflow]`, used when `--deny-file` is not given. See [privacy-scan.md](privacy-scan.md). |
 | `SHIT_LOCAL_MODEL_ENABLED` | Exactly `1` turns the local model tier on (see `[local_model]`). Any other value, or unset, leaves it off. |
 | `SHIT_LOCAL_MODEL_ENDPOINT` | The base URL for a single server when there are no nodes. |
 | `SHIT_LOCAL_MODEL_ENDPOINT_<ID>` | The base URL for the node with the matching `id`. For example, `id = "PRIMARY"` uses `SHIT_LOCAL_MODEL_ENDPOINT_PRIMARY`. Each endpoint still needs a matching entry in `SHIT_LOCAL_MODEL_HOSTS`. |
 | `SHIT_LOCAL_MODEL_HOSTS` | Comma-separated `host:port` entries you trust, exact: an IP address or `localhost`, and the port (IPv6 in brackets, for example `[::1]:11434`). The endpoint must match one entry on host and port. An entry without a port, or with another name, trusts nothing. |
 | `SHIT_LOCAL_MODEL_ALLOW_CLEARTEXT` | Exactly `1` allows plain `http` to a host other than this machine. |
+| `SHIT_OVERFLOW_*` | Operator grants for `[overflow]`: `ENABLED`, `ENDPOINT`, `MODEL`, `ALLOWED_MODELS`, `CREDENTIAL_REF`, `ALLOWED_SENSITIVITY`, `MAX_REQUEST_COST_MICROUNITS`, `PRICE_MICROUNITS`, and optional uppercase cap overrides (`MAX_PROMPT_BYTES`, `MAX_RESPONSE_BYTES`, `MAX_OUTPUT_TOKENS`, `TIMEOUT_SECONDS`). See [overflow.md](overflow.md). |
+| `SHIT_CONTEXT_ROT_STATE_DIR` | Operator-selected private state directory for `shit context-rot`. See [context-rot.md](context-rot.md). |
+| `SHIT_HOOK_STRICT` | Exactly `1` makes the optional `shit init --hooks` pre-commit hook fail with a non-zero exit code on privacy scan hits or scan errors. See [hooks.md](hooks.md). |
+| `SHIT_REVIEW_GATE_BROKER` | Exactly `1` enforces read-only broker verification mode in `scripts/review_gate_run.py` and rejects `--record`. See [review-gate.md](review-gate.md). |
+| `SHIT_APPROVAL_KEYS_DIR` | Default owner-only key roster directory for `tools/approval_keys.py` when `--dir` is omitted. |
+| `SHIT_ASKPASS_TIMEOUT` | Askpass prompt timeout in whole seconds (`5` to `300`) for `tools/approval_askpass.py`. |
+| `SHIT_ASKPASS_CONTEXT` | Optional sanitized prompt context string (up to 300 characters) passed to `tools/approval_askpass.py`. |
 
-These are the user-controlled place for trust, outside any repository. No other setting is read from the environment.
+These are the user-controlled places for trust and runtime overrides, outside any repository.
 
 ## `[pace_guard]`
 
@@ -419,10 +430,55 @@ Optional policy for `shit pool-guard` (see [pool-guard.md](pool-guard.md)). The 
 | `lockdown_pct` | `95.0` | Weekly percent at or above which a pool is no longer eligible for work. |
 | `stale_seconds` | `1800` | Positive number: older readings, or readings dated over 300 seconds ahead, are unknown. |
 | `fail_closed_on_missing` | `false` | `true` denies when usage is unknown; `false` allows with a notice on standard error. |
+| `readiness_enabled` | `false` | Verify each candidate pool's local readiness (enabled flag, executable/config file checks, and readiness observations) before routing to it. |
+| `readiness_stale_after_s` | `300.0` | Positive finite number up to `10000000.0`: maximum age in seconds of a pool readiness observation. |
+| `readiness_fail_closed` | `true` | `true` treats unknown readiness as unavailable; `false` permits routing when readiness is unknown. |
 | `snapshot_path` | none | Path to the read-only JSON usage snapshot. |
 | `highwater_path` | none | Optional JSON file for peak usage per pool and window. Relative paths start in the working directory. Omit to disable state reads and writes. |
 | `highwater_jitter_seconds` | `60.0` | Maximum difference in reset times for the same window, from 0 through 3600 seconds inclusive. |
-| `pools` | none | Up to 32 pools, each a table with `role`, `priority`, `command_hint`, `match_models` and `match_commands`. |
+| `pools` | none | Up to 32 pools, each a table with `role`, `priority`, `command_hint`, `match_clients`, `match_models`, `match_commands`, `enabled`, `executable`, and `config_path`. |
 | `default_pool` | none | Pool used when a subagent call names no matching model. |
+| `primary_pool` | none | Optional configured worker pool name. Setting a primary replaces weekly spread balancing with ordered pace-based routing into `spillover_pools`. |
+| `spillover_pools` | `[]` | Ordered list of distinct configured worker pool names used when `primary_pool` exceeds `primary_pace_limit`. |
+| `primary_pace_limit` | `1.0` | Positive finite number: pace ratio above which work shifts from `primary_pool` to `spillover_pools`. |
+| `window_seconds` | `604800.0` | Positive finite pace window duration in seconds (default 7 days). |
 | `exempt_subagents` | `[]` | Subagent types allowed unless the target pool is at lockdown. |
 | `security_exempt_flags` | `["--class security", "--class=security", "--class security-review"]` | Flags that make a shell command immune from balance blocks when they appear, once and unquoted, among that command's own arguments; also names the structured task classes that count as security. See [pool-guard.md](pool-guard.md). |
+
+## Standalone gates and system policy
+
+Several security controls run outside `config.toml` so a repository cannot weaken host or operator policy:
+
+| Control | Entry point / storage | Reference |
+|---|---|---|
+| Tier-2 rootless Podman worker isolation | `scripts/podman_run.py` CLI flags (`--image`, `--require-digest`, `--worktree`, `--timeout`, `--network`, resource caps) | [podman-isolation.md](podman-isolation.md), [podman-stage2-architecture.md](podman-stage2-architecture.md) |
+| Pre-PR adversarial review gate | `scripts/review_gate_run.py` flags (`--base`, `--ledger`, `--receipts-dir`, `--broker`, `--require`) and `SHIT_REVIEW_GATE_BROKER` | [review-gate.md](review-gate.md) |
+| Pre-clone guard | `scripts/clone_guard_run.py` standalone policy file (trusted hosts, owners, optional pinned scanner) | [clone-guard.md](clone-guard.md) |
+| Fail-closed hook wrapper | `scripts/failclosed_run.py` built-in `antigravity` / `codex` profiles or standalone client TOML | [failclosed.md](failclosed.md) |
+| System policy precedence | `shit system-policy` (`/etc/shit/` taking precedence over `~/.config/shit/`, read-only in Stage 1) | [system-policy.md](system-policy.md) |
+| Hardware-key approval UX | `scripts/key_ux_run.py` (Stage 1 signed receipt workflow, allowed-signers file, replay directory) | [key-approval-ux.md](key-approval-ux.md), [approval.md](approval.md) |
+| Trust-zone local memory | `shit mem` (`$XDG_STATE_HOME/shit/mem` or `--root`, separate database per zone) | [memory.md](memory.md) |
+
+## Planned configuration extensions
+
+The settings below are **not yet accepted** by `shit/config.py`. Adding unimplemented tables or keys to `config.toml` today fails closed with exit code 3. They are documented here so operators can compare current controls against tracked roadmap work (see [roadmap.md](roadmap.md)).
+
+### Planned unified 3-axis `[dlp]` policy (`#425`, `#111`)
+
+Today, data-loss prevention is split across `[privacy] scan` (validated only), `[dispatch_check] privacy_scan`, `SHIT_DENY_FILE`, and `[overflow] allowed_sensitivity = ["public"]`. Issues `#425` and `#111` plan to consolidate DLP behind a configurable, fail-closed `[dlp]` policy separated into three independent axes (with zero hardcoded vendors, hosts, or accounts):
+
+1. **Data-class provider allowlist matrix:** map repository or path data classes (`public`, `internal`, `private`, `sensitive`) to operator-defined provider tiers (for example local-only endpoints vs zero-training paid tiers vs general pools), never silently routing `private` or `sensitive` data to external cloud providers.
+2. **Per-class DLP rule strictness:** configure enforcement (`block`, `warn`, or `off`) per data class alongside built-in secret packs, operator-defined `custom_patterns`, and file-type-aware `allow_patterns` (`#111`), plus counts-only redacted telemetry (never logging matched secrets).
+3. **Sub-repo path overrides and drift checks:** set `default_data_class` with per-path `private_paths`, `sensitive_paths`, and `public_paths` globs for mixed repositories, plus `shit doctor` checks that flag public repositories missing an explicit `data_class` declaration.
+
+### Other tracked configuration extensions
+
+| Planned area | Tracking issues | Summary |
+|---|---|---|
+| Early-window pace damping | `#417` (`PR #418`) | Configurable early-window damping knobs for `[pace_guard]` and `[pool_guard]` immediately after quota reset. |
+| Multi-node local LLM queue and affinity | `#393`, `#392`, `#382` | Priority queue, model affinity, busy-skip for public helper text, workstation GPU pause/yield toggle, and local-first routing policy. |
+| Adapter telemetry and project budgets | `#420`, `#421` | Configurable adapter token/cache/reasoning telemetry and per-project budget scorecards. |
+| Per-task / swarm `[budgets]` circuit breakers | `#434` | Configurable turn, tool-call, wall-clock, and credit caps with soft warning and hard pause thresholds. |
+| Approved tool manifest and 7-day cooldown | `#435` | Configurable approved-tool version allowlists, SHA-256 pins, and post-cooldown update advisory settings. |
+| Declarative policy-as-code engine | `#438`, `#431` | Unified policy schema with optional Cedar/OPA PDP sidecar and typed worker capability manifests. |
+| Config file size limit or template split | `#319` | Revisit the 8192-byte `config.toml` ceiling or move commented examples out of `templates/config.toml`. |
