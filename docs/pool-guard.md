@@ -95,15 +95,22 @@ The same table works as JSON: `{"schema_version": 1, "pool_guard": {...}}`.
 | `lockdown_pct` | `95.0` | A pool at or above this is not eligible to receive work. A non-security call to a pool at or above it is denied when an eligible pool exists. |
 | `stale_seconds` | `1800` | A reading older than this, or dated more than 300 seconds in the future, is unknown. |
 | `fail_closed_on_missing` | `false` | `false` allows with a visible notice when the target's usage is unknown; `true` denies (exit 2). |
+| `readiness_enabled` | `false` | Verify each candidate pool's local readiness (enabled flag, executable/config paths, and readiness observations) before routing to it. |
+| `readiness_stale_after_s` | `300.0` | Maximum age in seconds of a pool readiness observation (positive finite number up to `10000000.0`). |
+| `readiness_fail_closed` | `true` | `true` treats unknown readiness as unavailable; `false` permits routing when readiness is unknown. |
 | `snapshot_path` | none | Path to the read-only JSON snapshot. |
 | `highwater_path` | none | Optional JSON file for peak usage per pool and window. Relative paths start in the working directory. Omit to disable state reads and writes. |
 | `highwater_jitter_seconds` | `60.0` | Maximum difference in reset times for the same window, from 0 through 3600 seconds inclusive. |
 | `pools` | none | Table of pool definitions (below). |
 | `default_pool` | none | Pool used for a subagent call that names no model, or none that matches. Without it, the only `lead` pool is used; if there is not exactly one, the call is allowed with a notice. |
+| `primary_pool` | none | Optional configured worker pool name. Setting a primary replaces weekly spread balancing with ordered pace-based routing into `spillover_pools`. |
+| `spillover_pools` | `[]` | Ordered list of distinct configured worker pool names used when `primary_pool` exceeds `primary_pace_limit`. |
+| `primary_pace_limit` | `1.0` | Positive finite pace threshold above which work shifts from `primary_pool` to `spillover_pools`. |
+| `window_seconds` | `604800.0` | Positive finite pace window duration in seconds (default 7 days). |
 | `exempt_subagents` | `[]` | Subagent types allowed regardless of balance, unless the target pool is at or above `lockdown_pct`. |
 | `security_exempt_flags` | `["--class security", "--class=security", "--class security-review"]` | Flags that make a shell command unconditionally immune from balance blocks. A flag counts only as an unquoted word among the arguments of the one command it is meant for: not in another command of the same line, not inside quotes, and not in a `#` comment. A flag name that appears twice on one command (for example `--class security --class implementer`) grants nothing. A `--class VALUE` entry also names the structured task classes (`--task-class`, or `task_class` / `class` on an Agent call) that are security work. |
 
-A pool table has `role` (`lead`, `worker` or `security`, default `worker`), `priority` (integer 0 to 1000; lower wins a tie, default 0), `command_hint` (one line, at most 200 characters, shown in a deny), `match_models` and `match_commands` (lists; a trailing `*` matches a prefix). A model or command may belong to only one pool. Unknown keys anywhere are rejected.
+A pool table has `role` (`lead`, `worker` or `security`, default `worker`), `priority` (integer 0 to 1000; lower wins a tie, default 0), `command_hint` (one line, at most 200 characters, shown in a deny), `match_clients` (up to 16 lowercase client slugs scoping `match_models` overlap checks), `match_models` and `match_commands` (lists; a trailing `*` matches a prefix), `enabled` (boolean, default `true`), and optional absolute paths `executable` and `config_path` verified when readiness checks are enabled. A command may belong to only one pool, and model patterns may not overlap within the same client scope. Unknown keys anywhere are rejected.
 
 ## Usage snapshot
 
