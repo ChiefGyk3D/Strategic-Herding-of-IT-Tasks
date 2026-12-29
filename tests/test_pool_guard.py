@@ -793,7 +793,13 @@ class PrimaryPacing(unittest.TestCase):
             row["resets_in_s"] = self.WEEK // 2 + 60
 
     def test_policy_round_trip_and_invalid_settings(self):
-        settings = {**self.SETTINGS, "primary_pace_limit": 0.9, "window_seconds": 86400}
+        settings = {
+            **self.SETTINGS,
+            "primary_pace_limit": 0.9,
+            "window_seconds": 86400,
+            "min_elapsed_percent": 10.0,
+            "min_used_percent": 5.0,
+        }
         configured = policy(**settings)
         serialized = pool_guard.policy_to_dict(configured)
         for key, value in settings.items():
@@ -814,6 +820,14 @@ class PrimaryPacing(unittest.TestCase):
             {"primary_pace_limit": float("inf")},
             {"window_seconds": 0},
             {"window_seconds": True},
+            {"min_elapsed_percent": -1},
+            {"min_elapsed_percent": 100.5},
+            {"min_elapsed_percent": True},
+            {"min_elapsed_percent": float("nan")},
+            {"min_used_percent": -1},
+            {"min_used_percent": 100.5},
+            {"min_used_percent": True},
+            {"min_used_percent": float("inf")},
         ):
             with self.subTest(change=change), self.assertRaises(pool_guard.PolicyError):
                 policy(**{**self.SETTINGS, **change})
@@ -836,6 +850,30 @@ class PrimaryPacing(unittest.TestCase):
             with self.subTest(used=used):
                 self.primary["weekly_used_pct"] = used
                 self.assert_route(preferred)
+
+    def test_early_window_damping_in_pool_guard(self):
+        # One hour into a 7-day window: 10% used is damped below 1.0x under default 14.2857%.
+        self.primary["resets_in_s"] = self.WEEK - 3600
+        self.primary["weekly_used_pct"] = 10
+        self.spill["weekly_used_pct"] = 5
+        self.assert_route("worker-a")
+        # Genuine Day-1 runaway burn (15% used) still spills over.
+        self.primary["weekly_used_pct"] = 15
+        self.assert_route("worker-b")
+        # Disabling damping restores raw ratio spillover at 10% used.
+        raw_pol = policy(**self.SETTINGS, min_elapsed_percent=0.0)
+        self.primary["weekly_used_pct"] = 10
+        self.assert_route("worker-b", raw_pol)
+        # Lockdown remains unconditional even when weekly pace is damped.
+        self.primary["weekly_used_pct"] = 2
+        self.primary["short_used_pct"] = 95
+        self.assert_route("worker-b")
+        # Short-window hot remains unconditional on spillover pools.
+        self.primary["short_used_pct"] = 5
+        self.primary["weekly_used_pct"] = 15
+        self.spill["short_used_pct"] = 85
+        self.assertFalse(verdict(agent("a-model"), self.doc, self.pol).allowed)
+        self.assertFalse(verdict(agent("b-model"), self.doc, self.pol).allowed)
 
     def test_spillover_without_reset_is_available_only_in_permissive_mode(self):
         self.primary["weekly_used_pct"] = 50
@@ -935,7 +973,10 @@ class PrimaryPacing(unittest.TestCase):
         self.assertEqual(reading.weekly_resets_at, NOW + self.WEEK - 3599)
         self.assert_route("worker-a")
         self.primary["resets_in_s"] -= 1
-        self.assert_route("worker-b")
+        # Default early-window damping (14.2857%) keeps 1% used at 1 hour on primary.
+        self.assert_route("worker-a")
+        # Disabling damping restores the raw ratio spillover at 1 hour.
+        self.assert_route("worker-b", policy(**self.SETTINGS, min_elapsed_percent=0.0))
 
     def test_lockdown_overrides_grace(self):
         self.primary.update(resets_in_s=self.WEEK - 600, short_used_pct=95)

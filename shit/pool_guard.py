@@ -36,6 +36,8 @@ from pathlib import Path
 from . import config, dispatch_check
 from .pool_balance import (
     DEFAULT_LOCAL_WORKER,
+    DEFAULT_MIN_ELAPSED_PERCENT,
+    DEFAULT_MIN_USED_PERCENT,
     DEFAULT_SHORT_WINDOW_HOT_PCT,
     DEFAULT_STALE_AFTER_S,
     DEFAULT_WINDOW_SECONDS,
@@ -131,6 +133,8 @@ _POLICY_KEYS = frozenset(
         "spillover_pools",
         "primary_pace_limit",
         "window_seconds",
+        "min_elapsed_percent",
+        "min_used_percent",
         "exempt_subagents",
         "security_exempt_flags",
     }
@@ -532,6 +536,8 @@ def validate_policy(raw: object) -> Policy:
         ),
         primary_pace_limit=raw.get("primary_pace_limit", 1.0),
         window_seconds=raw.get("window_seconds", DEFAULT_WINDOW_SECONDS),
+        min_elapsed_percent=raw.get("min_elapsed_percent", DEFAULT_MIN_ELAPSED_PERCENT),
+        min_used_percent=raw.get("min_used_percent", DEFAULT_MIN_USED_PERCENT),
         mode=mode,
         spread_pct=spread,
         short_window_hot_pct=hot,
@@ -563,6 +569,8 @@ def policy_to_dict(policy: Policy) -> dict:
     out = {
         "primary_pace_limit": policy.primary_pace_limit,
         "window_seconds": policy.window_seconds,
+        "min_elapsed_percent": policy.min_elapsed_percent,
+        "min_used_percent": policy.min_used_percent,
         "spillover_pools": list(policy.spillover_pools),
         "mode": policy.mode,
         "spread_pct": policy.spread_pct,
@@ -1801,7 +1809,14 @@ def _balance(
                 )
             sample = readings.get(target.name)
             target_incomplete = (
-                sample is None or sample.pace(now, policy.window_seconds) is None
+                sample is None
+                or sample.pace(
+                    now,
+                    policy.window_seconds,
+                    min_elapsed_percent=policy.min_elapsed_percent,
+                    min_used_percent=policy.min_used_percent,
+                )
+                is None
             )
     eligible = []
     alternatives_unknown = False
