@@ -397,14 +397,14 @@ def weekly_pace(
     min_used = _valid_pct(min_used_percent)
     if min_elapsed_percent is not None:
         min_elapsed = _valid_pct(min_elapsed_percent)
-        if used_pct < min_used:
-            return 0.0
         # Subtract before dividing to keep exact pace boundaries such as 30/30.
         elapsed = window_seconds - resets_in_s
         elapsed_pct = 100.0 * (elapsed / window_seconds)
         effective_pct = max(elapsed_pct, min_elapsed)
         if effective_pct <= 0.0:
             return None
+        if used_pct < min_used:
+            return 0.0
         pace = used_pct / effective_pct
         return pace if math.isfinite(pace) else None
     if used_pct < min_used:

@@ -369,9 +369,18 @@ class PoolPaceTests(unittest.TestCase):
             weekly=PoolWindow(10, NOW, resets_at=NOW + self.WEEK - 3600),
         )
         self.assert_route("pool-c")
-        # Zero elapsed with damping disabled yields None (unavailable pace).
+        # Zero elapsed with damping disabled yields None (unavailable pace), even if used < min_used_percent.
         self.assertIsNone(
             weekly_pace(10, self.WEEK, self.WEEK, min_elapsed_percent=0.0)
+        )
+        self.assertIsNone(
+            weekly_pace(
+                1,
+                self.WEEK,
+                self.WEEK,
+                min_elapsed_percent=0.0,
+                min_used_percent=2.0,
+            )
         )
         # min_used_percent floors pace at 0.0 below the configured usage threshold.
         self.cfg = replace(self.cfg, min_elapsed_percent=0.0, min_used_percent=15.0)

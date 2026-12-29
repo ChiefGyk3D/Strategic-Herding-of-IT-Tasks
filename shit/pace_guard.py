@@ -82,10 +82,10 @@ def read_pace(proj, cfg):
         # Damping: right after a window reset a tiny elapsed_percent inflates
         # used / elapsed, so the elapsed side is floored at a configured minimum.
         effective = max(elapsed, cfg.get("min_elapsed_percent", 0.0))
-        if used < cfg.get("min_used_percent", 0.0):
-            return 0.0
         if effective <= 0:
             return None
+        if used < cfg.get("min_used_percent", 0.0):
+            return 0.0
         pace = used / effective
         return pace if math.isfinite(pace) else None
     except Exception:  # noqa: BLE001 - unavailable input means unknown pace

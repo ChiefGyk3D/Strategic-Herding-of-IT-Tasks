@@ -180,6 +180,11 @@ def test_min_used_percent(tmp_path, monkeypatch):
     assert _pace(tmp_path, monkeypatch, 3, 1, min_used_percent=5) == 0.0
     pace = _pace(tmp_path, monkeypatch, 15, 1, min_used_percent=5)
     assert pace is not None and pace >= 1.0
+    # Zero elapsed with raw-ratio mode must return None even when used < min_used_percent.
+    assert (
+        _pace(tmp_path, monkeypatch, 1, 0, min_elapsed_percent=0, min_used_percent=2)
+        is None
+    )
 
 
 def test_negative_elapsed_unknown(tmp_path, monkeypatch):
