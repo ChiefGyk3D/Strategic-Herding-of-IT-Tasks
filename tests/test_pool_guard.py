@@ -973,7 +973,10 @@ class PrimaryPacing(unittest.TestCase):
         self.assertEqual(reading.weekly_resets_at, NOW + self.WEEK - 3599)
         self.assert_route("worker-a")
         self.primary["resets_in_s"] -= 1
-        self.assert_route("worker-b")
+        # Default early-window damping (14.2857%) keeps 1% used at 1 hour on primary.
+        self.assert_route("worker-a")
+        # Disabling damping restores the raw ratio spillover at 1 hour.
+        self.assert_route("worker-b", policy(**self.SETTINGS, min_elapsed_percent=0.0))
 
     def test_lockdown_overrides_grace(self):
         self.primary.update(resets_in_s=self.WEEK - 600, short_used_pct=95)
