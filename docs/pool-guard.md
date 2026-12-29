@@ -107,6 +107,8 @@ The same table works as JSON: `{"schema_version": 1, "pool_guard": {...}}`.
 | `spillover_pools` | `[]` | Ordered list of distinct configured worker pool names used when `primary_pool` exceeds `primary_pace_limit`. |
 | `primary_pace_limit` | `1.0` | Positive finite pace threshold above which work shifts from `primary_pool` to `spillover_pools`. |
 | `window_seconds` | `604800.0` | Positive finite pace window duration in seconds (default 7 days). |
+| `min_elapsed_percent` | `14.2857` | Lower clamp on effective elapsed percent for post-reset weekly pace damping (0 to 100; set to `0` for the raw ratio). |
+| `min_used_percent` | `0.0` | Minimum weekly used percent floor before pace triggers spillover (0 to 100). Short-window hot and lockdown rules remain unconditional. |
 | `exempt_subagents` | `[]` | Subagent types allowed regardless of balance, unless the target pool is at or above `lockdown_pct`. |
 | `security_exempt_flags` | `["--class security", "--class=security", "--class security-review"]` | Flags that make a shell command unconditionally immune from balance blocks. A flag counts only as an unquoted word among the arguments of the one command it is meant for: not in another command of the same line, not inside quotes, and not in a `#` comment. A flag name that appears twice on one command (for example `--class security --class implementer`) grants nothing. A `--class VALUE` entry also names the structured task classes (`--task-class`, or `task_class` / `class` on an Agent call) that are security work. |
 

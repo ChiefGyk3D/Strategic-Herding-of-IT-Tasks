@@ -347,13 +347,44 @@ class PoolPaceTests(unittest.TestCase):
         self.assert_route("pool-c")
 
     def test_first_hour_grace(self) -> None:
+        # Legacy 3-argument weekly_pace preserves the proportional first-hour grace.
         self.assertEqual(weekly_pace(10, self.WEEK - 3599), 0)
         self.assertAlmostEqual(weekly_pace(10, self.WEEK - 3600), 16.8)
-        for elapsed, winner in ((0, "pool-a"), (3599, "pool-a"), (3600, "pool-c")):
+        # Configurable early-window damping (default 14.2857%) prevents post-reset spikes.
+        for elapsed, winner in ((0, "pool-a"), (3599, "pool-a"), (3600, "pool-a")):
             with self.subTest(elapsed=elapsed):
                 weekly = PoolWindow(10, NOW, resets_at=NOW + self.WEEK - elapsed)
                 self.snaps["pool-a"] = replace(self.snaps["pool-a"], weekly=weekly)
                 self.assert_route(winner)
+        # Genuine Day-1 runaway burn still spills over under default damping.
+        self.snaps["pool-a"] = replace(
+            self.snaps["pool-a"],
+            weekly=PoolWindow(15, NOW, resets_at=NOW + self.WEEK - 3600),
+        )
+        self.assert_route("pool-c")
+        # Setting min_elapsed_percent=0 disables damping and restores the raw ratio.
+        self.cfg = replace(self.cfg, min_elapsed_percent=0.0)
+        self.snaps["pool-a"] = replace(
+            self.snaps["pool-a"],
+            weekly=PoolWindow(10, NOW, resets_at=NOW + self.WEEK - 3600),
+        )
+        self.assert_route("pool-c")
+        # Zero elapsed with damping disabled yields None (unavailable pace).
+        self.assertIsNone(
+            weekly_pace(10, self.WEEK, self.WEEK, min_elapsed_percent=0.0)
+        )
+        # min_used_percent floors pace at 0.0 below the configured usage threshold.
+        self.cfg = replace(self.cfg, min_elapsed_percent=0.0, min_used_percent=15.0)
+        self.snaps["pool-a"] = replace(
+            self.snaps["pool-a"],
+            weekly=PoolWindow(14.9, NOW, resets_at=NOW + self.WEEK - 3600),
+        )
+        self.assert_route("pool-a")
+        self.snaps["pool-a"] = replace(
+            self.snaps["pool-a"],
+            weekly=PoolWindow(15.0, NOW, resets_at=NOW + self.WEEK - 3600),
+        )
+        self.assert_route("pool-c")
 
     def test_grace_does_not_override_five_hour_lockdown(self) -> None:
         self.cfg = replace(self.cfg, lockdown_pct=90)
@@ -504,6 +535,15 @@ class PoolPaceTests(unittest.TestCase):
             ("primary_pace_limit", float("inf")),
             ("window_seconds", True),
             ("window_seconds", 0),
+            ("min_elapsed_percent", -1),
+            ("min_elapsed_percent", 100.1),
+            ("min_elapsed_percent", True),
+            ("min_elapsed_percent", float("nan")),
+            ("min_elapsed_percent", float("inf")),
+            ("min_used_percent", -1),
+            ("min_used_percent", 100.1),
+            ("min_used_percent", True),
+            ("min_used_percent", float("nan")),
             ("lockdown_pct", float("nan")),
             ("lockdown_pct", 101),
         ):

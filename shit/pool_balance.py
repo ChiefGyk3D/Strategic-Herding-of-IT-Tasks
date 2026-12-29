@@ -23,6 +23,8 @@ DEFAULT_FIVE_HOUR_MIN_HEADROOM_PP = 15.0
 DEFAULT_STALE_AFTER_S = 1800.0
 DEFAULT_SHORT_WINDOW_HOT_PCT = 80.0
 DEFAULT_WINDOW_SECONDS = 604800.0
+DEFAULT_MIN_ELAPSED_PERCENT = 14.2857
+DEFAULT_MIN_USED_PERCENT = 0.0
 READINESS_REASONS = frozenset(
     {"ready", "disabled", "unavailable", "capacity", "configuration", "unknown"}
 )
@@ -164,6 +166,8 @@ class PacePolicy:
     spillover_pools: tuple[str, ...] = ()
     primary_pace_limit: float = 1.0
     window_seconds: float = DEFAULT_WINDOW_SECONDS
+    min_elapsed_percent: float = DEFAULT_MIN_ELAPSED_PERCENT
+    min_used_percent: float = DEFAULT_MIN_USED_PERCENT
 
     def validate_pace(self, pools: tuple[str, ...]) -> None:
         _validate_window(self.window_seconds)
@@ -172,6 +176,18 @@ class PacePolicy:
         except PoolBalanceError:
             raise PoolBalanceError(
                 "primary_pace_limit must be positive and finite"
+            ) from None
+        try:
+            _valid_pct(self.min_elapsed_percent)
+        except PoolBalanceError:
+            raise PoolBalanceError(
+                "min_elapsed_percent must be a finite number in [0, 100]"
+            ) from None
+        try:
+            _valid_pct(self.min_used_percent)
+        except PoolBalanceError:
+            raise PoolBalanceError(
+                "min_used_percent must be a finite number in [0, 100]"
             ) from None
         if type(self.spillover_pools) not in (tuple, list):
             raise PoolBalanceError("spillover_pools must be an ordered list")
@@ -360,13 +376,39 @@ def _validate_window(seconds: float) -> float:
 
 
 def weekly_pace(
-    used_pct: float, resets_in_s: float, window_seconds: float = DEFAULT_WINDOW_SECONDS
+    used_pct: float,
+    resets_in_s: float,
+    window_seconds: float = DEFAULT_WINDOW_SECONDS,
+    *,
+    min_elapsed_percent: float | None = None,
+    min_used_percent: float = DEFAULT_MIN_USED_PERCENT,
 ) -> float | None:
-    """Allow grace for the first 5% of the window, capped at one hour."""
+    """Compute weekly pace with configurable early-window damping.
+
+    When `min_elapsed_percent` is provided (0..100), effective elapsed percent is
+    `max(elapsed_pct, min_elapsed_percent)` and `used_pct < min_used_percent` returns `0.0`.
+    When `min_elapsed_percent` is omitted (`None`), falls back to the proportional
+    first-5%-of-window grace (capped at one hour).
+    """
     window_seconds = _validate_window(window_seconds)
     if type(resets_in_s) not in (int, float) or not 0 < resets_in_s <= window_seconds:
         return None
     used_pct = _valid_pct(used_pct)
+    min_used = _valid_pct(min_used_percent)
+    if min_elapsed_percent is not None:
+        min_elapsed = _valid_pct(min_elapsed_percent)
+        if used_pct < min_used:
+            return 0.0
+        # Subtract before dividing to keep exact pace boundaries such as 30/30.
+        elapsed = window_seconds - resets_in_s
+        elapsed_pct = 100.0 * (elapsed / window_seconds)
+        effective_pct = max(elapsed_pct, min_elapsed)
+        if effective_pct <= 0.0:
+            return None
+        pace = used_pct / effective_pct
+        return pace if math.isfinite(pace) else None
+    if used_pct < min_used:
+        return 0.0
     # Subtract before dividing to keep exact pace boundaries such as 30/30.
     elapsed = window_seconds - resets_in_s
     if elapsed < min(3600, window_seconds * 0.05):
@@ -381,7 +423,14 @@ class PaceReading:
     resets_at: float | None
     captured_at: float | None = None
 
-    def pace(self, now: float, window_seconds: float) -> float | None:
+    def pace(
+        self,
+        now: float,
+        window_seconds: float,
+        *,
+        min_elapsed_percent: float | None = None,
+        min_used_percent: float = DEFAULT_MIN_USED_PERCENT,
+    ) -> float | None:
         if self.weekly is None or self.five_hour is None:
             return None
         try:
@@ -393,7 +442,13 @@ class PaceReading:
             remaining = reset - now
         except PoolBalanceError:
             return None
-        return weekly_pace(self.weekly, remaining, window_seconds)
+        return weekly_pace(
+            self.weekly,
+            remaining,
+            window_seconds,
+            min_elapsed_percent=min_elapsed_percent,
+            min_used_percent=min_used_percent,
+        )
 
 
 def primary_pace_unavailable(
@@ -418,7 +473,15 @@ def primary_pace_unavailable(
         return False
     if reading.weekly >= lockdown or reading.five_hour >= lockdown:
         return False
-    return reading.pace(now, policy.window_seconds) is None
+    return (
+        reading.pace(
+            now,
+            policy.window_seconds,
+            min_elapsed_percent=policy.min_elapsed_percent,
+            min_used_percent=policy.min_used_percent,
+        )
+        is None
+    )
 
 
 def judge_pace(
@@ -454,7 +517,12 @@ def judge_pace(
         elif name != primary and reading.five_hour >= short_hot:
             problem = "short window hot"
         else:
-            pace = reading.pace(now, policy.window_seconds)
+            pace = reading.pace(
+                now,
+                policy.window_seconds,
+                min_elapsed_percent=policy.min_elapsed_percent,
+                min_used_percent=policy.min_used_percent,
+            )
             if pace is None and strict:
                 problem = "missing or invalid weekly reset"
             elif (

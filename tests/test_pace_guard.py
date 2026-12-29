@@ -190,6 +190,12 @@ def test_elapsed_over_100_unknown(tmp_path, monkeypatch):
     assert _pace(tmp_path, monkeypatch, 100, 101) is None
 
 
+def test_used_over_100_unknown(tmp_path, monkeypatch):
+    assert _pace(tmp_path, monkeypatch, 100.1, 50) is None
+    assert _pace(tmp_path, monkeypatch, 1000, 50) is None
+    assert _pace(tmp_path, monkeypatch, 100, 50) == 2.0
+
+
 def test_config_validates_damping_bounds():
     import pytest
 

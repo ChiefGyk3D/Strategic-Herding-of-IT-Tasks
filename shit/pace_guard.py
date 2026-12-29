@@ -72,6 +72,7 @@ def read_pace(proj, cfg):
         age = time.time() - updated
         if (
             used < 0
+            or used > 100
             or elapsed < 0
             or elapsed > 100
             or age < 0
