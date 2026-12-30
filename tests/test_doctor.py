@@ -8,6 +8,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
@@ -71,12 +72,43 @@ class DoctorTests(unittest.TestCase):
         self.assertIn("store: not initialized (run shit init)", output)
 
     def test_old_python(self):
+        version_info = namedtuple(
+            "VersionInfo", "major minor micro releaselevel serial"
+        )
         with mock.patch.object(
-            sys,
-            "version_info",
-            mock.MagicMock(major=3, minor=10, **{"__ge__.return_value": False}),
+            sys, "version_info", version_info(3, 12, 15, "final", 0)
         ):
-            self.assertEqual(self.run_doctor()[0], 8)
+            code, output = self.run_doctor()
+            self.assertEqual(code, 8)
+            self.assertIn("python: 3.12 unsupported", output)
+        with mock.patch.object(sys, "version_info", version_info(3, 13, 0, "final", 0)):
+            code, output = self.run_doctor()
+            self.assertEqual(code, 0)
+            self.assertIn("python: 3.13 supported", output)
+
+    def test_python_floor_matches_metadata_and_docs(self):
+        root = Path(__file__).resolve().parent.parent
+        min_str = f"{cli_doctor.store.MIN_PYTHON[0]}.{cli_doctor.store.MIN_PYTHON[1]}"
+        self.assertEqual(cli_doctor.store.MIN_PYTHON, (3, 13))
+        self.assertIn(
+            f'requires-python = ">={min_str}"',
+            (root / "pyproject.toml").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            f"Python {min_str}", (root / "README.md").read_text(encoding="utf-8")
+        )
+        self.assertIn(
+            f"Python {min_str}",
+            (root / "docs" / "doctor.md").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            f"Python {min_str}",
+            (root / "docs" / "store.md").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            f"Python {min_str}",
+            (root / "docs" / "install.md").read_text(encoding="utf-8"),
+        )
 
     def test_detached_head(self):
         (self.repo / ".git" / "HEAD").write_text("a" * 40 + "\n")

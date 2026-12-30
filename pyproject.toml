@@ -7,14 +7,12 @@ name = "shit-tasks"
 dynamic = ["version"]
 description = "Strategic Herding of IT Tasks: roles, packs and a confined task store for working with AI assistants."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.13"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = []
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
 ]
@@ -45,3 +43,9 @@ version = {attr = "shit.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["shit*"]
+
+[tool.ruff]
+target-version = "py313"
+
+[tool.mypy]
+python_version = "3.13"

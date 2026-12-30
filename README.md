@@ -8,7 +8,7 @@ Public and pre-release. Interfaces may still change; published text and examples
 
 ## Install
 
-Requires Python 3.11 or later; there are no other dependencies.
+Requires Python 3.13 or later; there are no other dependencies.
 
 ```text
 pipx install git+https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
