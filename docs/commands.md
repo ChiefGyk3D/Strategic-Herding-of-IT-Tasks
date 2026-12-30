@@ -38,10 +38,16 @@
 | `shit context-rot` | advise on context pressure and session handoff | [context-rot.md](context-rot.md) |
 | `shit text-guard` | require local-model evidence for long issue and pull request text | [text-guard.md](text-guard.md) |
 | `shit digest` | save big captured output and print a capped digest | [digest.md](digest.md) |
+| `shit trace` | stitch local JSONL ledgers into a deterministic execution tree | [observability.md](observability.md) |
+| `shit hooks` | inspect windowed local guard and hook telemetry | [observability.md](observability.md) |
+| `shit query` | inspect virtual ledger tables and validate read-only SQL query plans | [observability.md](observability.md) |
+| `shit eval` | seal immutable benchmark snapshots and compare experiments side-by-side | [observability.md](observability.md) |
 | `shit idle` | the idle policy (idle check) | [idle-policy.md](idle-policy.md) |
 | `shit privacy-scan` | scan the working tree for secrets and private terms | [privacy-scan.md](privacy-scan.md) |
 | `shit prune` | preview the project store, or save and delete it | [prune.md](prune.md) |
 | `shit threads` | print the request plan for pull request review threads | [threads.md](threads.md) |
+| `shit tools` | read offline tool advisories, validate check plans, and verify binary pins | [tools-verify.md](tools-verify.md) |
+| `shit registry` | verify installed skills, hooks, plugins, MCP definitions, and binaries against SHA-256 pins | [tools-verify.md](tools-verify.md) |
 | `shit revert-proof` | print the plan for isolated revert-proof test verification | [revert-proof.md](revert-proof.md) |
 | `shit merge-queue` | print the plan for sequential head-pinned pull request merge verification | [merge-queue.md](merge-queue.md) |
 | `shit yardstick` | print measured counts and labeled estimates for the project | [yardstick.md](yardstick.md) |

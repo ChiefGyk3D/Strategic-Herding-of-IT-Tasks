@@ -1,6 +1,6 @@
 # Run a sample task
 
-This exercise needs Python 3.11 or later, Git, and a SHIT checkout. It runs locally without an AI tool or network. From the checkout root, copy the fixture to a disposable directory and make the package available there:
+This exercise needs Python 3.13 or later, Git, and a SHIT checkout. It runs locally without an AI tool or network. From the checkout root, copy the fixture to a disposable directory and make the package available there:
 
 ```sh
 export SHIT_CHECKOUT="$PWD"

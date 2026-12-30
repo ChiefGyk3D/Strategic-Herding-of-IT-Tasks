@@ -42,7 +42,7 @@ Put them in a deny list outside the repository (mode 0600) and point `--deny-fil
 
 ## Which Python do I need?
 
-Python 3.11 or later. There are no other dependencies.
+Python 3.13 or later. There are no other dependencies.
 
 ## Do the old `python3 -m shit.<module>` commands still work?
 

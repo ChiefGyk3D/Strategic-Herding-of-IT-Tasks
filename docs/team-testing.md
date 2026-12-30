@@ -4,7 +4,7 @@ This guide is for three coworkers testing whether SHIT is usable for small, ordi
 
 ## What testers need
 
-- Python 3.11 or later, Git, and an approved user-space installation method. The [install guide](install.md) describes prerequisites, network needs, and removal without administrator rights. Availability on managed devices and the steps on a clean machine are not yet verified.
+- Python 3.13 or later, Git, and an approved user-space installation method. The [install guide](install.md) describes prerequisites, network needs, and removal without administrator rights. Availability on managed devices and the steps on a clean machine are not yet verified.
 - A checkout for the [sample task](sample-task.md), and an approved Git repository for a small real task.
 - No AI tool is required. An approved assistant is needed only for the optional AI-assisted task. Do not share confidential material with an unapproved tool.
 
