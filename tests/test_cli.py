@@ -2,9 +2,11 @@
 
 import contextlib
 import io
+import json
 import re
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -139,7 +141,29 @@ class Packaging(unittest.TestCase):
 
     def test_console_script_and_python_floor(self):
         self.assertRegex(self.text, r'(?m)^shit = "shit\.cli:main"$')
-        self.assertRegex(self.text, r'requires-python = ">=3\.11"')
+        self.assertRegex(self.text, r'requires-python = ">=3\.13"')
+        data = tomllib.loads(self.text)
+        classifiers = data["project"]["classifiers"]
+        self.assertIn("Programming Language :: Python :: 3.13", classifiers)
+        self.assertIn("Programming Language :: Python :: 3.14", classifiers)
+        self.assertNotIn("Programming Language :: Python :: 3.11", classifiers)
+        self.assertNotIn("Programming Language :: Python :: 3.12", classifiers)
+        self.assertEqual(data["tool"]["ruff"]["target-version"], "py313")
+        self.assertEqual(data["tool"]["mypy"]["python_version"], "3.13")
+
+    def _ci_matrix_values(self, ci_text, key):
+        matches = re.findall(rf"(?m)^[ \t]*{re.escape(key)}:\s*'([^']+)'", ci_text)
+        self.assertEqual(len(matches), 1, key)
+        return json.loads(matches[0])
+
+    def test_ci_python_matrix_is_313_and_314(self):
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertEqual(self._ci_matrix_values(ci, "python-versions"), ["3.13", "3.14"])
+        self.assertEqual(self._ci_matrix_values(ci, "pr-python-versions"), ["3.13", "3.14"])
+        stripped = re.sub(r"(?m)^[ \t]*python-versions:[^\n]*\n", "", ci)
+        self.assertNotEqual(stripped, ci)
+        with self.assertRaises(AssertionError):
+            self._ci_matrix_values(stripped, "python-versions")
 
     def test_no_runtime_dependencies_and_pinned_build_backend(self):
         self.assertRegex(self.text, r"(?m)^dependencies = \[\]$")

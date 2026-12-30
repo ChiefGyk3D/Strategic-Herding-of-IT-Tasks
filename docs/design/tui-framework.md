@@ -6,7 +6,7 @@ Status: decided; dark-only lock and headless test proven in #217 (see Dark-only 
 
 ## Context and constraints
 
-SHIT needs an optional terminal interface. macOS and Linux are primary targets; Windows support is best effort. The interface is dark theme only. Python 3.11 or later is required. The existing CLI must work without the TUI or its dependencies, and every TUI action must have full CLI parity. The plain CLI is the accessible primary path; this is a requirement of the TUI epic, not a claim that every terminal or assistive technology combination has been verified.
+SHIT needs an optional terminal interface. macOS and Linux are primary targets; Windows support is best effort. The interface is dark theme only. Python 3.13 or later is required. The existing CLI must work without the TUI or its dependencies, and every TUI action must have full CLI parity. The plain CLI is the accessible primary path; this is a requirement of the TUI epic, not a claim that every terminal or assistive technology combination has been verified.
 
 The interface must be testable without a real terminal. All dependencies must be pinned, and new releases must be held at least seven days before merging. Installed size and the complete transitive dependency tree were measured under issue #215 (see Measurement).
 

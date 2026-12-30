@@ -51,7 +51,7 @@ For privacy scan findings, output contains only the file path and line number. I
 | `context-rot` | 1 | Standard input timed out or exceeded 1 MiB, or `--health` found a degraded check. |
 | `doctor` | 0 | No failing check; an uninitialized store and missing adapters are notes. |
 | `doctor` | 2 | Arguments are invalid. |
-| `doctor` | 8 | Unsupported Python, an unreadable or unsupported existing store, overly open store permissions, or an active write-ahead log. |
+| `doctor` | 8 | Unsupported Python, an unreadable or unsupported existing store, overly open store permissions, invalid adapter or `[dlp]` configuration, `--strict-data-class` drift failure, or an active write-ahead log. |
 | `task` | 0 | The task record was created or displayed. |
 | `task` | 1 | An unexpected internal failure occurred. |
 | `task` | 2 | Task arguments are invalid. |
