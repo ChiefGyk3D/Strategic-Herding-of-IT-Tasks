@@ -890,9 +890,9 @@ DEFAULT_TOOLS: dict[str, ToolSpec] = {
             version_args=("--version",),
             help_checks=(
                 HelpCheck(
-                    args=("worktree", "--help"),
+                    args=("worktree", "-h"),
                     required_tokens=("worktree",),
-                    expected_exit=0,
+                    expected_exit=129,
                 ),
             ),
         ),
@@ -1274,7 +1274,8 @@ def _open_or_create_trusted_parent_fd(folder: Path, *, label: str) -> int:
             try:
                 nxt = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
             except FileNotFoundError:
-                os.mkdir(part, 0o700, dir_fd=dir_fd)
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=dir_fd)
                 nxt = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
             except OSError as exc:
                 raise ToolsRegistryError(
@@ -1317,12 +1318,25 @@ def _check_write_target(parent_fd: int, leaf: str, *, label: str) -> None:
 def _dir_file_lock(parent_fd: int, lock_name: str, *, timeout: float = 2.0, label: str):
     """Acquire an exclusive advisory flock on a 0600 regular file inside `parent_fd`."""
     try:
-        lock_fd = os.open(
-            lock_name,
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC,
-            0o600,
-            dir_fd=parent_fd,
-        )
+        try:
+            lock_fd = os.open(
+                lock_name,
+                os.O_RDWR
+                | os.O_CREAT
+                | os.O_EXCL
+                | os.O_NOFOLLOW
+                | os.O_NONBLOCK
+                | _CLOEXEC,
+                0o600,
+                dir_fd=parent_fd,
+            )
+            os.fchmod(lock_fd, 0o600)
+        except FileExistsError:
+            lock_fd = os.open(
+                lock_name,
+                os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC,
+                dir_fd=parent_fd,
+            )
     except OSError as exc:
         raise ToolsRegistryError(
             CONFINEMENT, f"{label}: cannot open lock file safely"
@@ -1412,6 +1426,14 @@ def sha256_regular_file(
             raise ToolsRegistryError(
                 CONFINEMENT, f"{label}: hardlinked files are refused"
             )
+        if before.st_uid not in (0, os.geteuid()):
+            raise ToolsRegistryError(
+                CONFINEMENT, f"{label}: file is not owned by current user or root"
+            )
+        if before.st_mode & _GROUP_OR_OTHER_WRITE:
+            raise ToolsRegistryError(
+                CONFINEMENT, f"{label}: file must not be group or world writable"
+            )
         if before.st_size > max_bytes:
             raise ToolsRegistryError(
                 INPUT_LIMIT, f"{label}: exceeds maximum size ({max_bytes} bytes)"
@@ -1463,12 +1485,18 @@ def find_trusted_binary(
                     continue
             except ValueError:
                 pass
-        # Verify the PATH entry directory chain (and resolved target's chain) are trusted.
+        # Verify the PATH entry directory chain (allowing trusted root/user symlinks such as /bin -> /usr/bin)
+        # and the resolved target's canonical chain.
         cand_parent = Path(entry)
         resolved_path = Path(resolved_str)
         try:
-            p_fd = _open_trusted_dir_chain(cand_parent, label=f"PATH entry {entry}")
-            os.close(p_fd)
+            p_fd = _open_trusted_path_entry(cand_parent, label=f"PATH entry {entry}")
+            try:
+                cand_lst = os.lstat(name, dir_fd=p_fd)
+                if stat.S_ISLNK(cand_lst.st_mode) and cand_lst.st_uid not in (0, euid):
+                    continue
+            finally:
+                os.close(p_fd)
             fd = _open_regular_nofollow_tree(resolved_path, label=f"binary {name}")
         except (OSError, ToolsRegistryError):
             continue
@@ -1487,33 +1515,54 @@ def find_trusted_binary(
     return None
 
 
-def _open_trusted_dir_chain(folder: Path, *, label: str) -> int:
-    """Open `folder` walking ancestors without following symlinks and verifying ownership/perms."""
+def _open_trusted_path_entry(folder: Path, *, label: str) -> int:
+    """Verify a PATH directory entry, allowing trusted symlinks owned by root or current user."""
     if not folder.is_absolute() or ".." in folder.parts:
         raise ToolsRegistryError(CONFINEMENT, f"{label}: invalid directory")
-    parts = folder.parts
-    dir_fd = os.open(parts[0], _DIR_FLAGS)
-    try:
-        _check_ancestor_dir(
-            dir_fd,
-            is_immediate_parent=(len(parts) == 1),
-            label=label,
-            owner_only_parent=False,
-        )
-        for idx, part in enumerate(parts[1:]):
-            nxt = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
-            os.close(dir_fd)
-            dir_fd = nxt
+    euid = os.geteuid()
+    current = folder
+    for _ in range(8):
+        parts = current.parts
+        dir_fd = os.open(parts[0], _DIR_FLAGS)
+        rewritten: Path | None = None
+        try:
             _check_ancestor_dir(
                 dir_fd,
-                is_immediate_parent=(idx == len(parts) - 2),
+                is_immediate_parent=(len(parts) == 1),
                 label=label,
                 owner_only_parent=False,
             )
-        return dir_fd
-    except BaseException:
+            prefix = Path(parts[0])
+            for idx, part in enumerate(parts[1:]):
+                prefix = prefix / part
+                lst = os.lstat(part, dir_fd=dir_fd)
+                if stat.S_ISLNK(lst.st_mode):
+                    if lst.st_uid not in (0, euid):
+                        raise ToolsRegistryError(
+                            CONFINEMENT,
+                            f"{label}: symlink is not owned by current user or root",
+                        )
+                    target_prefix = Path(os.path.realpath(str(prefix)))
+                    tail = parts[idx + 2 :]
+                    rewritten = target_prefix.joinpath(*tail) if tail else target_prefix
+                    break
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = nxt
+                _check_ancestor_dir(
+                    dir_fd,
+                    is_immediate_parent=(idx == len(parts) - 2),
+                    label=label,
+                    owner_only_parent=False,
+                )
+            if rewritten is None:
+                return dir_fd
+        except BaseException:
+            os.close(dir_fd)
+            raise
         os.close(dir_fd)
-        raise
+        current = rewritten
+    raise ToolsRegistryError(CONFINEMENT, f"{label}: too many symlink hops")
 
 
 # ---------------------------------------------------------------------------

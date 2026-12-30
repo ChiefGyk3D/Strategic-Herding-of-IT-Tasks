@@ -49,6 +49,7 @@ import socket
 import ssl
 import stat
 import subprocess
+import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Mapping, Sequence
@@ -104,10 +105,35 @@ def _redact_secrets(text: str, headers: Mapping[str, str]) -> str:
     return result
 
 
+def _getaddrinfo_bounded(host: str, port: int, *, deadline: float) -> list[Any]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("upstream DNS lookup deadline exceeded")
+    done = threading.Event()
+    box: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            box["result"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            box["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    if not done.wait(timeout=remaining):
+        raise TimeoutError("upstream DNS lookup timed out")
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
 def _resolve_and_validate_ips(
     host: str,
     port: int,
     *,
+    deadline: float,
     is_allowed: Callable[[ipaddress.IPv4Address | ipaddress.IPv6Address], bool],
     blocked_message: str,
 ) -> list[str]:
@@ -118,7 +144,9 @@ def _resolve_and_validate_ips(
         return [str(literal)]
 
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        infos = _getaddrinfo_bounded(host, port, deadline=deadline)
+    except TimeoutError:
+        raise
     except OSError as exc:
         raise tools_registry.ToolsRegistryError(
             FAILED_CLOSED,
@@ -181,6 +209,7 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
         addresses = _resolve_and_validate_ips(
             self.host,
             self.port,
+            deadline=self._deadline,
             is_allowed=self._is_allowed,
             blocked_message=self._blocked_message,
         )
@@ -212,6 +241,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         addresses = _resolve_and_validate_ips(
             self.host,
             self.port,
+            deadline=self._deadline,
             is_allowed=self._is_allowed,
             blocked_message=self._blocked_message,
         )
@@ -530,11 +560,14 @@ def run_probe(
             return None, ""
 
         use_proc_fd = os.path.isdir("/proc/self/fd")
+        if expected_sha256 is not None and not use_proc_fd:
+            # Fail closed when descriptor-bound execution is unavailable for a digest-pinned binary.
+            return None, ""
         exec_target = f"/proc/self/fd/{bin_fd}" if use_proc_fd else binary_path
         pass_fds: tuple[int, ...] = (bin_fd,) if use_proc_fd else ()
         deadline = time.monotonic() + timeout
         proc = subprocess.Popen(
-            [exec_target, *args],
+            [binary_path, *args],
             executable=exec_target,
             shell=False,
             env=clean_env,
@@ -545,7 +578,7 @@ def run_probe(
             pass_fds=pass_fds,
         )
         manage(proc)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None, ""
     finally:
         os.close(bin_fd)

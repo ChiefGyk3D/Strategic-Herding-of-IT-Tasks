@@ -1170,5 +1170,172 @@ class CliWiringAndPortabilityTests(unittest.TestCase):
                 self.assertNotIn("ai-hardening", text)
 
 
+class Round1HardeningRegressionTests(unittest.TestCase):
+    """Targeted regression tests for Daybreak Round 1 findings R1-1 through R1-6."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name).resolve()
+        os.chmod(self.root, 0o700)
+
+    def test_r1_1_sha256_regular_file_rejects_writable_or_foreign_owned_leaf(self):
+        art_dir = self.root / "art"
+        art_dir.mkdir(mode=0o700)
+        artifact = art_dir / "skill.md"
+        artifact.write_bytes(b"verified content\n")
+
+        # Group-writable and world-writable files must be refused fail-closed.
+        for bad_mode in (0o660, 0o666):
+            os.chmod(artifact, bad_mode)
+            with (
+                self.subTest(mode=oct(bad_mode)),
+                self.assertRaises(tools_registry.ToolsRegistryError) as cm,
+            ):
+                tools_registry.sha256_regular_file(artifact, label="artifact")
+            self.assertEqual(cm.exception.code, CONFINEMENT)
+
+        # Foreign-owned leaf must be refused fail-closed.
+        os.chmod(artifact, 0o600)
+        real_fstat = os.fstat
+        foreign_uid = os.geteuid() + 1000
+
+        def _foreign_fstat(fd: int):
+            st = real_fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                return os.stat_result(
+                    (
+                        st.st_mode,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        foreign_uid,
+                        st.st_gid,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+            return st
+
+        with (
+            mock.patch.object(tools_registry.os, "fstat", side_effect=_foreign_fstat),
+            self.assertRaises(tools_registry.ToolsRegistryError) as cm,
+        ):
+            tools_registry.sha256_regular_file(artifact, label="artifact")
+        self.assertEqual(cm.exception.code, CONFINEMENT)
+
+    def test_r1_2_dns_lookup_respects_deadline(self):
+        import time as _time
+
+        def _slow_dns(*_args, **_kwargs):
+            _time.sleep(5.0)
+            return []
+
+        start = _time.monotonic()
+        with (
+            mock.patch.object(socket, "getaddrinfo", side_effect=_slow_dns),
+            self.assertRaises(TimeoutError),
+        ):
+            tools_run._resolve_and_validate_ips(
+                "slow.example.invalid",
+                443,
+                deadline=_time.monotonic() + 0.15,
+                is_allowed=tools_registry.is_public_global_ip,
+                blocked_message="blocked",
+            )
+        elapsed = _time.monotonic() - start
+        self.assertLess(elapsed, 1.5)
+
+    def test_r1_3_run_probe_fails_closed_when_proc_fd_unavailable_for_pinned_binary(
+        self,
+    ):
+        bin_dir = self.root / "bin"
+        sentinel = self.root / "ran-without-proc-fd"
+        target = _make_fake_binary(
+            bin_dir,
+            "pinned",
+            f'echo ran > {sentinel}\necho "pinned 1.0.0"\n',
+        )
+        digest = _sha256_bytes(target.read_bytes())
+
+        real_isdir = os.path.isdir
+
+        def _no_proc_fd(p):
+            if str(p) == "/proc/self/fd":
+                return False
+            return real_isdir(p)
+
+        with mock.patch.object(tools_run.os.path, "isdir", side_effect=_no_proc_fd):
+            code, output = tools_run.run_probe(
+                str(target),
+                ["--version"],
+                {"HOME": str(self.root)},
+                expected_sha256=digest,
+            )
+        self.assertIsNone(code)
+        self.assertEqual(output, "")
+        self.assertFalse(sentinel.exists())
+
+    def test_r1_4_default_git_contract_avoids_man_dependency(self):
+        git_spec = tools_registry.DEFAULT_TOOLS["git"]
+        self.assertIsNotNone(git_spec.verify_contract)
+        checks = git_spec.verify_contract.help_checks
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(checks[0].args, ("worktree", "-h"))
+        self.assertEqual(checks[0].expected_exit, 129)
+        self.assertEqual(checks[0].required_tokens, ("worktree",))
+        if Path("/usr/bin/git").is_file():
+            res = tools_run.verify_tool_live(
+                git_spec, {"HOME": str(self.root), "PATH": "/usr/bin:/bin"}
+            )
+            self.assertEqual(res.status, "ok", res.issues)
+
+    def test_r1_5_find_trusted_binary_allows_trusted_path_symlink_and_blocks_untrusted(
+        self,
+    ):
+        real_bin = self.root / "real-bin"
+        tool = _make_fake_binary(real_bin, "linkedtool", 'echo "linkedtool 1.0.0"\n')
+
+        # Trusted user-owned symlink inside 0700 parent (mirrors /bin -> /usr/bin)
+        trusted_link = self.root / "bin-link"
+        trusted_link.symlink_to(real_bin)
+        found = tools_registry.find_trusted_binary(
+            "linkedtool", {"PATH": str(trusted_link)}
+        )
+        self.assertEqual(found, str(tool))
+
+        # Symlink inside a group-writable directory must still be refused
+        unsafe_dir = self.root / "unsafe"
+        unsafe_dir.mkdir(mode=0o700)
+        unsafe_link = unsafe_dir / "bin-link"
+        unsafe_link.symlink_to(real_bin)
+        os.chmod(unsafe_dir, 0o770)
+        self.addCleanup(os.chmod, unsafe_dir, 0o700)
+        self.assertIsNone(
+            tools_registry.find_trusted_binary("linkedtool", {"PATH": str(unsafe_link)})
+        )
+
+    def test_r1_6_write_cache_succeeds_under_restrictive_umask(self):
+        state_dir = self.root / "state"
+        state_dir.mkdir(mode=0o700)
+        cache_path = state_dir / "tool-updates-cache.json"
+        cache = tools_registry.ToolUpdatesCache(
+            schema_version=1,
+            checked_at="2026-12-30T12:00:00Z",
+            cooldown_days=7,
+            tools={},
+        )
+        old_umask = os.umask(0o777)
+        try:
+            tools_registry.write_cache(cache_path, cache)
+        finally:
+            os.umask(old_umask)
+        self.assertEqual(stat.S_IMODE(cache_path.lstat().st_mode), 0o600)
+        lock_path = state_dir / ".tool-updates-cache.json.lock"
+        self.assertEqual(stat.S_IMODE(lock_path.lstat().st_mode), 0o600)
+
+
 if __name__ == "__main__":
     unittest.main()
