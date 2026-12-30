@@ -8,6 +8,7 @@ import stat
 import sys
 import tomllib
 import unicodedata
+from pathlib import Path
 
 from . import _cli, adapters, config, dlp_policy, store, store_migrate
 from . import project as project_module
@@ -251,7 +252,7 @@ def _load_dlp_policy_from_path(
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return None, None, True
-    suffix = os.path.splitext(path)[1].lower()
+    suffix = Path(path).suffix.lower()
     if suffix == ".json":
         try:
             doc = dlp_policy._load_json_strict(text)
