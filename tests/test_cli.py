@@ -151,14 +151,19 @@ class Packaging(unittest.TestCase):
         self.assertEqual(data["tool"]["ruff"]["target-version"], "py313")
         self.assertEqual(data["tool"]["mypy"]["python_version"], "3.13")
 
+    def _ci_matrix_values(self, ci_text, key):
+        matches = re.findall(rf"(?m)^[ \t]*{re.escape(key)}:\s*'([^']+)'", ci_text)
+        self.assertEqual(len(matches), 1, key)
+        return json.loads(matches[0])
+
     def test_ci_python_matrix_is_313_and_314(self):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        py_versions = re.search(r"python-versions:\s*'([^']+)'", ci)
-        pr_versions = re.search(r"pr-python-versions:\s*'([^']+)'", ci)
-        self.assertIsNotNone(py_versions)
-        self.assertIsNotNone(pr_versions)
-        self.assertEqual(json.loads(py_versions.group(1)), ["3.13", "3.14"])
-        self.assertEqual(json.loads(pr_versions.group(1)), ["3.13", "3.14"])
+        self.assertEqual(self._ci_matrix_values(ci, "python-versions"), ["3.13", "3.14"])
+        self.assertEqual(self._ci_matrix_values(ci, "pr-python-versions"), ["3.13", "3.14"])
+        stripped = re.sub(r"(?m)^[ \t]*python-versions:[^\n]*\n", "", ci)
+        self.assertNotEqual(stripped, ci)
+        with self.assertRaises(AssertionError):
+            self._ci_matrix_values(stripped, "python-versions")
 
     def test_no_runtime_dependencies_and_pinned_build_backend(self):
         self.assertRegex(self.text, r"(?m)^dependencies = \[\]$")
