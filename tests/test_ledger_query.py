@@ -276,6 +276,33 @@ class LedgerQueryTests(unittest.TestCase):
         self.assertEqual(res_doc["command"], "shit query")
         self.assertEqual(res_doc["rows"], [{"n": 3}])
 
+    def test_result_byte_cap_and_fetch_deadline_refuse_oversized_or_slow_results(self):
+        # R1-01: total result byte cap stops oversized result materialization
+        big_text = "x" * 1024
+        _write_jsonl(
+            self.state / "hooks" / "log.jsonl",
+            [
+                {
+                    "ts": "2026-12-30T10:00:00Z",
+                    "decision": "allow",
+                    "repo": big_text[:120],
+                    "session_id": big_text[:120],
+                }
+                for _ in range(30)
+            ],
+        )
+        bundle = observability.load_ledgers(self.state)
+        with self.assertRaises(query_spec.QueryRefusedError):
+            lq.execute_query(
+                bundle,
+                "SELECT repo, session_id, repo, session_id FROM hooks_log",
+                now=NOW,
+                max_result_bytes=512,
+            )
+
+        # R1-04 defense-in-depth on SQL cells
+        self.assertEqual(query_spec.sanitize_cell("ok\ud800bad"), "okbad")
+
 
 if __name__ == "__main__":
     unittest.main()

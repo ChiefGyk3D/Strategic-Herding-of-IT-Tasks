@@ -94,6 +94,7 @@ from shit.query_spec import (
     MAX_PROGRESS_TICKS,
     MAX_QUERY_ROWS,
     MAX_QUERY_TIMEOUT_S,
+    MAX_RESULT_BYTES,
     MAX_SQL_CHARS,
     PROGRESS_INTERVAL_OPS,
     QueryRefusedError,
@@ -497,6 +498,16 @@ def _apply_engine_limits(conn: sqlite3.Connection) -> None:
         conn.setlimit(code, cap)
 
 
+def _cell_byte_cost(value: Any) -> int:
+    if value is None:
+        return 4
+    if isinstance(value, bool):
+        return 5
+    if isinstance(value, (int, float)):
+        return len(str(value))
+    return len(str(value).encode("utf-8", errors="replace"))
+
+
 def execute_query(
     bundle: LedgerBundle,
     sql: str,
@@ -506,10 +517,13 @@ def execute_query(
     limit: int = DEFAULT_QUERY_LIMIT,
     timeout_s: float = DEFAULT_QUERY_TIMEOUT_S,
     max_populated_rows: int = MAX_POPULATED_ROWS,
+    max_result_bytes: int = MAX_RESULT_BYTES,
 ) -> QueryResult:
     """Execute one strictly read-only SQLite SELECT query over local JSONL ledgers in an ephemeral :memory: DB."""
     validated = validate_sql_text(sql)
     limit, timeout_s = validate_query_bounds(limit=limit, timeout_s=timeout_s)
+    if max_result_bytes <= 0:
+        raise QueryRefusedError("max_result_bytes must be positive")
     since_dt = parse_since(since, now) if since else None
 
     started = time.monotonic()
@@ -539,12 +553,39 @@ def execute_query(
             return 0
 
         conn.set_progress_handler(_progress, PROGRESS_INTERVAL_OPS)
+        rows_acc: list[tuple[Any, ...]] = []
+        truncated = False
         try:
             cursor = conn.execute(validated)
             if cursor.description is None:
                 raise QueryRefusedError("query returned no result columns")
             columns = disambiguate_columns([str(col[0]) for col in cursor.description])
-            fetched = cursor.fetchmany(limit + 1)
+            total_bytes = sum(
+                len(col.encode("utf-8", errors="replace")) for col in columns
+            )
+            if total_bytes > max_result_bytes:
+                raise QueryRefusedError(
+                    f"query result exceeded byte limit ({max_result_bytes} bytes)"
+                )
+            while True:
+                if time.monotonic() > deadline:
+                    raise QueryRefusedError(
+                        "query aborted: execution time limit exceeded"
+                    )
+                raw_row = cursor.fetchone()
+                if raw_row is None:
+                    break
+                if len(rows_acc) >= limit:
+                    truncated = True
+                    break
+                clean_row = tuple(sanitize_cell(cell) for cell in raw_row)
+                for cell in clean_row:
+                    total_bytes += _cell_byte_cost(cell) + 4
+                    if total_bytes > max_result_bytes:
+                        raise QueryRefusedError(
+                            f"query result exceeded byte limit ({max_result_bytes} bytes)"
+                        )
+                rows_acc.append(clean_row)
         except sqlite3.OperationalError as exc:
             msg = str(exc)
             if "interrupted" in msg.lower():
@@ -563,10 +604,7 @@ def execute_query(
                 f"query refused (single SELECT statement only): {exc}"
             ) from None
 
-        truncated = len(fetched) > limit
-        rows = tuple(
-            tuple(sanitize_cell(cell) for cell in row) for row in fetched[:limit]
-        )
+        rows = tuple(rows_acc)
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         return QueryResult(
             columns=columns,

@@ -306,6 +306,64 @@ class EvalDiffTests(unittest.TestCase):
         with self.assertRaises(eval_diff.EvalDiffError):
             eval_diff.write_text_private(Path("../escape.json"), "nope\n")
 
+    def test_huge_integer_metrics_never_raise_overflow(self):
+        # R1-03: 1,000-digit int metrics normalize cleanly to None without OverflowError
+        huge = 10**1000
+        runs = self.work / "huge.jsonl"
+        _write_runs(
+            runs,
+            [
+                {
+                    "fixture": "triage/h1",
+                    "task": "triage",
+                    "model": "m",
+                    "status": "ok",
+                    "passed": True,
+                    "recall": huge,
+                    "latency_s": huge,
+                    "call_seconds": huge,
+                    "cost_usd": huge,
+                }
+            ],
+        )
+        snap = eval_diff.load_snapshot(runs)
+        self.assertEqual(len(snap.cases), 1)
+        case = snap.cases[0]
+        self.assertIsNone(case.recall)
+        self.assertIsNone(case.latency_s)
+        self.assertIsNone(case.call_seconds)
+        self.assertIsNone(case.cost_usd)
+
+    def test_concurrent_mkdir_race_reopens_and_validates_directory(self):
+        # R1-05: FileExistsError on concurrent os.mkdir reopens and validates the dir
+        from unittest import mock
+
+        target = self.work / "raced_dir" / "out.json"
+        real_mkdir = os.mkdir
+
+        def racing_mkdir(part, mode=0o777, *, dir_fd=None):
+            real_mkdir(part, 0o700, dir_fd=dir_fd)
+            raise FileExistsError
+
+        with mock.patch.object(eval_diff.os, "mkdir", side_effect=racing_mkdir):
+            eval_diff.write_text_private(target, '{"ok":true}\n')
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"ok":true}\n')
+        self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+
+        # If the concurrent dir is group/world writable, check_ancestor_dir still refuses
+        unsafe_target = self.work / "raced_unsafe" / "out.json"
+
+        def unsafe_racing_mkdir(part, mode=0o777, *, dir_fd=None):
+            real_mkdir(part, 0o777, dir_fd=dir_fd)
+            os.chmod(self.work / "raced_unsafe", 0o777)
+            raise FileExistsError
+
+        with (
+            mock.patch.object(eval_diff.os, "mkdir", side_effect=unsafe_racing_mkdir),
+            self.assertRaises(eval_diff.EvalDiffError),
+        ):
+            eval_diff.write_text_private(unsafe_target, '{"ok":true}\n')
+
 
 if __name__ == "__main__":
     unittest.main()

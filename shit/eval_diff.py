@@ -142,10 +142,15 @@ class EvalSnapshot:
 
 
 def _finite_float(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    if isinstance(value, bool):
         return None
-    val = float(value)
-    return val if math.isfinite(val) else None
+    if isinstance(value, int):
+        if not -(10**15) <= value <= 10**15:
+            return None
+        return float(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    return None
 
 
 def _nonneg_int(value: Any) -> int | None:
@@ -431,12 +436,28 @@ def _open_or_create_private_dir(parent: Path) -> int:
     try:
         check_ancestor_dir(dfd)
         for part in parent.parts[1:]:
+            created_here = False
             try:
                 nxt = os.open(part, _DIR_FLAGS, dir_fd=dfd)
             except FileNotFoundError:
-                os.mkdir(part, 0o700, dir_fd=dfd)
-                nxt = os.open(part, _DIR_FLAGS, dir_fd=dfd)
-                os.fchmod(nxt, stat.S_IRWXU)
+                try:
+                    os.mkdir(part, 0o700, dir_fd=dfd)
+                    created_here = True
+                except FileExistsError:
+                    created_here = False
+                try:
+                    nxt = os.open(part, _DIR_FLAGS, dir_fd=dfd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise EvalDiffError(
+                            "refusing symlink or non-directory on output path",
+                            code=CONFINEMENT,
+                        ) from None
+                    raise EvalDiffError(
+                        "cannot open output directory", code=CONFINEMENT
+                    ) from None
+                if created_here:
+                    os.fchmod(nxt, stat.S_IRWXU)
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise EvalDiffError(

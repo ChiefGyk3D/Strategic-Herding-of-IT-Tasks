@@ -644,6 +644,66 @@ class AnomalyDigestTests(unittest.TestCase):
         _write_jsonl(p, [{"ts": "2026-12-30T11:00:00Z", "decision": "allow"}])
         self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o600)
 
+    def test_huge_integers_in_ts_and_seconds_never_raise_overflow(self):
+        # R1-02: 1,000-digit integer must never trigger OverflowError in float()/isfinite()
+        huge = 10**1000
+        self.assertIsNone(observability.parse_timestamp(huge))
+        self.assertIsNone(observability.safe_float(huge))
+        _write_jsonl(
+            self.state / "worker-runs.jsonl",
+            [
+                {
+                    "run": "r-huge",
+                    "status": "finished",
+                    "ts": huge,
+                    "seconds": huge,
+                    "exit": 0,
+                }
+            ],
+        )
+        bundle = observability.load_ledgers(self.state)
+        report = observability.build_trace(bundle, now=NOW)
+        self.assertEqual(report["summary"]["total_runs"], 1)
+
+    def test_lone_surrogates_rejected_in_json_and_stripped_in_clean_str(self):
+        # R1-04: escaped lone surrogates fail closed in parse_bounded_json and strip in clean_str
+        with self.assertRaises(ValueError):
+            observability.parse_bounded_json(b'{"msg":"\\ud800"}', 1024)
+        with self.assertRaises(ValueError):
+            observability.parse_bounded_json(b'{"\\udc00":"v"}', 1024)
+        cleaned = observability.clean_str("hello\ud800world\udfff!")
+        self.assertEqual(cleaned, "helloworld!")
+        cleaned.encode("utf-8")
+
+    def test_worker_run_started_before_window_finished_in_window_included(self):
+        # R1-06: run started 8 days ago and finished today with exit=1 stays inside --since 7d
+        _write_jsonl(
+            self.state / "worker-runs.jsonl",
+            [
+                {
+                    "run": "r-long",
+                    "status": "started",
+                    "ts": "2026-12-22T01:00:00Z",
+                    "issue": "org/repo#77",
+                },
+                {
+                    "run": "r-long",
+                    "status": "finished",
+                    "ts": "2026-12-30T11:00:00Z",
+                    "exit": 1,
+                    "attempt": 3,
+                },
+            ],
+        )
+        bundle = observability.load_ledgers(self.state)
+        trace_rep = observability.build_trace(bundle, now=NOW, since="7d")
+        self.assertEqual(trace_rep["summary"]["total_runs"], 1)
+        anom_rep = observability.detect_anomalies(bundle, now=NOW, since="7d")
+        self.assertEqual(anom_rep["counts"]["worker_runs"], 1)
+        self.assertIn(
+            "repeated_loop_retries", {a["kind"] for a in anom_rep["anomalies"]}
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

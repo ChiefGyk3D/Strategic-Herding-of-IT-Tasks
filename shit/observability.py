@@ -76,6 +76,7 @@ _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/#-]{0,127}$")
 _CTRL_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\u200b-\u200f\ufeff]"
 )
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[^\[\]]?"
 )
@@ -166,10 +167,11 @@ class LedgerBundle:
 
 
 def clean_str(value: Any, max_len: int = 256) -> str:
-    """Return a single-line safe string stripped of ANSI escapes, controls, and bidi overrides."""
+    """Return a single-line safe string stripped of ANSI escapes, controls, surrogates, and bidi overrides."""
     if not isinstance(value, str):
         return ""
     text = _ANSI_RE.sub("", value)
+    text = _SURROGATE_RE.sub("", text)
     text = _CTRL_RE.sub(" ", text).strip()
     if len(text) > max_len:
         return text[:max_len]
@@ -220,13 +222,30 @@ def _reject_nonfinite(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
+def _reject_surrogates(obj: Any) -> None:
+    """Iteratively reject lone surrogate code points in any parsed JSON key or string value."""
+    stack: list[Any] = [obj]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if _SURROGATE_RE.search(current):
+                raise ValueError("JSON contains lone surrogate code point")
+        elif isinstance(current, dict):
+            for key, val in current.items():
+                if isinstance(key, str) and _SURROGATE_RE.search(key):
+                    raise ValueError("JSON contains lone surrogate code point")
+                stack.append(val)
+        elif isinstance(current, list):
+            stack.extend(current)
+
+
 def parse_bounded_json(
     raw: bytes | str,
     max_bytes: int,
     *,
     max_depth: int = MAX_JSON_DEPTH,
 ) -> Any:
-    """Strictly parse bounded UTF-8 JSON: size cap, depth cap, no duplicate keys, no NaN/Inf."""
+    """Strictly parse bounded UTF-8 JSON: size cap, depth cap, no duplicate keys, no surrogates, no NaN/Inf."""
     if isinstance(raw, bytes):
         if len(raw) > max_bytes:
             raise ValueError("JSON input exceeds byte limit")
@@ -237,15 +256,19 @@ def parse_bounded_json(
         text = raw
     else:
         raise TypeError("JSON input must be bytes or str")
+    if _SURROGATE_RE.search(text):
+        raise ValueError("JSON contains lone surrogate code point")
     _check_json_depth(text, max_depth=max_depth)
     try:
-        return json.loads(
+        parsed = json.loads(
             text,
             object_pairs_hook=_unique_object_pairs,
             parse_constant=_reject_nonfinite,
         )
     except RecursionError:
         raise ValueError("JSON nesting depth exceeds limit") from None
+    _reject_surrogates(parsed)
+    return parsed
 
 
 # -- Uniform --json contract ---------------------------------------------------------------------
@@ -693,10 +716,14 @@ def parse_timestamp(value: Any) -> dt.datetime | None:
     """Parse ISO-8601 date/datetime strings or finite Unix epoch numbers into UTC."""
     if isinstance(value, bool):
         return None
-    if isinstance(value, int | float):
-        if not math.isfinite(value) or not 0 <= float(value) <= 253402300799:
+    if isinstance(value, int):
+        if not 0 <= value <= 253402300799:
             return None
         return dt.datetime.fromtimestamp(float(value), tz=dt.UTC)
+    if isinstance(value, float):
+        if not math.isfinite(value) or not 0.0 <= value <= 253402300799.0:
+            return None
+        return dt.datetime.fromtimestamp(value, tz=dt.UTC)
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -766,12 +793,17 @@ def safe_int(value: Any) -> int | None:
 
 
 def safe_float(value: Any) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    if isinstance(value, bool):
         return None
-    result = float(value)
-    if not math.isfinite(result) or not 0.0 <= result <= 1e12:
-        return None
-    return round(result, 3)
+    if isinstance(value, int):
+        if not 0 <= value <= 10**12:
+            return None
+        return round(float(value), 3)
+    if isinstance(value, float):
+        if not math.isfinite(value) or not 0.0 <= value <= 1e12:
+            return None
+        return round(value, 3)
+    return None
 
 
 def safe_rules(value: Any) -> tuple[str, ...]:
@@ -794,6 +826,7 @@ class TraceNode:
     source: str
     label: str
     ts: str = ""
+    ts_end: str = ""
     session_id: str = ""
     run_id: str = ""
     parent_run_id: str = ""
@@ -829,6 +862,7 @@ class TraceNode:
                     "source": current.source,
                     "label": current.label,
                     "ts": current.ts,
+                    "ts_end": current.ts_end,
                     "session_id": current.session_id,
                     "run_id": current.run_id,
                     "parent_run_id": current.parent_run_id,
@@ -948,6 +982,7 @@ def _coalesce_worker_runs(bundle: LedgerBundle) -> list[TraceNode]:
                 source=rec["source"],
                 label=f"{who} {what}{model_tag} ({rec['run_id']})",
                 ts=format_ts(stamp),
+                ts_end=format_ts(rec["ts_end"]),
                 session_id=rec["session_id"],
                 run_id=rec["run_id"],
                 parent_run_id=rec["parent_run_id"],
@@ -1117,6 +1152,15 @@ def _cap_forest_depth(
     return capped_roots, depth_capped
 
 
+def _node_latest_ts(node: TraceNode) -> dt.datetime | None:
+    """Return the latest valid timestamp on `node` across `ts` and `ts_end`."""
+    start_dt = parse_timestamp(node.ts)
+    end_dt = parse_timestamp(node.ts_end)
+    if start_dt is not None and end_dt is not None:
+        return max(start_dt, end_dt)
+    return end_dt or start_dt
+
+
 def build_trace(
     bundle: LedgerBundle,
     *,
@@ -1144,7 +1188,7 @@ def build_trace(
 
     windowed: list[TraceNode] = []
     for node in all_nodes:
-        node_dt = parse_timestamp(node.ts)
+        node_dt = _node_latest_ts(node)
         if since_dt is not None and (node_dt is None or node_dt < since_dt):
             continue
         windowed.append(node)
@@ -1785,7 +1829,7 @@ def detect_anomalies(
     task_max_attempt: dict[str, int] = {}
     worker_runs_in_window = 0
     for node in run_nodes:
-        ts = parse_timestamp(node.ts)
+        ts = _node_latest_ts(node)
         if ts is None or ts < since_dt:
             continue
         worker_runs_in_window += 1

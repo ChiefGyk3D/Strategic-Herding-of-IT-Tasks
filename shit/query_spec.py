@@ -25,6 +25,7 @@ MAX_QUERY_TIMEOUT_S = 10.0
 PROGRESS_INTERVAL_OPS = 1000
 MAX_PROGRESS_TICKS = 500
 MAX_CELL_BYTES = 65_536
+MAX_RESULT_BYTES = 4 * 1024 * 1024
 MAX_POPULATED_ROWS = 200_000
 
 ALLOWED_TABLES: frozenset[str] = frozenset(
@@ -190,6 +191,7 @@ TABLE_SCHEMAS: Mapping[str, tuple[tuple[str, str], ...]] = {
 }
 
 _BAD_SQL_CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _LEADING_SELECT_RE = re.compile(r"^\s*(?:SELECT|WITH)\b", re.IGNORECASE)
 _RECURSIVE_CTE_RE = re.compile(r"^\s*WITH\s+RECURSIVE\b", re.IGNORECASE)
 
@@ -269,14 +271,14 @@ def validate_query_bounds(
 
 
 def sanitize_cell(value: Any) -> Any:
-    """Normalize SQL cell values for safe JSON and text output (non-finite floats -> None)."""
+    """Normalize SQL cell values for safe JSON and text output (non-finite floats -> None, no surrogates)."""
     if value is None or isinstance(value, (int, bool)):
         return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, bytes):
         return value[:MAX_CELL_BYTES].decode("utf-8", errors="replace")
-    return str(value)[:MAX_CELL_BYTES]
+    return _SURROGATE_RE.sub("", str(value)[:MAX_CELL_BYTES])
 
 
 def disambiguate_columns(raw_cols: Sequence[str]) -> tuple[str, ...]:
