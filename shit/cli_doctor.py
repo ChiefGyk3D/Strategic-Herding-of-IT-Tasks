@@ -1,5 +1,6 @@
 """Read-only local installation diagnostics."""
 
+import argparse
 import os
 import re
 import shutil
@@ -7,10 +8,12 @@ import stat
 import sys
 import tomllib
 import unicodedata
+from pathlib import Path
 
-from . import adapters, store, store_migrate
+from . import _cli, adapters, config, dlp_policy, store, store_migrate
 from . import project as project_module
-from .errors import FAILED_CLOSED, USAGE
+from ._text import check_text
+from .errors import FAILED_CLOSED, USAGE, ContractError, ShitError
 from .privacy import repo_root_identity
 from .project import Project
 
@@ -127,12 +130,238 @@ def _configured_adapters(root, identity):
     return names
 
 
+def _parse_expected_classes(
+    items: list[str],
+) -> tuple[dict[str, str] | None, bool]:
+    """Parse repeatable `OWNER/REPO=CLASS` CLI entries offline; returns (mapping, invalid)."""
+    if not items:
+        return None, False
+    out: dict[str, str] = {}
+    seen: set[str] = set()
+    for raw in items:
+        if type(raw) is not str or "=" not in raw:
+            return None, True
+        repo_name, _, cls_name = raw.partition("=")
+        repo_name = repo_name.strip()
+        cls_name = cls_name.strip()
+        key = repo_name.lower()
+        if (
+            not repo_name
+            or not dlp_policy._REPO_SLUG.fullmatch(repo_name)
+            or cls_name not in dlp_policy.DATA_CLASSES
+            or key in seen
+        ):
+            return None, True
+        seen.add(key)
+        out[repo_name] = cls_name
+    return out, False
+
+
+def _load_dlp_policy_from_repo(
+    root, identity
+) -> tuple[dlp_policy.DlpPolicy | None, str | None, bool, bool]:
+    """Read optional `[dlp]` and `[tracker]` sections from `<repo>/config.toml` offline.
+
+    Returns `(policy, tracker_repo, present, invalid)`.
+    `present` is True when `[dlp]` or `[tracker]` exists in `config.toml`.
+    """
+    if root is None:
+        return None, None, False, False
+    fd = project_module.open_root(root, identity)
+    try:
+        try:
+            config_fd = os.open(
+                "config.toml",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=fd,
+            )
+        except FileNotFoundError:
+            return None, None, False, False
+        try:
+            info = os.fstat(config_fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_size > config.MAX_BYTES
+            ):
+                return None, None, True, True
+            chunks: list[bytes] = []
+            total = 0
+            limit = config.MAX_BYTES + 1
+            while total < limit:
+                chunk = os.read(config_fd, limit - total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            data = b"".join(chunks)
+            if len(data) > config.MAX_BYTES:
+                return None, None, True, True
+        finally:
+            os.close(config_fd)
+    finally:
+        os.close(fd)
+    if b"\x00" in data:
+        return None, None, True, True
+    try:
+        text = data.decode("utf-8")
+        check_text(text)
+        raw = tomllib.loads(text)
+    except (UnicodeError, ContractError, tomllib.TOMLDecodeError):
+        return None, None, True, True
+    if not isinstance(raw, dict):
+        return None, None, True, True
+    has_dlp = "dlp" in raw
+    has_tracker = "tracker" in raw
+    if not has_dlp and not has_tracker:
+        return None, None, False, False
+    tracker_repo: str | None = None
+    if has_tracker:
+        tracker = raw.get("tracker")
+        if (
+            not isinstance(tracker, dict)
+            or not set(tracker) <= {"repository", "host"}
+            or not isinstance(tracker.get("repository"), str)
+        ):
+            return None, None, True, True
+        if "host" in tracker:
+            try:
+                config.check_host(tracker["host"])
+            except ContractError:
+                return None, None, True, True
+        repo_val = tracker["repository"]
+        if not dlp_policy._REPO_SLUG.fullmatch(repo_val):
+            return None, None, True, True
+        tracker_repo = repo_val
+    known_nodes: frozenset[str] | None = None
+    local_cfg = raw.get("local_model")
+    if isinstance(local_cfg, dict) and isinstance(local_cfg.get("nodes"), list):
+        node_ids = [
+            node["id"]
+            for node in local_cfg["nodes"]
+            if isinstance(node, dict) and isinstance(node.get("id"), str)
+        ]
+        if node_ids:
+            known_nodes = frozenset(node_ids)
+    try:
+        policy = dlp_policy.validate_policy(
+            raw.get("dlp"), known_local_nodes=known_nodes
+        )
+    except ContractError:
+        return None, tracker_repo, True, True
+    return policy, tracker_repo, True, False
+
+
+def _load_dlp_policy_from_path(
+    path: str,
+) -> tuple[dlp_policy.DlpPolicy | None, str | None, bool]:
+    """Read and validate an explicit `--config FILE` once (full config.toml or standalone DLP file).
+
+    Opens the file a single time with `O_NOFOLLOW | O_NONBLOCK` (no double-open TOCTOU).
+    Returns `(policy, tracker_repo, invalid)`.
+    """
+    try:
+        data = dlp_policy._open_regular_bounded(
+            path, dlp_policy.MAX_STANDALONE_CONFIG_BYTES
+        )
+    except ShitError:
+        return None, None, True
+    if b"\x00" in data:
+        return None, None, True
+    try:
+        text = data.decode("utf-8")
+        check_text(text)
+    except (UnicodeDecodeError, ContractError):
+        return None, None, True
+    suffix = Path(path).suffix.lower()
+    if suffix == ".json":
+        try:
+            doc = dlp_policy._load_json_strict(text)
+        except (ContractError, ShitError):
+            return None, None, True
+    elif suffix in (".toml", ""):
+        try:
+            doc = tomllib.loads(text)
+        except tomllib.TOMLDecodeError:
+            return None, None, True
+    else:
+        return None, None, True
+    if type(doc) is not dict:
+        return None, None, True
+
+    standalone_keys = {"schema_version", "dlp", "tracker"}
+    if set(doc) <= standalone_keys:
+        if "schema_version" in doc and (
+            type(doc["schema_version"]) is not int or doc["schema_version"] != 1
+        ):
+            return None, None, True
+        tracker_repo: str | None = None
+        if "tracker" in doc:
+            tracker = doc["tracker"]
+            if (
+                type(tracker) is not dict
+                or set(tracker) != {"repository"}
+                or type(tracker.get("repository")) is not str
+                or not dlp_policy._REPO_SLUG.fullmatch(tracker["repository"])
+            ):
+                return None, None, True
+            tracker_repo = tracker["repository"]
+        try:
+            policy = dlp_policy.validate_policy(doc.get("dlp"))
+        except ContractError:
+            return None, tracker_repo, True
+        return policy, tracker_repo, False
+
+    if suffix == ".json" or len(data) > config.MAX_BYTES:
+        return None, None, True
+    try:
+        parsed = config.parse(text)
+    except (ContractError, ShitError):
+        return None, None, True
+    tracker_repo = parsed.get("tracker", {}).get("repository")
+    try:
+        policy = dlp_policy.policy_from_dict(parsed.get("dlp"))
+    except ContractError:
+        return None, tracker_repo, True
+    return policy, tracker_repo, False
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = _cli.SafeParser(prog="shit doctor", add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--strict-data-class", action="store_true")
+    parser.add_argument(
+        "--expect-data-class",
+        action="append",
+        default=[],
+        metavar="OWNER/REPO=CLASS",
+    )
+    parser.add_argument("--config", default=None, metavar="FILE")
+    return parser
+
+
 def main(argv=None):
-    args = list(sys.argv[1:] if argv is None else argv)
-    if args in (["--help"], ["-h"]):
-        print("usage: shit doctor")
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if raw_args in (["--help"], ["-h"]):
+        print(
+            "usage: shit doctor [--strict-data-class] [--expect-data-class OWNER/REPO=CLASS] [--config FILE]"
+        )
         return 0
-    if args:
+    parser = _build_parser()
+    try:
+        parsed_args = parser.parse_args(raw_args)
+    except (SystemExit, ShitError):
+        print("shit: usage error", file=sys.stderr)
+        return USAGE
+    if parsed_args.help:
+        print(
+            "usage: shit doctor [--strict-data-class] [--expect-data-class OWNER/REPO=CLASS] [--config FILE]"
+        )
+        return 0
+    expected_classes, expected_invalid = _parse_expected_classes(
+        list(parsed_args.expect_data_class)
+    )
+    if expected_invalid:
         print("shit: usage error", file=sys.stderr)
         return USAGE
     ok = sys.version_info >= store.MIN_PYTHON
@@ -233,5 +462,51 @@ def main(argv=None):
                 )
     except Exception:  # noqa: BLE001  # fixed diagnostic only
         print("adapters: configuration unreadable or invalid")
+        ok = False
+    strict_data_class = bool(parsed_args.strict_data_class)
+    explicit_config = parsed_args.config
+    dlp_checked = (
+        strict_data_class or bool(expected_classes) or explicit_config is not None
+    )
+    if explicit_config is not None:
+        dlp_cfg, tracker_repo, dlp_invalid = _load_dlp_policy_from_path(explicit_config)
+        dlp_present = True
+    else:
+        try:
+            dlp_cfg, tracker_repo, dlp_present, dlp_invalid = (
+                _load_dlp_policy_from_repo(root, identity)
+            )
+        except Exception:  # noqa: BLE001  # fixed diagnostic only
+            dlp_cfg, tracker_repo, dlp_present, dlp_invalid = None, None, True, True
+    if dlp_invalid:
+        print("FAIL: data_class drift: dlp configuration unreadable or invalid")
+        ok = False
+    elif dlp_cfg is not None and (dlp_present or dlp_checked):
+        try:
+            findings = dlp_policy.check_data_class_drift(
+                dlp_cfg,
+                tracker_repo=tracker_repo,
+                expected_classes=expected_classes,
+            )
+        except ContractError:
+            print("FAIL: data_class drift: invalid expected data_class specification")
+            ok = False
+        else:
+            if findings:
+                for item in findings:
+                    print(
+                        f"WARN: data_class drift: {_escape_repo_text(item.repo)}: {_escape_repo_text(item.message)}"
+                    )
+                if strict_data_class:
+                    print(
+                        f"FAIL: data_class drift: {len(findings)} repository classification issue(s) found"
+                    )
+                    ok = False
+            else:
+                print("dlp data_class drift: ok")
+    elif dlp_checked:
+        print(
+            "FAIL: data_class drift: configuration missing (cannot verify data_class)"
+        )
         ok = False
     return 0 if ok else FAILED_CLOSED
