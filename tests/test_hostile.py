@@ -1339,6 +1339,8 @@ class NetworkDenial(unittest.TestCase):
             "clone_guard_run.py": "checks Git configuration and runs the configured pre-clone scanner",
             "podman_run.py": "runs a Tier-2 worker inside a verified rootless Podman container",
             "key_ux_run.py": "signs and verifies approval receipts with ssh-keygen",
+            "revert_proof_run.py": "runs isolated revert-proof verification in a detached throwaway worktree",
+            "merge_queue_run.py": "runs sequential head-pinned multi-PR merge-queue verification via gh",
         }
         for path in sorted((ROOT / "scripts").glob("*.py")):
             if process_launch_uses(path.read_text()):

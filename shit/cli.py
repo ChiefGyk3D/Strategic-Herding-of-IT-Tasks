@@ -23,8 +23,10 @@ from . import (
     cli_dispatch_check,
     cli_doctor,
     cli_mem,
+    cli_merge_queue,
     cli_pool_guard,
     cli_queue,
+    cli_revert_proof,
     cli_store,
     cli_system_policy,
     cli_tasks,
@@ -76,6 +78,8 @@ ROUTES = {
     "privacy-scan": (privacy, False),
     "prune": (prune, False),
     "threads": (threads, True),
+    "revert-proof": (cli_revert_proof, False),
+    "merge-queue": (cli_merge_queue, False),
     "yardstick": (yardstick, False),
     "assets": (assets, True),
 }
@@ -112,6 +116,8 @@ SUMMARY = {
     "privacy-scan": "scan the working tree for secrets and private terms",
     "prune": "preview the project store, or save and delete it",
     "threads": "print the request plan for pull request review threads",
+    "revert-proof": "print the plan for isolated revert-proof test verification",
+    "merge-queue": "print the plan for sequential head-pinned pull request merge verification",
     "yardstick": "print measured counts and labeled estimates for the project",
     "assets": "list or copy the packaged role, pack, prompt and template files",
 }

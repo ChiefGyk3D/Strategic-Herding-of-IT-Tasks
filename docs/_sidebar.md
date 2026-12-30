@@ -34,6 +34,8 @@
 - [Audit chain](audit-chain.md)
 - [Idle policy](idle-policy.md)
 - [Review threads](threads.md)
+- [Revert proof](revert-proof.md)
+- [Merge queue](merge-queue.md)
 - [Yardstick](yardstick.md)
 - [Configuration](config.md)
 - [System policy](system-policy.md)
