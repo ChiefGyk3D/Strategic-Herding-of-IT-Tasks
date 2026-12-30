@@ -31,6 +31,7 @@ def tearDownModule():
 
 def _write_runs(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
     path.write_text(
         "\n".join(json.dumps(r, ensure_ascii=True) for r in rows) + "\n",
         encoding="utf-8",

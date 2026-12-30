@@ -46,6 +46,7 @@ def tearDownModule():
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
     path.write_text(
         "\n".join(json.dumps(r, ensure_ascii=True) for r in rows) + "\n",
         encoding="utf-8",
@@ -105,6 +106,8 @@ class LedgerQueryTests(unittest.TestCase):
         )
         ctx_dir = self.state / "hooks" / "contextrot"
         ctx_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(ctx_dir.parent, 0o700)
+        os.chmod(ctx_dir, 0o700)
         stale_ts = int((NOW - dt.timedelta(days=10)).timestamp())
         fresh_ts = int((NOW - dt.timedelta(hours=1)).timestamp())
         (ctx_dir / "old.json").write_text(

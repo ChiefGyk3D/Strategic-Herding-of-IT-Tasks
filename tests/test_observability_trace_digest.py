@@ -31,6 +31,7 @@ def tearDownModule():
 
 def _write_jsonl(path: Path, rows: list[dict | str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
     lines = [
         row if isinstance(row, str) else json.dumps(row, ensure_ascii=True)
         for row in rows
@@ -352,9 +353,9 @@ class TraceTests(unittest.TestCase):
 
         # Group-writable ancestor directory refused
         grp_dir = Path(self._tmp.name).resolve() / "grp_state"
-        grp_dir.mkdir(mode=0o770)
-        os.chmod(grp_dir, 0o770)
+        grp_dir.mkdir(mode=0o700)
         _write_jsonl(grp_dir / "worker-runs.jsonl", [{"ts": "2026-12-30T10:00:00Z"}])
+        os.chmod(grp_dir, 0o770)
         with self.assertRaises(observability.UnsafeLedgerError):
             observability.load_ledgers(grp_dir)
 
@@ -498,6 +499,8 @@ class AnomalyDigestTests(unittest.TestCase):
         # Contextrot: 1 stale (outside 24h) and 1 recent (inside 24h)
         ctx_dir = self.state / "hooks" / "contextrot"
         ctx_dir.mkdir(parents=True, mode=0o700)
+        os.chmod(ctx_dir.parent, 0o700)
+        os.chmod(ctx_dir, 0o700)
         stale_ts = int((NOW - dt.timedelta(days=10)).timestamp())
         fresh_ts = int((NOW - dt.timedelta(hours=2)).timestamp())
         (ctx_dir / "old.json").write_text(
