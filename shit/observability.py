@@ -10,14 +10,11 @@ from __future__ import annotations
 
 import datetime as dt
 import errno
-import grp
 import json
 import math
 import os
-import pwd
 import re
 import stat
-import sys
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -289,25 +286,8 @@ def format_json_payload(
 # -- Safe local ledger reads (O_NOFOLLOW + O_NONBLOCK + fstat) -----------------------------------
 
 
-def _private_group(gid: int) -> bool:
-    """True on Linux when `gid` is strictly this user's private primary group."""
-    if not sys.platform.startswith("linux"):
-        return False
-    try:
-        user = pwd.getpwuid(os.geteuid())
-        group = grp.getgrgid(gid)
-    except KeyError:
-        return False
-    return (
-        user.pw_gid == gid
-        and group.gr_name == user.pw_name
-        and not (set(group.gr_mem) - {user.pw_name})
-        and all(p.pw_uid == user.pw_uid or p.pw_gid != gid for p in pwd.getpwall())
-    )
-
-
 def check_ancestor_dir(dir_fd: int) -> None:
-    """Verify an open directory descriptor is owned by user/root and not untrusted group/world writable."""
+    """Verify an open directory descriptor is owned by user/root and not group/world writable."""
     info = os.fstat(dir_fd)
     if not stat.S_ISDIR(info.st_mode):
         raise UnsafeLedgerError("ledger ancestor is not a directory")
@@ -318,15 +298,9 @@ def check_ancestor_dir(dir_fd: int) -> None:
         )
     sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
     if info.st_mode & _GROUP_OR_OTHER_WRITE and not sticky_root:
-        private_grp = (
-            not (info.st_mode & stat.S_IWOTH)
-            and info.st_uid == uid
-            and _private_group(info.st_gid)
+        raise UnsafeLedgerError(
+            "ledger ancestor directory is writable by group or others"
         )
-        if not private_grp:
-            raise UnsafeLedgerError(
-                "ledger ancestor directory is writable by group or others"
-            )
 
 
 def _open_dir_chain(target_dir: Path, *, allow_missing: bool) -> int | None:

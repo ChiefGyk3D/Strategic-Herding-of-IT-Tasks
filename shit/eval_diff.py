@@ -299,7 +299,7 @@ def _parse_snapshot_json(
 
 def load_snapshot(path: Path, *, model_filter: str = "") -> EvalSnapshot:
     """Load an immutable `shit-eval-snapshot-1` JSON file or a runs JSONL file safely."""
-    if ".." in path.parts:
+    if ".." in path.parts or path.name in ("", ".", ".."):
         raise EvalDiffError(
             "snapshot path must not contain parent traversal", code=CONFINEMENT
         )
@@ -465,7 +465,7 @@ def write_text_private(path: Path, text: str, *, overwrite: bool = False) -> Non
     When `overwrite` is False (default), installation uses no-clobber `os.link` so existing files
     are never replaced.
     """
-    if ".." in path.parts or not path.name:
+    if ".." in path.parts or path.name in ("", ".", ".."):
         raise EvalDiffError(
             "output path must not contain parent traversal", code=CONFINEMENT
         )

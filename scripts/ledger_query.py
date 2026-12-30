@@ -33,12 +33,43 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+
+def _sanitize_sys_path(repo_root: Path) -> None:
+    """Put verified repository root first and drop untrusted cwd/site-packages entries when run as CLI."""
+    real_root = str(repo_root.resolve())
+    stdlib_prefixes = tuple(
+        os.path.realpath(p)
+        for p in (sys.base_prefix, sys.base_exec_prefix)
+        if isinstance(p, str) and p
+    )
+    banned_segments = {
+        "site-packages",
+        "dist-packages",
+        "vendor-packages",
+        "local-packages",
+    }
+    cleaned = [real_root]
+    for entry in sys.path:
+        if not entry:
+            continue
+        real = os.path.realpath(entry)
+        if real == real_root or real in cleaned:
+            continue
+        if any(seg in banned_segments for seg in Path(real).parts):
+            continue
+        if any(real == p or real.startswith(p + os.sep) for p in stdlib_prefixes):
+            cleaned.append(real)
+    sys.path[:] = cleaned
+
+
 ROOT = Path(__file__).resolve().parents[1]
-if str(ROOT) not in sys.path:
+if __name__ == "__main__":
+    _sanitize_sys_path(ROOT)
+elif str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from shit import _cli
-from shit.errors import OK, ShitError
+from shit.errors import OK
 from shit.observability import (
     LedgerBundle,
     clean_str,
@@ -450,22 +481,20 @@ def _readonly_authorizer(
 
 def _apply_engine_limits(conn: sqlite3.Connection) -> None:
     limits = (
-        ("SQLITE_LIMIT_ATTACHED", 0),
-        ("SQLITE_LIMIT_COLUMN", 64),
-        ("SQLITE_LIMIT_COMPOUND_SELECT", 8),
-        ("SQLITE_LIMIT_EXPR_DEPTH", 32),
-        ("SQLITE_LIMIT_FUNCTION_ARG", 16),
-        ("SQLITE_LIMIT_LENGTH", MAX_CELL_BYTES),
-        ("SQLITE_LIMIT_LIKE_PATTERN_LENGTH", 128),
-        ("SQLITE_LIMIT_SQL_LENGTH", MAX_SQL_CHARS),
-        ("SQLITE_LIMIT_TRIGGER_DEPTH", 0),
-        ("SQLITE_LIMIT_VARIABLE_NUMBER", 64),
-        ("SQLITE_LIMIT_WORKER_THREADS", 0),
+        (sqlite3.SQLITE_LIMIT_ATTACHED, 0),
+        (sqlite3.SQLITE_LIMIT_COLUMN, 64),
+        (sqlite3.SQLITE_LIMIT_COMPOUND_SELECT, 8),
+        (sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 32),
+        (sqlite3.SQLITE_LIMIT_FUNCTION_ARG, 16),
+        (sqlite3.SQLITE_LIMIT_LENGTH, MAX_CELL_BYTES),
+        (sqlite3.SQLITE_LIMIT_LIKE_PATTERN_LENGTH, 128),
+        (sqlite3.SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_CHARS),
+        (sqlite3.SQLITE_LIMIT_TRIGGER_DEPTH, 0),
+        (sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 64),
+        (sqlite3.SQLITE_LIMIT_WORKER_THREADS, 0),
     )
-    for attr, cap in limits:
-        code = getattr(sqlite3, attr, None)
-        if isinstance(code, int):
-            conn.setlimit(code, cap)
+    for code, cap in limits:
+        conn.setlimit(code, cap)
 
 
 def execute_query(
@@ -661,12 +690,13 @@ def main(
         return OK
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else OK
-    except ShitError as exc:
+    except _cli.EXPECTED as exc:
+        code = _cli.error_code(exc)
         print(
-            f"shit: {_cli.ALL_MESSAGES.get(exc.code, _cli.ALL_MESSAGES[1])} (exit {exc.code})",
+            f"shit: {_cli.ALL_MESSAGES.get(code, _cli.ALL_MESSAGES[1])} (exit {code})",
             file=err,
         )
-        return exc.code
+        return code
 
 
 if __name__ == "__main__":

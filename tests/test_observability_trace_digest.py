@@ -350,6 +350,14 @@ class TraceTests(unittest.TestCase):
         with self.assertRaises(observability.OversizedLedgerError):
             observability.load_ledgers(self.state, max_file_bytes=4)
 
+        # Group-writable ancestor directory refused
+        grp_dir = Path(self._tmp.name).resolve() / "grp_state"
+        grp_dir.mkdir(mode=0o770)
+        os.chmod(grp_dir, 0o770)
+        _write_jsonl(grp_dir / "worker-runs.jsonl", [{"ts": "2026-12-30T10:00:00Z"}])
+        with self.assertRaises(observability.UnsafeLedgerError):
+            observability.load_ledgers(grp_dir)
+
         # Parent traversal in --state-dir
         with self.assertRaises(observability.UnsafeLedgerError):
             observability.resolve_state_dir({}, "../escape")
