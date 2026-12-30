@@ -294,8 +294,18 @@ class DlpPolicy:
         """True iff `provider` is permitted for `data_class`. Fails closed on unknown/unclassified."""
         if type(provider) is not str or not _PROVIDER_SLUG.fullmatch(provider):
             return False
-        if unclassified or data_class not in CLASS_RANK:
-            return provider in self.local_providers
+        if data_class not in CLASS_RANK:
+            return (
+                provider in self.local_providers
+                and provider in self.allowed_providers("sensitive")
+            )
+        if unclassified:
+            if provider not in self.local_providers:
+                return False
+            allowed = self.allowed_providers(data_class)
+            if allowed != (PROVIDER_WILDCARD,):
+                return provider in allowed
+            return True
         if data_class == "sensitive":
             return (
                 provider in self.local_providers
@@ -924,13 +934,15 @@ def _open_regular_bounded(
                     raise ShitError(
                         CONFINEMENT, "dlp: trusted base path must not contain '..'"
                     )
+                abs_base = Path(raw_base).absolute()
+                abs_path = Path(raw_path).absolute()
                 try:
-                    rel_parts = Path(raw_path).relative_to(Path(raw_base)).parts
+                    rel_parts = abs_path.relative_to(abs_base).parts
                 except ValueError:
                     raise ShitError(
                         CONFINEMENT, "dlp: policy path escapes trusted base"
                     ) from None
-                dfd = open_dir_nofollow(raw_base)
+                dfd = open_dir_nofollow(abs_base)
                 if dfd is None:
                     raise ShitError(
                         CONFINEMENT, "dlp: trusted base failed O_NOFOLLOW confinement"

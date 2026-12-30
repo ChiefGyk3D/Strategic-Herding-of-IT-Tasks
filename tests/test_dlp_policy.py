@@ -1319,6 +1319,41 @@ class CopilotReviewRegressionTests(unittest.TestCase):
             payload = json.loads(out)
             self.assertEqual(payload["target_path_sha256"], {"src/ok.py": expected_sha})
 
+    def test_r3_1_unclassified_honors_narrowed_sensitive_local_allowlist(self):
+        policy = dlp_policy.validate_policy(
+            {
+                "default_data_class": "sensitive",
+                "local_providers": ["local", "on-prem-gpu"],
+                "providers": {"sensitive": ["on-prem-gpu"]},
+            }
+        )
+        self.assertFalse(
+            policy.provider_allowed("sensitive", "local", unclassified=True)
+        )
+        self.assertTrue(
+            policy.provider_allowed("sensitive", "on-prem-gpu", unclassified=True)
+        )
+        dec_blocked = dlp_policy.evaluate_dlp(policy, "local", "hello")
+        self.assertFalse(dec_blocked.allowed)
+        self.assertTrue(dec_blocked.unclassified)
+        dec_ok = dlp_policy.evaluate_dlp(policy, "on-prem-gpu", "hello")
+        self.assertTrue(dec_ok.allowed)
+
+    def test_r3_2_read_policy_file_accepts_absolute_path_with_relative_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            policy_path = real_dir / "dlp.toml"
+            policy_path.write_text('[dlp]\ndata_class = "public"\n', encoding="utf-8")
+            old_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                policy, _ = dlp_policy.read_policy_file(str(policy_path), base="real")
+                self.assertEqual(policy.data_class, "public")
+            finally:
+                os.chdir(old_cwd)
+
 
 if __name__ == "__main__":
     unittest.main()
