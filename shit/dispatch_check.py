@@ -19,9 +19,12 @@ import os
 import re
 import stat
 import unicodedata
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
-from . import adapters, backend, brief, config, privacy, records, routing
+from . import adapters, backend, brief, config, dlp_policy, privacy, records, routing
 from ._text import check_text, decode, strip_html_comments
 from .errors import PRECONDITION, ContractError, ShitError
 
@@ -60,6 +63,8 @@ class Result:
     allowed: bool
     reasons: tuple[str, ...]
     brief_sha256: str = ""
+    warnings: tuple[str, ...] = ()
+    effective_data_class: str = ""
 
 
 class FileCheckError(Exception):
@@ -664,6 +669,11 @@ def check_brief(
     issue_lookup=None,
     privacy_terms: tuple[str, ...] = (),
     capability_overrides: dict | None = None,
+    data_class: str | None = None,
+    target_paths: Sequence[object] = (),
+    repo_root: Path | None = None,
+    repo: str | None = None,
+    classifier_probes: Mapping[str, Any] | None = None,
 ) -> Result:
     """Run dispatch policy checks over `text`. Never raises: any error fails closed as deny."""
     try:
@@ -679,12 +689,33 @@ def check_brief(
         except ContractError as exc:
             return Result(False, (sanitize_reason(str(exc)),))
 
+        has_target_paths = isinstance(target_paths, (str, bytes, bytearray)) or bool(
+            target_paths
+        )
+        dlp_active = (
+            "dlp" in resolved_settings
+            or data_class is not None
+            or repo is not None
+            or has_target_paths
+        )
+        dlp_cfg: dlp_policy.DlpPolicy | None = None
+        if dlp_active:
+            try:
+                dlp_cfg = dlp_policy.policy_from_dict(resolved_settings.get("dlp"))
+            except ContractError as exc:
+                return Result(False, (sanitize_reason(str(exc)),))
+
         routing_cfg = resolved_settings.get("routing")
         cyber_model = None
         if type(routing_cfg) is dict and type(routing_cfg.get("cyber_model")) is str:
             cyber_model = routing_cfg["cyber_model"]
 
-        reasons: list[str] = []
+        rule_ids: list[str] = []
+        rule_reasons: list[str] = []
+
+        def _add(rule_id: str, reason: str) -> None:
+            rule_ids.append(rule_id)
+            rule_reasons.append(reason)
 
         valid_client: str | None = None
         if (
@@ -693,55 +724,75 @@ def check_brief(
             or client != client.strip()
             or client not in policy["clients"]
         ):
-            reasons.append("unknown or disallowed client")
+            _add("unknown-client", "unknown or disallowed client")
         else:
             valid_client = client
 
         valid_kind: str | None = None
         if kind is None or (type(kind) is str and not kind):
             if policy["require_kind"]:
-                reasons.append("worker kind is required")
+                _add("missing-kind", "worker kind is required")
         elif (
             type(kind) is not str
             or kind != kind.strip()
             or kind not in policy["worker_kinds"]
         ):
-            reasons.append("unknown or disallowed worker kind")
+            _add("unknown-kind", "unknown or disallowed worker kind")
         else:
             valid_kind = kind
 
-        _check_model(model, valid_client, valid_kind, policy, cyber_model, reasons)
+        model_reasons: list[str] = []
+        _check_model(
+            model, valid_client, valid_kind, policy, cyber_model, model_reasons
+        )
+        for mr in model_reasons:
+            if "cyber" in mr:
+                _add("cyber-model", mr)
+            elif "denied" in mr:
+                _add("denied-model", mr)
+            elif "required" in mr:
+                _add("no-model", mr)
+            else:
+                _add("unknown-model", mr)
 
         if valid_client is not None:
+            cap_reasons: list[str] = []
             _check_capabilities(
-                valid_client, valid_kind, policy, capability_overrides, reasons
+                valid_client, valid_kind, policy, capability_overrides, cap_reasons
             )
+            for cr in cap_reasons:
+                _add("missing-capability", cr)
 
         brief_sha256 = ""
+        normalized_brief: str | None = None
         if type(text) is not str:
-            reasons.append("brief must be text")
+            _add("brief-invalid", "brief must be text")
         else:
             raw_bytes = text.encode("utf-8", "surrogatepass")
             if len(raw_bytes) > policy["max_brief_bytes"]:
-                reasons.append("brief file exceeds size limit")
+                _add("brief-invalid", "brief file exceeds size limit")
             else:
                 normalized = _check_brief_characters(text)
                 if normalized is None:
-                    reasons.append("brief contains forbidden characters")
+                    _add("brief-invalid", "brief contains forbidden characters")
                 elif not normalized.strip():
-                    reasons.append("brief is empty")
+                    _add("brief-invalid", "brief is empty")
                 else:
+                    normalized_brief = normalized
                     try:
                         brief_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
                     except UnicodeEncodeError:
-                        reasons.append("brief file is not valid UTF-8")
+                        _add("brief-invalid", "brief file is not valid UTF-8")
                     if policy["strict_brief_format"]:
                         try:
                             brief.parse(text)
                         except ContractError:
-                            reasons.append("brief failed structured brief validation")
+                            _add(
+                                "strict-brief-format",
+                                "brief failed structured brief validation",
+                            )
 
-                    if policy["privacy_scan"]:
+                    if policy["privacy_scan"] and not dlp_active:
                         hits = privacy.scan_text(normalized, terms=privacy_terms)
                         if hits:
                             categories = list(
@@ -750,20 +801,25 @@ def check_brief(
                                 )
                             )
                             for cat in categories:
-                                reasons.append(
-                                    f"brief contains sensitive content ({cat})"
+                                _add(
+                                    "privacy-scan",
+                                    f"brief contains sensitive content ({cat})",
                                 )
 
                     visible = _visible_lines(normalized)
                     if visible is None:
-                        reasons.append("brief contains an unterminated HTML comment")
+                        _add(
+                            "brief-invalid",
+                            "brief contains an unterminated HTML comment",
+                        )
                     else:
                         declared_role, declared_class, header_err = (
                             _extract_brief_headers(visible)
                         )
                         if header_err is not None:
-                            reasons.append(header_err)
+                            _add("role-mismatch", header_err)
                         else:
+                            hdr_reasons: list[str] = []
                             _check_brief_headers(
                                 declared_role,
                                 declared_class,
@@ -771,8 +827,10 @@ def check_brief(
                                 model,
                                 policy,
                                 cyber_model,
-                                reasons,
+                                hdr_reasons,
                             )
+                            for hr in hdr_reasons:
+                                _add("role-mismatch", hr)
 
                         if policy["require_issue_ref"]:
                             refs = _extract_issue_refs(
@@ -781,28 +839,84 @@ def check_brief(
                                 policy["issue_ref_header_lines"],
                             )
                             if not refs:
-                                reasons.append(
-                                    "brief is missing a required issue reference"
+                                _add(
+                                    "missing-issue-ref",
+                                    "brief is missing a required issue reference",
                                 )
                             elif issue_lookup is not None:
                                 err = _verify_issue_refs_callable(refs, issue_lookup)
                                 if err is not None:
-                                    reasons.append(err)
+                                    _add("unverified-issue-ref", err)
                             elif policy["issue_lookup"] == "store":
                                 err = _verify_issue_refs_store(refs, project)
                                 if err is not None:
-                                    reasons.append(err)
+                                    _add("unverified-issue-ref", err)
                             elif policy["issue_lookup"] == "file":
                                 err = _verify_issue_refs_file(
                                     refs, project, policy["issue_file"]
                                 )
                                 if err is not None:
-                                    reasons.append(err)
+                                    _add("unverified-issue-ref", err)
                             elif policy["issue_lookup"] != "pattern_only":
-                                reasons.append("unsupported issue lookup mode")
+                                _add(
+                                    "unverified-issue-ref",
+                                    "unsupported issue lookup mode",
+                                )
 
-        clean_reasons = tuple(dict.fromkeys(sanitize_reason(r) for r in reasons))
-        return Result(len(clean_reasons) == 0, clean_reasons, brief_sha256=brief_sha256)
+        effective_data_class = ""
+        warnings: tuple[str, ...] = ()
+        if dlp_cfg is not None:
+            tracker_cfg = resolved_settings.get("tracker")
+            tracker_repo = (
+                tracker_cfg.get("repository")
+                if type(tracker_cfg) is dict
+                and type(tracker_cfg.get("repository")) is str
+                else None
+            )
+            dlp_decision = dlp_policy.evaluate_dlp(
+                dlp_cfg,
+                valid_client if valid_client is not None else client,
+                normalized_brief if normalized_brief is not None else "",
+                repo=repo,
+                tracker_repo=tracker_repo,
+                data_class=data_class,
+                target_paths=target_paths,
+                repo_root=repo_root,
+                privacy_terms=privacy_terms,
+                classifier_probes=classifier_probes,
+                scan_content=policy["privacy_scan"] and normalized_brief is not None,
+            )
+            effective_data_class = dlp_decision.effective_class
+            for dlp_rule, dlp_reason in dlp_decision.findings:
+                _add(dlp_rule, dlp_reason)
+
+            kept_rules, kept_reasons, _, warn_rules = dlp_policy.apply_rule_strictness(
+                dlp_cfg, effective_data_class, rule_ids, rule_reasons
+            )
+            warn_set = set(warn_rules) - dlp_policy.IMMUTABLE_BLOCK_RULES
+            final_reasons: list[str] = []
+            final_warnings: list[str] = []
+            for r_id, r_msg in zip(kept_rules, kept_reasons, strict=True):
+                if r_id in warn_set:
+                    final_warnings.append(r_msg)
+                else:
+                    final_reasons.append(r_msg)
+            clean_reasons = tuple(
+                dict.fromkeys(sanitize_reason(r) for r in final_reasons)
+            )
+            warnings = tuple(dict.fromkeys(sanitize_reason(w) for w in final_warnings))
+        else:
+            clean_reasons = tuple(
+                dict.fromkeys(sanitize_reason(r) for r in rule_reasons)
+            )
+
+        return Result(
+            len(clean_reasons) == 0,
+            clean_reasons,
+            brief_sha256=brief_sha256,
+            warnings=warnings,
+            effective_data_class=effective_data_class,
+        )
     except Exception as exc:  # noqa: BLE001 - fail closed on any unexpected failure
         return Result(
             False,
@@ -822,6 +936,11 @@ def check_brief_file(
     privacy_terms: tuple[str, ...] = (),
     capability_overrides: dict | None = None,
     cwd: str | None = None,
+    data_class: str | None = None,
+    target_paths: Sequence[object] = (),
+    repo_root: Path | None = None,
+    repo: str | None = None,
+    classifier_probes: Mapping[str, Any] | None = None,
 ) -> Result:
     """Safely read `brief_path` (bounded, no symlinks/FIFOs/hardlinks) and run `check_brief`."""
     try:
@@ -867,6 +986,11 @@ def check_brief_file(
             issue_lookup=issue_lookup,
             privacy_terms=privacy_terms,
             capability_overrides=capability_overrides,
+            data_class=data_class,
+            target_paths=target_paths,
+            repo_root=repo_root,
+            repo=repo,
+            classifier_probes=classifier_probes,
         )
     except Exception as exc:  # noqa: BLE001 - fail closed on any unexpected failure
         return Result(

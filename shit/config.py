@@ -716,8 +716,7 @@ def _check_value(kind, value):
             or not 0 <= value <= 100
         ):
             raise rejected(
-                "pace_guard: min_elapsed_percent and min_used_percent must be "
-                "finite numbers from 0 to 100"
+                "pace_guard: min_elapsed_percent and min_used_percent must be finite numbers from 0 to 100"
             )
         return value
     if kind == "guard_mode":
@@ -1220,6 +1219,15 @@ def _check_pool_guard(value):
         raise rejected(exc.reason) from None
 
 
+def _check_dlp(value, *, known_local_nodes=None):
+    """Validate the optional [dlp] table (shit/dlp_policy.py owns the rules) into a plain dict."""
+    from shit import dlp_policy
+
+    return dlp_policy.policy_to_dict(
+        dlp_policy.validate_policy(value, known_local_nodes=known_local_nodes)
+    )
+
+
 def _check_secrets(value):
     if not isinstance(value, dict) or len(value) > 64:
         raise rejected("secrets: must be a table of at most 64 providers")
@@ -1339,7 +1347,14 @@ def queue_providers(cfg):
     )
 
 
-_CUSTOM_TABLES = {"routing", "secrets", "queue_providers", "pool_guard", "context_rot"}
+_CUSTOM_TABLES = {
+    "routing",
+    "secrets",
+    "queue_providers",
+    "pool_guard",
+    "context_rot",
+    "dlp",
+}
 
 
 def parse(text, *, dispatch_defaults=True):
@@ -1484,6 +1499,11 @@ def parse(text, *, dispatch_defaults=True):
         raise rejected("context_rot: invalid monitor settings") from None
     if "pool_guard" in raw:
         out["pool_guard"] = _check_pool_guard(raw["pool_guard"])
+    if "dlp" in raw:
+        known_nodes = (
+            frozenset(node["id"] for node in local["nodes"]) if local["nodes"] else None
+        )
+        out["dlp"] = _check_dlp(raw["dlp"], known_local_nodes=known_nodes)
     return out
 
 

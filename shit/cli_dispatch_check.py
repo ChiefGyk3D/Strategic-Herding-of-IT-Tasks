@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from pathlib import Path
 
 from . import _cli, config, dispatch_check, project
 from ._text import decode
@@ -56,6 +57,27 @@ def _build_parser():
         help="path to a SHIT config.toml file (regular single-link file, no symlinks)",
     )
     parser.add_argument(
+        "--data-class",
+        default=None,
+        help="explicit trusted data classification (public, internal, private, sensitive)",
+    )
+    parser.add_argument(
+        "--target-path",
+        action="append",
+        default=[],
+        help="repo-relative target path to classify against [dlp] path policies (repeatable)",
+    )
+    parser.add_argument(
+        "--repo",
+        default=None,
+        help="repository slug (owner/repo) for [dlp.repos] policy lookup",
+    )
+    parser.add_argument(
+        "--repo-root",
+        default=None,
+        help="verified repository root directory for sub-repo path confinement checks",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="write a structured JSON verdict to standard output",
@@ -71,10 +93,17 @@ def _emit(result: dispatch_check.Result, *, as_json: bool, out, err) -> int:
         }
         if result.brief_sha256:
             payload["brief_sha256"] = result.brief_sha256
+        if result.warnings:
+            payload["warnings"] = list(result.warnings)
+        if result.effective_data_class:
+            payload["effective_data_class"] = result.effective_data_class
         print(json.dumps(payload, ensure_ascii=True), file=out)
-    elif not result.allowed:
-        for reason in result.reasons:
-            print(f"dispatch-check: {reason}", file=err)
+    else:
+        for warning in result.warnings:
+            print(f"dispatch-check: warning: {warning}", file=err)
+        if not result.allowed:
+            for reason in result.reasons:
+                print(f"dispatch-check: {reason}", file=err)
     return dispatch_check.ALLOW_EXIT if result.allowed else dispatch_check.DENY_EXIT
 
 
@@ -190,6 +219,23 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None) -> int:
                 err=err,
             )
 
+        resolved_repo_root: Path | None = None
+        if args.repo_root is not None:
+            try:
+                dispatch_check.verify_dir_nofollow(
+                    args.repo_root, label="repository root"
+                )
+            except dispatch_check.FileCheckError as exc:
+                return _emit(
+                    dispatch_check.Result(
+                        False, (dispatch_check.sanitize_reason(exc.reason),)
+                    ),
+                    as_json=wants_json,
+                    out=out,
+                    err=err,
+                )
+            resolved_repo_root = Path(args.repo_root)
+
         result = dispatch_check.check_brief_file(
             args.client,
             args.model,
@@ -198,6 +244,10 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None) -> int:
             settings=settings,
             project=proj,
             cwd=base,
+            data_class=args.data_class,
+            target_paths=tuple(args.target_path),
+            repo_root=resolved_repo_root,
+            repo=args.repo,
         )
         return _emit(result, as_json=wants_json, out=out, err=err)
     except Exception as exc:  # noqa: BLE001 - fail closed on any unexpected error

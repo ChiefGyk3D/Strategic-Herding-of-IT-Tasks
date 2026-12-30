@@ -80,7 +80,7 @@ The proposed reviewer-provider registry is separate pending a design decision on
 |---|---|---|
 | `scan` | `true` | `true` or `false`. Fails closed: absent means on. Validated only; `shit privacy-scan` always scans when you run it, see [privacy-scan.md](privacy-scan.md). |
 
-Today, privacy and DLP checks are split across four live mechanisms: `[privacy] scan` (validated only in `config.toml`; `shit privacy-scan` and the optional `shit init --hooks` pre-commit hook always run when invoked), `[dispatch_check] privacy_scan` (enforced fail-closed on worker briefs by `shit dispatch-check` and optionally `shit run`), `SHIT_DENY_FILE` (user-owned mode `0600` private deny list checked by `shit privacy-scan`, `[local_model]`, and `[overflow]`), and `[overflow] allowed_sensitivity` (fixed to `["public"]`). A unified 3-axis `[dlp]` policy is planned under `#425` and `#111`; see [Planned configuration extensions](#planned-configuration-extensions).
+Today, privacy and DLP checks combine `[dlp]` (3-axis decoupled DLP policy enforced by `shit dispatch-check` and `shit doctor`), `[privacy] scan` (validated only in `config.toml`; `shit privacy-scan` and the optional `shit init --hooks` pre-commit hook always run when invoked), `[dispatch_check] privacy_scan` (enforced fail-closed on worker briefs by `shit dispatch-check` and optionally `shit run`), `SHIT_DENY_FILE` (user-owned mode `0600` private deny list checked by `shit privacy-scan`, `[local_model]`, and `[overflow]`), and `[overflow] allowed_sensitivity` (fixed to `["public"]`). See [`[dlp]`](#dlp) below.
 
 ## `[local_model]`
 
@@ -418,6 +418,57 @@ Optional policy for `shit dispatch-check` (see [dispatch-check.md](dispatch-chec
 | `strict_brief_format` | `false` | Also validate the brief against the full structured `shit.brief` contract. |
 | `enforce_on_run` | `false` | Also run the `[dispatch_check]` policy inside `shit run` before exporting a plan. |
 
+## `[dlp]`
+
+Optional 3-axis decoupled DLP policy (`shit/dlp_policy.py`, `#425`) enforced by `shit dispatch-check` and checked for repository `data_class` drift by `shit doctor`. When omitted, `default_data_class` is `"private"` and defaults stay fail-closed (local-only for `private`, `sensitive`, and unclassified repositories). The same table can also live in a standalone `.toml` or `.json` policy file (up to 64 KiB, allowing only `schema_version`, `dlp`, and optional `tracker`) passed to `shit doctor --config FILE`.
+
+All provider names are operator-defined lowercase slugs; no vendor, host, or account is hardcoded.
+
+| Key | Default | Effect |
+|---|---|---|
+| `default_data_class` | `"private"` | Fallback class for unlisted or unlabeled repositories: `"private"` or `"sensitive"` only. `"public"` and `"internal"` are rejected. |
+| `data_class` | none | Optional explicit data classification for this repository (`"public"`, `"internal"`, `"private"`, `"sensitive"`). Omitting it fails closed to `default_data_class` and triggers a `shit doctor` drift warning. |
+| `local_providers` | `["local"]` | Non-empty list of up to 64 unique lowercase provider slugs considered local-only. `sensitive` and unclassified repositories permit only these providers. |
+| `public_only_providers` | `[]` | Up to 64 unique lowercase provider slugs restricted to `"public"` data only (must be disjoint from `local_providers`). Rejected in `internal`, `private`, and `sensitive` allowlists. |
+| `providers` | `public = ["*"]`, `internal = ["*"]`, `private = local_providers`, `sensitive = local_providers` | Axis 1 per-class provider allowlist matrix (`[dlp.providers]`). `"*"` is allowed alone on `"public"` or `"internal"` only (still excluding `public_only_providers` on `"internal"`), never on `"private"` or `"sensitive"`. `"sensitive"` accepts only `local_providers`. |
+| `rule_strictness` | `{}` | Axis 2 per-class strictness table (`[dlp.rule_strictness.<class>]`) mapping configurable workflow rules (`missing-issue-ref`, `unverified-issue-ref`, `missing-kind`, `strict-brief-format`, `missing-capability`, `local-step`, `research-route`, `pace-route`) to `"block"`, `"warn"`, or `"off"`. Immutable security rules (`local-only`, `provider-disallowed`, `unclassified`, `path-unconfined`, `secret-shape`, `private-term`, `privacy-scan`, `no-model`, `unknown-model`, `denied-model`, `cyber-model`, `approval-required`, `approval-unavailable`, `classifier-unavailable`) cannot be weakened below `"block"`. |
+| `private_paths` | `[]` | Axis 3 list of up to 64 repo-relative POSIX globs tightened to at least `"private"`. |
+| `sensitive_paths` | `[]` | Axis 3 list of up to 64 repo-relative POSIX globs tightened to `"sensitive"`. |
+| `public_paths` | `[]` | Axis 3 list of up to 64 repo-relative POSIX globs that may relax `"internal"` or `"private"` repo files to `"public"` only when verified under `--repo-root` as an existing single-link regular file with a literal first segment and no sensitive path segments. Rejected on `"sensitive"` repositories and never widens an explicit CLI `--data-class`. |
+| `repos` | `{}` | Optional multi-repository map (`[dlp.repos."owner/repo"]`, up to 256 unique entries) with per-repo `data_class`, `private_paths`, `sensitive_paths`, and `public_paths`. |
+| `tracked_repos` | `[]` | Optional list of up to 256 unique `owner/repo` slugs checked by `shit doctor` for missing `[dlp.repos]` entries or missing explicit `data_class`. |
+| `custom_terms` | `[]` | Up to 128 unique literal terms (3 to 128 characters, case/width/combining-mark folded, linear-time) checked alongside `shit privacy-scan` rules without echoing matched text. |
+| `classifier` | `{enabled = false, endpoints = [], on_unavailable = "degrade_to_deterministic"}` | Optional hardware-agnostic model-backed classifier (`[dlp.classifier]`): tracks 6-state availability (`disabled`, `unconfigured`, `ready`, `busy`, `unavailable`, `unknown`) and explicit `on_unavailable` (`degrade_to_deterministic`, `fail_closed`, or `prompt_owner`). Tier-0 deterministic DLP runs 100% offline with zero GPU assumption. |
+
+### 3-axis `[dlp]` example and `warn`-mode rollout
+
+```toml
+[dlp]
+default_data_class = "private"
+data_class = "private"
+local_providers = ["local"]
+public_only_providers = ["public-overflow"]
+private_paths = ["ops/**"]
+sensitive_paths = ["secrets/**"]
+public_paths = ["docs/public/**"]
+
+[dlp.providers]
+public = ["local", "corp-zero-train", "public-overflow"]
+internal = ["local", "corp-zero-train"]
+private = ["local", "corp-zero-train"]
+sensitive = ["local"]
+
+[dlp.rule_strictness.public]
+missing-issue-ref = "warn"
+
+[dlp.classifier]
+enabled = false
+endpoints = []
+on_unavailable = "degrade_to_deterministic"
+```
+
+When rolling out stricter workflow checks on non-sensitive repositories, start by setting configurable workflow rules (such as `missing-issue-ref` or `strict-brief-format`) to `"warn"` under `[dlp.rule_strictness.public]` while keeping immutable security controls (`secret-shape`, `private-term`, `local-only`, `unclassified`, `path-unconfined`) strictly at `"block"`. Run `shit doctor --strict-data-class --expect-data-class owner/repo=public` in CI to catch missing or drifted repository classifications offline.
+
 ## `[pool_guard]`
 
 Optional policy for `shit pool-guard` (see [pool-guard.md](pool-guard.md)). The same table can live in a standalone `.toml` or `.json` file passed with `--config FILE`, which may hold only `schema_version` and `pool_guard` and is limited to 64 KiB; inside `.shit/config.toml` it shares that file's 8 KiB limit. Unknown keys, duplicate keys, `NaN` and out-of-range numbers are rejected, and a corrupt policy always makes the gate exit 2.
@@ -465,13 +516,9 @@ Several security controls run outside `config.toml` so a repository cannot weake
 
 The settings below are **not yet accepted** by `shit/config.py`. Adding unimplemented tables or keys to `config.toml` today fails closed with exit code 3. They are documented here so operators can compare current controls against tracked roadmap work (see [roadmap.md](roadmap.md)).
 
-### Planned unified 3-axis `[dlp]` policy (`#425`, `#111`)
+### Planned `[dlp]` extensions (`#111`)
 
-Today, data-loss prevention is split across `[privacy] scan` (validated only), `[dispatch_check] privacy_scan`, `SHIT_DENY_FILE`, and `[overflow] allowed_sensitivity = ["public"]`. Issues `#425` and `#111` plan to consolidate DLP behind a configurable, fail-closed `[dlp]` policy separated into three independent axes (with zero hardcoded vendors, hosts, or accounts):
-
-1. **Data-class provider allowlist matrix:** map repository or path data classes (`public`, `internal`, `private`, `sensitive`) to operator-defined provider tiers (for example local-only endpoints vs zero-training paid tiers vs general pools), never silently routing `private` or `sensitive` data to external cloud providers.
-2. **Per-class DLP rule strictness:** configure enforcement (`block`, `warn`, or `off`) per data class alongside built-in secret packs, operator-defined `custom_patterns`, and file-type-aware `allow_patterns` (`#111`), plus counts-only redacted telemetry (never logging matched secrets).
-3. **Sub-repo path overrides and drift checks:** set `default_data_class` with per-path `private_paths`, `sensitive_paths`, and `public_paths` globs for mixed repositories, plus `shit doctor` checks that flag public repositories missing an explicit `data_class` declaration.
+The core 3-axis `[dlp]` policy (`#425`) is live and enforced above. Follow-on issue `#111` tracks file-type-aware allowlists and additional tunable secret pattern packs.
 
 ### Other tracked configuration extensions
 
