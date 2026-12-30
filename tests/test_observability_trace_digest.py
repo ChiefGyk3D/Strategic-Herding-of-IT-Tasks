@@ -705,10 +705,16 @@ class AnomalyDigestTests(unittest.TestCase):
         )
 
     def test_out_of_order_finish_rows_preserve_latest_ts_end(self):
-        # R2-02: later row with older timestamp must not overwrite newer ts_end
+        # R2-02: started before window, finished in window, then out-of-order older finish row arrives
         _write_jsonl(
             self.state / "worker-runs.jsonl",
             [
+                {
+                    "run": "r-ooo",
+                    "status": "started",
+                    "ts": "2026-12-20T00:00:00Z",
+                    "issue": "org/repo#88",
+                },
                 {
                     "run": "r-ooo",
                     "status": "finished",
@@ -720,7 +726,7 @@ class AnomalyDigestTests(unittest.TestCase):
                 {
                     "run": "r-ooo",
                     "status": "finished",
-                    "ts": "2026-12-10T01:00:00Z",
+                    "ts": "2026-12-21T01:00:00Z",
                     "issue": "org/repo#88",
                     "exit": 1,
                     "attempt": 3,
@@ -730,6 +736,8 @@ class AnomalyDigestTests(unittest.TestCase):
         bundle = observability.load_ledgers(self.state)
         trace_rep = observability.build_trace(bundle, now=NOW, since="7d")
         self.assertEqual(trace_rep["summary"]["total_runs"], 1)
+        run_node = trace_rep["roots"][0]["children"][0]
+        self.assertEqual(run_node["ts_end"], "2026-12-30T11:30:00Z")
         anom_rep = observability.detect_anomalies(bundle, now=NOW, since="7d")
         self.assertEqual(anom_rep["counts"]["worker_runs"], 1)
         self.assertIn(
