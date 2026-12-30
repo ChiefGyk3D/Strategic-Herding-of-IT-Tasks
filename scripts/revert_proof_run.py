@@ -193,13 +193,12 @@ def verify_git_executable(git_path: str = DEFAULT_GIT_BIN) -> str:
     return str(binary)
 
 
-def _check_executable_ancestors(
-    path: Path, owners: set[int], *, allow_group_write: bool = False
-) -> None:
-    """Verify every ancestor component of `path` (allowing trusted symlinks) has safe ownership and mode."""
-    forbidden_write = (
-        stat.S_IWOTH if allow_group_write else (stat.S_IWGRP | stat.S_IWOTH)
-    )
+def _has_proc_fd() -> bool:
+    return os.path.isdir("/proc/self/fd")
+
+
+def _check_executable_ancestors(path: Path, owners: set[int]) -> None:
+    """Verify every ancestor component of `path` (allowing trusted symlinks) has strict ownership and mode."""
     for anc in reversed(path.parents):
         info = anc.lstat()
         if stat.S_ISLNK(info.st_mode):
@@ -215,21 +214,58 @@ def _check_executable_ancestors(
             raise rp.RevertProofError(
                 "python executable has an ancestor owned by another user"
             )
-        if (info.st_mode & forbidden_write) and not sticky_root:
+        if (info.st_mode & 0o022) and not sticky_root:
             raise rp.RevertProofError(
                 "python executable has a group- or world-writable ancestor directory"
             )
 
 
-def verify_python_executable(py_path: str, *, allow_group_write: bool = False) -> str:
-    """Verify an absolute Python executable (supporting user/root-owned venv symlinks).
+def open_python_executable(py_path: str | None) -> tuple[str, str, int]:
+    """Open and return `(argv0, exec_path, fd)` for descriptor-pinned Python execution.
 
-    Explicit `--python` paths enforce strict `0o022` (rejecting both group- and world-writable
-    files and ancestors). Only the already-running default `sys.executable` may set
-    `allow_group_write=True` (rejecting `S_IWOTH` and foreign ownership, e.g. CI toolcache).
-    Returns the resolved canonical target unless `candidate` is a virtualenv launcher
-    with an adjacent `pyvenv.cfg` (Python discovers virtualenvs from `argv[0]`).
+    When `py_path is None`, pins the already-running interpreter inode via `/proc/self/exe`
+    while keeping `argv0 = sys.executable` (preserving virtualenv `pyvenv.cfg` discovery and
+    avoiding TOCTOU even under CI toolcache directories). When an explicit `--python PATH`
+    is supplied, enforces strict `0o022` on binary and ancestors and pins the verified
+    `O_NOFOLLOW` descriptor via `/proc/self/fd/<fd>`.
     """
+    if not _has_proc_fd():
+        raise rp.RevertProofError(
+            "/proc/self/fd is required for descriptor-pinned Python execution"
+        )
+    uid = os.geteuid()
+    owners = {0, uid}
+    if py_path is None:
+        argv0 = sys.executable
+        if not isinstance(argv0, str) or not os.path.isabs(argv0) or "\x00" in argv0:
+            raise rp.RevertProofError("sys.executable is not a valid absolute path")
+        fd = -1
+        try:
+            fd = os.open("/proc/self/exe", os.O_RDONLY | os.O_CLOEXEC)
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or not _owner_ok(Path("/proc/self/exe"), info.st_uid, owners)
+                or (info.st_mode & stat.S_IWOTH)
+                or not (info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+            ):
+                raise rp.RevertProofError(
+                    "running python interpreter failed ownership or permission checks"
+                )
+        except rp.RevertProofError:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise
+        except OSError:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise rp.RevertProofError(
+                "could not pin running python interpreter via /proc/self/exe"
+            ) from None
+        return argv0, f"/proc/self/fd/{fd}", fd
+
     if (
         not isinstance(py_path, str)
         or not py_path
@@ -240,54 +276,49 @@ def verify_python_executable(py_path: str, *, allow_group_write: bool = False) -
     candidate = Path(py_path)
     if ".." in candidate.parts or candidate.anchor != "/":
         raise rp.RevertProofError("python executable path must not contain '..'")
-    uid = os.geteuid()
-    owners = {0, uid}
-    forbidden_write = (
-        stat.S_IWOTH if allow_group_write else (stat.S_IWGRP | stat.S_IWOTH)
-    )
+    fd = -1
     try:
-        _check_executable_ancestors(
-            candidate, owners, allow_group_write=allow_group_write
-        )
+        _check_executable_ancestors(candidate, owners)
         linfo = candidate.lstat()
         if not _owner_ok(candidate, linfo.st_uid, owners):
             raise rp.RevertProofError("python executable is owned by another user")
-        if not stat.S_ISLNK(linfo.st_mode) and (linfo.st_mode & forbidden_write):
+        if not stat.S_ISLNK(linfo.st_mode) and (linfo.st_mode & 0o022):
             raise rp.RevertProofError(
                 "python executable is writable by group or others"
             )
         resolved = Path(os.path.realpath(candidate))
         if not resolved.is_absolute() or ".." in resolved.parts:
             raise rp.RevertProofError("python executable resolved path is invalid")
-        _check_executable_ancestors(
-            resolved, owners, allow_group_write=allow_group_write
-        )
+        _check_executable_ancestors(resolved, owners)
         fd = os.open(str(resolved), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-        try:
-            rinfo = os.fstat(fd)
-            if (
-                not stat.S_ISREG(rinfo.st_mode)
-                or not _owner_ok(resolved, rinfo.st_uid, owners)
-                or (rinfo.st_mode & forbidden_write)
-                or not (rinfo.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
-            ):
-                raise rp.RevertProofError(
-                    "python executable target failed ownership or permission checks"
-                )
-        finally:
-            os.close(fd)
-        if not os.access(str(resolved), os.X_OK):
-            raise rp.RevertProofError("python executable is not executable")
+        rinfo = os.fstat(fd)
+        if (
+            not stat.S_ISREG(rinfo.st_mode)
+            or not _owner_ok(resolved, rinfo.st_uid, owners)
+            or (rinfo.st_mode & 0o022)
+            or not (rinfo.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+            or not os.access(str(resolved), os.X_OK)
+        ):
+            raise rp.RevertProofError(
+                "python executable target failed ownership or permission checks"
+            )
     except rp.RevertProofError:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         raise
     except OSError:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         raise rp.RevertProofError("python executable is unavailable") from None
-    # Preserve venv argv[0] only when pyvenv.cfg sits beside the launcher so venv site-packages resolve.
-    if (candidate.parent.parent / "pyvenv.cfg").is_file() or (
-        candidate.parent / "pyvenv.cfg"
-    ).is_file():
-        return str(candidate)
-    return str(resolved)
+    argv0 = (
+        str(candidate)
+        if (candidate.parent.parent / "pyvenv.cfg").is_file()
+        or (candidate.parent / "pyvenv.cfg").is_file()
+        else str(resolved)
+    )
+    return argv0, f"/proc/self/fd/{fd}", fd
 
 
 _DANGEROUS_GIT_CONFIG_EXACT = frozenset(
@@ -371,9 +402,12 @@ def _run_bounded_subprocess(
     timeout: float,
     max_output: int,
     input_bytes: bytes | None = None,
+    executable: str | None = None,
+    pass_fds: Sequence[int] = (),
 ) -> tuple[int | None, bytes, bytes, bool, float, bool]:
     """Run one bounded subprocess in its own session with process-group cleanup."""
-    if not argv or not os.path.isabs(argv[0]):
+    exec_target = executable if executable is not None else (argv[0] if argv else "")
+    if not argv or not os.path.isabs(exec_target):
         raise rp.RevertProofError("subprocess executable must be an absolute path")
     prepare_sigchld()
     started = time.monotonic()
@@ -381,6 +415,7 @@ def _run_bounded_subprocess(
     try:
         proc = subprocess.Popen(
             list(argv),
+            executable=executable,
             cwd=str(cwd),
             env=dict(env),
             stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
@@ -388,6 +423,7 @@ def _run_bounded_subprocess(
             stderr=subprocess.PIPE,
             shell=False,
             start_new_session=True,
+            pass_fds=tuple(pass_fds),
         )
     except OSError as exc:
         raise rp.RevertProofError(
@@ -490,6 +526,9 @@ def run_test_command(
     cwd: Path,
     env: Mapping[str, str],
     timeout: float,
+    *,
+    executable: str | None = None,
+    pass_fds: Sequence[int] = (),
 ) -> rp.CommandRun:
     """Run one bounded test command in an isolated process group with capped output."""
     rc, out_b, err_b, timed_out, duration, capped = _run_bounded_subprocess(
@@ -498,6 +537,8 @@ def run_test_command(
         env=env,
         timeout=timeout,
         max_output=rp.MAX_OUTPUT_BYTES,
+        executable=executable,
+        pass_fds=pass_fds,
     )
     return rp.CommandRun(
         rc=rc,
@@ -820,164 +861,194 @@ def run_revert_proof(
     _audit_repo_git_config(git_bin, repo_root)
     root_real = ensure_private_root(worktree_root, repo_root)
 
-    py = verify_python_executable(
-        python_exe or sys.executable, allow_group_write=(python_exe is None)
-    )
-
-    head_sha = _rev_parse_commit(git_bin, repo_root, plan["head_ref"], "--head")
-    commit_sha = ""
-    if plan["commit_ref"]:
-        commit_sha = _rev_parse_commit(
-            git_bin, repo_root, plan["commit_ref"], "--commit"
-        )
-        base_sha = _rev_parse_commit(
-            git_bin, repo_root, f"{commit_sha}^", "--commit parent"
-        )
-        diff_raw = _git_checked(
-            git_bin,
-            repo_root,
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            base_sha,
-            commit_sha,
-            "--",
-        )
-    else:
-        resolved_base = _rev_parse_commit(
-            git_bin, repo_root, plan["base_ref"], "--base"
-        )
-        mb_raw = _git_checked(git_bin, repo_root, "merge-base", resolved_base, head_sha)
-        base_sha = rp.validate_sha40(
-            mb_raw.decode("ascii", "replace").strip(), label="merge-base"
-        )
-        diff_raw = _git_checked(
-            git_bin,
-            repo_root,
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--name-status",
-            "-z",
-            base_sha,
-            head_sha,
-            "--",
-        )
-
-    changes = rp.parse_diff_name_status(diff_raw)
-    selected, kept_tests = rp.select_revert_files(
-        changes,
-        targets=plan["targets"],
-        extra_test_globs=plan["test_globs"],
-    )
-    reverted_files = tuple(sorted(selected))
-    wt_dir = root_real / f"rp-{secrets.token_hex(12)}"
-    home_dir: Path | None = None
-
-    baseline_run: rp.CommandRun | None = None
-    reverted_run: rp.CommandRun | None = None
-    code = rp.EXIT_ERROR
-    result = "error"
-    reason = "revert-failed"
-    detail = ""
-    cleaned_up = False
-
+    py_argv0, py_exec, py_fd = open_python_executable(python_exe)
     try:
-        home_dir = _create_synthetic_home(root_real)
-        _git_checked(
-            git_bin, repo_root, "worktree", "add", "--detach", str(wt_dir), head_sha
+        head_sha = _rev_parse_commit(git_bin, repo_root, plan["head_ref"], "--head")
+        commit_sha = ""
+        if plan["commit_ref"]:
+            commit_sha = _rev_parse_commit(
+                git_bin, repo_root, plan["commit_ref"], "--commit"
+            )
+            base_sha = _rev_parse_commit(
+                git_bin, repo_root, f"{commit_sha}^", "--commit parent"
+            )
+            diff_raw = _git_checked(
+                git_bin,
+                repo_root,
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-status",
+                "-z",
+                base_sha,
+                commit_sha,
+                "--",
+            )
+        else:
+            resolved_base = _rev_parse_commit(
+                git_bin, repo_root, plan["base_ref"], "--base"
+            )
+            mb_raw = _git_checked(
+                git_bin, repo_root, "merge-base", resolved_base, head_sha
+            )
+            base_sha = rp.validate_sha40(
+                mb_raw.decode("ascii", "replace").strip(), label="merge-base"
+            )
+            diff_raw = _git_checked(
+                git_bin,
+                repo_root,
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-status",
+                "-z",
+                base_sha,
+                head_sha,
+                "--",
+            )
+
+        changes = rp.parse_diff_name_status(diff_raw)
+        selected, kept_tests = rp.select_revert_files(
+            changes,
+            targets=plan["targets"],
+            extra_test_globs=plan["test_globs"],
         )
-        child_env = _safe_child_env(env, wt_dir, home_dir)
-        argv = rp.build_test_argv(py, plan["runner"], plan["test_targets"], wt_dir)
+        reverted_files = tuple(sorted(selected))
+        wt_dir = root_real / f"rp-{secrets.token_hex(12)}"
+        home_dir: Path | None = None
 
-        baseline_passed = False
-        if not plan["skip_baseline"]:
-            baseline_run = test_runner(argv, wt_dir, child_env, float(plan["timeout"]))
-            if baseline_run.timed_out:
-                code = rp.EXIT_TIMEOUT
-                result = "error"
-                reason = "baseline-timeout"
-                detail = f"baseline test run timed out after {plan['timeout']}s"
-            elif baseline_run.rc != 0:
-                code = rp.EXIT_BASELINE_FAILED
-                result = "failed"
-                reason = "baseline-failed"
-                detail = f"baseline tests failed with exit {baseline_run.rc} before reverting the fix"
-            else:
-                baseline_passed = True
+        baseline_run: rp.CommandRun | None = None
+        reverted_run: rp.CommandRun | None = None
+        code = rp.EXIT_ERROR
+        result = "error"
+        reason = "revert-failed"
+        detail = ""
+        cleaned_up = False
 
-        if plan["skip_baseline"] or baseline_passed:
-            try:
-                _revert_files_in_worktree(
-                    git_bin,
-                    wt_dir,
-                    restore_sha=base_sha,
-                    commit_sha=commit_sha,
-                    head_sha=head_sha,
-                    selected=selected,
+        def _invoke_tests(
+            argv: Sequence[str],
+            cwd: Path,
+            child_env: Mapping[str, str],
+            run_timeout: float,
+        ) -> rp.CommandRun:
+            if test_runner is run_test_command:
+                return run_test_command(
+                    argv,
+                    cwd,
+                    child_env,
+                    run_timeout,
+                    executable=py_exec,
+                    pass_fds=(py_fd,),
                 )
-            except rp.RevertProofError as exc:
-                code = rp.EXIT_REVERT_ERROR
-                result = "error"
-                reason = "revert-failed"
-                detail = str(exc)
-            else:
-                diff_rc, _, _ = _run_git(
-                    git_bin, wt_dir, "diff", "--quiet", head_sha, "--", timeout=30.0
+            return test_runner(argv, cwd, child_env, run_timeout)
+
+        try:
+            home_dir = _create_synthetic_home(root_real)
+            _git_checked(
+                git_bin, repo_root, "worktree", "add", "--detach", str(wt_dir), head_sha
+            )
+            child_env = _safe_child_env(env, wt_dir, home_dir)
+            argv = rp.build_test_argv(
+                py_argv0, plan["runner"], plan["test_targets"], wt_dir
+            )
+
+            baseline_passed = False
+            if not plan["skip_baseline"]:
+                baseline_run = _invoke_tests(
+                    argv, wt_dir, child_env, float(plan["timeout"])
                 )
-                if diff_rc == 0:
-                    code = rp.EXIT_REVERT_ERROR
+                if baseline_run.timed_out:
+                    code = rp.EXIT_TIMEOUT
                     result = "error"
-                    reason = "no-revert-diff"
-                    detail = "reverting selected files produced no difference from HEAD"
-                elif diff_rc != 1:
-                    code = rp.EXIT_REVERT_ERROR
-                    result = "error"
-                    reason = "revert-diff-check-failed"
-                    detail = f"could not verify revert diff (git diff exit {diff_rc})"
+                    reason = "baseline-timeout"
+                    detail = f"baseline test run timed out after {plan['timeout']}s"
+                elif baseline_run.rc != 0:
+                    code = rp.EXIT_BASELINE_FAILED
+                    result = "failed"
+                    reason = "baseline-failed"
+                    detail = f"baseline tests failed with exit {baseline_run.rc} before reverting the fix"
                 else:
-                    reverted_run = test_runner(
-                        argv, wt_dir, child_env, float(plan["timeout"])
+                    baseline_passed = True
+
+            if plan["skip_baseline"] or baseline_passed:
+                try:
+                    _revert_files_in_worktree(
+                        git_bin,
+                        wt_dir,
+                        restore_sha=base_sha,
+                        commit_sha=commit_sha,
+                        head_sha=head_sha,
+                        selected=selected,
                     )
-                    valid_fail, why = rp.judge_reverted_exit(
-                        reverted_run,
-                        runner=plan["runner"],
-                        baseline_passed=baseline_passed,
+                except rp.RevertProofError as exc:
+                    code = rp.EXIT_REVERT_ERROR
+                    result = "error"
+                    reason = "revert-failed"
+                    detail = str(exc)
+                else:
+                    diff_rc, _, _ = _run_git(
+                        git_bin, wt_dir, "diff", "--quiet", head_sha, "--", timeout=30.0
                     )
-                    if valid_fail:
-                        code = rp.EXIT_VERIFIED
-                        result = "verified"
-                        reason = why
-                        detail = (
-                            f"tests failed as expected after reverting {len(reverted_files)} file(s) "
-                            f"(exit {reverted_run.rc})"
-                        )
-                    elif why == "still-passed":
-                        code = rp.EXIT_STILL_PASSED
-                        result = "failed"
-                        reason = "still-passed"
-                        detail = "tests still passed (exit 0) after reverting the production fix"
-                    elif why == "timeout":
-                        code = rp.EXIT_TIMEOUT
-                        result = "error"
-                        reason = "reverted-timeout"
-                        detail = f"reverted test run timed out after {plan['timeout']}s"
-                    else:
+                    if diff_rc == 0:
                         code = rp.EXIT_REVERT_ERROR
                         result = "error"
-                        reason = "invalid-reverted-exit"
+                        reason = "no-revert-diff"
                         detail = (
-                            f"reverted test run exited with {reverted_run.rc}, "
-                            "which is not a valid test failure proof"
+                            "reverting selected files produced no difference from HEAD"
                         )
+                    elif diff_rc != 1:
+                        code = rp.EXIT_REVERT_ERROR
+                        result = "error"
+                        reason = "revert-diff-check-failed"
+                        detail = (
+                            f"could not verify revert diff (git diff exit {diff_rc})"
+                        )
+                    else:
+                        reverted_run = _invoke_tests(
+                            argv, wt_dir, child_env, float(plan["timeout"])
+                        )
+                        valid_fail, why = rp.judge_reverted_exit(
+                            reverted_run,
+                            runner=plan["runner"],
+                            baseline_passed=baseline_passed,
+                        )
+                        if valid_fail:
+                            code = rp.EXIT_VERIFIED
+                            result = "verified"
+                            reason = why
+                            detail = (
+                                f"tests failed as expected after reverting {len(reverted_files)} file(s) "
+                                f"(exit {reverted_run.rc})"
+                            )
+                        elif why == "still-passed":
+                            code = rp.EXIT_STILL_PASSED
+                            result = "failed"
+                            reason = "still-passed"
+                            detail = "tests still passed (exit 0) after reverting the production fix"
+                        elif why == "timeout":
+                            code = rp.EXIT_TIMEOUT
+                            result = "error"
+                            reason = "reverted-timeout"
+                            detail = (
+                                f"reverted test run timed out after {plan['timeout']}s"
+                            )
+                        else:
+                            code = rp.EXIT_REVERT_ERROR
+                            result = "error"
+                            reason = "invalid-reverted-exit"
+                            detail = (
+                                f"reverted test run exited with {reverted_run.rc}, "
+                                "which is not a valid test failure proof"
+                            )
+        finally:
+            wt_cleaned = _cleanup_worktree(git_bin, repo_root, root_real, wt_dir)
+            home_cleaned = _cleanup_synthetic_home(root_real, home_dir)
+            cleaned_up = wt_cleaned and home_cleaned
     finally:
-        wt_cleaned = _cleanup_worktree(git_bin, repo_root, root_real, wt_dir)
-        home_cleaned = _cleanup_synthetic_home(root_real, home_dir)
-        cleaned_up = wt_cleaned and home_cleaned
+        with contextlib.suppress(OSError):
+            os.close(py_fd)
 
     if not cleaned_up:
         code = rp.EXIT_CLEANUP_FAILED

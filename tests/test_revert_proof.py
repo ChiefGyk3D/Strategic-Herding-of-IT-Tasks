@@ -622,18 +622,14 @@ class RunnerEndToEndTests(unittest.TestCase):
     def test_untrusted_python_executable_refused(self):
         import sys as _sys
 
-        expected_sys = (
-            _sys.executable
-            if (Path(_sys.executable).parent.parent / "pyvenv.cfg").is_file()
-            or (Path(_sys.executable).parent / "pyvenv.cfg").is_file()
-            else os.path.realpath(_sys.executable)
-        )
-        self.assertEqual(
-            runner_mod.verify_python_executable(
-                _sys.executable, allow_group_write=True
-            ),
-            expected_sys,
-        )
+        # Default (None) pins /proc/self/exe via /proc/self/fd/<fd> with argv0 = sys.executable.
+        argv0, exec_path, fd = runner_mod.open_python_executable(None)
+        try:
+            self.assertEqual(argv0, _sys.executable)
+            self.assertEqual(exec_path, f"/proc/self/fd/{fd}")
+        finally:
+            os.close(fd)
+
         # Explicit --python enforces strict 0o022 (rejects group-writable binary or ancestor).
         grp_dir = self.base / "grp-dir"
         os.mkdir(grp_dir, 0o770)
@@ -642,28 +638,33 @@ class RunnerEndToEndTests(unittest.TestCase):
         grp_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(grp_py, 0o750)
         with self.assertRaises(rp.RevertProofError):
-            runner_mod.verify_python_executable(str(grp_py), allow_group_write=False)
-        # Default sys.executable mode allows group-writable (e.g. CI toolcache) but still rejects world-writable.
-        self.assertEqual(
-            runner_mod.verify_python_executable(str(grp_py), allow_group_write=True),
-            str(grp_py),
-        )
-        # Non-venv symlink resolves to canonical target; venv symlink with pyvenv.cfg keeps argv[0].
+            runner_mod.open_python_executable(str(grp_py))
+
+        # Explicit --python in a 0o700 dir pins /proc/self/fd/<fd> and resolves non-venv symlinks.
         venv_root = self.base / "fake-venv"
         venv_bin = venv_root / "bin"
         os.mkdir(venv_root, 0o700)
         os.mkdir(venv_bin, 0o700)
+        py_exec_target = venv_bin / "real-python"
+        py_exec_target.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(py_exec_target, 0o700)
         py_link = venv_bin / "python3"
-        os.symlink(_sys.executable, py_link)
-        self.assertEqual(
-            runner_mod.verify_python_executable(str(py_link), allow_group_write=True),
-            os.path.realpath(_sys.executable),
-        )
+        os.symlink(py_exec_target, py_link)
+        a1, e1, fd1 = runner_mod.open_python_executable(str(py_link))
+        try:
+            self.assertEqual(a1, str(py_exec_target))
+            self.assertEqual(e1, f"/proc/self/fd/{fd1}")
+        finally:
+            os.close(fd1)
+
+        # With pyvenv.cfg present, argv0 stays the venv launcher while exec_path stays /proc/self/fd/<fd>.
         (venv_root / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
-        self.assertEqual(
-            runner_mod.verify_python_executable(str(py_link), allow_group_write=True),
-            str(py_link),
-        )
+        a2, e2, fd2 = runner_mod.open_python_executable(str(py_link))
+        try:
+            self.assertEqual(a2, str(py_link))
+            self.assertEqual(e2, f"/proc/self/fd/{fd2}")
+        finally:
+            os.close(fd2)
 
         # World-writable binary refused.
         writable_dir = self.base / "w-dir"
@@ -672,7 +673,7 @@ class RunnerEndToEndTests(unittest.TestCase):
         bad_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(bad_py, 0o777)
         with self.assertRaises(rp.RevertProofError):
-            runner_mod.verify_python_executable(str(bad_py))
+            runner_mod.open_python_executable(str(bad_py))
 
         # Binary inside a world-writable ancestor directory refused.
         bad_parent = self.base / "world-parent"
@@ -682,12 +683,19 @@ class RunnerEndToEndTests(unittest.TestCase):
         py_in_bad.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(py_in_bad, 0o700)
         with self.assertRaises(rp.RevertProofError):
-            runner_mod.verify_python_executable(str(py_in_bad))
+            runner_mod.open_python_executable(str(py_in_bad))
+
+        # Missing /proc/self/fd fails closed.
+        with (
+            mock.patch.object(runner_mod, "_has_proc_fd", return_value=False),
+            self.assertRaises(rp.RevertProofError),
+        ):
+            runner_mod.open_python_executable(None)
 
         # Relative, '..', and NUL refused.
         for bad in ("python3", f"{venv_bin}/../bin/python3", f"{py_link}\x00x"):
             with self.subTest(bad=bad), self.assertRaises(rp.RevertProofError):
-                runner_mod.verify_python_executable(bad)
+                runner_mod.open_python_executable(bad)
 
         # _sanitize_sys_path puts repo_root first and excludes site-packages/dist-packages/PYTHONPATH/script-dir.
         fake_site = os.path.join(_sys.base_prefix, "lib", "python3.13", "site-packages")
