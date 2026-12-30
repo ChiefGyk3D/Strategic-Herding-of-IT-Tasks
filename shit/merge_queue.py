@@ -317,9 +317,14 @@ def validate_limit(limit: int) -> int:
 
 
 def validate_required_checks(checks: Sequence[str]) -> tuple[str, ...]:
-    if not checks or len(checks) > MAX_REQUIRED_CHECKS:
+    if (
+        isinstance(checks, (str, bytes, bytearray))
+        or not isinstance(checks, (list, tuple))
+        or not checks
+        or len(checks) > MAX_REQUIRED_CHECKS
+    ):
         raise MergeQueueError(
-            f"provide 1 to {MAX_REQUIRED_CHECKS} required check name(s)"
+            f"provide a list of 1 to {MAX_REQUIRED_CHECKS} required check name(s)"
         )
     cleaned: list[str] = []
     for name in checks:
@@ -367,7 +372,12 @@ def validate_policy(
         raise MergeQueueError("gate_app_id must be a positive integer")
     if merge_method not in MERGE_METHODS:
         raise MergeQueueError(f"merge_method must be one of {', '.join(MERGE_METHODS)}")
-    if not docs_globs or len(docs_globs) > MAX_DOCS_GLOBS:
+    if (
+        isinstance(docs_globs, (str, bytes, bytearray))
+        or not isinstance(docs_globs, (list, tuple))
+        or not docs_globs
+        or len(docs_globs) > MAX_DOCS_GLOBS
+    ):
         raise MergeQueueError("invalid docs_globs list")
     clean_docs = []
     for glob in docs_globs:
@@ -390,9 +400,17 @@ def validate_policy(
         or CONTROL_RE.search(review_class)
     ):
         raise MergeQueueError("invalid review_class")
-    if not required_review_classes or not all(
-        isinstance(c, str) and c.strip() and len(c) <= 64 and not CONTROL_RE.search(c)
-        for c in required_review_classes
+    if (
+        isinstance(required_review_classes, (str, bytes, bytearray))
+        or not isinstance(required_review_classes, (list, tuple))
+        or not required_review_classes
+        or not all(
+            isinstance(c, str)
+            and c.strip()
+            and len(c) <= 64
+            and not CONTROL_RE.search(c)
+            for c in required_review_classes
+        )
     ):
         raise MergeQueueError("invalid required_review_classes")
     if (
@@ -587,14 +605,12 @@ def parse_pr_response(
     )
 
 
-def parse_open_prs_response(
+def parse_open_prs_page(
     data: Any,
     *,
     expected_repo: str,
-    limit: int = DEFAULT_DISCOVER_LIMIT,
-) -> list[int]:
-    """Parse open PR list and return oldest-first non-draft PR numbers targeting default branch."""
-    validate_limit(limit)
+) -> tuple[int, list[tuple[str, int]]]:
+    """Parse one page of open PRs, returning `(raw_entry_count, [(created_at, number), ...])`."""
     if not isinstance(data, list):
         raise UnreadableAnswer("the pull request list answer was not a list")
     found: list[tuple[str, int]] = []
@@ -627,6 +643,18 @@ def parse_open_prs_response(
         if base.get("ref") != base_repo.get("default_branch"):
             continue
         found.append((created_at, number))
+    return len(data), found
+
+
+def parse_open_prs_response(
+    data: Any,
+    *,
+    expected_repo: str,
+    limit: int = DEFAULT_DISCOVER_LIMIT,
+) -> list[int]:
+    """Parse open PR list and return oldest-first non-draft PR numbers targeting default branch."""
+    validate_limit(limit)
+    _, found = parse_open_prs_page(data, expected_repo=expected_repo)
     found.sort(key=lambda pair: (pair[0], pair[1]))
     return [num for _, num in found[:limit]]
 

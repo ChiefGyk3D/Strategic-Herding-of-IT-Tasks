@@ -45,7 +45,7 @@ The `--merge-dev` flag is opt-in and merges sequentially **only** when every con
 2. Configured `stage` is `development` (default is `production`, which refuses with exit `10`).
 3. Configured `data_class` is not `public` (default is `public`, which refuses with exit `32`).
 4. GitHub's live pull request API reports `base.repo.private == true`.
-5. A fresh pre-merge GitHub API re-read immediately before `gh pr merge` confirms the repository is still private, the PR is still open, the 40-char head SHA has not moved, and the base branch has not changed.
+5. A fresh pre-merge GitHub API re-read immediately before `gh pr merge` re-verifies repository privacy, PR state (`open`, non-draft, same-repo head, non-conflicting, exact pinned 40-char head SHA, unchanged base branch and base SHA), required CI checks, `clean` mergeability, and `0` unresolved review threads.
 6. When review-gate verification is enabled (`--require-review-gate` or `--receipts-dir` + `--ledger`), a verified `shit.review_gate` receipt bound to `(commit_sha, tree_sha, base_ref, base_sha)` is required. Docs-only clearance is disabled for `--merge-dev`.
 7. After a single head-pinned `gh pr merge --match-head-commit <40-char-sha>` call (never retried on ambiguous outcome), post-merge read-back confirms `merged == true` at the exact pinned head before advancing to the next PR.
 

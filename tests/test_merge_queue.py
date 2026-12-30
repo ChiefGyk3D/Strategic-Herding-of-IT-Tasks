@@ -424,6 +424,33 @@ class PureMergeQueueTests(unittest.TestCase):
             with self.assertRaises(mq.MergeQueueError):
                 mq.load_queue_config(bad_file, base)
 
+    def test_bare_string_rejected_for_sequence_policy_fields(self):
+        with self.assertRaises(mq.MergeQueueError):
+            mq.validate_required_checks("CI")
+        with self.assertRaises(mq.MergeQueueError):
+            mq.validate_policy(repo="org/repo", required_checks="CI")
+        with self.assertRaises(mq.MergeQueueError):
+            mq.validate_policy(repo="org/repo", docs_globs="README.md")
+        with self.assertRaises(mq.MergeQueueError):
+            mq.validate_policy(repo="org/repo", required_review_classes="security")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg_file = base / "bad_checks.toml"
+            cfg_file.write_text(
+                '[merge_queue]\nrepo = "org/repo"\nrequired_checks = "CI"\n',
+                encoding="utf-8",
+            )
+            out, err = io.StringIO(), io.StringIO()
+            rc = runner_mod.main(
+                ["--config", "bad_checks.toml", "10"],
+                cwd=base,
+                env={"PATH": "/usr/bin:/bin"},
+                out=out,
+                err=err,
+            )
+            self.assertEqual(rc, 2)
+
 
 class MergeQueueRunnerTests(unittest.TestCase):
     def test_default_mode_skips_merged_and_prints_head_pinned_handoff_never_merges(
@@ -831,6 +858,178 @@ class MergeQueueRunnerTests(unittest.TestCase):
             client = runner_mod.GhClient(str(fake_gh), env, host="github.com")
             data = client.api_json("repos/org/repo/pulls/1")
             self.assertEqual(data, {"ok": True})
+
+    def test_path_discovered_gh_in_writable_dir_refused(self):
+        with tempfile.TemporaryDirectory(prefix="shit-mq-path-") as tmp:
+            base = Path(tmp)
+            os.chmod(base, 0o700)
+            bad_bin = base / "world-bin"
+            bad_bin.mkdir()
+            os.chmod(bad_bin, 0o777)
+            bad_gh = bad_bin / "gh"
+            bad_gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(bad_gh, 0o755)
+            with self.assertRaises(mq.MergeQueueError) as ctx:
+                runner_mod._open_trusted_gh(None, path_env=str(bad_bin))
+            self.assertEqual(ctx.exception.code, 5)
+
+            # Safe 0700 user-owned directory and executable passes.
+            good_bin = base / "safe-bin"
+            os.mkdir(good_bin, 0o700)
+            good_gh = good_bin / "gh"
+            good_gh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(good_gh, 0o700)
+            exe, fd = runner_mod._open_trusted_gh(None, path_env=str(good_bin))
+            try:
+                self.assertTrue(exe.startswith("/proc/self/fd/") or exe == str(good_gh))
+            finally:
+                if fd is not None:
+                    os.close(fd)
+
+    def test_discover_paginates_past_drafts_and_fails_closed_at_page_cap(self):
+        policy = mq.validate_policy(repo="org/repo")
+        draft_page = [
+            {
+                "number": idx,
+                "draft": True,
+                "created_at": f"2026-12-01T00:00:{idx % 60:02d}Z",
+                "base": {
+                    "ref": "main",
+                    "repo": {"full_name": "org/repo", "default_branch": "main"},
+                },
+            }
+            for idx in range(1, 101)
+        ]
+        page2 = [
+            {
+                "number": 201,
+                "draft": False,
+                "created_at": "2026-12-02T00:00:00Z",
+                "base": {
+                    "ref": "main",
+                    "repo": {"full_name": "org/repo", "default_branch": "main"},
+                },
+            },
+            {
+                "number": 202,
+                "draft": False,
+                "created_at": "2026-12-03T00:00:00Z",
+                "base": {
+                    "ref": "main",
+                    "repo": {"full_name": "org/repo", "default_branch": "main"},
+                },
+            },
+        ]
+
+        def paged_api(args):
+            if args[0].endswith("&page=1"):
+                return draft_page
+            if args[0].endswith("&page=2"):
+                return page2
+            raise AssertionError(f"unexpected api call: {args}")
+
+        found = runner_mod._discover_open_prs(FakeGh(paged_api), policy, limit=5)
+        self.assertEqual(found, [201, 202])
+
+        # Hitting MAX_DISCOVER_PAGES of full draft pages fails closed (cannot-tell), never empty-queue.
+        gh_full = FakeGh(lambda args: draft_page)
+        rep = runner_mod.run_queue(gh_full, policy, discover=True, limit=5)
+        self.assertEqual(rep.code, mq.EXIT["cannot-tell"])
+        self.assertEqual(rep.result, "refused")
+
+    def test_merge_dev_pre_merge_toctou_rechecks_base_sha_draft_checks_and_threads(
+        self,
+    ):
+        policy = mq.validate_policy(
+            repo="org/priv", stage="development", data_class="private"
+        )
+        base2 = "d" * 40
+        scenarios = [
+            (
+                "base_sha",
+                mq.EXIT["base-branch"],
+                {"base_sha": base2},
+                [_check_run("CI green", head=HEAD1)],
+                [],
+            ),
+            (
+                "draft",
+                mq.EXIT["draft"],
+                {"draft": True},
+                [_check_run("CI green", head=HEAD1)],
+                [],
+            ),
+            (
+                "blocked",
+                mq.EXIT["blocked"],
+                {"mergeable_state": "blocked"},
+                [_check_run("CI green", head=HEAD1)],
+                [],
+            ),
+            (
+                "failed_check",
+                mq.EXIT["gate-failed"],
+                {},
+                [_check_run("CI green", head=HEAD1, conclusion="failure")],
+                [],
+            ),
+            (
+                "new_thread",
+                mq.EXIT["threads"],
+                {},
+                [_check_run("CI green", head=HEAD1)],
+                [{"id": "T9", "isResolved": False, "isOutdated": False}],
+            ),
+        ]
+        for (
+            label,
+            expected_code,
+            pr_overrides,
+            second_runs,
+            second_threads,
+        ) in scenarios:
+            with self.subTest(label=label):
+                counts = {"pr": 0, "runs": 0, "threads": 0}
+
+                def api(
+                    args,
+                    counts=counts,
+                    pr_overrides=pr_overrides,
+                    second_runs=second_runs,
+                    second_threads=second_threads,
+                ):
+                    path = args[0]
+                    if path == "repos/org/priv/pulls/10":
+                        counts["pr"] += 1
+                        kw = pr_overrides if counts["pr"] >= 2 else {}
+                        return _pr_payload(
+                            10,
+                            repo="org/priv",
+                            head=HEAD1,
+                            head_repo="org/priv",
+                            private=True,
+                            **kw,
+                        )
+                    if path.startswith(f"repos/org/priv/commits/{HEAD1}/check-runs"):
+                        counts["runs"] += 1
+                        return {
+                            "check_runs": (
+                                second_runs
+                                if counts["runs"] >= 2
+                                else [_check_run("CI green", head=HEAD1)]
+                            )
+                        }
+                    if path == "graphql":
+                        counts["threads"] += 1
+                        return _threads_response(
+                            second_threads if counts["threads"] >= 2 else []
+                        )
+                    raise AssertionError(f"unexpected api call: {args}")
+
+                gh = FakeGh(api)
+                rep = runner_mod.run_queue(gh, policy, [10], merge_dev=True)
+                self.assertEqual(rep.code, expected_code, label)
+                self.assertEqual(gh.cli_calls, [], label)
 
 
 if __name__ == "__main__":

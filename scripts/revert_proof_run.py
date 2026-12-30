@@ -73,6 +73,8 @@ SAFE_GIT_ARGS = (
     "diff.external=",
     "-c",
     "core.pager=cat",
+    "-c",
+    "core.attributesFile=/dev/null",
 )
 SAFE_GIT_ENV = {
     "PATH": "/usr/bin:/bin",
@@ -134,6 +136,151 @@ def verify_git_executable(git_path: str = DEFAULT_GIT_BIN) -> str:
     except OSError:
         raise rp.RevertProofError("git executable is unavailable") from None
     return str(binary)
+
+
+def _check_executable_ancestors(path: Path, owners: set[int]) -> None:
+    """Verify every ancestor component of `path` (allowing trusted symlinks) has safe ownership and mode."""
+    for anc in reversed(path.parents):
+        info = anc.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            if not _owner_ok(anc, info.st_uid, owners):
+                raise rp.RevertProofError(
+                    "python executable has an untrusted symlink ancestor"
+                )
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise rp.RevertProofError("python executable has a non-directory ancestor")
+        sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
+        if not _owner_ok(anc, info.st_uid, owners):
+            raise rp.RevertProofError(
+                "python executable has an ancestor owned by another user"
+            )
+        if (info.st_mode & 0o022) and not sticky_root:
+            raise rp.RevertProofError(
+                "python executable has a group- or world-writable ancestor directory"
+            )
+
+
+def verify_python_executable(py_path: str) -> str:
+    """Verify an absolute Python executable (supporting user/root-owned venv symlinks)."""
+    if (
+        not isinstance(py_path, str)
+        or not py_path
+        or not os.path.isabs(py_path)
+        or "\x00" in py_path
+    ):
+        raise rp.RevertProofError("python executable must be an absolute path")
+    candidate = Path(py_path)
+    if ".." in candidate.parts or candidate.anchor != "/":
+        raise rp.RevertProofError("python executable path must not contain '..'")
+    owners = {0, os.geteuid()}
+    try:
+        _check_executable_ancestors(candidate, owners)
+        linfo = candidate.lstat()
+        if not _owner_ok(candidate, linfo.st_uid, owners):
+            raise rp.RevertProofError("python executable is owned by another user")
+        if not stat.S_ISLNK(linfo.st_mode) and (linfo.st_mode & 0o022):
+            raise rp.RevertProofError(
+                "python executable is writable by group or others"
+            )
+        resolved = Path(os.path.realpath(candidate))
+        if not resolved.is_absolute() or ".." in resolved.parts:
+            raise rp.RevertProofError("python executable resolved path is invalid")
+        _check_executable_ancestors(resolved, owners)
+        fd = os.open(str(resolved), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            rinfo = os.fstat(fd)
+            if (
+                not stat.S_ISREG(rinfo.st_mode)
+                or not _owner_ok(resolved, rinfo.st_uid, owners)
+                or (rinfo.st_mode & 0o022)
+                or not (rinfo.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+            ):
+                raise rp.RevertProofError(
+                    "python executable target failed ownership or permission checks"
+                )
+        finally:
+            os.close(fd)
+        if not os.access(str(resolved), os.X_OK):
+            raise rp.RevertProofError("python executable is not executable")
+    except rp.RevertProofError:
+        raise
+    except OSError:
+        raise rp.RevertProofError("python executable is unavailable") from None
+    return str(candidate)
+
+
+_DANGEROUS_GIT_CONFIG_EXACT = frozenset(
+    {
+        "core.hookspath",
+        "core.fsmonitor",
+        "core.sshcommand",
+        "core.askpass",
+        "core.pager",
+        "core.editor",
+        "core.gitproxy",
+        "core.attributesfile",
+        "credential.helper",
+        "gpg.program",
+        "init.templatedir",
+        "protocol.ext.allow",
+        "submodule.recurse",
+        "fetch.recursesubmodules",
+    }
+)
+
+
+def _is_dangerous_git_config_key(key: str) -> bool:
+    """True when a repo-local git config key can execute external commands or include hidden config."""
+    low = key.lower().strip()
+    if not low:
+        return False
+    if low in _DANGEROUS_GIT_CONFIG_EXACT:
+        return True
+    if low.startswith(("filter.", "include.", "includeif.")):
+        return True
+    if low.startswith("diff.") and low.endswith((".command", ".textconv", ".external")):
+        return True
+    if low.startswith("merge.") and low.endswith(".driver"):
+        return True
+    if low.startswith("credential.") and low.endswith(".helper"):
+        return True
+    if low.startswith("gpg.") and low.endswith(".program"):
+        return True
+    return low.startswith("remote.") and low.endswith(
+        (".uploadpack", ".receivepack", ".vcs")
+    )
+
+
+def _audit_repo_git_config(git_bin: str, repo_root: Path) -> None:
+    """Inspect repo-local/worktree git config and fail closed if command-executing hooks/filters exist."""
+    raw = _git_checked(
+        git_bin,
+        repo_root,
+        "config",
+        "--show-scope",
+        "--no-includes",
+        "--null",
+        "--list",
+        timeout=30.0,
+    )
+    if not raw:
+        return
+    tokens = raw.split(b"\0")
+    if tokens[-1] != b"":
+        raise rp.RevertProofError("malformed git config audit output")
+    tokens.pop()
+    if len(tokens) % 2 != 0:
+        raise rp.RevertProofError("malformed scoped git config audit output")
+    for scope_b, entry_b in zip(tokens[0::2], tokens[1::2], strict=True):
+        scope = scope_b.decode("ascii", "replace")
+        if scope == "command":
+            continue
+        key = entry_b.split(b"\n", 1)[0].decode("utf-8", "replace")
+        if _is_dangerous_git_config_key(key):
+            raise rp.RevertProofError(
+                f"refused unsafe {scope} git config key: {rp.sanitize_line(key, limit=120)}"
+            )
 
 
 def _run_bounded_subprocess(
@@ -453,7 +600,7 @@ def _cleanup_worktree(
     root_real: Path,
     wt_dir: Path,
 ) -> bool:
-    ok = True
+    removed_via_git = False
     try:
         rc, _, _ = _run_git(
             git_bin,
@@ -464,10 +611,12 @@ def _cleanup_worktree(
             str(wt_dir),
             timeout=60.0,
         )
-        if rc != 0 and (wt_dir.exists() or wt_dir.is_symlink()):
-            ok = False
+        if rc == 0 and not wt_dir.exists() and not wt_dir.is_symlink():
+            removed_via_git = True
     except rp.RevertProofError:
-        ok = False
+        removed_via_git = False
+
+    dir_removed = removed_via_git
     if wt_dir.exists() or wt_dir.is_symlink():
         if (
             wt_dir.parent == root_real
@@ -476,14 +625,23 @@ def _cleanup_worktree(
         ):
             try:
                 shutil.rmtree(wt_dir)
-                ok = True
+                dir_removed = True
             except OSError:
-                ok = False
+                dir_removed = False
         else:
-            ok = False
-    with contextlib.suppress(rp.RevertProofError):
-        _run_git(git_bin, repo_root, "worktree", "prune", timeout=30.0)
-    return ok and not wt_dir.exists() and not wt_dir.is_symlink()
+            dir_removed = False
+
+    prune_ok = False
+    try:
+        prune_rc, _, _ = _run_git(git_bin, repo_root, "worktree", "prune", timeout=30.0)
+        prune_ok = prune_rc == 0
+    except rp.RevertProofError:
+        prune_ok = False
+
+    if not dir_removed or wt_dir.exists() or wt_dir.is_symlink():
+        return False
+    # If git worktree remove failed and we fell back to rmtree, prune MUST succeed so metadata never leaks.
+    return prune_ok
 
 
 def _rev_parse_commit(git_bin: str, repo_root: Path, ref: str, label: str) -> str:
@@ -579,13 +737,10 @@ def run_revert_proof(
     repo_real = Path(os.path.realpath(repo))
     top_raw = _git_checked(git_bin, repo_real, "rev-parse", "--show-toplevel")
     repo_root = Path(os.path.realpath(top_raw.decode("utf-8", "strict").strip()))
+    _audit_repo_git_config(git_bin, repo_root)
     root_real = ensure_private_root(worktree_root, repo_root)
 
-    py = python_exe or sys.executable
-    if not os.path.isabs(py) or not os.access(py, os.X_OK):
-        raise rp.RevertProofError(
-            "python executable must be an absolute executable path"
-        )
+    py = verify_python_executable(python_exe or sys.executable)
 
     head_sha = _rev_parse_commit(git_bin, repo_root, plan["head_ref"], "--head")
     commit_sha = ""

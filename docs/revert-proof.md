@@ -29,7 +29,7 @@ python3 scripts/revert_proof_run.py [--repo DIR] [--base REF] [--head REF] [--co
 
 ## How it works
 
-1. Resolves `--head` (default `HEAD`) and either the merge-base with `--base` (default `origin/main`) or the parent of `--commit` using a verified system `git` binary with untrusted repository hooks, filters, external diffs, and monitors disabled.
+1. Verifies the `git` and Python executables (ownership, non-group/world-writable permissions, safe ancestors), audits repo-local git config fail-closed against execution hooks/filters/includes (`filter.*`, `diff.*.textconv`, `include.*`, `core.hooksPath`, etc.), and resolves `--head` (default `HEAD`) and either the merge-base with `--base` (default `origin/main`) or the parent of `--commit` with untrusted repository hooks, filters, attributes, external diffs, and monitors disabled.
 2. Classifies changed files in the selected diff range:
    - With `--target PATH` (repeatable): verifies each target changed in range and is not a test path, then reverts only those files.
    - Without `--target`: automatically selects all changed non-test files while keeping test files (`tests/`, `test/`, `__tests__/`, `conftest.py`, `test_*`, `test-*`, `*_test.py`, `*.test.*`, `*.spec.*`, `*_test.go`, `*_test.sh`, `*.bats`, plus any `--test-glob` patterns) intact. Refuses if zero production files changed.

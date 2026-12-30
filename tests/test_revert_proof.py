@@ -589,6 +589,93 @@ class RunnerEndToEndTests(unittest.TestCase):
         self.assertEqual(receipt["result"], "verified")
         self.assertTrue(receipt["cleaned_up"])
 
+    def test_dangerous_local_git_config_refused_before_worktree_add(self):
+        (self.repo / "app" / "calc.py").write_text(
+            "def double(x):\n    return x * 2\n", encoding="utf-8"
+        )
+        _git(self.repo, "add", ".")
+        _git(self.repo, "commit", "-m", "fix")
+
+        for key, val in (
+            ("filter.evil.smudge", "/bin/true"),
+            ("diff.evil.textconv", "/bin/true"),
+            ("include.path", "/tmp/evil.gitconfig"),
+        ):
+            with self.subTest(key=key):
+                _git(self.repo, "config", "--local", key, val)
+                try:
+                    with self.assertRaises(rp.RevertProofError):
+                        runner_mod.run_revert_proof(
+                            self.repo,
+                            base_ref="HEAD~1",
+                            head_ref="HEAD",
+                            test_targets=("tests/test_calc.py",),
+                            runner="unittest",
+                            timeout=30,
+                            worktree_root=self.wt_root,
+                            env={"PATH": "/usr/bin:/bin"},
+                        )
+                    self.assertEqual(list(self.wt_root.iterdir()), [])
+                finally:
+                    _git(self.repo, "config", "--local", "--unset-all", key)
+
+    def test_untrusted_python_executable_refused(self):
+        import sys as _sys
+
+        self.assertEqual(
+            runner_mod.verify_python_executable(_sys.executable), _sys.executable
+        )
+        # Trusted user-owned venv symlink inside a 0700 directory passes.
+        venv_bin = self.base / "venv-bin"
+        os.mkdir(venv_bin, 0o700)
+        py_link = venv_bin / "python3"
+        os.symlink(_sys.executable, py_link)
+        self.assertEqual(
+            runner_mod.verify_python_executable(str(py_link)), str(py_link)
+        )
+
+        # Group/world-writable binary refused.
+        writable_dir = self.base / "w-dir"
+        os.mkdir(writable_dir, 0o700)
+        bad_py = writable_dir / "python3"
+        bad_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(bad_py, 0o777)
+        with self.assertRaises(rp.RevertProofError):
+            runner_mod.verify_python_executable(str(bad_py))
+
+        # Binary inside a group/world-writable ancestor directory refused.
+        bad_parent = self.base / "world-parent"
+        bad_parent.mkdir()
+        os.chmod(bad_parent, 0o777)
+        py_in_bad = bad_parent / "python3"
+        py_in_bad.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(py_in_bad, 0o700)
+        with self.assertRaises(rp.RevertProofError):
+            runner_mod.verify_python_executable(str(py_in_bad))
+
+        # Relative, '..', and NUL refused.
+        for bad in ("python3", f"{venv_bin}/../venv-bin/python3", f"{py_link}\x00x"):
+            with self.subTest(bad=bad), self.assertRaises(rp.RevertProofError):
+                runner_mod.verify_python_executable(bad)
+
+    def test_cleanup_fails_closed_when_worktree_prune_fails(self):
+        fake_wt = self.wt_root / "rp-deadbeef1234"
+        os.mkdir(fake_wt, 0o700)
+
+        def fake_run_git(git_bin, cwd, *args, timeout=60.0, input_bytes=None):
+            if args[:2] == ("worktree", "remove"):
+                return 1, b"", b"remove failed"
+            if args[:2] == ("worktree", "prune"):
+                return 1, b"", b"prune failed"
+            raise AssertionError(f"unexpected git args: {args}")
+
+        with mock.patch.object(runner_mod, "_run_git", side_effect=fake_run_git):
+            cleaned = runner_mod._cleanup_worktree(
+                "/usr/bin/git", self.repo, self.wt_root, fake_wt
+            )
+        self.assertFalse(cleaned)
+        self.assertFalse(fake_wt.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

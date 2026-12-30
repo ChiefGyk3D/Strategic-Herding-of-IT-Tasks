@@ -63,6 +63,8 @@ from shit._text import read_bounded
 from shit.errors import CONFINEMENT, PRECONDITION, REJECTED, ShitError
 
 CALL_TIMEOUT_S = 60.0
+DISCOVER_PAGE_SIZE = 100
+MAX_DISCOVER_PAGES = 10
 RUN_PAGE_SIZE = 100
 MAX_RUN_PAGES = 10
 THREAD_PAGE_SIZE = 50
@@ -178,33 +180,102 @@ def _pick_private_base() -> Path:
     )
 
 
-def _open_trusted_gh(gh_arg: str | None) -> tuple[str, int | None]:
-    """Validate optional explicit --gh path (regular executable, safe owner/ancestors) or resolve on PATH."""
-    if not gh_arg:
-        found = shutil.which("gh")
+def _owner_ok(path: Path, uid: int, owners: set[int]) -> bool:
+    if uid in owners:
+        return True
+    if uid == 65534 and bool(os.statvfs(path).f_flag & os.ST_RDONLY):
+        return True
+    return path == Path("/") and (path.lstat().st_mode & 0o222) == 0
+
+
+def _verify_path_ancestors(path: Path, uid: int) -> bool:
+    """Verify every ancestor directory of `path` (via lstat) is safe."""
+    owners = {0, uid}
+    for anc in path.parents:
+        try:
+            info = anc.lstat()
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            if not _owner_ok(anc, info.st_uid, owners):
+                return False
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+        sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
+        if not _owner_ok(anc, info.st_uid, owners):
+            return False
+        if (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not sticky_root:
+            return False
+    return True
+
+
+def _open_trusted_gh(
+    gh_arg: str | None,
+    *,
+    path_env: str | None = None,
+) -> tuple[str, int | None]:
+    """Validate explicit --gh or PATH-discovered gh with safe ownership, permissions, and ancestors."""
+    from_path = not gh_arg
+    if from_path:
+        found = shutil.which("gh", path=path_env)
         if not found:
             raise mq.MergeQueueError(
                 "gh executable not found on PATH", code=mq.EXIT["cannot-tell"]
             )
-        return found, None
-    if not os.path.isabs(gh_arg) or "\x00" in gh_arg or ".." in Path(gh_arg).parts:
+        candidate = found
+    else:
+        assert gh_arg is not None
+        candidate = gh_arg
+
+    if (
+        not os.path.isabs(candidate)
+        or "\x00" in candidate
+        or ".." in Path(candidate).parts
+    ):
         raise mq.MergeQueueError("--gh must be an absolute path without '..'")
-    path = Path(gh_arg)
+    path = Path(candidate)
     if not path.exists():
         raise mq.MergeQueueError("--gh executable not found", code=PRECONDITION)
     uid = os.geteuid()
+    owners = {0, uid}
+
+    if from_path:
+        # For PATH-discovered gh, allow trusted root/user-owned symlinks by checking both
+        # the link path's ancestors + link ownership and then strictly opening the real target.
+        try:
+            linfo = path.lstat()
+        except OSError:
+            raise mq.MergeQueueError(
+                "gh path violated confinement", code=CONFINEMENT
+            ) from None
+        if not _owner_ok(path, linfo.st_uid, owners) or not _verify_path_ancestors(
+            path, uid
+        ):
+            raise mq.MergeQueueError(
+                "gh on PATH has an unsafe owner or ancestor directory",
+                code=CONFINEMENT,
+            )
+        target_path = Path(os.path.realpath(path))
+        if not target_path.is_absolute() or ".." in target_path.parts:
+            raise mq.MergeQueueError("gh resolved path is invalid", code=CONFINEMENT)
+    else:
+        target_path = path
+
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    parts = path.parts
+    parts = target_path.parts
     cur = os.open(parts[0], dir_flags)
+    cur_path = Path(parts[0])
     fd: int | None = None
     try:
         for part in parts[1:-1]:
             nxt = os.open(part, dir_flags, dir_fd=cur)
             os.close(cur)
             cur = nxt
+            cur_path = cur_path / part
             dinfo = os.fstat(cur)
             sticky_root = bool(dinfo.st_mode & stat.S_ISVTX) and dinfo.st_uid == 0
-            if dinfo.st_uid not in (0, uid) or (
+            if not _owner_ok(cur_path, dinfo.st_uid, owners) or (
                 (dinfo.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not sticky_root
             ):
                 raise mq.MergeQueueError(
@@ -214,10 +285,10 @@ def _open_trusted_gh(gh_arg: str | None) -> tuple[str, int | None]:
         info = os.fstat(fd)
         if (
             not stat.S_ISREG(info.st_mode)
-            or info.st_uid not in (0, uid)
+            or not _owner_ok(target_path, info.st_uid, owners)
             or (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
             or not (info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
-            or not os.access(str(path), os.X_OK)
+            or not os.access(str(target_path), os.X_OK)
         ):
             raise mq.MergeQueueError("--gh path failed trust checks", code=CONFINEMENT)
     except OSError:
@@ -240,7 +311,7 @@ def _open_trusted_gh(gh_arg: str | None) -> tuple[str, int | None]:
         os.set_inheritable(fd, True)
         return f"/proc/self/fd/{fd}", fd
     os.close(fd)
-    return str(path), None
+    return str(target_path), None
 
 
 def _open_gh_config_dir(dir_arg: str | None) -> tuple[str | None, int | None]:
@@ -454,10 +525,28 @@ def _read_pr(gh: Any, policy: mq.QueuePolicy, number: int) -> mq.QueuePullReques
 
 
 def _discover_open_prs(gh: Any, policy: mq.QueuePolicy, limit: int) -> list[int]:
-    data = gh.api_json(
-        f"repos/{policy.repo}/pulls?state=open&sort=created&direction=asc&per_page=100"
+    """Paginate open PRs up to MAX_DISCOVER_PAGES, collecting eligible non-draft default-branch PRs."""
+    mq.validate_limit(limit)
+    collected: list[tuple[str, int]] = []
+    seen: set[int] = set()
+    for page in range(1, MAX_DISCOVER_PAGES + 1):
+        data = gh.api_json(
+            f"repos/{policy.repo}/pulls?state=open&sort=created&direction=asc"
+            f"&per_page={DISCOVER_PAGE_SIZE}&page={page}"
+        )
+        raw_count, page_eligible = mq.parse_open_prs_page(
+            data, expected_repo=policy.repo
+        )
+        for pair in page_eligible:
+            if pair[1] not in seen:
+                seen.add(pair[1])
+                collected.append(pair)
+        if len(collected) >= limit or raw_count < DISCOVER_PAGE_SIZE:
+            collected.sort(key=lambda pair: (pair[0], pair[1]))
+            return [num for _, num in collected[:limit]]
+    raise mq.UnreadableAnswer(
+        f"open pull requests exceeded discovery pagination cap ({MAX_DISCOVER_PAGES} pages)"
     )
-    return mq.parse_open_prs_response(data, expected_repo=policy.repo, limit=limit)
 
 
 def _read_check_runs(
@@ -1094,7 +1183,7 @@ def run_queue(
                 items=tuple(results),
             )
 
-        # --merge-dev: fresh live re-check immediately before merge (guards against TOCTOU).
+        # --merge-dev: full fresh live re-check immediately before merge (guards against TOCTOU).
         fresh_reason = ""
         fresh_detail = ""
         allowed_now, why_now, detail_now = mq.can_merge_dev(
@@ -1105,21 +1194,51 @@ def run_queue(
         else:
             try:
                 fresh_qpr = _read_pr(gh, policy, number)
-            except mq.UnreadableAnswer as exc:
-                fresh_reason, fresh_detail = "cannot-tell", str(exc)
-            else:
                 if not fresh_qpr.private:
                     fresh_reason = "public-repo"
                     fresh_detail = "GitHub reports this repository became public; refusing --merge-dev"
-                elif fresh_qpr.state != "open" or fresh_qpr.merged:
-                    fresh_reason = "pr-closed"
-                    fresh_detail = "the pull request is no longer open"
-                elif fresh_qpr.head != item.head:
-                    fresh_reason = "head-moved"
-                    fresh_detail = f"head moved from {item.head[:12]} to {fresh_qpr.head[:12]} before merge"
-                elif qpr is not None and fresh_qpr.base_ref != qpr.base_ref:
-                    fresh_reason = "base-branch"
-                    fresh_detail = f"base branch changed from {qpr.base_ref} to {fresh_qpr.base_ref} before merge"
+                else:
+                    pr_verdict = mq.judge_pr(fresh_qpr, item.head)
+                    if pr_verdict is not None:
+                        fresh_reason, fresh_detail = (
+                            pr_verdict.reason,
+                            pr_verdict.detail,
+                        )
+                    elif qpr is not None and fresh_qpr.base_ref != qpr.base_ref:
+                        fresh_reason = "base-branch"
+                        fresh_detail = f"base branch changed from {qpr.base_ref} to {fresh_qpr.base_ref} before merge"
+                    elif qpr is not None and fresh_qpr.base_sha != qpr.base_sha:
+                        fresh_reason = "base-branch"
+                        fresh_detail = f"base SHA changed from {qpr.base_sha[:12]} to {fresh_qpr.base_sha[:12]} before merge"
+                    else:
+                        fresh_runs = _read_check_runs(gh, policy, item.head)
+                        check_verdict = mq.judge_required_checks(
+                            fresh_runs,
+                            policy.required_checks,
+                            item.head,
+                            policy.gate_app_id,
+                        )
+                        if check_verdict is not None:
+                            fresh_reason, fresh_detail = (
+                                check_verdict.reason,
+                                check_verdict.detail,
+                            )
+                        else:
+                            state_verdict = mq.judge_mergeable_state(fresh_qpr)
+                            if state_verdict is not None:
+                                fresh_reason, fresh_detail = (
+                                    state_verdict.reason,
+                                    state_verdict.detail,
+                                )
+                            else:
+                                fresh_unresolved = _count_unresolved_threads(
+                                    gh, policy, number
+                                )
+                                if fresh_unresolved > 0:
+                                    fresh_reason = "threads"
+                                    fresh_detail = f"{fresh_unresolved} unresolved review thread(s) appeared before merge"
+            except mq.UnreadableAnswer as exc:
+                fresh_reason, fresh_detail = "cannot-tell", str(exc)
         if fresh_reason:
             refused_code = mq.EXIT[fresh_reason]
             results.append(
@@ -1370,6 +1489,11 @@ def main(
                 raise mq.MergeQueueError("--repo is required")
             raw_docs = cfg.get("docs_globs", review_gate.DOCS)
             raw_req_classes = cfg.get("required_review_classes", ("security",))
+            raw_checks = (
+                args.required_checks
+                if args.required_checks is not None
+                else cfg.get("required_checks", ("CI green",))
+            )
             policy = mq.validate_policy(
                 repo=repo,
                 host=trusted_host,
@@ -1381,11 +1505,7 @@ def main(
                     if args.data_class is not None
                     else cfg.get("data_class", "public")
                 ),
-                required_checks=(
-                    args.required_checks
-                    if args.required_checks is not None
-                    else cfg.get("required_checks", ("CI green",))
-                ),
+                required_checks=raw_checks,
                 gate_app_id=(
                     args.gate_app_id
                     if args.gate_app_id is not None
@@ -1396,15 +1516,9 @@ def main(
                     if args.method is not None
                     else cfg.get("merge_method", "squash")
                 ),
-                docs_globs=tuple(raw_docs)
-                if isinstance(raw_docs, (list, tuple))
-                else (),
+                docs_globs=raw_docs,
                 review_class=cfg.get("review_class", "security"),
-                required_review_classes=(
-                    tuple(raw_req_classes)
-                    if isinstance(raw_req_classes, (list, tuple))
-                    else ()
-                ),
+                required_review_classes=raw_req_classes,
                 review_max_age_s=cfg.get("review_max_age_s", 86400),
                 require_review_gate=bool(
                     args.require_review_gate or cfg.get("require_review_gate", False)
@@ -1454,7 +1568,9 @@ def main(
         open_fds: list[int] = []
         priv_root: Path | None = None
         try:
-            gh_exe, gh_fd = _open_trusted_gh(args.gh or None)
+            gh_exe, gh_fd = _open_trusted_gh(
+                args.gh or None, path_env=run_env.get("PATH")
+            )
             if gh_fd is not None:
                 open_fds.append(gh_fd)
             gh_cfg_dir, cfg_fd = _open_gh_config_dir(args.gh_config_dir or None)
