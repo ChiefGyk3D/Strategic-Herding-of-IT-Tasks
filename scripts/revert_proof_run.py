@@ -224,17 +224,19 @@ def open_python_executable(py_path: str | None) -> tuple[str, str, int]:
     """Open and return `(argv0, exec_path, fd)` for descriptor-pinned Python execution.
 
     When `py_path is None`, pins the already-running interpreter inode via `/proc/self/exe`
-    while keeping `argv0 = sys.executable` (preserving virtualenv `pyvenv.cfg` discovery and
-    avoiding TOCTOU even under CI toolcache directories). When an explicit `--python PATH`
-    is supplied, enforces strict `0o022` on binary and ancestors and pins the verified
-    `O_NOFOLLOW` descriptor via `/proc/self/fd/<fd>`.
+    while keeping `argv0 = sys.executable` (preserving virtualenv `pyvenv.cfg` discovery).
+    Because the caller is already executing this exact mapped kernel ELF inode, Linux
+    `ETXTBSY` blocks in-place modification, and `/proc/self/fd/<fd>` prevents path/rename
+    TOCTOU even under world-writable or image-builder-owned toolchains (such as GitHub
+    Actions `/opt/hostedtoolcache` where `configure-system.sh` runs `chmod -R 777 /opt`),
+    the default branch checks only `S_ISREG` and executable mode (`0o111`). When an explicit
+    `--python PATH` is supplied, enforces strict `st_uid in {0, euid}` and `(st_mode & 0o022) == 0`
+    on binary and ancestors and pins the verified `O_NOFOLLOW` descriptor via `/proc/self/fd/<fd>`.
     """
     if not _has_proc_fd():
         raise rp.RevertProofError(
             "/proc/self/fd is required for descriptor-pinned Python execution"
         )
-    uid = os.geteuid()
-    owners = {0, uid}
     if py_path is None:
         argv0 = sys.executable
         if not isinstance(argv0, str) or not os.path.isabs(argv0) or "\x00" in argv0:
@@ -243,14 +245,11 @@ def open_python_executable(py_path: str | None) -> tuple[str, str, int]:
         try:
             fd = os.open("/proc/self/exe", os.O_RDONLY | os.O_CLOEXEC)
             info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or not _owner_ok(Path("/proc/self/exe"), info.st_uid, owners)
-                or (info.st_mode & stat.S_IWOTH)
-                or not (info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+            if not stat.S_ISREG(info.st_mode) or not (
+                info.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             ):
                 raise rp.RevertProofError(
-                    "running python interpreter failed ownership or permission checks"
+                    "running python interpreter failed regular-executable checks"
                 )
         except rp.RevertProofError:
             if fd >= 0:
@@ -265,6 +264,9 @@ def open_python_executable(py_path: str | None) -> tuple[str, str, int]:
                 "could not pin running python interpreter via /proc/self/exe"
             ) from None
         return argv0, f"/proc/self/fd/{fd}", fd
+
+    uid = os.geteuid()
+    owners = {0, uid}
 
     if (
         not isinstance(py_path, str)

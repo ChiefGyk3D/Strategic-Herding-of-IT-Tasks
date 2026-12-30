@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -630,7 +631,32 @@ class RunnerEndToEndTests(unittest.TestCase):
         finally:
             os.close(fd)
 
-        # Explicit --python enforces strict 0o022 (rejects group-writable binary or ancestor).
+        # Default (None) succeeds even when /proc/self/exe is 0o777 and builder-owned
+        # (matching GitHub Actions ubuntu-24.04 /opt/hostedtoolcache after chmod -R 777 /opt).
+        ci_toolcache_stat = os.stat_result(
+            (stat.S_IFREG | 0o777, 1, 1, 1, os.geteuid() + 1000, 1000, 1024, 0, 0, 0)
+        )
+        with mock.patch.object(os, "fstat", return_value=ci_toolcache_stat):
+            ci_argv0, ci_exec, ci_fd = runner_mod.open_python_executable(None)
+            try:
+                self.assertEqual(ci_argv0, _sys.executable)
+                self.assertEqual(ci_exec, f"/proc/self/fd/{ci_fd}")
+            finally:
+                os.close(ci_fd)
+
+        # Default (None) still rejects non-regular or non-executable /proc/self/exe descriptors.
+        for bad_mode in (stat.S_IFIFO | 0o755, stat.S_IFREG | 0o644):
+            bad_stat = os.stat_result(
+                (bad_mode, 1, 1, 1, os.geteuid(), os.getegid(), 1024, 0, 0, 0)
+            )
+            with (
+                self.subTest(bad_mode=oct(bad_mode)),
+                mock.patch.object(os, "fstat", return_value=bad_stat),
+                self.assertRaises(rp.RevertProofError),
+            ):
+                runner_mod.open_python_executable(None)
+
+        # Explicit --python enforces strict 0o022 (rejects group-writable ancestor).
         grp_dir = self.base / "grp-dir"
         os.mkdir(grp_dir, 0o770)
         os.chmod(grp_dir, 0o770)
@@ -639,6 +665,52 @@ class RunnerEndToEndTests(unittest.TestCase):
         os.chmod(grp_py, 0o750)
         with self.assertRaises(rp.RevertProofError):
             runner_mod.open_python_executable(str(grp_py))
+
+        # Explicit --python rejects group-writable 0o775 binary even in a 0o700 dir.
+        strict_dir = self.base / "strict-dir"
+        os.mkdir(strict_dir, 0o700)
+        grp_write_py = strict_dir / "python3-grp"
+        grp_write_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(grp_write_py, 0o775)
+        with self.assertRaises(rp.RevertProofError):
+            runner_mod.open_python_executable(str(grp_write_py))
+
+        # Explicit --python rejects symlink pointing to a group-writable 0o775 target.
+        grp_link = strict_dir / "python3-grp-link"
+        os.symlink(grp_write_py, grp_link)
+        with self.assertRaises(rp.RevertProofError):
+            runner_mod.open_python_executable(str(grp_link))
+
+        # Explicit --python rejects foreign-owned binary even with 0o755 permissions.
+        foreign_py = strict_dir / "python3-foreign"
+        foreign_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(foreign_py, 0o755)
+        real_lstat = Path.lstat
+
+        def _fake_foreign_lstat(path_self):
+            st = real_lstat(path_self)
+            if path_self == foreign_py:
+                return os.stat_result(
+                    (
+                        stat.S_IFREG | 0o755,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        os.geteuid() + 1000,
+                        st.st_gid,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+            return st
+
+        with (
+            mock.patch.object(Path, "lstat", _fake_foreign_lstat),
+            self.assertRaises(rp.RevertProofError),
+        ):
+            runner_mod.open_python_executable(str(foreign_py))
 
         # Explicit --python in a 0o700 dir pins /proc/self/fd/<fd> and resolves non-venv symlinks.
         venv_root = self.base / "fake-venv"
