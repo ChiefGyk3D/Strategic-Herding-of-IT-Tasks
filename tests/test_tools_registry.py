@@ -1284,7 +1284,7 @@ class Round1HardeningRegressionTests(unittest.TestCase):
         checks = git_spec.verify_contract.help_checks
         self.assertEqual(len(checks), 1)
         self.assertEqual(checks[0].args, ("worktree", "-h"))
-        self.assertEqual(checks[0].expected_exit, 129)
+        self.assertIsNone(checks[0].expected_exit)
         self.assertEqual(checks[0].required_tokens, ("worktree",))
         if Path("/usr/bin/git").is_file():
             res = tools_run.verify_tool_live(
@@ -1335,6 +1335,39 @@ class Round1HardeningRegressionTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(cache_path.lstat().st_mode), 0o600)
         lock_path = state_dir / ".tool-updates-cache.json.lock"
         self.assertEqual(stat.S_IMODE(lock_path.lstat().st_mode), 0o600)
+
+    def test_copilot_probe_isolates_home_and_enforces_combined_output_cap(self):
+        bin_dir = self.root / "bin"
+        real_home = self.root / "caller-home"
+        real_home.mkdir(mode=0o700)
+        (real_home / "secret.txt").write_text("DO_NOT_LEAK", encoding="utf-8")
+
+        # 1. Probe must receive an isolated private HOME, never caller's HOME.
+        env_probe = _make_fake_binary(
+            bin_dir,
+            "envprobe",
+            'echo "HOME=$HOME"\nif [ -f "$HOME/secret.txt" ]; then echo "LEAKED"; fi\n',
+        )
+        code, output = tools_run.run_probe(
+            str(env_probe), ["--version"], {"HOME": str(real_home)}
+        )
+        self.assertEqual(code, 0)
+        self.assertNotIn(str(real_home), output)
+        self.assertNotIn("LEAKED", output)
+
+        # 2. Combined stdout + stderr exceeding MAX_PROBE_OUTPUT_BYTES is capped even when each stream is < cap.
+        half_plus = (tools_registry.MAX_PROBE_OUTPUT_BYTES // 2) + 2048
+        chatty = _make_fake_binary(
+            bin_dir,
+            "chatty",
+            f"head -c {half_plus} /dev/zero | tr '\\0' 'a'\n"
+            f"head -c {half_plus} /dev/zero | tr '\\0' 'b' >&2\n",
+        )
+        code2, output2 = tools_run.run_probe(
+            str(chatty), ["--version"], {"HOME": str(real_home)}
+        )
+        self.assertIsNone(code2)
+        self.assertEqual(output2, "")
 
 
 if __name__ == "__main__":

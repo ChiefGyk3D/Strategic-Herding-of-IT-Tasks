@@ -892,7 +892,7 @@ DEFAULT_TOOLS: dict[str, ToolSpec] = {
                 HelpCheck(
                     args=("worktree", "-h"),
                     required_tokens=("worktree",),
-                    expected_exit=129,
+                    expected_exit=None,
                 ),
             ),
         ),

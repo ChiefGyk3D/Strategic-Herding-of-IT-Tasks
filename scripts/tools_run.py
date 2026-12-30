@@ -49,6 +49,7 @@ import socket
 import ssl
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -427,17 +428,32 @@ def fetch_json_safe(
 # ---------------------------------------------------------------------------
 
 
-def _scrubbed_env(env: Mapping[str, str]) -> dict[str, str]:
-    clean: dict[str, str] = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
-    if env.get("HOME"):
-        clean["HOME"] = env["HOME"]
-    return clean
+@contextlib.contextmanager
+def _isolated_probe_env():
+    """Yield a scrubbed environment with a fresh 0700 private HOME/XDG/TMPDIR per probe."""
+    with tempfile.TemporaryDirectory(prefix="shit-probe-") as tmp_dir:
+        base = Path(tmp_dir)
+        os.chmod(base, 0o700)
+        for sub in ("config", "state", "cache", "tmp"):
+            (base / sub).mkdir(mode=0o700)
+        yield {
+            "PATH": "/usr/bin:/bin",
+            "LC_ALL": "C",
+            "NO_COLOR": "1",
+            "HOME": str(base),
+            "XDG_CONFIG_HOME": str(base / "config"),
+            "XDG_STATE_HOME": str(base / "state"),
+            "XDG_CACHE_HOME": str(base / "cache"),
+            "TMPDIR": str(base / "tmp"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+        }
 
 
 def _read_pipes_bounded(
     proc: subprocess.Popen[bytes], deadline: float, cap: int
 ) -> tuple[bytes, bytes, bool, bool]:
-    """Drain stdout and stderr concurrently with a hard byte cap and wall-clock deadline."""
+    """Drain stdout and stderr concurrently with a hard combined byte cap and wall-clock deadline."""
     out_buf = bytearray()
     err_buf = bytearray()
     capped = False
@@ -468,7 +484,7 @@ def _read_pipes_bounded(
                     sel.unregister(stream)
                     continue
                 target = out_buf if key.data == "out" else err_buf
-                if len(target) + len(chunk) > cap:
+                if len(out_buf) + len(err_buf) + len(chunk) > cap:
                     capped = True
                     break
                 target.extend(chunk)
@@ -513,101 +529,102 @@ def run_probe(
     timeout: float = tools_registry.PROBE_TIMEOUT_SECONDS,
     expected_sha256: str | None = None,
 ) -> tuple[int | None, str]:
-    """Run an absolute verified binary with closed stdin, scrubbed env, bounded timeout and output cap."""
-    clean_env = _scrubbed_env(env)
-    if runner is not None:
-        try:
-            done = runner(
-                [binary_path, *args],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                timeout=timeout,
-                env=clean_env,
-            )
-        except (OSError, subprocess.SubprocessError, UnicodeError):
-            return None, ""
-        stdout = done.stdout if isinstance(done.stdout, str) else ""
-        stderr = done.stderr if isinstance(done.stderr, str) else ""
-        combined = (stdout + "\n" + stderr)[: tools_registry.MAX_PROBE_OUTPUT_BYTES]
-        return int(done.returncode), combined
-
-    prepare_sigchld()
-    euid = os.geteuid()
-    bin_path = Path(binary_path)
-    try:
-        bin_fd = tools_registry._open_regular_nofollow_tree(
-            bin_path, label=f"binary {bin_path.name}"
-        )
-    except (OSError, tools_registry.ToolsRegistryError):
-        return None, ""
-    try:
-        info = os.fstat(bin_fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_nlink != 1
-            or info.st_uid not in (0, euid)
-            or (info.st_mode & _GROUP_OR_OTHER_WRITE) != 0
-            or (info.st_mode & 0o111) == 0
-        ):
-            return None, ""
-        if expected_sha256 is not None and not _verify_fd_sha256(
-            bin_fd, expected_sha256, before=info
-        ):
-            return None, ""
-
-        use_proc_fd = os.path.isdir("/proc/self/fd")
-        if expected_sha256 is not None and not use_proc_fd:
-            # Fail closed when descriptor-bound execution is unavailable for a digest-pinned binary.
-            return None, ""
-        exec_target = f"/proc/self/fd/{bin_fd}" if use_proc_fd else binary_path
-        pass_fds: tuple[int, ...] = (bin_fd,) if use_proc_fd else ()
-        deadline = time.monotonic() + timeout
-        proc = subprocess.Popen(
-            [binary_path, *args],
-            executable=exec_target,
-            shell=False,
-            env=clean_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,
-            pass_fds=pass_fds,
-        )
-        manage(proc)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None, ""
-    finally:
-        os.close(bin_fd)
-
-    try:
-        out_b, err_b, capped, timed_out = _read_pipes_bounded(
-            proc, deadline, tools_registry.MAX_PROBE_OUTPUT_BYTES
-        )
-        if not capped and not timed_out:
-            remaining = max(0.0, deadline - time.monotonic())
+    """Run an absolute verified binary with closed stdin, isolated HOME/env, bounded timeout and combined output cap."""
+    del env
+    with _isolated_probe_env() as clean_env:
+        if runner is not None:
             try:
-                wait_unreaped(proc, remaining)
-            except TimeoutError:
-                timed_out = True
-    finally:
-        kill_and_reap(proc, timeout=5.0)
-        if proc.stdout is not None:
-            proc.stdout.close()
-        if proc.stderr is not None:
-            proc.stderr.close()
+                done = runner(
+                    [binary_path, *args],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=timeout,
+                    env=clean_env,
+                )
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                return None, ""
+            stdout = done.stdout if isinstance(done.stdout, str) else ""
+            stderr = done.stderr if isinstance(done.stderr, str) else ""
+            combined = (stdout + "\n" + stderr)[: tools_registry.MAX_PROBE_OUTPUT_BYTES]
+            return int(done.returncode), combined
 
-    if capped or timed_out or proc.returncode is None:
-        return None, ""
-    out_text = out_b.decode("utf-8", errors="replace")
-    err_text = err_b.decode("utf-8", errors="replace")
-    return (
-        int(proc.returncode),
-        (out_text + "\n" + err_text)[: tools_registry.MAX_PROBE_OUTPUT_BYTES],
-    )
+        prepare_sigchld()
+        euid = os.geteuid()
+        bin_path = Path(binary_path)
+        try:
+            bin_fd = tools_registry._open_regular_nofollow_tree(
+                bin_path, label=f"binary {bin_path.name}"
+            )
+        except (OSError, tools_registry.ToolsRegistryError):
+            return None, ""
+        try:
+            info = os.fstat(bin_fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid not in (0, euid)
+                or (info.st_mode & _GROUP_OR_OTHER_WRITE) != 0
+                or (info.st_mode & 0o111) == 0
+            ):
+                return None, ""
+            if expected_sha256 is not None and not _verify_fd_sha256(
+                bin_fd, expected_sha256, before=info
+            ):
+                return None, ""
+
+            use_proc_fd = os.path.isdir("/proc/self/fd")
+            if expected_sha256 is not None and not use_proc_fd:
+                # Fail closed when descriptor-bound execution is unavailable for a digest-pinned binary.
+                return None, ""
+            exec_target = f"/proc/self/fd/{bin_fd}" if use_proc_fd else binary_path
+            pass_fds: tuple[int, ...] = (bin_fd,) if use_proc_fd else ()
+            deadline = time.monotonic() + timeout
+            proc = subprocess.Popen(
+                [binary_path, *args],
+                executable=exec_target,
+                shell=False,
+                env=clean_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+                pass_fds=pass_fds,
+            )
+            manage(proc)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None, ""
+        finally:
+            os.close(bin_fd)
+
+        try:
+            out_b, err_b, capped, timed_out = _read_pipes_bounded(
+                proc, deadline, tools_registry.MAX_PROBE_OUTPUT_BYTES
+            )
+            if not capped and not timed_out:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    wait_unreaped(proc, remaining)
+                except TimeoutError:
+                    timed_out = True
+        finally:
+            kill_and_reap(proc, timeout=5.0)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+        if capped or timed_out or proc.returncode is None:
+            return None, ""
+        out_text = out_b.decode("utf-8", errors="replace")
+        err_text = err_b.decode("utf-8", errors="replace")
+        return (
+            int(proc.returncode),
+            (out_text + "\n" + err_text)[: tools_registry.MAX_PROBE_OUTPUT_BYTES],
+        )
 
 
 def _probe_local_binary(
