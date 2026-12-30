@@ -420,7 +420,7 @@ Optional policy for `shit dispatch-check` (see [dispatch-check.md](dispatch-chec
 
 ## `[dlp]`
 
-Optional 3-axis decoupled DLP policy (`shit/dlp_policy.py`, `#425`) enforced by `shit dispatch-check` and checked for repository `data_class` drift by `shit doctor`. When omitted, `default_data_class` is `"private"` and defaults stay fail-closed (local-only for `private`, `sensitive`, and unclassified repositories). The same table can also live in a standalone `.toml` or `.json` policy file (up to 64 KiB, allowing only `schema_version`, `dlp`, and optional `tracker`) passed to `shit doctor --config FILE`.
+Optional 3-axis decoupled DLP policy (`shit/dlp_policy.py`, `#425`) enforced by `shit dispatch-check` and checked for repository `data_class` drift by `shit doctor`. In `shit dispatch-check`, DLP enforcement is opt-in: it activates when `[dlp]` is present in `config.toml` or when any DLP flag (`--data-class`, `--repo`, `--target-path`) is passed. Once active, any omitted keys inside `[dlp]` (including an empty `[dlp]` table) fail closed to `default_data_class = "private"` and `local_providers`-only (`["local"]`) for `private`, `sensitive`, and unclassified repositories, and Tier-0 content DLP (secret shapes + `custom_terms`) always runs regardless of `[dispatch_check] privacy_scan`. Caller `--data-class` and `--repo` flags may only tighten classification, never relax below a configured project or repository class. The same table can also live in a standalone `.toml` or `.json` policy file (up to 64 KiB, allowing only `schema_version`, `dlp`, and optional `tracker` with `repository`) passed to `shit doctor --config FILE`.
 
 All provider names are operator-defined lowercase slugs; no vendor, host, or account is hardcoded.
 

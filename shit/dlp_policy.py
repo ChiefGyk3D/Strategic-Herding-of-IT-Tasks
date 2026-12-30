@@ -1,5 +1,10 @@
 """Portable 3-axis decoupled DLP policy, path confinement, and doctor drift checks (issue #425).
 
+Enforcement in `shit dispatch-check` is opt-in: it activates when `[dlp]` is present in `config.toml`
+or when any DLP CLI/API option (`--data-class`, `--repo`, `--target-path`) is supplied. Once active,
+any omitted keys inside `[dlp]` fail closed to `default_data_class = "private"` and `local_providers`
+only (`["local"]`).
+
 Axis 1 (provider allowlist matrix):
     Maps each `data_class` (`public`, `internal`, `private`, `sensitive`) to operator-configured
     provider pool slugs. Fail-closed defaults keep `private` and `sensitive` restricted to
@@ -1023,7 +1028,7 @@ def read_policy_file(
     tracker_repo: str | None = None
     if "tracker" in doc:
         tracker = doc["tracker"]
-        if type(tracker) is not dict or "repository" not in tracker:
+        if type(tracker) is not dict or set(tracker) != {"repository"}:
             raise rejected("dlp: invalid tracker table")
         repo = tracker["repository"]
         if type(repo) is not str or not _REPO_SLUG.fullmatch(repo):
@@ -1068,105 +1073,179 @@ def glob_match(rel_path: str, pattern: str) -> bool:
     return _match(0, 0)
 
 
-def confine_repo_path(
+def open_dir_nofollow(path: str | Path) -> int | None:
+    """Open `path` component-by-component with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC`.
+
+    Returns the open directory file descriptor, or None if any component is a symlink,
+    not a directory, contains `..` or NUL, or cannot be opened. Never calls `.resolve()`.
+    """
+    try:
+        raw = os.fspath(path)
+    except TypeError:
+        return None
+    if type(raw) is not str or not raw or "\x00" in raw:
+        return None
+    raw_parts = raw.split(os.sep)
+    if ".." in raw_parts:
+        return None
+    parts = [part for part in raw_parts if part not in ("", ".")]
+    dfd: int | None = None
+    try:
+        dfd = os.open(os.sep if os.path.isabs(raw) else ".", _DIR_OPEN_FLAGS)
+        for comp in parts:
+            nfd = os.open(comp, _DIR_OPEN_FLAGS, dir_fd=dfd)
+            os.close(dfd)
+            dfd = nfd
+        res, dfd = dfd, None
+        return res
+    except OSError:
+        return None
+    finally:
+        if dfd is not None:
+            os.close(dfd)
+
+
+def _inspect_repo_path(
     rel_path: object,
     repo_root: Path | None = None,
     *,
-    reject_multi_hardlink: bool = False,
-    require_regular_file: bool = False,
-    reject_directory: bool = False,
-) -> str | None:
-    """Validate and confine `rel_path` strictly inside `repo_root`.
+    repo_root_fd: int | None = None,
+) -> tuple[str | None, str, int]:
+    """Single-walk descriptor-confined inspection of `rel_path` inside `repo_root`/`repo_root_fd`.
 
-    Returns the normalized repo-relative POSIX path on success, or None on any invalid syntax,
-    traversal (`..`), absolute/home path, symlink component, special file (FIFO/device/socket),
-    or escape outside `repo_root`.
+    Returns `(normalized_rel, leaf_kind, nlink)` where `leaf_kind` is:
+    - `"invalid"`: syntax error, symlink, special file, non-directory ancestor, or bad root
+    - `"unverified"`: syntax-valid when neither `repo_root` nor `repo_root_fd` is supplied
+    - `"reg"`: existing regular file verified via `O_NOFOLLOW | O_NONBLOCK` + `os.fstat`
+    - `"dir"`: existing non-symlink directory verified via `os.lstat`
+    - `"missing"`: non-existent leaf under verified non-symlink directory ancestors
     """
     if type(rel_path) is not str or not rel_path or rel_path != rel_path.strip():
-        return None
+        return None, "invalid", 0
     if (
         len(rel_path) > MAX_GLOB_LENGTH
         or _has_forbidden_chars(rel_path)
         or "\\" in rel_path
     ):
-        return None
+        return None, "invalid", 0
     if rel_path.startswith(("/", "~")) or _WINDOWS_DRIVE.match(rel_path):
-        return None
+        return None, "invalid", 0
     nfkc = unicodedata.normalize("NFKC", rel_path)
     if nfkc != rel_path:
-        return None
+        return None, "invalid", 0
     if "\\" in nfkc or nfkc.startswith(("/", "~")) or _WINDOWS_DRIVE.match(nfkc):
-        return None
+        return None, "invalid", 0
     if any(seg in ("", ".", "..") for seg in nfkc.split("/")):
-        return None
+        return None, "invalid", 0
 
     segments = rel_path.split("/")
     if len(segments) > MAX_PATH_SEGMENTS or any(
         seg in ("", ".", "..") for seg in segments
     ):
-        return None
+        return None, "invalid", 0
 
-    if repo_root is None:
-        return "/".join(segments)
+    normalized = "/".join(segments)
+    if repo_root is None and repo_root_fd is None:
+        return normalized, "unverified", 0
 
-    try:
-        resolved_root = Path(repo_root).resolve(strict=True)
-        root_stat = os.lstat(resolved_root)
-        if not stat.S_ISDIR(root_stat.st_mode):
-            return None
-        dir_fd = os.open(resolved_root, _DIR_OPEN_FLAGS)
-    except OSError:
-        return None
+    dir_fd: int | None = None
+    owns_dir_fd = False
+    if repo_root_fd is not None:
+        if type(repo_root_fd) is not int or repo_root_fd < 0:
+            return None, "invalid", 0
+        try:
+            root_info = os.fstat(repo_root_fd)
+            if not stat.S_ISDIR(root_info.st_mode):
+                return None, "invalid", 0
+        except OSError:
+            return None, "invalid", 0
+        dir_fd = repo_root_fd
+        owns_dir_fd = False
+    else:
+        assert repo_root is not None
+        dir_fd = open_dir_nofollow(repo_root)
+        if dir_fd is None:
+            return None, "invalid", 0
+        owns_dir_fd = True
 
     try:
         for idx, seg in enumerate(segments):
             is_last = idx == len(segments) - 1
-            try:
-                info = os.lstat(seg, dir_fd=dir_fd)
-            except FileNotFoundError:
-                if require_regular_file:
-                    return None
-                # Non-existent leaf/descendant under verified non-symlink ancestors is confined.
-                break
-            except OSError:
-                return None
-
-            if stat.S_ISLNK(info.st_mode):
-                return None
             if is_last:
-                if require_regular_file or reject_directory:
-                    if not stat.S_ISREG(info.st_mode):
-                        return None
-                elif not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-                    return None
-                if (
-                    reject_multi_hardlink
-                    and stat.S_ISREG(info.st_mode)
-                    and info.st_nlink != 1
-                ):
-                    return None
-            else:
-                if not stat.S_ISDIR(info.st_mode):
-                    return None
                 try:
-                    nxt = os.open(seg, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
-                except OSError as exc:
-                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                        return None
-                    return None
+                    info = os.lstat(seg, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    return normalized, "missing", 0
+                except OSError:
+                    return None, "invalid", 0
+                if stat.S_ISLNK(info.st_mode):
+                    return None, "invalid", 0
+                if stat.S_ISDIR(info.st_mode):
+                    return normalized, "dir", 0
+                if not stat.S_ISREG(info.st_mode):
+                    return None, "invalid", 0
+                try:
+                    leaf_fd = os.open(seg, _FILE_OPEN_FLAGS, dir_fd=dir_fd)
+                except OSError:
+                    return None, "invalid", 0
+                try:
+                    finfo = os.fstat(leaf_fd)
+                except OSError:
+                    return None, "invalid", 0
+                finally:
+                    os.close(leaf_fd)
+                if not stat.S_ISREG(finfo.st_mode):
+                    return None, "invalid", 0
+                return normalized, "reg", finfo.st_nlink
+            try:
+                nxt = os.open(seg, _DIR_OPEN_FLAGS, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return normalized, "missing", 0
+            except OSError:
+                return None, "invalid", 0
+            if owns_dir_fd:
                 os.close(dir_fd)
-                dir_fd = nxt
+            dir_fd = nxt
+            owns_dir_fd = True
     finally:
-        os.close(dir_fd)
+        if owns_dir_fd and dir_fd is not None:
+            os.close(dir_fd)
 
-    try:
-        candidate = resolved_root.joinpath(*segments)
-        if not candidate.resolve(strict=False).is_relative_to(resolved_root):
-            return None
-    except (OSError, ValueError):
+    return None, "invalid", 0
+
+
+def confine_repo_path(
+    rel_path: object,
+    repo_root: Path | None = None,
+    *,
+    repo_root_fd: int | None = None,
+    reject_multi_hardlink: bool = False,
+    require_regular_file: bool = False,
+    reject_directory: bool = False,
+) -> str | None:
+    """Validate and confine `rel_path` strictly inside `repo_root` / `repo_root_fd`.
+
+    Uses a single descriptor-relative `O_NOFOLLOW` walk (never calling `.resolve()`).
+    Returns the normalized repo-relative POSIX path on success, or None on any invalid syntax,
+    traversal (`..`), absolute/home path, symlink component (including in `repo_root`), special
+    file (FIFO/device/socket), or constraint violation.
+    """
+    normalized, leaf_kind, nlink = _inspect_repo_path(
+        rel_path, repo_root=repo_root, repo_root_fd=repo_root_fd
+    )
+    if normalized is None or leaf_kind == "invalid":
         return None
-
-    return "/".join(segments)
+    if leaf_kind == "unverified":
+        return normalized
+    if leaf_kind == "missing":
+        return None if require_regular_file else normalized
+    if leaf_kind == "dir":
+        return None if (require_regular_file or reject_directory) else normalized
+    if leaf_kind == "reg":
+        if reject_multi_hardlink and nlink != 1:
+            return None
+        return normalized
+    return None
 
 
 def classify_path(
@@ -1175,16 +1254,18 @@ def classify_path(
     candidate: object,
     *,
     repo_root: Path | None = None,
+    repo_root_fd: int | None = None,
 ) -> PathClassification:
-    """Classify one repo-relative path against `policy` and `base_class`.
+    """Classify one repo-relative path against `policy` and `base_class` in a single walk.
 
     Precedence (strictest always wins):
-    1. Unknown base_class, missing repo_root under tightening policy, or unconfined/symlink/hardlink/
-       special-file/directory path -> fail closed (`sensitive` or `stricter_class(base_class, private)`).
+    1. Unknown base_class, missing repo_root/repo_root_fd under tightening policy, or unconfined/
+       symlink/hardlink/special-file/directory path -> fail closed.
     2. `sensitive_paths` match -> `sensitive`.
     3. `private_paths` match -> `stricter_class(base_class, "private")`.
-    4. `public_paths` match on `internal` or `private` ONLY when `repo_root` is supplied and the target
-       is verified as an existing single-link regular file with no sensitive segments -> `public`.
+    4. `public_paths` match on `internal` or `private` ONLY when `repo_root` or `repo_root_fd`
+       is supplied and the target is verified in the same walk as an existing single-link regular
+       file with no sensitive segments -> `public`.
     5. Repository default `base_class`.
     """
     if base_class not in CLASS_RANK:
@@ -1192,8 +1273,9 @@ def classify_path(
             "sensitive", "invalid-base-class", False, "unknown base data_class"
         )
 
+    has_root = repo_root is not None or repo_root_fd is not None
     has_tightening = bool(policy.sensitive_paths or policy.private_paths)
-    if has_tightening and repo_root is None:
+    if has_tightening and not has_root:
         if policy.sensitive_paths:
             return PathClassification(
                 "sensitive",
@@ -1209,13 +1291,17 @@ def classify_path(
             "private_paths configured without repo_root verification",
         )
 
-    confined = confine_repo_path(
-        candidate,
-        repo_root=repo_root,
-        reject_multi_hardlink=has_tightening,
-        reject_directory=has_tightening,
+    confined, leaf_kind, nlink = _inspect_repo_path(
+        candidate, repo_root=repo_root, repo_root_fd=repo_root_fd
     )
-    if confined is None:
+    if confined is None or leaf_kind == "invalid":
+        return PathClassification(
+            "sensitive",
+            "path-unconfined",
+            False,
+            "target path failed confinement, symlink, hardlink, or directory check",
+        )
+    if has_tightening and (leaf_kind == "dir" or (leaf_kind == "reg" and nlink != 1)):
         return PathClassification(
             "sensitive",
             "path-unconfined",
@@ -1236,32 +1322,19 @@ def classify_path(
         )
     if (
         base_class in ("internal", "private")
-        and repo_root is not None
+        and has_root
         and policy.public_paths
         and not any(_is_sensitive_segment(seg) for seg in confined.split("/"))
         and any(glob_match(confined, pattern) for pattern in policy.public_paths)
     ):
-        if (
-            confine_repo_path(
-                candidate,
-                repo_root=repo_root,
-                reject_multi_hardlink=True,
-                require_regular_file=True,
+        if leaf_kind == "reg" and nlink != 1:
+            return PathClassification(
+                "sensitive",
+                "path-unconfined",
+                False,
+                "public_paths target failed hardlink or symlink confinement",
             )
-            is None
-        ):
-            if (
-                confine_repo_path(
-                    candidate, repo_root=repo_root, reject_multi_hardlink=True
-                )
-                is None
-            ):
-                return PathClassification(
-                    "sensitive",
-                    "path-unconfined",
-                    False,
-                    "public_paths target failed hardlink or symlink confinement",
-                )
+        if leaf_kind != "reg":
             return PathClassification(
                 base_class,
                 "public-paths-requires-regular-file",
@@ -1280,6 +1353,7 @@ def classify_paths(
     candidates: Sequence[object],
     *,
     repo_root: Path | None = None,
+    repo_root_fd: int | None = None,
 ) -> PathClassification:
     """Classify a set of target paths; strictest classification across all paths always wins."""
     if base_class not in CLASS_RANK:
@@ -1302,16 +1376,38 @@ def classify_paths(
             False,
             "target_paths exceeds maximum path limit",
         )
+    opened_root_fd: int | None = None
+    active_root_fd = repo_root_fd
+    if active_root_fd is None and repo_root is not None:
+        opened_root_fd = open_dir_nofollow(repo_root)
+        if opened_root_fd is None:
+            return PathClassification(
+                "sensitive",
+                "path-unconfined",
+                False,
+                "repository root failed O_NOFOLLOW verification",
+            )
+        active_root_fd = opened_root_fd
     worst: PathClassification | None = None
-    for item in candidates:
-        result = classify_path(base_class, policy, item, repo_root=repo_root)
-        if not result.confined:
-            return result
-        if (
-            worst is None
-            or CLASS_RANK[result.data_class] > CLASS_RANK[worst.data_class]
-        ):
-            worst = result
+    try:
+        for item in candidates:
+            result = classify_path(
+                base_class,
+                policy,
+                item,
+                repo_root=None if active_root_fd is not None else repo_root,
+                repo_root_fd=active_root_fd,
+            )
+            if not result.confined:
+                return result
+            if (
+                worst is None
+                or CLASS_RANK[result.data_class] > CLASS_RANK[worst.data_class]
+            ):
+                worst = result
+    finally:
+        if opened_root_fd is not None:
+            os.close(opened_root_fd)
     if worst is None:
         return PathClassification(base_class, "repo-default", True)
     return worst
@@ -1453,6 +1549,7 @@ def evaluate_dlp(
     data_class: str | None = None,
     target_paths: Sequence[object] = (),
     repo_root: Path | None = None,
+    repo_root_fd: int | None = None,
     privacy_terms: Sequence[str] = (),
     classifier_probes: Mapping[str, Any] | None = None,
     scan_content: bool = True,
@@ -1460,15 +1557,18 @@ def evaluate_dlp(
     """Evaluate all 3 decoupled DLP axes (`repo_class`, `path_class`, `content_dlp`).
 
     Precedence is strictly fail-closed:
+    - Configured project (`tracker_repo` / `policy.data_class`) and repository (`[dlp.repos]`)
+      classifications are resolved first. Caller flags (`--data-class` or `--repo`) may only
+      tighten (`stricter_class`), never downgrade below a configured project or repo class.
     - Unlisted/unbound repositories or invalid explicit `--data-class` stay unclassified
       and restricted to `local_providers`.
     - Tightening sub-repo path policies (`sensitive_paths`, `private_paths`) fail closed when
-      `target_paths` or `repo_root` is missing, or when a path fails confinement.
+      `target_paths` or `repo_root`/`repo_root_fd` is missing, or when a path fails confinement.
     - Explicit CLI `data_class` cannot be relaxed via `public_paths`.
     - Prompt headers only downgrade trust to `private` or `sensitive`, never upgrade.
     - Detected secrets, deny-list terms, and custom terms always block (immutable).
     """
-    # Axis 1: resolve trusted repo_class.
+    # Axis 1: resolve configured project/repo class first so CLI flags can only tighten.
     active_repo = repo if repo is not None else tracker_repo
     repo_entry = policy.repo_policy(active_repo) if active_repo is not None else None
     matches_project = repo is None or (
@@ -1477,21 +1577,55 @@ def evaluate_dlp(
         and repo.lower() == tracker_repo.lower()
     )
 
+    project_entry = (
+        policy.repo_policy(tracker_repo) if tracker_repo is not None else None
+    )
+    if project_entry is not None and project_entry.data_class_explicit:
+        configured_project_class: str | None = project_entry.data_class
+    else:
+        configured_project_class = policy.data_class
+
+    configured_class: str | None = None
+    if repo_entry is not None and repo_entry.data_class_explicit:
+        configured_class = repo_entry.data_class
+        if configured_project_class is not None:
+            configured_class = stricter_class(
+                configured_project_class, configured_class
+            )
+    elif matches_project and configured_project_class is not None:
+        configured_class = configured_project_class
+
     if data_class is not None:
         if type(data_class) is str and data_class.strip().lower() in CLASS_RANK:
-            repo_class = data_class.strip().lower()
+            cli_class = data_class.strip().lower()
+            if configured_class is not None:
+                repo_class = stricter_class(configured_class, cli_class)
+            elif configured_project_class is not None:
+                repo_class = stricter_class(configured_project_class, cli_class)
+            else:
+                repo_class = cli_class
             unclassified = False
         else:
-            repo_class = policy.default_data_class
+            base_fail = (
+                configured_class
+                if configured_class is not None
+                else (
+                    configured_project_class
+                    if configured_project_class is not None
+                    else policy.default_data_class
+                )
+            )
+            repo_class = stricter_class(base_fail, policy.default_data_class)
             unclassified = True
-    elif repo_entry is not None:
-        repo_class = repo_entry.data_class
-        unclassified = not repo_entry.data_class_explicit
-    elif matches_project and policy.data_class is not None:
-        repo_class = policy.data_class
+    elif configured_class is not None:
+        repo_class = configured_class
         unclassified = False
     else:
-        repo_class = policy.default_data_class
+        repo_class = (
+            stricter_class(configured_project_class, policy.default_data_class)
+            if configured_project_class is not None
+            else policy.default_data_class
+        )
         unclassified = True
 
     # Axis 2: resolve sub-repo path_class.
@@ -1509,11 +1643,31 @@ def evaluate_dlp(
             and (policy.data_class is not None or policy.paths.configured)
         )
     )
-    raw_path_policy = (
-        repo_entry.paths
-        if repo_entry is not None
-        else (policy.paths if matches_project else PathPolicy())
-    )
+    if repo_entry is not None:
+        # Preserve project-level tightening globs even when caller specifies --repo.
+        merged_private = tuple(
+            dict.fromkeys(
+                (*repo_entry.paths.private_paths, *policy.paths.private_paths)
+            )
+        )
+        merged_sensitive = tuple(
+            dict.fromkeys(
+                (*repo_entry.paths.sensitive_paths, *policy.paths.sensitive_paths)
+            )
+        )
+        merged_public = (
+            repo_entry.paths.public_paths
+            if configured_project_class != "sensitive"
+            else ()
+        )
+        raw_path_policy = PathPolicy(merged_private, merged_sensitive, merged_public)
+    elif matches_project:
+        raw_path_policy = policy.paths
+    else:
+        raw_path_policy = PathPolicy(
+            policy.paths.private_paths, policy.paths.sensitive_paths, ()
+        )
+
     # Explicit CLI --data-class cannot be widened by repo public_paths.
     can_relax_public = (
         data_class is None
@@ -1558,6 +1712,7 @@ def evaluate_dlp(
                 effective_path_policy,
                 target_paths,
                 repo_root=repo_root,
+                repo_root_fd=repo_root_fd,
             )
         path_class = path_result.data_class
     elif named_unlisted:

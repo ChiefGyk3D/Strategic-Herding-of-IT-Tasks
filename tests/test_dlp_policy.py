@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import _bootstrap  # noqa: F401
 from _bootstrap import make_git_dir
@@ -19,6 +20,7 @@ from _bootstrap import make_git_dir
 from shit import (
     cli,
     cli_dispatch_check,
+    cli_doctor,
     config,
     dispatch_check,
     dlp_policy,
@@ -974,6 +976,208 @@ class DoctorDriftTests(unittest.TestCase):
         code, out, _ = _run_doctor_cli([])
         self.assertEqual(code, FAILED_CLOSED, out)
         self.assertIn("dlp configuration unreadable or invalid", out)
+
+
+class Round1HardeningRegressionTests(unittest.TestCase):
+    """Targeted regression tests for R1-1 through R1-5 (each fails if its fix is reverted)."""
+
+    def test_r1_1_dlp_content_scan_runs_even_when_dispatch_check_privacy_scan_false(
+        self,
+    ):
+        settings = config.parse(
+            BASE_CONFIG
+            + "\n"
+            + PATTERN_ONLY_DC
+            + "privacy_scan = false\n"
+            + """
+[dlp]
+data_class = "public"
+custom_terms = ["Restricted-Codename"]
+"""
+        )
+        res_secret = dispatch_check.check_brief(
+            "codex",
+            "m1",
+            f"Issue: example-org/example-repo#42\n\ntoken={FAKE_TOKEN}\n",
+            settings=settings,
+        )
+        self.assertFalse(res_secret.allowed)
+        self.assertTrue(any("dlp content scan" in r for r in res_secret.reasons))
+
+        res_term = dispatch_check.check_brief(
+            "codex",
+            "m1",
+            "Issue: example-org/example-repo#42\n\nRestricted-Codename\n",
+            settings=settings,
+        )
+        self.assertFalse(res_term.allowed)
+        self.assertTrue(any("custom-term" in r for r in res_term.reasons))
+
+    def test_r1_2_cli_data_class_and_repo_flags_cannot_relax_configured_class(self):
+        policy = dlp_policy.validate_policy(
+            {
+                "data_class": "sensitive",
+                "repos": {
+                    "org/secret-app": {"data_class": "sensitive"},
+                    "org/public-lib": {"data_class": "public"},
+                },
+            }
+        )
+        # --data-class public cannot relax configured sensitive project/repo class.
+        dec_cli = dlp_policy.evaluate_dlp(
+            policy,
+            "corp-cloud",
+            "hello",
+            tracker_repo="org/secret-app",
+            data_class="public",
+        )
+        self.assertFalse(dec_cli.allowed)
+        self.assertEqual(dec_cli.effective_class, "sensitive")
+
+        # --repo org/public-lib cannot escape bound sensitive project tracker_repo.
+        dec_repo = dlp_policy.evaluate_dlp(
+            policy,
+            "corp-cloud",
+            "hello",
+            tracker_repo="org/secret-app",
+            repo="org/public-lib",
+        )
+        self.assertFalse(dec_repo.allowed)
+        self.assertEqual(dec_repo.effective_class, "sensitive")
+
+        # Tightening (public project -> --data-class private) still works.
+        pub_policy = dlp_policy.validate_policy({"data_class": "public"})
+        dec_tighten = dlp_policy.evaluate_dlp(
+            pub_policy,
+            "corp-cloud",
+            "hello",
+            tracker_repo="org/public-lib",
+            data_class="private",
+        )
+        self.assertFalse(dec_tighten.allowed)
+        self.assertEqual(dec_tighten.effective_class, "private")
+
+    def test_r1_3_empty_dlp_table_activates_fail_closed_local_only(self):
+        settings = config.parse(BASE_CONFIG + "\n" + PATTERN_ONLY_DC + "\n[dlp]\n")
+        res_cloud = dispatch_check.check_brief(
+            "codex", "m1", VALID_BRIEF, settings=settings
+        )
+        self.assertFalse(res_cloud.allowed)
+        self.assertEqual(res_cloud.effective_data_class, "private")
+        self.assertTrue(any("local-only" in r for r in res_cloud.reasons))
+
+        # Local provider is allowed when configured as a client.
+        local_settings = config.parse(
+            BASE_CONFIG
+            + "\n"
+            + PATTERN_ONLY_DC
+            + 'clients = ["codex", "local"]\n'
+            + "\n[dlp]\n"
+        )
+        res_local = dispatch_check.check_brief(
+            "local", "m1", VALID_BRIEF, settings=local_settings
+        )
+        self.assertTrue(res_local.allowed)
+
+    def test_r1_4_repo_root_rejects_symlinks_uses_pinned_fd_and_single_walk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real_repo = base / "real-repo"
+            real_repo.mkdir()
+            (real_repo / "docs" / "public").mkdir(parents=True)
+            (real_repo / "docs" / "public" / "ok.md").write_text("hi\n")
+
+            other_repo = base / "other-repo"
+            other_repo.mkdir()
+            (other_repo / "docs" / "public").mkdir(parents=True)
+            (other_repo / "docs" / "public" / "ok.md").write_text("other\n")
+
+            link_repo = base / "link-repo"
+            os.symlink(real_repo, link_repo)
+
+            # Passing a symlink as repo_root must fail closed (never .resolve() symlinks).
+            self.assertIsNone(
+                dlp_policy.confine_repo_path("docs/public/ok.md", repo_root=link_repo)
+            )
+            policy = dlp_policy.PathPolicy(public_paths=("docs/public/**",))
+            res_link = dlp_policy.classify_path(
+                "private", policy, "docs/public/ok.md", repo_root=link_repo
+            )
+            self.assertEqual(res_link.data_class, "sensitive")
+            self.assertFalse(res_link.confined)
+
+            # Pinned repo_root_fd stays bound even if the directory path is swapped for a symlink.
+            root_fd = dlp_policy.open_dir_nofollow(real_repo)
+            self.assertIsNotNone(root_fd)
+            assert root_fd is not None
+            try:
+                moved = base / "moved-repo"
+                real_repo.rename(moved)
+                os.symlink(other_repo, real_repo)
+                with mock.patch.object(
+                    dlp_policy,
+                    "_inspect_repo_path",
+                    wraps=dlp_policy._inspect_repo_path,
+                ) as spy:
+                    res_pinned = dlp_policy.classify_path(
+                        "private", policy, "docs/public/ok.md", repo_root_fd=root_fd
+                    )
+                self.assertEqual(res_pinned.data_class, "public")
+                self.assertTrue(res_pinned.confined)
+                # Single walk for public_paths (never double/triple walk).
+                self.assertEqual(spy.call_count, 1)
+            finally:
+                os.close(root_fd)
+
+    def test_r1_5_short_read_loop_check_text_and_strict_standalone_tracker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            repo.mkdir()
+            make_git_dir(repo / ".git")
+            cfg_text = (
+                '[tracker]\nrepository = "org/app"\n[dlp]\ndata_class = "public"\n'
+            )
+            (repo / "config.toml").write_text(cfg_text, encoding="utf-8")
+
+            # Simulate short reads (12 bytes per os.read call) on config.toml.
+            real_read = os.read
+
+            def short_read(fd: int, n: int) -> bytes:
+                return real_read(fd, min(n, 12))
+
+            from shit.privacy import repo_root_identity
+
+            repo_path, identity = repo_root_identity(str(repo))
+            with mock.patch.object(cli_doctor.os, "read", side_effect=short_read):
+                policy, tracker_repo, present, invalid = (
+                    cli_doctor._load_dlp_policy_from_repo(repo_path, identity)
+                )
+            self.assertTrue(present)
+            self.assertFalse(invalid)
+            self.assertEqual(tracker_repo, "org/app")
+            assert policy is not None
+            self.assertEqual(policy.data_class, "public")
+
+            # Standalone file with bidi/control character is rejected by check_text.
+            bidi_file = root / "bidi.toml"
+            bidi_file.write_text(
+                '[dlp]\ndata_class = "public"\n# \u202e hidden\n',
+                encoding="utf-8",
+            )
+            _, _, inv_bidi = cli_doctor._load_dlp_policy_from_path(str(bidi_file))
+            self.assertTrue(inv_bidi)
+
+            # Standalone file with extra key in [tracker] is rejected by both loaders.
+            extra_tracker = root / "extra-tracker.toml"
+            extra_tracker.write_text(
+                '[tracker]\nrepository = "org/app"\nextra = "nope"\n[dlp]\ndata_class = "public"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ContractError):
+                dlp_policy.read_policy_file(extra_tracker, base=root)
+            _, _, inv_extra = cli_doctor._load_dlp_policy_from_path(str(extra_tracker))
+            self.assertTrue(inv_extra)
 
 
 if __name__ == "__main__":

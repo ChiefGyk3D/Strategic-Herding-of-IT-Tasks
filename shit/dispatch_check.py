@@ -672,6 +672,7 @@ def check_brief(
     data_class: str | None = None,
     target_paths: Sequence[object] = (),
     repo_root: Path | None = None,
+    repo_root_fd: int | None = None,
     repo: str | None = None,
     classifier_probes: Mapping[str, Any] | None = None,
 ) -> Result:
@@ -882,9 +883,10 @@ def check_brief(
                 data_class=data_class,
                 target_paths=target_paths,
                 repo_root=repo_root,
+                repo_root_fd=repo_root_fd,
                 privacy_terms=privacy_terms,
                 classifier_probes=classifier_probes,
-                scan_content=policy["privacy_scan"] and normalized_brief is not None,
+                scan_content=normalized_brief is not None,
             )
             effective_data_class = dlp_decision.effective_class
             for dlp_rule, dlp_reason in dlp_decision.findings:
@@ -939,6 +941,7 @@ def check_brief_file(
     data_class: str | None = None,
     target_paths: Sequence[object] = (),
     repo_root: Path | None = None,
+    repo_root_fd: int | None = None,
     repo: str | None = None,
     classifier_probes: Mapping[str, Any] | None = None,
 ) -> Result:
@@ -989,6 +992,7 @@ def check_brief_file(
             data_class=data_class,
             target_paths=target_paths,
             repo_root=repo_root,
+            repo_root_fd=repo_root_fd,
             repo=repo,
             classifier_probes=classifier_probes,
         )

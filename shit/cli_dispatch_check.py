@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-from pathlib import Path
 
 from . import _cli, config, dispatch_check, project
 from ._text import decode
@@ -151,6 +150,7 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     wants_json = "--json" in raw_argv
     proj = None
+    repo_root_fd: int | None = None
     try:
         parser = _build_parser()
         if any(arg in ("-h", "--help") for arg in raw_argv):
@@ -219,10 +219,9 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None) -> int:
                 err=err,
             )
 
-        resolved_repo_root: Path | None = None
         if args.repo_root is not None:
             try:
-                dispatch_check.verify_dir_nofollow(
+                repo_root_fd = dispatch_check._open_dir_nofollow(
                     args.repo_root, label="repository root"
                 )
             except dispatch_check.FileCheckError as exc:
@@ -234,7 +233,6 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None) -> int:
                     out=out,
                     err=err,
                 )
-            resolved_repo_root = Path(args.repo_root)
 
         result = dispatch_check.check_brief_file(
             args.client,
@@ -246,7 +244,7 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None) -> int:
             cwd=base,
             data_class=args.data_class,
             target_paths=tuple(args.target_path),
-            repo_root=resolved_repo_root,
+            repo_root_fd=repo_root_fd,
             repo=args.repo,
         )
         return _emit(result, as_json=wants_json, out=out, err=err)
@@ -261,6 +259,8 @@ def main(argv=None, *, cwd=None, stdout=None, stderr=None) -> int:
             err=err,
         )
     finally:
+        if repo_root_fd is not None:
+            os.close(repo_root_fd)
         if proj is not None:
             proj.close()
 

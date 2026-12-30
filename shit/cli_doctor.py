@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import _cli, adapters, config, dlp_policy, store, store_migrate
 from . import project as project_module
+from ._text import check_text
 from .errors import FAILED_CLOSED, USAGE, ContractError, ShitError
 from .privacy import repo_root_identity
 from .project import Project
@@ -184,17 +185,29 @@ def _load_dlp_policy_from_repo(
                 or info.st_size > config.MAX_BYTES
             ):
                 return None, None, True, True
-            data = os.read(config_fd, config.MAX_BYTES + 1)
+            chunks: list[bytes] = []
+            total = 0
+            limit = config.MAX_BYTES + 1
+            while total < limit:
+                chunk = os.read(config_fd, limit - total)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            data = b"".join(chunks)
             if len(data) > config.MAX_BYTES:
                 return None, None, True, True
         finally:
             os.close(config_fd)
     finally:
         os.close(fd)
+    if b"\x00" in data:
+        return None, None, True, True
     try:
         text = data.decode("utf-8")
+        check_text(text)
         raw = tomllib.loads(text)
-    except (UnicodeError, tomllib.TOMLDecodeError):
+    except (UnicodeError, ContractError, tomllib.TOMLDecodeError):
         return None, None, True, True
     if not isinstance(raw, dict):
         return None, None, True, True
@@ -250,7 +263,8 @@ def _load_dlp_policy_from_path(
         return None, None, True
     try:
         text = data.decode("utf-8")
-    except UnicodeDecodeError:
+        check_text(text)
+    except (UnicodeDecodeError, ContractError):
         return None, None, True
     suffix = Path(path).suffix.lower()
     if suffix == ".json":
@@ -279,6 +293,7 @@ def _load_dlp_policy_from_path(
             tracker = doc["tracker"]
             if (
                 type(tracker) is not dict
+                or set(tracker) != {"repository"}
                 or type(tracker.get("repository")) is not str
                 or not dlp_policy._REPO_SLUG.fullmatch(tracker["repository"])
             ):
