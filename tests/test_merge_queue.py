@@ -357,6 +357,26 @@ class PureMergeQueueTests(unittest.TestCase):
                 ["docs/guide.md"],
             )
         )
+        # Duplicate tree path entries refused (prevents shadowing a non-100644 entry).
+        self.assertFalse(
+            mq.tree_modes_are_100644(
+                {
+                    "truncated": False,
+                    "tree": [
+                        {"path": "docs/guide.md", "mode": "120000", "type": "blob"},
+                        {"path": "docs/guide.md", "mode": "100644", "type": "blob"},
+                    ],
+                },
+                ["docs/guide.md"],
+            )
+        )
+        # Missing PR number in pull request response fails closed.
+        missing_num = _pr_payload(10)
+        del missing_num["number"]
+        with self.assertRaises(mq.UnreadableAnswer):
+            mq.parse_pr_response(
+                missing_num, expected_repo="org/repo", expected_number=10
+            )
 
     def test_plan_roundtrip_host_pin_and_cli_routing(self):
         self.assertIn("merge-queue", cli.ROUTES)
@@ -855,6 +875,26 @@ class MergeQueueRunnerTests(unittest.TestCase):
             )
             self.assertIn("GH_TOKEN", env)
             self.assertNotIn("GH_ENTERPRISE_TOKEN", env)
+            # Fixed trusted PATH is always used, never caller PATH.
+            self.assertEqual(env["PATH"], runner_mod.TRUSTED_CHILD_PATH)
+            env_evil_path = runner_mod.build_gh_env(
+                {"PATH": "/tmp/attacker-bin", "GH_TOKEN": "tok"},
+                host="github.com",
+                private_root=priv,
+            )
+            self.assertEqual(env_evil_path["PATH"], runner_mod.TRUSTED_CHILD_PATH)
+            # --gh-config-dir / is refused.
+            with self.assertRaises(mq.MergeQueueError) as root_ctx:
+                runner_mod._open_gh_config_dir("/")
+            self.assertEqual(root_ctx.exception.code, 5)
+            # _sanitize_sys_path strips PYTHONPATH and script dir.
+            cleaned = runner_mod._sanitize_sys_path(
+                str(ROOT),
+                raw_sys_path=["", "/tmp/evil", str(ROOT / "scripts")],
+                raw_pythonpath="/tmp/evil",
+            )
+            self.assertNotIn("/tmp/evil", cleaned)
+            self.assertNotIn(str(ROOT / "scripts"), cleaned)
             client = runner_mod.GhClient(str(fake_gh), env, host="github.com")
             data = client.api_json("repos/org/repo/pulls/1")
             self.assertEqual(data, {"ok": True})
@@ -1030,6 +1070,61 @@ class MergeQueueRunnerTests(unittest.TestCase):
                 rep = runner_mod.run_queue(gh, policy, [10], merge_dev=True)
                 self.assertEqual(rep.code, expected_code, label)
                 self.assertEqual(gh.cli_calls, [], label)
+
+        # Gate 5 receipt removed between initial evaluation and pre-merge TOCTOU re-check -> refused exit 31!
+        with tempfile.TemporaryDirectory(prefix="shit-mq-rg-toctou-") as tmp:
+            tmp_dir = Path(tmp)
+            os.chmod(tmp_dir, 0o700)
+            receipts_dir, ledger = _write_valid_receipt(
+                tmp_dir, commit=HEAD1, tree=TREE1
+            )
+            rpath = mq.receipt_path_for(
+                receipts_dir,
+                commit_sha=HEAD1,
+                tree_sha=TREE1,
+                base_ref="main",
+                base_sha=BASE1,
+            )
+            commit_reads = {"n": 0}
+
+            def rg_toctou_api(args):
+                path = args[0]
+                if path == "repos/org/priv/pulls/10":
+                    return _pr_payload(
+                        10,
+                        repo="org/priv",
+                        head=HEAD1,
+                        head_repo="org/priv",
+                        private=True,
+                    )
+                if path.startswith(f"repos/org/priv/commits/{HEAD1}/check-runs"):
+                    return {"check_runs": [_check_run("CI green", head=HEAD1)]}
+                if path == "graphql":
+                    return _threads_response([])
+                if path == f"repos/org/priv/commits/{HEAD1}":
+                    commit_reads["n"] += 1
+                    if commit_reads["n"] == 2:
+                        rpath.unlink()
+                    return {"commit": {"tree": {"sha": TREE1}}}
+                raise AssertionError(f"unexpected api call: {args}")
+
+            policy_rg = mq.validate_policy(
+                repo="org/priv",
+                stage="development",
+                data_class="private",
+                require_review_gate=True,
+            )
+            gh_rg = FakeGh(rg_toctou_api)
+            rep_rg = runner_mod.run_queue(
+                gh_rg,
+                policy_rg,
+                [10],
+                merge_dev=True,
+                receipts_dir=receipts_dir,
+                ledger_path=ledger,
+            )
+            self.assertEqual(rep_rg.code, mq.EXIT["review-gate"])
+            self.assertEqual(gh_rg.cli_calls, [])
 
 
 if __name__ == "__main__":

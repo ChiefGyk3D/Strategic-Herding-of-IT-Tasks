@@ -622,19 +622,32 @@ class RunnerEndToEndTests(unittest.TestCase):
     def test_untrusted_python_executable_refused(self):
         import sys as _sys
 
-        self.assertEqual(
-            runner_mod.verify_python_executable(_sys.executable), _sys.executable
+        expected_sys = (
+            _sys.executable
+            if (Path(_sys.executable).parent.parent / "pyvenv.cfg").is_file()
+            or (Path(_sys.executable).parent / "pyvenv.cfg").is_file()
+            else os.path.realpath(_sys.executable)
         )
-        # Trusted user-owned venv symlink inside a 0700 directory passes.
-        venv_bin = self.base / "venv-bin"
+        self.assertEqual(
+            runner_mod.verify_python_executable(_sys.executable), expected_sys
+        )
+        # Non-venv symlink resolves to canonical target; venv symlink with pyvenv.cfg keeps argv[0].
+        venv_root = self.base / "fake-venv"
+        venv_bin = venv_root / "bin"
+        os.mkdir(venv_root, 0o700)
         os.mkdir(venv_bin, 0o700)
         py_link = venv_bin / "python3"
         os.symlink(_sys.executable, py_link)
         self.assertEqual(
+            runner_mod.verify_python_executable(str(py_link)),
+            os.path.realpath(_sys.executable),
+        )
+        (venv_root / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        self.assertEqual(
             runner_mod.verify_python_executable(str(py_link)), str(py_link)
         )
 
-        # Group/world-writable binary refused.
+        # World-writable binary refused.
         writable_dir = self.base / "w-dir"
         os.mkdir(writable_dir, 0o700)
         bad_py = writable_dir / "python3"
@@ -643,7 +656,7 @@ class RunnerEndToEndTests(unittest.TestCase):
         with self.assertRaises(rp.RevertProofError):
             runner_mod.verify_python_executable(str(bad_py))
 
-        # Binary inside a group/world-writable ancestor directory refused.
+        # Binary inside a world-writable ancestor directory refused.
         bad_parent = self.base / "world-parent"
         bad_parent.mkdir()
         os.chmod(bad_parent, 0o777)
@@ -654,9 +667,19 @@ class RunnerEndToEndTests(unittest.TestCase):
             runner_mod.verify_python_executable(str(py_in_bad))
 
         # Relative, '..', and NUL refused.
-        for bad in ("python3", f"{venv_bin}/../venv-bin/python3", f"{py_link}\x00x"):
+        for bad in ("python3", f"{venv_bin}/../bin/python3", f"{py_link}\x00x"):
             with self.subTest(bad=bad), self.assertRaises(rp.RevertProofError):
                 runner_mod.verify_python_executable(bad)
+
+        # _sanitize_sys_path strips cwd, relative, script-dir, and PYTHONPATH entries.
+        cleaned = runner_mod._sanitize_sys_path(
+            str(ROOT),
+            raw_sys_path=["", ".", "/tmp/evil-pypath", str(ROOT / "scripts")],
+            raw_pythonpath="/tmp/evil-pypath",
+        )
+        self.assertNotIn("/tmp/evil-pypath", cleaned)
+        self.assertNotIn(str(ROOT / "scripts"), cleaned)
+        self.assertIn(os.path.realpath(str(ROOT)), cleaned)
 
     def test_cleanup_fails_closed_when_worktree_prune_fails(self):
         fake_wt = self.wt_root / "rp-deadbeef1234"

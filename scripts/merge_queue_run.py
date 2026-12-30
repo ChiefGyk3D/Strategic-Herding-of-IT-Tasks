@@ -38,15 +38,64 @@ Usage:
 
 from __future__ import annotations
 
+import os
+import sys
+
+
+def _sanitize_sys_path(
+    repo_root: str,
+    raw_sys_path: list[str] | None = None,
+    raw_pythonpath: str | None = None,
+) -> list[str]:
+    """Strip cwd, relative, script-dir, and PYTHONPATH entries; keep stdlib prefixes plus repo_root."""
+    trusted_prefixes: list[str] = []
+    for raw in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
+        if raw:
+            real = os.path.realpath(raw)
+            if real not in trusted_prefixes:
+                trusted_prefixes.append(real)
+    pypath_str = (
+        os.environ.get("PYTHONPATH", "") if raw_pythonpath is None else raw_pythonpath
+    )
+    pypath_entries = {
+        os.path.realpath(item) for item in pypath_str.split(os.pathsep) if item
+    }
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    source_paths = sys.path if raw_sys_path is None else raw_sys_path
+    cleaned: list[str] = []
+    for entry in source_paths:
+        if not entry or not os.path.isabs(entry):
+            continue
+        real_entry = os.path.realpath(entry)
+        if real_entry == script_dir or real_entry in pypath_entries:
+            continue
+        for prefix in trusted_prefixes:
+            try:
+                if os.path.commonpath([real_entry, prefix]) == prefix:
+                    if real_entry not in cleaned:
+                        cleaned.append(real_entry)
+                    break
+            except ValueError:
+                continue
+    real_root = os.path.realpath(repo_root)
+    if real_root not in cleaned:
+        cleaned.append(real_root)
+    return cleaned
+
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+if __name__ == "__main__":
+    sys.path[:] = _sanitize_sys_path(_REPO_ROOT)
+elif _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
 import argparse
 import contextlib
-import os
 import re
 import selectors
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 import time
 import unicodedata
@@ -54,9 +103,12 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-from scripts._process_group import kill_and_reap, manage, prepare_sigchld, wait_unreaped
+from scripts._process_group import (
+    kill_and_reap,
+    manage,
+    prepare_sigchld,
+    wait_unreaped,
+)
 from shit import merge_queue as mq
 from shit import review_gate
 from shit._text import read_bounded
@@ -79,8 +131,10 @@ THREADS_QUERY = (
 _CURSOR_RE = re.compile(r"[A-Za-z0-9_=+/-]{1,500}")
 _THREAD_ID_RE = re.compile(r"[A-Za-z0-9_=-]{1,200}")
 
-ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TERM", "TZ", "USER")
+TRUSTED_CHILD_PATH = "/usr/local/bin:/usr/bin:/bin"
+ENV_ALLOW = ("LANG", "LC_ALL", "TERM", "TZ", "USER")
 ENV_FORCE = {
+    "PATH": TRUSTED_CHILD_PATH,
     "GH_PROMPT_DISABLED": "1",
     "NO_COLOR": "1",
     "GH_NO_UPDATE_NOTIFIER": "1",
@@ -307,11 +361,14 @@ def _open_trusted_gh(
         with contextlib.suppress(OSError):
             os.close(cur)
     assert fd is not None
-    if _has_proc_fd():
-        os.set_inheritable(fd, True)
-        return f"/proc/self/fd/{fd}", fd
-    os.close(fd)
-    return str(target_path), None
+    if not _has_proc_fd():
+        os.close(fd)
+        raise mq.MergeQueueError(
+            "/proc/self/fd is required for descriptor-pinned gh execution",
+            code=CONFINEMENT,
+        )
+    os.set_inheritable(fd, True)
+    return f"/proc/self/fd/{fd}", fd
 
 
 def _open_gh_config_dir(dir_arg: str | None) -> tuple[str | None, int | None]:
@@ -322,12 +379,17 @@ def _open_gh_config_dir(dir_arg: str | None) -> tuple[str | None, int | None]:
             "--gh-config-dir must be an absolute path without '..'"
         )
     path = Path(dir_arg)
+    parts = path.parts
+    if len(parts) < 2:
+        raise mq.MergeQueueError(
+            "--gh-config-dir must not be the filesystem root '/'",
+            code=CONFINEMENT,
+        )
     if not path.exists():
         raise mq.MergeQueueError("--gh-config-dir not found", code=PRECONDITION)
     uid = os.geteuid()
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     # Walk from root without following symlinks.
-    parts = path.parts
     cur = os.open(parts[0], flags)
     try:
         for idx, part in enumerate(parts[1:], start=1):
@@ -361,11 +423,14 @@ def _open_gh_config_dir(dir_arg: str | None) -> tuple[str | None, int | None]:
         with contextlib.suppress(OSError):
             os.close(cur)
         raise
-    if _has_proc_fd():
-        os.set_inheritable(cur, True)
-        return f"/proc/self/fd/{cur}", cur
-    os.close(cur)
-    return str(path), None
+    if not _has_proc_fd():
+        os.close(cur)
+        raise mq.MergeQueueError(
+            "/proc/self/fd is required for descriptor-pinned --gh-config-dir",
+            code=CONFINEMENT,
+        )
+    os.set_inheritable(cur, True)
+    return f"/proc/self/fd/{cur}", cur
 
 
 def build_gh_env(
@@ -1237,6 +1302,54 @@ def run_queue(
                                 if fresh_unresolved > 0:
                                     fresh_reason = "threads"
                                     fresh_detail = f"{fresh_unresolved} unresolved review thread(s) appeared before merge"
+                                else:
+                                    rg_ok, _rg_st, _rg_tree, rg_det = (
+                                        _verify_review_gate(
+                                            gh,
+                                            policy,
+                                            fresh_qpr,
+                                            item.head,
+                                            receipts_dir=receipts_dir,
+                                            ledger_path=ledger_path,
+                                            allow_docs_only=False,
+                                            broker=broker,
+                                        )
+                                    )
+                                    if not rg_ok:
+                                        fresh_reason = "review-gate"
+                                        fresh_detail = rg_det
+                                    else:
+                                        # Final live PR re-check immediately before merge.
+                                        final_qpr = _read_pr(gh, policy, number)
+                                        if not final_qpr.private:
+                                            fresh_reason = "public-repo"
+                                            fresh_detail = "GitHub reports this repository became public; refusing --merge-dev"
+                                        else:
+                                            final_pr_verdict = mq.judge_pr(
+                                                final_qpr, item.head
+                                            )
+                                            if final_pr_verdict is not None:
+                                                fresh_reason = final_pr_verdict.reason
+                                                fresh_detail = final_pr_verdict.detail
+                                            elif (
+                                                qpr is not None
+                                                and final_qpr.base_ref != qpr.base_ref
+                                            ):
+                                                fresh_reason = "base-branch"
+                                                fresh_detail = f"base branch changed from {qpr.base_ref} to {final_qpr.base_ref} before merge"
+                                            elif (
+                                                qpr is not None
+                                                and final_qpr.base_sha != qpr.base_sha
+                                            ):
+                                                fresh_reason = "base-branch"
+                                                fresh_detail = f"base SHA changed from {qpr.base_sha[:12]} to {final_qpr.base_sha[:12]} before merge"
+                                            else:
+                                                final_state = mq.judge_mergeable_state(
+                                                    final_qpr
+                                                )
+                                                if final_state is not None:
+                                                    fresh_reason = final_state.reason
+                                                    fresh_detail = final_state.detail
             except mq.UnreadableAnswer as exc:
                 fresh_reason, fresh_detail = "cannot-tell", str(exc)
         if fresh_reason:
@@ -1567,6 +1680,7 @@ def main(
     else:
         open_fds: list[int] = []
         priv_root: Path | None = None
+        cleanup_failed = False
         try:
             gh_exe, gh_fd = _open_trusted_gh(
                 args.gh or None, path_env=run_env.get("PATH")
@@ -1624,7 +1738,19 @@ def main(
                 with contextlib.suppress(OSError):
                     os.close(fd)
             if priv_root is not None:
-                shutil.rmtree(priv_root, ignore_errors=True)
+                try:
+                    shutil.rmtree(priv_root)
+                except OSError:
+                    cleanup_failed = True
+                else:
+                    if priv_root.exists() or priv_root.is_symlink():
+                        cleanup_failed = True
+        if cleanup_failed:
+            print(
+                "merge-queue: failed to clean up private runtime directory",
+                file=err,
+            )
+            return CONFINEMENT
 
     if args.json:
         print(mq.format_json_line(report.to_dict()), file=out)

@@ -523,8 +523,10 @@ def parse_pr_response(
     if not isinstance(data, dict):
         raise UnreadableAnswer("the pull request answer was not an object")
     num = data.get("number")
-    if num is not None and (isinstance(num, bool) or num != expected_number):
-        raise UnreadableAnswer("the pull request answer is for a different PR number")
+    if isinstance(num, bool) or not isinstance(num, int) or num != expected_number:
+        raise UnreadableAnswer(
+            "the pull request answer has a missing or mismatched PR number"
+        )
     head, base = data.get("head"), data.get("base")
     if not isinstance(head, dict) or not isinstance(base, dict):
         raise UnreadableAnswer("the pull request answer is missing head or base")
@@ -725,8 +727,13 @@ def tree_modes_are_100644(tree_data: Any, paths: Sequence[str]) -> bool:
         if not isinstance(entry, dict):
             return False
         epath, emode, etype = entry.get("path"), entry.get("mode"), entry.get("type")
-        if isinstance(epath, str) and isinstance(emode, str) and isinstance(etype, str):
-            modes[epath] = (emode, etype)
+        if not (
+            isinstance(epath, str) and isinstance(emode, str) and isinstance(etype, str)
+        ):
+            return False
+        if epath in modes:
+            return False
+        modes[epath] = (emode, etype)
     return all(modes.get(path) == ("100644", "blob") for path in paths)
 
 

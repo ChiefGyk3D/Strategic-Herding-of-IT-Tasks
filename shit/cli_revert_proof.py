@@ -53,6 +53,7 @@ def _build() -> _cli.SafeParser:
     )
     parser.add_argument(
         "--commit",
+        dest="commit_ref",
         default="",
         help="optional specific commit SHA whose production changes are reverted against its parent",
     )
@@ -105,7 +106,7 @@ def _run(args) -> tuple[int, list[str]]:
         plan = revert_proof.build_plan(
             base_ref=args.base,
             head_ref=args.head,
-            commit_ref=args.commit,
+            commit_ref=args.commit_ref,
             targets=tuple(args.target),
             test_targets=tuple(args.test_targets),
             runner=args.runner,
