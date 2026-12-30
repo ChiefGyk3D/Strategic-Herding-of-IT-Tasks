@@ -49,7 +49,7 @@ Phase 2B separates the shared minimal toolchain base image from thin per-client 
 
 1. **Immutable base image pin:** `FROM <configured-registry>/<base>@sha256:<64-hex>` only. Mutable tags (`latest`, `3.12-slim`) are forbidden and rejected by CI and `PodmanConfig(require_digest=True)`. Base digest updates follow a minimum 7-day cooldown.
 2. **Minimal shared base toolchain (`containers/worker/Containerfile`):** Install ONLY the shared runtime and verification tools workers need:
-   - `python3` (matching repository minimum 3.11+)
+   - `python3` (matching repository minimum 3.13+)
    - `git` (for read-only inspection or detached worktree diffs under hardened config)
    - Static analysis tools configured by the operator (for example `ruff` and `mypy`, installed from hash-locked wheels via `pip install --require-hashes --only-binary=:all: --no-deps`)
    - Fast read-only search utility (for example `ripgrep` / `rg`)

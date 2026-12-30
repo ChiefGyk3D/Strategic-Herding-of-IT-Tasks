@@ -4,12 +4,12 @@ This guide uses a directory under your home folder for the command. It does not 
 
 ## Prerequisites
 
-1. Obtain an approved Python 3.11 or later through your organization's software catalog or IT team. Ask for a user-space installation under your home folder if one is available. Availability and installation of an approved Python are not yet tested on a clean machine.
+1. Obtain an approved Python 3.13 or later through your organization's software catalog or IT team. Ask for a user-space installation under your home folder if one is available. Availability and installation of an approved Python are not yet tested on a clean machine.
 2. Check the interpreter with `python3 --version`. If your approved interpreter has another path, use that path in place of `python3` below. This ensures the virtual environment uses the approved interpreter.
 3. Choose an approved `pipx` installation or Python's `venv` module with pip. Check with `pipx --version` or `python3 -m venv --help`. Availability of pip and either tool on managed computers is not yet tested on a clean machine.
 4. The Git URL instructions need Git and access to the repository and build requirements. Installation may need network access and is not yet tested on a clean machine. An approved local checkout or wheel can be used instead, subject to your organization's distribution policy.
 
-The package declares Python 3.11 or later and no runtime dependencies. Its build requires setuptools. The `shit` entry point is installed with the package.
+The package declares Python 3.13 or later and no runtime dependencies. Its build requires setuptools. The `shit` entry point is installed with the package.
 
 ## Install with a virtual environment
 

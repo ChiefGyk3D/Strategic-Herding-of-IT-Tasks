@@ -72,7 +72,7 @@ SCHEMA_VERSION = 4
 DEFAULT_BUSY_TIMEOUT_MS = 60000
 MAX_BUSY_TIMEOUT_MS = 600000
 MIN_SQLITE = (3, 37, 0)  # STRICT tables
-MIN_PYTHON = (3, 11)  # sqlite_errorcode on exceptions
+MIN_PYTHON = (3, 13)  # pyproject.toml: requires-python = ">=3.13"
 
 RECORD_KINDS = ("task", "brief", "report", "evidence", "review", "decision", "handoff")
 MAX_TEXT = 500
@@ -127,7 +127,7 @@ _VOCAB = re.compile(r"[a-z0-9_-]{1,40}")
 
 
 def _check_floor(sqlite_version=None, python_version=None):
-    """Refuse (exit 8) an SQLite older than 3.37 or a Python older than 3.11."""
+    """Refuse (exit 8) an SQLite older than 3.37 or a Python older than 3.13."""
     sqlite_version = (
         sqlite3.sqlite_version_info if sqlite_version is None else sqlite_version
     )
