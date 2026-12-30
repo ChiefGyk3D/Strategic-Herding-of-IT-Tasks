@@ -10,7 +10,7 @@ only picks the roles and packs, runs those two scripts in a scratch folder, drop
 in the starter set (the installer has no role filter), and records every file's sha256 in manifest.json.
 
 To move to a newer DoIA: read the commit, change DOIA_COMMIT and DOIA_RELEASE below, run this script, read
-the diff, commit. Python 3.11 or later, standard library only. No network call except the git clone.
+the diff, commit. Python 3.13 or later, standard library only. No network call except the git clone.
 """
 
 import argparse
