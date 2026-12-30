@@ -39,9 +39,9 @@ def _sanitize_sys_path(
     raw_sys_path: list[str] | None = None,
     raw_pythonpath: str | None = None,
 ) -> list[str]:
-    """Strip cwd, relative, script-dir, and PYTHONPATH entries; keep stdlib prefixes plus repo_root."""
+    """Keep repo_root first plus stdlib-only prefixes (excluding site/dist-packages, cwd, script-dir, PYTHONPATH)."""
     trusted_prefixes: list[str] = []
-    for raw in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
+    for raw in (sys.base_prefix, sys.base_exec_prefix):
         if raw:
             real = os.path.realpath(raw)
             if real not in trusted_prefixes:
@@ -54,12 +54,18 @@ def _sanitize_sys_path(
     }
     script_dir = os.path.dirname(os.path.realpath(__file__))
     source_paths = sys.path if raw_sys_path is None else raw_sys_path
-    cleaned: list[str] = []
+    real_root = os.path.realpath(repo_root)
+    excluded_parts = frozenset(
+        {"site-packages", "dist-packages", "vendor-packages", "local-packages"}
+    )
+    cleaned: list[str] = [real_root]
     for entry in source_paths:
         if not entry or not os.path.isabs(entry):
             continue
         real_entry = os.path.realpath(entry)
         if real_entry == script_dir or real_entry in pypath_entries:
+            continue
+        if any(part in excluded_parts for part in real_entry.split(os.sep)):
             continue
         for prefix in trusted_prefixes:
             try:
@@ -69,9 +75,6 @@ def _sanitize_sys_path(
                     break
             except ValueError:
                 continue
-    real_root = os.path.realpath(repo_root)
-    if real_root not in cleaned:
-        cleaned.append(real_root)
     return cleaned
 
 
@@ -84,7 +87,6 @@ elif _REPO_ROOT not in sys.path:
 import argparse
 import contextlib
 import datetime as dt
-import grp
 import pwd
 import secrets
 import selectors
@@ -191,32 +193,13 @@ def verify_git_executable(git_path: str = DEFAULT_GIT_BIN) -> str:
     return str(binary)
 
 
-def _group_is_exclusive(gid: int, uid: int) -> bool:
-    """True when no non-root user other than `uid` belongs to group `gid`."""
-    try:
-        user = pwd.getpwuid(uid)
-        group = grp.getgrgid(gid)
-    except (KeyError, OSError):
-        return False
-    allowed_names = {user.pw_name, "root"}
-    if not all(name in allowed_names for name in group.gr_mem):
-        return False
-    return all(
-        entry.pw_gid != gid or entry.pw_uid in (0, uid) for entry in pwd.getpwall()
-    )
-
-
-def _mode_writable_by_other_user(info: os.stat_result, uid: int) -> bool:
-    """True if world-writable, or group-writable by a group that includes other non-root users."""
-    if info.st_mode & stat.S_IWOTH:
-        return True
-    if info.st_mode & stat.S_IWGRP:
-        return not _group_is_exclusive(info.st_gid, uid)
-    return False
-
-
-def _check_executable_ancestors(path: Path, owners: set[int], uid: int) -> None:
+def _check_executable_ancestors(
+    path: Path, owners: set[int], *, allow_group_write: bool = False
+) -> None:
     """Verify every ancestor component of `path` (allowing trusted symlinks) has safe ownership and mode."""
+    forbidden_write = (
+        stat.S_IWOTH if allow_group_write else (stat.S_IWGRP | stat.S_IWOTH)
+    )
     for anc in reversed(path.parents):
         info = anc.lstat()
         if stat.S_ISLNK(info.st_mode):
@@ -232,15 +215,18 @@ def _check_executable_ancestors(path: Path, owners: set[int], uid: int) -> None:
             raise rp.RevertProofError(
                 "python executable has an ancestor owned by another user"
             )
-        if _mode_writable_by_other_user(info, uid) and not sticky_root:
+        if (info.st_mode & forbidden_write) and not sticky_root:
             raise rp.RevertProofError(
                 "python executable has a group- or world-writable ancestor directory"
             )
 
 
-def verify_python_executable(py_path: str) -> str:
+def verify_python_executable(py_path: str, *, allow_group_write: bool = False) -> str:
     """Verify an absolute Python executable (supporting user/root-owned venv symlinks).
 
+    Explicit `--python` paths enforce strict `0o022` (rejecting both group- and world-writable
+    files and ancestors). Only the already-running default `sys.executable` may set
+    `allow_group_write=True` (rejecting `S_IWOTH` and foreign ownership, e.g. CI toolcache).
     Returns the resolved canonical target unless `candidate` is a virtualenv launcher
     with an adjacent `pyvenv.cfg` (Python discovers virtualenvs from `argv[0]`).
     """
@@ -256,26 +242,33 @@ def verify_python_executable(py_path: str) -> str:
         raise rp.RevertProofError("python executable path must not contain '..'")
     uid = os.geteuid()
     owners = {0, uid}
+    forbidden_write = (
+        stat.S_IWOTH if allow_group_write else (stat.S_IWGRP | stat.S_IWOTH)
+    )
     try:
-        _check_executable_ancestors(candidate, owners, uid)
+        _check_executable_ancestors(
+            candidate, owners, allow_group_write=allow_group_write
+        )
         linfo = candidate.lstat()
         if not _owner_ok(candidate, linfo.st_uid, owners):
             raise rp.RevertProofError("python executable is owned by another user")
-        if not stat.S_ISLNK(linfo.st_mode) and _mode_writable_by_other_user(linfo, uid):
+        if not stat.S_ISLNK(linfo.st_mode) and (linfo.st_mode & forbidden_write):
             raise rp.RevertProofError(
                 "python executable is writable by group or others"
             )
         resolved = Path(os.path.realpath(candidate))
         if not resolved.is_absolute() or ".." in resolved.parts:
             raise rp.RevertProofError("python executable resolved path is invalid")
-        _check_executable_ancestors(resolved, owners, uid)
+        _check_executable_ancestors(
+            resolved, owners, allow_group_write=allow_group_write
+        )
         fd = os.open(str(resolved), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             rinfo = os.fstat(fd)
             if (
                 not stat.S_ISREG(rinfo.st_mode)
                 or not _owner_ok(resolved, rinfo.st_uid, owners)
-                or _mode_writable_by_other_user(rinfo, uid)
+                or (rinfo.st_mode & forbidden_write)
                 or not (rinfo.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
             ):
                 raise rp.RevertProofError(
@@ -827,7 +820,9 @@ def run_revert_proof(
     _audit_repo_git_config(git_bin, repo_root)
     root_real = ensure_private_root(worktree_root, repo_root)
 
-    py = verify_python_executable(python_exe or sys.executable)
+    py = verify_python_executable(
+        python_exe or sys.executable, allow_group_write=(python_exe is None)
+    )
 
     head_sha = _rev_parse_commit(git_bin, repo_root, plan["head_ref"], "--head")
     commit_sha = ""

@@ -887,14 +887,47 @@ class MergeQueueRunnerTests(unittest.TestCase):
             with self.assertRaises(mq.MergeQueueError) as root_ctx:
                 runner_mod._open_gh_config_dir("/")
             self.assertEqual(root_ctx.exception.code, 5)
-            # _sanitize_sys_path strips PYTHONPATH and script dir.
+            # _sanitize_sys_path puts repo_root first and excludes site-packages/PYTHONPATH/script-dir.
+            import sys as _sys
+
+            fake_site = os.path.join(
+                _sys.base_prefix, "lib", "python3.13", "site-packages"
+            )
             cleaned = runner_mod._sanitize_sys_path(
                 str(ROOT),
-                raw_sys_path=["", "/tmp/evil", str(ROOT / "scripts")],
+                raw_sys_path=["", fake_site, "/tmp/evil", str(ROOT / "scripts")],
                 raw_pythonpath="/tmp/evil",
             )
+            self.assertEqual(cleaned[0], os.path.realpath(str(ROOT)))
+            self.assertNotIn(os.path.realpath(fake_site), cleaned)
             self.assertNotIn("/tmp/evil", cleaned)
             self.assertNotIn(str(ROOT / "scripts"), cleaned)
+
+            # Cleanup failure during MergeQueueError still surfaces CONFINEMENT (exit 5).
+            from unittest import mock as _mock
+
+            out_c, err_c = io.StringIO(), io.StringIO()
+            with (
+                _mock.patch.object(
+                    runner_mod, "_pick_private_base", return_value=tmp_dir
+                ),
+                _mock.patch.object(
+                    runner_mod,
+                    "build_gh_env",
+                    side_effect=mq.MergeQueueError("boom", code=25),
+                ),
+                _mock.patch.object(
+                    runner_mod.shutil, "rmtree", side_effect=OSError("perm")
+                ),
+            ):
+                rc_c = runner_mod.main(
+                    ["--repo", "org/repo", "10", "--gh", str(fake_gh)],
+                    env={"PATH": "/usr/bin:/bin"},
+                    out=out_c,
+                    err=err_c,
+                )
+            self.assertEqual(rc_c, 5)
+            self.assertIn("failed to clean up", err_c.getvalue())
             client = runner_mod.GhClient(str(fake_gh), env, host="github.com")
             data = client.api_json("repos/org/repo/pulls/1")
             self.assertEqual(data, {"ok": True})

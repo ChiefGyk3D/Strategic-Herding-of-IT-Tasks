@@ -629,7 +629,24 @@ class RunnerEndToEndTests(unittest.TestCase):
             else os.path.realpath(_sys.executable)
         )
         self.assertEqual(
-            runner_mod.verify_python_executable(_sys.executable), expected_sys
+            runner_mod.verify_python_executable(
+                _sys.executable, allow_group_write=True
+            ),
+            expected_sys,
+        )
+        # Explicit --python enforces strict 0o022 (rejects group-writable binary or ancestor).
+        grp_dir = self.base / "grp-dir"
+        os.mkdir(grp_dir, 0o770)
+        os.chmod(grp_dir, 0o770)
+        grp_py = grp_dir / "python3"
+        grp_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(grp_py, 0o750)
+        with self.assertRaises(rp.RevertProofError):
+            runner_mod.verify_python_executable(str(grp_py), allow_group_write=False)
+        # Default sys.executable mode allows group-writable (e.g. CI toolcache) but still rejects world-writable.
+        self.assertEqual(
+            runner_mod.verify_python_executable(str(grp_py), allow_group_write=True),
+            str(grp_py),
         )
         # Non-venv symlink resolves to canonical target; venv symlink with pyvenv.cfg keeps argv[0].
         venv_root = self.base / "fake-venv"
@@ -639,12 +656,13 @@ class RunnerEndToEndTests(unittest.TestCase):
         py_link = venv_bin / "python3"
         os.symlink(_sys.executable, py_link)
         self.assertEqual(
-            runner_mod.verify_python_executable(str(py_link)),
+            runner_mod.verify_python_executable(str(py_link), allow_group_write=True),
             os.path.realpath(_sys.executable),
         )
         (venv_root / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
         self.assertEqual(
-            runner_mod.verify_python_executable(str(py_link)), str(py_link)
+            runner_mod.verify_python_executable(str(py_link), allow_group_write=True),
+            str(py_link),
         )
 
         # World-writable binary refused.
@@ -671,15 +689,23 @@ class RunnerEndToEndTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(rp.RevertProofError):
                 runner_mod.verify_python_executable(bad)
 
-        # _sanitize_sys_path strips cwd, relative, script-dir, and PYTHONPATH entries.
+        # _sanitize_sys_path puts repo_root first and excludes site-packages/dist-packages/PYTHONPATH/script-dir.
+        fake_site = os.path.join(_sys.base_prefix, "lib", "python3.13", "site-packages")
         cleaned = runner_mod._sanitize_sys_path(
             str(ROOT),
-            raw_sys_path=["", ".", "/tmp/evil-pypath", str(ROOT / "scripts")],
+            raw_sys_path=[
+                "",
+                ".",
+                fake_site,
+                "/tmp/evil-pypath",
+                str(ROOT / "scripts"),
+            ],
             raw_pythonpath="/tmp/evil-pypath",
         )
+        self.assertEqual(cleaned[0], os.path.realpath(str(ROOT)))
+        self.assertNotIn(os.path.realpath(fake_site), cleaned)
         self.assertNotIn("/tmp/evil-pypath", cleaned)
         self.assertNotIn(str(ROOT / "scripts"), cleaned)
-        self.assertIn(os.path.realpath(str(ROOT)), cleaned)
 
     def test_cleanup_fails_closed_when_worktree_prune_fails(self):
         fake_wt = self.wt_root / "rp-deadbeef1234"

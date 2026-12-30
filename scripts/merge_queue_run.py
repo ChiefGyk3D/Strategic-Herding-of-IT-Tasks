@@ -47,9 +47,9 @@ def _sanitize_sys_path(
     raw_sys_path: list[str] | None = None,
     raw_pythonpath: str | None = None,
 ) -> list[str]:
-    """Strip cwd, relative, script-dir, and PYTHONPATH entries; keep stdlib prefixes plus repo_root."""
+    """Keep repo_root first plus stdlib-only prefixes (excluding site/dist-packages, cwd, script-dir, PYTHONPATH)."""
     trusted_prefixes: list[str] = []
-    for raw in (sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix):
+    for raw in (sys.base_prefix, sys.base_exec_prefix):
         if raw:
             real = os.path.realpath(raw)
             if real not in trusted_prefixes:
@@ -62,12 +62,18 @@ def _sanitize_sys_path(
     }
     script_dir = os.path.dirname(os.path.realpath(__file__))
     source_paths = sys.path if raw_sys_path is None else raw_sys_path
-    cleaned: list[str] = []
+    real_root = os.path.realpath(repo_root)
+    excluded_parts = frozenset(
+        {"site-packages", "dist-packages", "vendor-packages", "local-packages"}
+    )
+    cleaned: list[str] = [real_root]
     for entry in source_paths:
         if not entry or not os.path.isabs(entry):
             continue
         real_entry = os.path.realpath(entry)
         if real_entry == script_dir or real_entry in pypath_entries:
+            continue
+        if any(part in excluded_parts for part in real_entry.split(os.sep)):
             continue
         for prefix in trusted_prefixes:
             try:
@@ -77,9 +83,6 @@ def _sanitize_sys_path(
                     break
             except ValueError:
                 continue
-    real_root = os.path.realpath(repo_root)
-    if real_root not in cleaned:
-        cleaned.append(real_root)
     return cleaned
 
 
@@ -1681,6 +1684,8 @@ def main(
         open_fds: list[int] = []
         priv_root: Path | None = None
         cleanup_failed = False
+        error_code: int | None = None
+        report: mq.QueueReport | None = None
         try:
             gh_exe, gh_fd = _open_trusted_gh(
                 args.gh or None, path_env=run_env.get("PATH")
@@ -1732,7 +1737,7 @@ def main(
             )
         except mq.MergeQueueError as exc:
             print(f"merge-queue: {mq.sanitize_line(str(exc))}", file=err)
-            return exc.code
+            error_code = exc.code
         finally:
             for fd in open_fds:
                 with contextlib.suppress(OSError):
@@ -1751,6 +1756,9 @@ def main(
                 file=err,
             )
             return CONFINEMENT
+        if error_code is not None:
+            return error_code
+        assert report is not None
 
     if args.json:
         print(mq.format_json_line(report.to_dict()), file=out)
