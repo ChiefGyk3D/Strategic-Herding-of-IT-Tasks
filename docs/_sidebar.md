@@ -25,6 +25,7 @@
 - [Pace guard](pace-guard.md)
 - [Text guard](text-guard.md)
 - [Digest wrapper](digest.md)
+- [Observability and eval diffs](observability.md)
 - [External launcher](launcher.md)
 - [Records](records.md)
 - [close](close.md)
