@@ -34,6 +34,7 @@
 - [Audit chain](audit-chain.md)
 - [Idle policy](idle-policy.md)
 - [Review threads](threads.md)
+- [Tools and registry verification](tools-verify.md)
 - [Yardstick](yardstick.md)
 - [Configuration](config.md)
 - [System policy](system-policy.md)

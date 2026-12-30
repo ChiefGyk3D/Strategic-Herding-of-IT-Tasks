@@ -1,8 +1,8 @@
 # Review threads
 
-`shit threads` and `scripts/threads_run.py` list the open review threads of a pull request and answer them from a file: a reply by REST, a resolve by one GraphQL mutation per thread. They work on any repository and pull request; both are arguments. All traffic goes through the GitHub CLI (`gh`). The `shit` package and the plan contain no token and never read one. The launcher does read your token variables: it passes the pair that matches the trusted host to `gh` (and nothing else of your environment, see below), and never prints or logs their values or the output of `gh`.
+`shit threads` and `scripts/threads_run.py` list the open review threads of a pull request, query lightweight merge-gate thread status, and answer review threads from a file: a reply by REST, a resolve by one GraphQL mutation per thread. They work on any repository and pull request; both are arguments. All traffic goes through the GitHub CLI (`gh`). The `shit` package and the plan contain no token and never read one. The launcher does read your token variables: it passes the pair that matches the trusted host to `gh` (and nothing else of your environment, see below), and never prints or logs their values or the output of `gh`.
 
-This is the configurable port of a thread-handling tool from a companion setup (SHIT issue 55). Nothing in it is specific to one maintainer.
+This is the configurable port of a thread-handling tool from a companion setup (SHIT issues 55 and 446). Nothing in it is specific to one maintainer.
 
 ## Two parts, and why
 
@@ -14,44 +14,118 @@ The launcher is outside the `shit` package because SHIT forbids any module of th
 ## Use
 
 ```
-shit threads [--config PATH] list  OWNER/NAME PR                      > plan.json
-shit threads [--config PATH] apply OWNER/NAME PR DISPOSITIONS.json    > plan.json
-python3 scripts/threads_run.py [--config PATH] [--gh PATH] [--gh-config-dir PATH] [--allow-env NAME ...] plan.json
+shit threads [--config PATH] [--policy PATH] list   OWNER/NAME PR                      > plan.json
+shit threads [--config PATH] [--policy PATH] status OWNER/NAME PR                      > plan.json
+shit threads [--config PATH] [--policy PATH] apply  OWNER/NAME PR DISPOSITIONS.json    > plan.json
+python3 scripts/threads_run.py [--config PATH] [--policy PATH] [--gh PATH] [--gh-config-dir PATH] [--allow-env NAME ...] plan.json
 ```
 
-Run the launcher from the directory that holds `plan.json`; the plan file, the dispositions file and the configuration file must be regular files below the working directory (a path outside it, a symlink, a FIFO and a hard-linked file are refused).
+Run the launcher from the directory that holds `plan.json`; the plan file, the dispositions file, the optional policy file and the configuration file must be regular files below the working directory (a path outside it, a symlink, a FIFO and a hard-linked file are refused).
 
 `--config` names a project configuration file (`templates/config.toml`). Its optional `[tracker] host` is the host name of the code host, for a self-hosted server; it is carried in the plan for reading, and it is the only host the launcher will talk to (see below). Without `--config`, or without a `host` key, the host is `github.com`. Pass the same `--config` to `shit threads` and to the launcher.
 
+`--policy` names an optional strict JSON severity triage policy file (at most 16 KiB, nesting at most 4 levels). Without `--policy`, the built-in strict policy applies. Just like `--config`, the launcher never loads a policy file by default and never trusts policy choices from `plan.json`; pass the same `--policy` to both commands when customizing policy.
+
 ### The plan
 
-One JSON object: `schema`, `schema_version`, `kind` (`list` or `apply`), `host`, `repo`, `pr`, and `requests`, in this order: the thread read, then every reply, then every resolve (in the order of the dispositions file). Each request has `op`, `method`, `endpoint`, `query` (graphql only), `comment_id` and `fields`. A plan holds no token. The launcher does not trust the file: it accepts a plan only if it equals, key for key, the plan `shit threads` would build for the same repository, pull request and bodies, so a hand-edited endpoint, query or extra key is refused with exit code 3 before any call.
+One JSON object (schema `threads-plan`, `schema_version` 2): `schema`, `schema_version`, `kind` (`list`, `status` or `apply`), `host`, `repo`, `pr`, `requests`, and (for `apply`) `dispositions`. For `apply`, `requests` appear in this exact order: the thread read, an optional PR-commits read (present if and only if any disposition carries `fix_commit`), every reply, then every resolve (in the order of the dispositions file). Each request has `op`, `method`, `endpoint`, `query` (graphql only), `comment_id` and `fields`. A plan holds no token. The launcher does not trust the file: it accepts a plan only if it equals, key for key, the plan `shit threads` would build for the same repository, pull request, trusted host, trusted policy and bodies, so a hand-edited endpoint, query, severity, digest, policy field or extra key is refused with exit code 3 before any call.
 
 ### list
 
-The launcher reads the unresolved, current threads (50 a page, at most 20 pages; more is refused, not cut) and prints them grouped by file (each group starts with a `file: ` line, so a hostile path can never begin a line with `::`), one line each: the first comment's id, `file:line`, the author and the first 200 characters of the body. Resolved and outdated threads are dropped. Every whitespace run (tabs, line breaks, the Unicode line and paragraph separators) is normalized to one space, and every other control, bidi, zero-width or format character is written as a `\u` escape. Every line that carries text from the API (a path, an author or a comment body) starts with `file: ` or with two spaces; the summary line and the empty-list line hold only the repository, the pull request number and a count. So a comment cannot start a CI workflow command (`::name::`) or move the cursor.
+The launcher reads all unresolved threads, including outdated ones (marked `[outdated]`, because merge gates count unresolved outdated threads as blocking), up to 20 pages of 50 threads and up to 100 comments per thread. More than 1000 threads or more than 100 comments in a single thread fails closed (exit 8) instead of silently truncating. Resolved threads are dropped. Threads are printed grouped by file (each group starts with a `file: ` line, so a hostile path can never begin a line with `::`): the first comment's id, `file:line`, optional `[outdated]`, its 12-hex SHA-256 `[digest:...]` computed over the ordered, length-prefixed transcript of every comment in the thread, the author, the full comment body (never truncated to an unread summary), and an indented `reply <id> <author>: <body>` line for every follow-up comment in the thread. Every whitespace run (tabs, line breaks, the Unicode line and paragraph separators) is normalized to one space, and every other control, bidi, zero-width or format character is written as a `\u` escape. Every line that carries text from the API (a path, an author or a comment body) starts with `file: ` or with two spaces; the summary line and the empty-list line hold only the repository, the pull request number and a count. So a comment cannot start a CI workflow command (`::name::`) or move the cursor.
+
+### status
+
+`status` builds and runs a lightweight GraphQL query (`STATUS_QUERY`) that reads only thread `id`, `isResolved`, and `isOutdated` (up to 20 pages of 50 threads, outdated unresolved threads included, resolved dropped), without pulling comment bodies or failing on threads with more than 100 comments. This is intended for merge-gate callers that only need unresolved thread IDs and counts.
 
 ### apply
 
-The dispositions file is a JSON list; each row is exactly `comment_id` (the id `list` printed), `action` and, unless the action is `skip`, `body` (a `skip` row must not have one):
+The dispositions file is a strict JSON list enforcing the read-first digest and severity triage policy. Every row requires:
+
+- `comment_id`: positive integer printed by `list` (the thread's first comment id).
+- `comment_digest`: exact 12-character lowercase hex digest printed by `list` (SHA-256 prefix over the full ordered, length-prefixed thread transcript).
+- `severity`: one of `critical`, `high`, `medium`, `low`. When any comment in the live thread carries an explicit severity marker (`Severity: Critical`, `[High]`, `**High**`, or a line-leading `Critical:` / `High:` / `Medium:`), `severity` cannot be downgraded below that detected floor.
+- `action`: one of `reply`, `reply_resolve`, `skip`.
+
+Non-`skip` rows (`reply`, `reply_resolve`) also require:
+
+- `resolution`: one of `fix`, `wontfix`, `ignore`, `defer`, `escalate`, `note` (`ignore` is always refused).
+- `body`: non-empty reply text (at most 2000 characters, no control/bidi/zero-width characters; `\n` is allowed).
+
+Optional policy fields (required depending on severity, resolution and configured policy):
+
+- `fix_commit`: 7-40 lowercase hex git commit SHA (non-degenerate; required for `critical` and `high` `fix` dispositions by default; only allowed when `resolution` is `fix`; verified before any write to uniquely match an actual commit SHA on the pull request).
+- `rationale`: concrete visible explanation (at least 12 base visible characters and at least 6 alphanumeric characters after collapsing whitespace and excluding Unicode Mark characters (`Mn`/`Mc`/`Me`), at most 1000 characters by default; rejects control, format, invisible filler and variation-selector characters).
+- `owner_approved`: strict JSON boolean (`true` required before `reply_resolve` on a non-`fix` `medium` finding; never allowed to bypass `critical` or `high` fix requirements).
 
 ```json
 [
-  {"comment_id": 1001, "action": "reply_resolve", "body": "Fixed in the next commit."},
-  {"comment_id": 1002, "action": "reply", "body": "Keeping this on purpose; see the note in the docs."},
-  {"comment_id": 1003, "action": "skip"}
+  {
+    "comment_id": 1001,
+    "comment_digest": "5a21d0c18242",
+    "severity": "high",
+    "action": "reply_resolve",
+    "resolution": "fix",
+    "fix_commit": "a1b2c3d",
+    "body": "Fixed in a1b2c3d."
+  },
+  {
+    "comment_id": 1002,
+    "comment_digest": "9f86d081884c",
+    "severity": "medium",
+    "action": "reply",
+    "resolution": "escalate",
+    "rationale": "Changing the public CLI schema needs owner confirmation first.",
+    "body": "Escalated to owner before resolving."
+  },
+  {
+    "comment_id": 1003,
+    "comment_digest": "2c26b46b68ff",
+    "severity": "low",
+    "action": "reply_resolve",
+    "resolution": "note",
+    "rationale": "Noted style preference; keeping existing helper name for parity.",
+    "body": "Noted; keeping existing helper name for caller parity."
+  },
+  {
+    "comment_id": 1004,
+    "comment_digest": "4e07408562be",
+    "severity": "low",
+    "action": "skip"
+  }
 ]
 ```
 
 - `reply` posts the body as a reply (`POST repos/OWNER/NAME/pulls/PR/comments/ID/replies`).
 - `reply_resolve` posts the reply, then resolves that thread with one `resolveReviewThread` mutation.
-- `skip` does nothing and is not in the plan.
+- `skip` writes nothing (must not carry `body`, `resolution`, `fix_commit`, `rationale`, or `owner_approved`), but is still checked by the launcher against live thread existence, `comment_digest`, and detected severity floor.
 
-**Refused when the plan is built** (`shit threads apply`, nothing printed): the file is read as strict JSON (at most 256 KiB, nesting at most 4 levels; duplicate keys, `NaN`, a byte order mark, invalid UTF-8 and lone surrogates refused). It must be a non-empty list of at most 200 rows; a row with another key, a `comment_id` that is not a positive integer or is repeated, an unknown `action`, an empty body, a body over 2000 characters or one holding a control, bidi or zero-width character (a line feed is allowed), or a body on a `skip` row is refused.
+### Severity triage policy
 
-**Refused by the launcher before the first write:** a plan that does not validate, and any replied `comment_id` that is not an unresolved, current thread of that pull request (checked against the live read). A `skip` row is not checked against the live list.
+Built-in default policy:
 
-**After the first write:** one call at a time. A reply is never retried (a POST of unknown outcome could double-post). Resolves run only after every reply was accepted, and a resolve counts only when the answer says `isResolved` is true and carries no errors. The first failure stops the run and prints how many writes were done; if replies were posted but a resolve failed, resolve that thread by hand or put it in a new file as `skip`.
+- **Read first**: every row must carry the live 12-hex `comment_digest` printed by `list` over the full thread transcript. If any comment in the thread changed, a follow-up comment arrived, or the thread was unread, the launcher fails closed with exit 3 before writing anything.
+- **No silent severity downgrade**: explicit structured severity markers anywhere in the thread (`Severity: Critical/High/Medium`, `[Critical]`/`[High]`/`[Medium]`, `**High**`, or a line-leading `Critical:`/`High:`/`Medium:`) raise the severity floor using an O(n) ReDoS-safe parser (possessive quantifiers, per-line `]` clipping, and an ASCII fast path). Any lower declared `severity` is refused with exit 3.
+- **Critical / High**: dismissing (`wontfix`, `ignore`, `defer`, `note`) is blocked. Resolving (`reply_resolve`) requires `resolution: "fix"` and a `fix_commit` uniquely verified against the pull request's commits. `reply` without resolving allows `fix` (with verified `fix_commit`) or `escalate` (with concrete `rationale`). `owner_approved` cannot bypass this rule.
+- **Medium**: `fix` is allowed for `reply` and `reply_resolve`. Non-fix dispositions (`escalate`, `defer`, `wontfix`) require concrete `rationale`, and resolving (`reply_resolve`) requires `owner_approved: true`. `ignore` and `note` are blocked.
+- **Low**: `fix` is allowed. Non-fix dispositions (`note`, `wontfix`, `defer`, `escalate`) require concrete `rationale` and emit a `noted <id> [low/<resolution>]` audit line only after all writes for that disposition succeed. `ignore` is blocked.
+
+Optional `--policy PATH` JSON keys (unknown keys, invalid bounds, duplicate keys, or attempts to weaken the mandatory safety floor are refused with exit 3):
+
+- `min_rationale_chars` (int, `12..max_rationale_chars`, default `12`)
+- `min_rationale_alnum` (int, `6..min_rationale_chars`, default `6`)
+- `max_rationale_chars` (int, `12..4000`, default `1000`)
+- `require_fix_commit_severities` (list of severities; must always include `"critical"` and `"high"`, default `["critical", "high"]`)
+- `medium_non_fix_resolutions` (subset of `["escalate", "defer", "wontfix"]`, default all three)
+- `low_non_fix_resolutions` (subset of `["note", "wontfix", "defer", "escalate"]`, default all four)
+- `owner_approval_resolve_severities` (subset of `["medium", "low"]`; must always include `"medium"`, default `["medium"]`)
+- `record_note_severities` (subset of `["low", "medium"]`, default `["low"]`)
+
+**Refused when the plan is built** (`shit threads apply`, nothing printed): the file is read as strict JSON (at most 256 KiB, nesting at most 4 levels; duplicate keys, `NaN`, a byte order mark, invalid UTF-8 and lone surrogates refused). It must be a non-empty list of at most 200 rows conforming to the schema and policy above.
+
+**Refused by the launcher before the first write:** a plan that does not validate under the trusted host and trusted policy (exit 3), any `comment_id` (including `skip` rows) that is not an unresolved thread of that pull request (exit 9), any `comment_digest` mismatch or declared severity below the thread's detected severity floor (exit 3), any `fix_commit` that does not uniquely match a commit on the pull request (exit 3), or any malformed or truncated GraphQL response (exit 8).
+
+**After the first write:** one call at a time. A reply is never retried (a POST of unknown outcome could double-post). Resolves run only after every reply was accepted, and a resolve counts only when the answer says `isResolved` is true and carries no errors. A `noted` line is emitted only after the final write for that disposition (`reply` for `action: "reply"`, `resolve` for `action: "reply_resolve"`) succeeds. The first failure stops the run and prints how many writes were done; if replies were posted but a resolve failed, resolve that thread by hand or put it in a new file as `skip`.
 
 ### What the launcher passes to `gh`
 
@@ -75,11 +149,11 @@ The codes are the shared table in [exit-codes.md](exit-codes.md); no new code is
 |---:|---|
 | 0 | Done. |
 | 2 | Arguments are invalid: bad repository name or number, or an unknown option. |
-| 3 | The dispositions file, the configuration or the plan was rejected, including a plan naming a host other than the configured one, or a proxy or certificate variable set without `--allow-env`. |
-| 5 | A dispositions, configuration, plan or `--gh` path violated confinement. |
+| 3 | The dispositions file, policy file, configuration or plan was rejected (including digest mismatch, severity downgrade, unverified `fix_commit`, host mismatch, or a proxy or certificate variable set without `--allow-env`). |
+| 5 | A dispositions, policy, configuration, plan or `--gh` path violated confinement. |
 | 7 | An input or the output of `gh` exceeded a size or depth limit (the child is killed). |
-| 8 | GitHub did not answer as required, or the read named a comment or thread id twice. Before any write this is a failed read (nothing was written). After the first write the printed lines show what was done and where it stopped. |
-| 9 | A file or the configuration was not found, or a replied or resolved `comment_id` is not an unresolved thread. Nothing was written. |
+| 8 | GitHub did not answer as required, a thread exceeded 100 comments, or the read named a comment or thread id twice. Before any write this is a failed read (nothing was written). After the first write the printed lines show what was done and where it stopped. |
+| 9 | A file, policy or configuration was not found, or a disposition `comment_id` is not an unresolved thread. Nothing was written. |
 | 11 | `gh` is missing, cannot start, or a call timed out (60 seconds each). |
 
-Tests: `tests/test_threads.py` (plan builder, validation, helpers) and `tests/test_threads_run.py` (the launcher, against a fake `gh` executable on a temporary `PATH`). `tests/test_hostile.py` H-29d, H-29f and H-29g keep every file under `shit/` free of the process-launching and reflection spellings they list (imports, `os` calls and aliases, `__dict__`, `vars`, `getattr` on a module, `eval`, `exec`, `__import__`, `sys.modules`, and the imports `builtins`, `types`, `inspect`, `gc`, `importlib`, `ctypes`, and deserializers and code loaders that can run code while loading (`pickle`, `shelve`, `marshal`, `dill`, `copyreg`, `runpy`, `zipimport`, `pkgutil` and similar), plus class and function walks such as `__class__`, `__bases__`, `__mro__`, `__subclasses__`, `__code__`, `__closure__`, `__reduce__`, and attribute access named `exec`, `eval` or `modules` on anything). H-29h adds a conservative rule: inside `shit/` the `os` module object may appear only as `import os`, `from os import <allowed name>` or the value of an attribute access from a reviewed allowlist of file and path primitives (H-29i checks that the list names no launcher and is fully used). `os.path` is a module that re-exports `os`, so it may only be the base of a call to a listed path function (`os.path.join(...)`); `os.path.os`, bare `os.path`, `from os import path`, `posixpath` and `genericpath` are failures, like any other use of the module object. These are static checks that cannot prove the absence of every possible spelling, and name the only scripts outside it that may launch one. No test touches the network or a real credential.
+Tests: `tests/test_threads.py` (plan builder, validation, severity floor, O(n) ReDoS, policy, helpers) and `tests/test_threads_run.py` (the launcher, against a fake `gh` executable on a temporary `PATH`). `tests/test_hostile.py` H-29d, H-29f and H-29g keep every file under `shit/` free of the process-launching and reflection spellings they list (imports, `os` calls and aliases, `__dict__`, `vars`, `getattr` on a module, `eval`, `exec`, `__import__`, `sys.modules`, and the imports `builtins`, `types`, `inspect`, `gc`, `importlib`, `ctypes`, and deserializers and code loaders that can run code while loading (`pickle`, `shelve`, `marshal`, `dill`, `copyreg`, `runpy`, `zipimport`, `pkgutil` and similar), plus class and function walks such as `__class__`, `__bases__`, `__mro__`, `__subclasses__`, `__code__`, `__closure__`, `__reduce__`, and attribute access named `exec`, `eval` or `modules` on anything). H-29h adds a conservative rule: inside `shit/` the `os` module object may appear only as `import os`, `from os import <allowed name>` or the value of an attribute access from a reviewed allowlist of file and path primitives (H-29i checks that the list names no launcher and is fully used). `os.path` is a module that re-exports `os`, so it may only be the base of a call to a listed path function (`os.path.join(...)`); `os.path.os`, bare `os.path`, `from os import path`, `posixpath` and `genericpath` are failures, like any other use of the module object. These are static checks that cannot prove the absence of every possible spelling, and name the only scripts outside it that may launch one. No test touches the network or a real credential.
