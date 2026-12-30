@@ -1,6 +1,6 @@
 # Pre-PR review gate
 
-Run the gate from the repository whose current branch will become the PR. Use a trusted installation outside the checkout under review. This optional local check needs Python 3.11 or later and a trusted system Git at `/usr/bin/git`. It never starts a review or contacts a remote.
+Run the gate from the repository whose current branch will become the PR. Use a trusted installation outside the checkout under review. This optional local check needs Python 3.13 or later and a trusted system Git at `/usr/bin/git`. It never starts a review or contacts a remote.
 
 ## Single-user quickstart
 

@@ -33,7 +33,7 @@ Beyond the MVP checklist above, SHIT tracks post-MVP capabilities across local-f
 | Dispatch check and pre-clone guard | Fail-closed `shit dispatch-check` brief validator (with optional `shit run` enforcement) and pre-clone guard with optional pinned `git-bouncer` integration | `#345`, `#373` | [dispatch-check.md](dispatch-check.md), [clone-guard.md](clone-guard.md) |
 | Trust-zone memory and audit chain | Separate-database SQLite FTS5 local memory (`shit mem`) and append-only hash-chained audit ledger (`shit audit-chain`) with checkpoint verification | `#353`, `#363` | [memory.md](memory.md), [audit-chain.md](audit-chain.md) |
 | Context rot and text guard | Advisory `shit context-rot` stop hook with configurable JSONL transcript schemas, and `shit text-guard` full-turn local-model evidence enforcement | `#295`, `#308`, `#379`, `#384` | [context-rot.md](context-rot.md), [text-guard.md](text-guard.md) |
-| Provider-neutral adapters and CI | Antigravity adapter entry, strict adapter control-capability declarations, `live-host` routing class, and Python 3.11-3.14 CI matrix | `#339`, `#341`, `#371` | [adapters.md](adapters.md), [routing.md](routing.md) |
+| Provider-neutral adapters and CI | Antigravity adapter entry, strict adapter control-capability declarations, `live-host` routing class, and Python 3.13-3.14 CI matrix | `#339`, `#341`, `#371`, `#445` | [adapters.md](adapters.md), [routing.md](routing.md) |
 
 ### In Progress
 

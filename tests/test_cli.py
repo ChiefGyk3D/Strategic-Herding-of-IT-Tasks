@@ -2,9 +2,11 @@
 
 import contextlib
 import io
+import json
 import re
 import subprocess
 import sys
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -139,7 +141,24 @@ class Packaging(unittest.TestCase):
 
     def test_console_script_and_python_floor(self):
         self.assertRegex(self.text, r'(?m)^shit = "shit\.cli:main"$')
-        self.assertRegex(self.text, r'requires-python = ">=3\.11"')
+        self.assertRegex(self.text, r'requires-python = ">=3\.13"')
+        data = tomllib.loads(self.text)
+        classifiers = data["project"]["classifiers"]
+        self.assertIn("Programming Language :: Python :: 3.13", classifiers)
+        self.assertIn("Programming Language :: Python :: 3.14", classifiers)
+        self.assertNotIn("Programming Language :: Python :: 3.11", classifiers)
+        self.assertNotIn("Programming Language :: Python :: 3.12", classifiers)
+        self.assertEqual(data["tool"]["ruff"]["target-version"], "py313")
+        self.assertEqual(data["tool"]["mypy"]["python_version"], "3.13")
+
+    def test_ci_python_matrix_is_313_and_314(self):
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        py_versions = re.search(r"python-versions:\s*'([^']+)'", ci)
+        pr_versions = re.search(r"pr-python-versions:\s*'([^']+)'", ci)
+        self.assertIsNotNone(py_versions)
+        self.assertIsNotNone(pr_versions)
+        self.assertEqual(json.loads(py_versions.group(1)), ["3.13", "3.14"])
+        self.assertEqual(json.loads(pr_versions.group(1)), ["3.13", "3.14"])
 
     def test_no_runtime_dependencies_and_pinned_build_backend(self):
         self.assertRegex(self.text, r"(?m)^dependencies = \[\]$")

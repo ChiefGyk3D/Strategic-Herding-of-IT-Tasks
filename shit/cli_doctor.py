@@ -135,7 +135,7 @@ def main(argv=None):
     if args:
         print("shit: usage error", file=sys.stderr)
         return USAGE
-    ok = sys.version_info >= (3, 11)
+    ok = sys.version_info >= store.MIN_PYTHON
     print(
         f"python: {sys.version_info.major}.{sys.version_info.minor} "
         + ("supported" if ok else "unsupported")
