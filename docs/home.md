@@ -36,6 +36,8 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [Dispatch check](dispatch-check.md) and [Privacy scan](privacy-scan.md): fail-closed brief validation, secret scanning, and `SHIT_DENY_FILE` enforcement.
 - [Multi-framework review](multi-framework-review.md): map changed paths to CIA, STRIDE, MITRE ATT&CK, MITRE ATLAS, and OWASP coverage.
 - [Pre-PR review gate](review-gate.md): enforce adversarial review evidence before PR creation.
+- [Revert proof](revert-proof.md): prove tests fail when production changes are reverted in a throwaway worktree (`shit revert-proof`).
+- [Merge queue](merge-queue.md): verify and orchestrate sequential head-pinned pull request queues without bypassing human approval (`shit merge-queue`).
 - [Threat model](threat-model.md): boundaries and residual risks.
 - [Podman isolation](podman-isolation.md): Tier-2 rootless Podman worker isolation policy and standalone launcher.
 - [Podman worker threat model](podman-threat-model.md): living OWASP Threat Dragon v2 threat model (`P01`-`P14`) with CIA, STRIDE, MITRE ATT&CK, and MITRE ATLAS traceability.

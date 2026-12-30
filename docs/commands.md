@@ -48,6 +48,8 @@
 | `shit threads` | print the request plan for pull request review threads | [threads.md](threads.md) |
 | `shit tools` | read offline tool advisories, validate check plans, and verify binary pins | [tools-verify.md](tools-verify.md) |
 | `shit registry` | verify installed skills, hooks, plugins, MCP definitions, and binaries against SHA-256 pins | [tools-verify.md](tools-verify.md) |
+| `shit revert-proof` | print the plan for isolated revert-proof test verification | [revert-proof.md](revert-proof.md) |
+| `shit merge-queue` | print the plan for sequential head-pinned pull request merge verification | [merge-queue.md](merge-queue.md) |
 | `shit yardstick` | print measured counts and labeled estimates for the project | [yardstick.md](yardstick.md) |
 | `shit assets` | list or copy the packaged role, pack, prompt and template files | [assets.md](assets.md) |
 
