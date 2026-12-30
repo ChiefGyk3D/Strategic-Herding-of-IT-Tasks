@@ -68,7 +68,6 @@ as required or a write failed; 9 plan/policy file or thread not found; 11 `gh` i
 import os
 import selectors
 import shutil
-import signal
 import stat
 import subprocess
 import sys
@@ -79,6 +78,12 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
+from scripts._process_group import (
+    kill_and_reap,
+    manage,
+    prepare_sigchld,
+    wait_unreaped,
+)
 from shit import _cli, config, threads
 from shit._text import read_bounded
 from shit.errors import (
@@ -234,11 +239,15 @@ class Gh:
     def call(self, args):
         """Return (exit code, stdout bytes). Reads are bounded; on overflow or after the deadline the whole process group dies.
 
-        The child runs in its own session, so its children share its process group; a failure kills that group (not
-        only `gh`) and reaps it. A command that cannot start or times out is the tool-unavailable code; output past
+        The child runs in its own session, so its children share its process group; every exit ends the group
+        before the leader is reaped. A command that cannot start or times out is the tool-unavailable code; output past
         the limit is code 7. The bytes are decoded by the caller, strictly, only where an answer is needed.
         """
         limit = threads.ANSWER_LIMIT
+        try:
+            prepare_sigchld()
+        except RuntimeError:
+            raise _cli.CodedError(_cli.TOOL_UNAVAILABLE) from None
         try:
             extra = {}
             if (
@@ -248,15 +257,17 @@ class Gh:
             keep = tuple(f for f in (self.fd, *self.extra_fds) if f is not None)
             if keep:
                 extra["pass_fds"] = keep
-            proc = self.popen(
-                [self.path, *args],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                env=self.env,
-                close_fds=True,
-                start_new_session=True,
-                **extra,
+            proc = manage(
+                self.popen(
+                    [self.path, *args],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=self.env,
+                    close_fds=True,
+                    start_new_session=True,
+                    **extra,
+                )
             )
         except (OSError, ValueError):  # ValueError: NUL or lone surrogate in argv
             raise _cli.CodedError(_cli.TOOL_UNAVAILABLE) from None
@@ -293,25 +304,23 @@ class Gh:
                 failure is None
             ):  # both streams closed: the child is exiting, give it the rest of the deadline
                 try:
-                    proc.wait(timeout=max(deadline - time.monotonic(), 0.1))
-                except subprocess.TimeoutExpired:
+                    wait_unreaped(proc, max(deadline - time.monotonic(), 0.1))
+                except TimeoutError:
                     failure = _cli.CodedError(_cli.TOOL_UNAVAILABLE)
         finally:
             sel.close()
-            if failure is not None:
-                # Before reaping, so the process group id still belongs to this child and cannot have been reused.
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    proc.kill()
             try:
-                proc.wait(timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            for stream in (proc.stdout, proc.stderr):
-                stream.close()
+                kill_and_reap(proc)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                if failure is None:
+                    failure = _cli.CodedError(_cli.TOOL_UNAVAILABLE)
+            finally:
+                for stream in (proc.stdout, proc.stderr):
+                    stream.close()
         if failure is not None:
             raise failure
+        if proc.returncode is None:
+            raise _cli.CodedError(_cli.TOOL_UNAVAILABLE)
         return int(proc.returncode), bytes(out)
 
     def json(self, args):

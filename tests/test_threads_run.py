@@ -71,6 +71,9 @@ answer = answers[min(index, len(answers) - 1)]
 if answer.get("grandchild"):
     pid = os.fork()
     if pid == 0:
+        if answer.get("close_pipes"):
+            os.close(1)
+            os.close(2)
         time.sleep(60)
         os._exit(0)
     open(os.path.join(here, "grandchild.pid"), "w").write(str(pid))
@@ -1750,6 +1753,60 @@ class ProcessGroupAndBytesTests(Case):
         code, _, _ = self.run_plan(self.plan_file(kind="list"))
         self.assertEqual(code, 7)
         self.assertTrue(self.grandchild_gone(), "a grandchild of gh was left running")
+
+    def test_a_successful_call_also_kills_descendants_in_the_process_group(self):
+        self.fake(
+            read=[
+                {
+                    "out": page([node("T1", 101)]),
+                    "grandchild": True,
+                    "close_pipes": True,
+                }
+            ]
+        )
+        code, _, _ = self.run_plan(self.plan_file(kind="list"))
+        self.assertEqual(code, 0)
+        self.assertTrue(
+            self.grandchild_gone(), "a grandchild of gh survived normal exit"
+        )
+
+    def test_a_monitor_exception_still_kills_the_process_group(self):
+        from unittest import mock
+
+        self.fake(read=[{"out": {}, "sleep": 30, "grandchild": True}])
+        real_selector = launcher.selectors.DefaultSelector
+
+        class BoomSelector(real_selector):
+            def select(self, timeout=None):
+                # Wait briefly for fake gh to write grandchild.pid before raising
+                deadline = time.monotonic() + 5
+                while (
+                    not (self.bin_dir / "grandchild.pid").exists()
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.05)
+                raise KeyboardInterrupt("aborted")
+
+        BoomSelector.bin_dir = self.bin
+        with (
+            mock.patch.object(launcher.selectors, "DefaultSelector", BoomSelector),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.run_plan(self.plan_file(kind="list"))
+        self.assertTrue(
+            self.grandchild_gone(), "a grandchild of gh survived monitor abort"
+        )
+
+    def test_prepare_sigchld_failure_fails_closed_before_spawning_gh(self):
+        from unittest import mock
+
+        self.fake()
+        with mock.patch.object(
+            launcher, "prepare_sigchld", side_effect=RuntimeError("SIGCHLD=SIG_IGN")
+        ):
+            code, _, _ = self.run_plan(self.plan_file(kind="list"))
+        self.assertEqual(code, 11)
+        self.assertEqual(self.calls(), [])
 
     def test_the_child_is_started_in_its_own_session(self):
         seen = {}
