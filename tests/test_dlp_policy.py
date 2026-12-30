@@ -1180,5 +1180,145 @@ custom_terms = ["Restricted-Codename"]
             self.assertTrue(inv_extra)
 
 
+class CopilotReviewRegressionTests(unittest.TestCase):
+    """Regression tests for all 6 Copilot PR #452 review findings."""
+
+    def test_copilot_5094626892_sensitive_honors_narrowed_local_provider_allowlist(
+        self,
+    ):
+        policy = dlp_policy.validate_policy(
+            {
+                "local_providers": ["local", "on-prem-gpu"],
+                "providers": {"sensitive": ["on-prem-gpu"]},
+            }
+        )
+        self.assertTrue(policy.provider_allowed("sensitive", "on-prem-gpu"))
+        self.assertFalse(policy.provider_allowed("sensitive", "local"))
+
+    def test_copilot_5094626927_read_policy_file_refuses_symlink_base(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            (real_dir / "dlp.toml").write_text('[dlp]\ndata_class = "public"\n')
+            link_base = root / "link-base"
+            os.symlink(real_dir, link_base)
+            with self.assertRaises(ShitError) as ctx:
+                dlp_policy.read_policy_file(link_base / "dlp.toml", base=link_base)
+            self.assertEqual(ctx.exception.code, CONFINEMENT)
+            with self.assertRaises(ShitError) as ctx_rel:
+                dlp_policy.read_policy_file("dlp.toml", base=link_base)
+            self.assertEqual(ctx_rel.exception.code, CONFINEMENT)
+
+    def test_copilot_5094626955_hardlinks_rejected_even_without_tightening_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            orig = repo / "orig.txt"
+            orig.write_text("data\n")
+            hard = repo / "hard.txt"
+            os.link(orig, hard)
+            res = dlp_policy.classify_path(
+                "public", dlp_policy.PathPolicy(), "hard.txt", repo_root=repo
+            )
+            self.assertEqual(res.data_class, "sensitive")
+            self.assertFalse(res.confined)
+
+    def test_copilot_5094626985_unbound_cli_data_class_cannot_widen_to_public(self):
+        policy = dlp_policy.DlpPolicy()
+        dec = dlp_policy.evaluate_dlp(
+            policy, "corp-cloud", "hello", data_class="public"
+        )
+        self.assertFalse(dec.allowed)
+        self.assertTrue(dec.unclassified)
+        self.assertEqual(dec.effective_class, "private")
+
+        # Tightening an unbound call to sensitive still tightens.
+        dec_sens = dlp_policy.evaluate_dlp(
+            policy, "local", "hello", data_class="sensitive"
+        )
+        self.assertTrue(dec_sens.allowed)
+        self.assertTrue(dec_sens.unclassified)
+        self.assertEqual(dec_sens.effective_class, "sensitive")
+
+    def test_copilot_5094627017_in_repo_doctor_rejects_extra_tracker_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            make_git_dir(repo / ".git")
+            (repo / "config.toml").write_text(
+                '[tracker]\nrepository = "org/app"\nextra = "bad"\n'
+                '[dlp]\ndata_class = "public"\n',
+                encoding="utf-8",
+            )
+            from shit.privacy import repo_root_identity
+
+            repo_path, identity = repo_root_identity(str(repo))
+            _, _, present, invalid = cli_doctor._load_dlp_policy_from_repo(
+                repo_path, identity
+            )
+            self.assertTrue(present)
+            self.assertTrue(invalid)
+
+            # Valid optional [tracker] host key (matching canonical config.py) still passes.
+            (repo / "config.toml").write_text(
+                '[tracker]\nrepository = "org/app"\nhost = "git.example.org"\n'
+                '[dlp]\ndata_class = "public"\n',
+                encoding="utf-8",
+            )
+            policy, tracker_repo, present_ok, invalid_ok = (
+                cli_doctor._load_dlp_policy_from_repo(repo_path, identity)
+            )
+            self.assertTrue(present_ok)
+            self.assertFalse(invalid_ok)
+            self.assertEqual(tracker_repo, "org/app")
+            assert policy is not None
+            self.assertEqual(policy.data_class, "public")
+
+    def test_copilot_5094626846_cli_dispatch_check_emits_target_path_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            make_git_dir(repo / ".git")
+            (repo / "src").mkdir()
+            target = repo / "src" / "ok.py"
+            content = b"x = 42\n"
+            target.write_bytes(content)
+            expected_sha = hashlib.sha256(content).hexdigest()
+
+            cfg_file = repo / "config.toml"
+            cfg_file.write_text(
+                BASE_CONFIG
+                + "\n"
+                + PATTERN_ONLY_DC
+                + '\n[dlp]\ndata_class = "public"\nsensitive_paths = ["secrets/**"]\n',
+                encoding="utf-8",
+            )
+            brief_file = repo / "brief.md"
+            brief_file.write_text(VALID_BRIEF, encoding="utf-8")
+
+            code, out, _ = _run_dispatch_cli(
+                [
+                    "--client",
+                    "codex",
+                    "--model",
+                    "m1",
+                    "--brief-file",
+                    str(brief_file),
+                    "--config",
+                    str(cfg_file),
+                    "--target-path",
+                    "src/ok.py",
+                    "--repo-root",
+                    str(repo),
+                    "--json",
+                ],
+                cwd=str(repo),
+            )
+            self.assertEqual(code, dispatch_check.ALLOW_EXIT, out)
+            payload = json.loads(out)
+            self.assertEqual(payload["target_path_sha256"], {"src/ok.py": expected_sha})
+
+
 if __name__ == "__main__":
     unittest.main()

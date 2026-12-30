@@ -218,10 +218,17 @@ def _load_dlp_policy_from_repo(
     tracker_repo: str | None = None
     if has_tracker:
         tracker = raw.get("tracker")
-        if not isinstance(tracker, dict) or not isinstance(
-            tracker.get("repository"), str
+        if (
+            not isinstance(tracker, dict)
+            or not set(tracker) <= {"repository", "host"}
+            or not isinstance(tracker.get("repository"), str)
         ):
             return None, None, True, True
+        if "host" in tracker:
+            try:
+                config.check_host(tracker["host"])
+            except ContractError:
+                return None, None, True, True
         repo_val = tracker["repository"]
         if not dlp_policy._REPO_SLUG.fullmatch(repo_val):
             return None, None, True, True

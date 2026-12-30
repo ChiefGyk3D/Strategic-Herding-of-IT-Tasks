@@ -96,6 +96,8 @@ def _emit(result: dispatch_check.Result, *, as_json: bool, out, err) -> int:
             payload["warnings"] = list(result.warnings)
         if result.effective_data_class:
             payload["effective_data_class"] = result.effective_data_class
+        if result.target_path_sha256:
+            payload["target_path_sha256"] = dict(result.target_path_sha256)
         print(json.dumps(payload, ensure_ascii=True), file=out)
     else:
         for warning in result.warnings:

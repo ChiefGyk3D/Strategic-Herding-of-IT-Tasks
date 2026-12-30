@@ -65,6 +65,7 @@ class Result:
     brief_sha256: str = ""
     warnings: tuple[str, ...] = ()
     effective_data_class: str = ""
+    target_path_sha256: tuple[tuple[str, str], ...] = ()
 
 
 class FileCheckError(Exception):
@@ -866,6 +867,7 @@ def check_brief(
 
         effective_data_class = ""
         warnings: tuple[str, ...] = ()
+        target_path_sha256: tuple[tuple[str, str], ...] = ()
         if dlp_cfg is not None:
             tracker_cfg = resolved_settings.get("tracker")
             tracker_repo = (
@@ -889,6 +891,8 @@ def check_brief(
                 scan_content=normalized_brief is not None,
             )
             effective_data_class = dlp_decision.effective_class
+            if dlp_decision.path_result is not None:
+                target_path_sha256 = dlp_decision.path_result.path_digests
             for dlp_rule, dlp_reason in dlp_decision.findings:
                 _add(dlp_rule, dlp_reason)
 
@@ -918,6 +922,7 @@ def check_brief(
             brief_sha256=brief_sha256,
             warnings=warnings,
             effective_data_class=effective_data_class,
+            target_path_sha256=target_path_sha256,
         )
     except Exception as exc:  # noqa: BLE001 - fail closed on any unexpected failure
         return Result(
