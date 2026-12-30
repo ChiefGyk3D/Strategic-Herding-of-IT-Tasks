@@ -55,7 +55,7 @@ Non-`skip` rows (`reply`, `reply_resolve`) also require:
 Optional policy fields (required depending on severity, resolution and configured policy):
 
 - `fix_commit`: 7-40 lowercase hex git commit SHA (non-degenerate; required for `critical` and `high` `fix` dispositions by default; only allowed when `resolution` is `fix`; verified before any write to uniquely match an actual commit SHA on the pull request).
-- `rationale`: concrete visible explanation (at least 12 base visible characters and at least 6 alphanumeric characters after collapsing whitespace and excluding combining marks, at most 1000 characters by default; rejects control, format, invisible filler and variation-selector characters).
+- `rationale`: concrete visible explanation (at least 12 base visible characters and at least 6 alphanumeric characters after collapsing whitespace and excluding Unicode Mark characters (`Mn`/`Mc`/`Me`), at most 1000 characters by default; rejects control, format, invisible filler and variation-selector characters).
 - `owner_approved`: strict JSON boolean (`true` required before `reply_resolve` on a non-`fix` `medium` finding; never allowed to bypass `critical` or `high` fix requirements).
 
 ```json
@@ -112,9 +112,9 @@ Built-in default policy:
 
 Optional `--policy PATH` JSON keys (unknown keys, invalid bounds, duplicate keys, or attempts to weaken the mandatory safety floor are refused with exit 3):
 
-- `min_rationale_chars` (int, `1..max_rationale_chars`, default `12`)
-- `min_rationale_alnum` (int, `1..min_rationale_chars`, default `6`)
-- `max_rationale_chars` (int, `1..4000`, default `1000`)
+- `min_rationale_chars` (int, `12..max_rationale_chars`, default `12`)
+- `min_rationale_alnum` (int, `6..min_rationale_chars`, default `6`)
+- `max_rationale_chars` (int, `12..4000`, default `1000`)
 - `require_fix_commit_severities` (list of severities; must always include `"critical"` and `"high"`, default `["critical", "high"]`)
 - `medium_non_fix_resolutions` (subset of `["escalate", "defer", "wontfix"]`, default all three)
 - `low_non_fix_resolutions` (subset of `["note", "wontfix", "defer", "escalate"]`, default all four)

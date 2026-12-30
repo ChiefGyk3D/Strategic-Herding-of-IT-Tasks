@@ -478,6 +478,7 @@ class ApplyPlanAndPolicyTests(Case):
             "abcdef\u2028ghijkl",  # LINE SEPARATOR (Zl)
             "abcdef" + "\u0301" * 6,  # combining acute accents (Mn)
             "abcdef" + "\u20dd" * 6,  # combining enclosing circle (Me)
+            "abcdef" + "\u0903" * 6,  # spacing combining mark (Mc)
             "abcdef       gh",  # whitespace-only padding collapsing to 9 visible chars
             "too short",
             "................",
@@ -821,6 +822,11 @@ class ConfigurablePolicyTests(Case):
             },  # cannot add high
             {"record_note_severities": ["critical"]},
             {"min_rationale_chars": 0},
+            {"min_rationale_chars": 1},
+            {"min_rationale_chars": 11},
+            {"min_rationale_alnum": 1},
+            {"min_rationale_alnum": 5},
+            {"max_rationale_chars": 11},
             {"min_rationale_chars": True},
             {"min_rationale_chars": 20, "min_rationale_alnum": 25},
             {"min_rationale_chars": 500, "max_rationale_chars": 100},
@@ -1032,6 +1038,16 @@ class PageStatusAndCommitsTests(unittest.TestCase):
             "resolved thread with bad outdated flag": changed(
                 isResolved=True, isOutdated=0
             ),
+            "resolved thread with bad id": changed(isResolved=True, id="bad id!"),
+            "resolved thread with bad path": changed(isResolved=True, path=123),
+            "resolved thread with bad line": changed(isResolved=True, line=-1),
+            "resolved thread with bad comments container": changed(
+                isResolved=True, comments="not-a-dict"
+            ),
+            "resolved thread with bad comments nodes": changed(
+                isResolved=True,
+                comments={"pageInfo": {"hasNextPage": False}, "nodes": {}},
+            ),
             "id number": changed(id=5),
             "id null": changed(id=None),
             "path number": changed(path=5),
@@ -1106,11 +1122,33 @@ class PageStatusAndCommitsTests(unittest.TestCase):
                 ):
                     threads.parse_status_page(page([n]))
                 self.assertEqual(ctx.exception.code, 8)
-        # Resolved thread with bad outdated flag must still fail closed
+        # Resolved thread with bad outdated flag or bad id must still fail closed
+        for bad_node in (
+            {"id": "PRRT_1", "isResolved": True, "isOutdated": "no"},
+            {"id": "bad id!", "isResolved": True, "isOutdated": False},
+        ):
+            with self.subTest(bad_node=bad_node), self.assertRaises(Exception) as ctx:
+                threads.parse_status_page(page([bad_node]))
+            self.assertEqual(ctx.exception.code, 8)
+
+    def test_page_comment_and_commit_node_counts_are_capped(self):
+        # Exceeding PAGE threads fails closed in both parse_page and parse_status_page
+        too_many_threads = [node(f"T{i}", i) for i in range(1, threads.PAGE + 2)]
         with self.assertRaises(Exception) as ctx:
-            threads.parse_status_page(
-                page([{"id": "PRRT_1", "isResolved": True, "isOutdated": "no"}])
-            )
+            threads.parse_page(page(too_many_threads))
+        self.assertEqual(ctx.exception.code, 8)
+        with self.assertRaises(Exception) as ctx:
+            threads.parse_status_page(page(too_many_threads))
+        self.assertEqual(ctx.exception.code, 8)
+        # Exceeding COMMENTS_PAGE comments in one thread fails closed
+        replies = [(i, "rev", "r") for i in range(2, threads.COMMENTS_PAGE + 2)]
+        with self.assertRaises(Exception) as ctx:
+            threads.parse_page(page([node("T1", 1, replies=replies)]))
+        self.assertEqual(ctx.exception.code, 8)
+        # Exceeding COMMITS_PAGE commits fails closed
+        too_many_commits = [f"{i:040x}" for i in range(1, threads.COMMITS_PAGE + 2)]
+        with self.assertRaises(Exception) as ctx:
+            threads.parse_commits_page(commits_page(too_many_commits))
         self.assertEqual(ctx.exception.code, 8)
 
     def test_parse_commits_page_validates_oids(self):
@@ -1331,6 +1369,7 @@ class PlanValidationTests(Case):
             "missing dispositions": lambda p: p.pop("dispositions"),
             "schema": lambda p: p.update(schema="other"),
             "version 1 rejected": lambda p: p.update(schema_version=1),
+            "version float 2.0 rejected": lambda p: p.update(schema_version=2.0),
             "version 3 rejected": lambda p: p.update(schema_version=3),
             "kind": lambda p: p.update(kind="delete"),
             "list kind with replies": lambda p: p.update(kind="list"),
@@ -1387,6 +1426,14 @@ class PlanValidationTests(Case):
         for label, fn in tampers.items():
             with self.subTest(label):
                 self.refused(mut(fn))
+        # Exact-type equality rejects boolean/float masquerading as int (True == 1, 1.0 == 1)
+        pr1 = self.plan(["list", REPO, "1"])
+        pr1_bool = copy.deepcopy(pr1)
+        pr1_bool["requests"][0]["fields"]["number"] = True
+        self.refused(pr1_bool)
+        pr1_float = copy.deepcopy(pr1)
+        pr1_float["requests"][0]["fields"]["number"] = 1.0
+        self.refused(pr1_float)
 
     def test_a_trusted_host_stands_for_a_null_host_and_nothing_else(self):
         null_plan = self.good()

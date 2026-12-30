@@ -411,21 +411,21 @@ def parse_policy(data):
     if (
         isinstance(max_rat, bool)
         or not isinstance(max_rat, int)
-        or not 1 <= max_rat <= MAX_RATIONALE_CAP
+        or not MIN_RATIONALE <= max_rat <= MAX_RATIONALE_CAP
     ):
         raise _rejected()
     min_rat = raw.get("min_rationale_chars", DEFAULT_POLICY.min_rationale_chars)
     if (
         isinstance(min_rat, bool)
         or not isinstance(min_rat, int)
-        or not 1 <= min_rat <= max_rat
+        or not MIN_RATIONALE <= min_rat <= max_rat
     ):
         raise _rejected()
     min_alnum = raw.get("min_rationale_alnum", DEFAULT_POLICY.min_rationale_alnum)
     if (
         isinstance(min_alnum, bool)
         or not isinstance(min_alnum, int)
-        or not 1 <= min_alnum <= min_rat
+        or not MIN_RATIONALE_ALNUM <= min_alnum <= min_rat
     ):
         raise _rejected()
     fix_sevs = (
@@ -534,20 +534,20 @@ def parse_page(data):
     """One page of the full thread query: (unresolved threads with full transcripts, has_next_page, end_cursor).
 
     Outdated unresolved threads are included (marked `outdated: True`, because merge gates count them). Every
-    container and field is type-checked as declared and nothing is coerced; a thread with more than 100 comments
-    fails closed instead of truncating.
+    container and field is type-checked as declared and nothing is coerced; a page over PAGE threads or a
+    thread with more than COMMENTS_PAGE comments fails closed instead of truncating.
     """
     found = []
     try:
         nodes, more, cursor = _extract_pr_block(data, "reviewThreads")
+        if len(nodes) > PAGE:
+            raise closed()
         for item in nodes:
             if not isinstance(item, dict):
                 raise TypeError("thread node")
             resolved, outdated = item["isResolved"], item["isOutdated"]
             if not isinstance(resolved, bool) or not isinstance(outdated, bool):
                 raise TypeError("isResolved or isOutdated")
-            if resolved:
-                continue
             thread_id = item["id"]
             if not isinstance(thread_id, str) or not _THREAD_ID.fullmatch(thread_id):
                 raise ValueError("thread id")
@@ -570,10 +570,16 @@ def parse_page(data):
             comments_more = comments_pi["hasNextPage"]
             if not isinstance(comments_more, bool):
                 raise TypeError("comments hasNextPage")
+            comment_nodes = comments_block["nodes"]
+            if not isinstance(comment_nodes, list):
+                raise TypeError("comments nodes")
+            if len(comment_nodes) > COMMENTS_PAGE:
+                raise closed()
+            if resolved:
+                continue
             if comments_more:
                 raise closed()
-            comment_nodes = comments_block["nodes"]
-            if not isinstance(comment_nodes, list) or not comment_nodes:
+            if not comment_nodes:
                 raise ValueError("comments nodes")
             parsed_comments = []
             seen_cids = set()
@@ -641,17 +647,19 @@ def parse_status_page(data):
     found = []
     try:
         nodes, more, cursor = _extract_pr_block(data, "reviewThreads")
+        if len(nodes) > PAGE:
+            raise closed()
         for item in nodes:
             if not isinstance(item, dict):
                 raise TypeError("thread node")
             resolved, outdated = item["isResolved"], item["isOutdated"]
             if not isinstance(resolved, bool) or not isinstance(outdated, bool):
                 raise TypeError("isResolved or isOutdated")
-            if resolved:
-                continue
             thread_id = item["id"]
             if not isinstance(thread_id, str) or not _THREAD_ID.fullmatch(thread_id):
                 raise ValueError("thread id")
+            if resolved:
+                continue
             found.append(thread_id)
     except _cli.CodedError:
         raise
@@ -665,6 +673,8 @@ def parse_commits_page(data):
     oids = []
     try:
         nodes, more, cursor = _extract_pr_block(data, "commits")
+        if len(nodes) > COMMITS_PAGE:
+            raise closed()
         for item in nodes:
             if not isinstance(item, dict):
                 raise TypeError("commit node")
@@ -805,7 +815,7 @@ def _check_rationale(value, policy):
         raise _rejected()
     visible = " ".join(text.split())
     base_visible = "".join(
-        ch for ch in visible if unicodedata.category(ch) not in ("Mn", "Me")
+        ch for ch in visible if not unicodedata.category(ch).startswith("M")
     )
     if (
         len(base_visible) < policy.min_rationale_chars
@@ -1083,6 +1093,21 @@ def render_plan(plan):
     return json.dumps(plan, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _exact_equal(left, right):
+    """Recursive exact-type equality so 2 == 2.0 and 1 == True never match in hand-edited plans."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        if left.keys() != right.keys():
+            return False
+        return all(_exact_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _exact_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return left == right
+
+
 def parse_plan(data, trusted_host=None, *, policy=None):
     """Validate a plan read from a file. It must equal, key for key, the plan this module would have built.
 
@@ -1159,7 +1184,7 @@ def parse_plan(data, trusted_host=None, *, policy=None):
             rebuilt = build_plan("apply", host, repo, number, items)
     except (KeyError, TypeError, AttributeError, IndexError):
         raise _rejected() from None
-    if rebuilt != {**plan, "host": host}:
+    if not _exact_equal(rebuilt, {**plan, "host": host}):
         raise _rejected()
     return rebuilt
 
