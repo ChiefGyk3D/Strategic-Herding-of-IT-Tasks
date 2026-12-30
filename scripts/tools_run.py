@@ -428,12 +428,50 @@ def fetch_json_safe(
 # ---------------------------------------------------------------------------
 
 
+def _safe_probe_temp_base() -> str:
+    """Choose a trusted temp base ignoring ambient TMPDIR (/run/user/UID or root sticky /tmp)."""
+    euid = os.geteuid()
+    candidates = [
+        (Path(f"/run/user/{euid}"), True),
+        (Path("/tmp"), False),
+        (Path("/var/tmp"), False),
+    ]
+    for path, user_owned in candidates:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC)
+        except OSError:
+            continue
+        try:
+            info = os.fstat(fd)
+        finally:
+            os.close(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        if user_owned:
+            if info.st_uid == euid and stat.S_IMODE(info.st_mode) == 0o700:
+                return str(path)
+        elif info.st_uid == 0 and bool(info.st_mode & stat.S_ISVTX):
+            return str(path)
+    raise tools_registry.ToolsRegistryError(
+        CONFINEMENT, "no trusted temporary directory available for probe isolation"
+    )
+
+
 @contextlib.contextmanager
 def _isolated_probe_env():
     """Yield a scrubbed environment with a fresh 0700 private HOME/XDG/TMPDIR per probe."""
-    with tempfile.TemporaryDirectory(prefix="shit-probe-") as tmp_dir:
+    parent = _safe_probe_temp_base()
+    with tempfile.TemporaryDirectory(prefix="shit-probe-", dir=parent) as tmp_dir:
         base = Path(tmp_dir)
-        os.chmod(base, 0o700)
+        info = base.lstat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700
+        ):
+            raise tools_registry.ToolsRegistryError(
+                CONFINEMENT, "isolated probe directory failed 0700 verification"
+            )
         for sub in ("config", "state", "cache", "tmp"):
             (base / sub).mkdir(mode=0o700)
         yield {

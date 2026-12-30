@@ -1342,15 +1342,19 @@ class Round1HardeningRegressionTests(unittest.TestCase):
         real_home.mkdir(mode=0o700)
         (real_home / "secret.txt").write_text("DO_NOT_LEAK", encoding="utf-8")
 
-        # 1. Probe must receive an isolated private HOME, never caller's HOME.
+        # 1. Probe must receive an isolated private HOME, never caller's HOME (even if TMPDIR=caller_home).
         env_probe = _make_fake_binary(
             bin_dir,
             "envprobe",
             'echo "HOME=$HOME"\nif [ -f "$HOME/secret.txt" ]; then echo "LEAKED"; fi\n',
         )
-        code, output = tools_run.run_probe(
-            str(env_probe), ["--version"], {"HOME": str(real_home)}
-        )
+        with (
+            mock.patch.dict(os.environ, {"TMPDIR": str(real_home)}),
+            mock.patch.object(tools_run.tempfile, "tempdir", None),
+        ):
+            code, output = tools_run.run_probe(
+                str(env_probe), ["--version"], {"HOME": str(real_home)}
+            )
         self.assertEqual(code, 0)
         self.assertNotIn(str(real_home), output)
         self.assertNotIn("LEAKED", output)
