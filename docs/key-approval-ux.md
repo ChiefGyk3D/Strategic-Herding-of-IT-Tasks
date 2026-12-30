@@ -1,7 +1,7 @@
 # Hardware-key approvals
 
 Stage 1 adds a standalone receipt workflow for issue #355.
-It leaves the existing [approval tier](approval.md) unchanged. Run the launcher from a trusted checkout with Python 3.11 or newer on a POSIX system with directory locks and a trusted OpenSSH installation.
+It leaves the existing [approval tier](approval.md) unchanged. Run the launcher from a trusted checkout with Python 3.13 or newer on a POSIX system with directory locks and a trusted OpenSSH installation.
 The launcher searches only `/usr/local/bin`, `/usr/bin` and `/bin`. It requires
 a regular executable without setuid or setgid bits. The binary and all parent
 directories must be root-owned, free of symlinks and protected against group

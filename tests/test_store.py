@@ -517,11 +517,12 @@ class FloorTests(Base):
         self.assertIsNone(code_of(store._check_floor, sqlite_version=(3, 37, 0)))
 
     def test_old_python_is_refused(self):
+        self.assertEqual(store.MIN_PYTHON, (3, 13))
         self.assertEqual(
-            code_of(store._check_floor, python_version=(3, 10, 14)),
+            code_of(store._check_floor, python_version=(3, 12, 15)),
             errors.FAILED_CLOSED,
         )
-        self.assertIsNone(code_of(store._check_floor, python_version=(3, 11, 0)))
+        self.assertIsNone(code_of(store._check_floor, python_version=(3, 13, 0)))
 
     def test_anything_but_wal_is_refused(self):
         for row in (("delete",), ("memory",), ("truncate",), (None,), None, ()):

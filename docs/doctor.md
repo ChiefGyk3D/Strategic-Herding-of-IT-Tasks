@@ -4,7 +4,7 @@
 shit doctor [--strict-data-class] [--expect-data-class OWNER/REPO=CLASS] [--config FILE]
 ```
 
-Run `shit doctor` inside a project to check Python 3.11 or newer, the store folder permissions, store presence, schema and readability, the Git branch, configured adapter commands on PATH, and offline `[dlp]` repository `data_class` drift. Provider entries in `config.toml` select the adapters to check. When none are configured, doctor lists the built-in adapters as optional. The prompt adapter needs no command. Missing configured adapters are notes and do not cause failure.
+Run `shit doctor` inside a project to check Python 3.13 or newer, the store folder permissions, store presence, schema and readability, the Git branch, configured adapter commands on PATH, and offline `[dlp]` repository `data_class` drift. Provider entries in `config.toml` select the adapters to check. When none are configured, doctor lists the built-in adapters as optional. The prompt adapter needs no command. Missing configured adapters are notes and do not cause failure.
 
 Doctor reads Git metadata without launching a process. A detached HEAD is reported as `detached`; the dirty working-tree state is `not checked (doctor does not launch git)`. File names and paths are not printed. Repository text in output is escaped.
 
