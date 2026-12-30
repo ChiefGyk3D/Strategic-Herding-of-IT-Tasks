@@ -923,14 +923,27 @@ def _coalesce_worker_runs(bundle: LedgerBundle) -> list[TraceNode]:
                 if not rec["status"]:
                     rec["status"] = "started"
             else:
+                is_newest_completion = rec["ts_end"] is None or (
+                    ts is not None and ts >= rec["ts_end"]
+                )
                 if ts is not None:
                     rec["ts_end"] = (
                         ts if rec["ts_end"] is None else max(rec["ts_end"], ts)
                     )
                     if rec["ts_start"] is None or ts < rec["ts_start"]:
                         rec["ts_start"] = ts
-                if status:
+                if status and is_newest_completion:
                     rec["status"] = status
+                if is_newest_completion:
+                    exit_val = safe_int(row.get("exit"))
+                    if exit_val is not None:
+                        rec["exit_code"] = exit_val
+                    sec_val = safe_float(row.get("seconds"))
+                    if sec_val is not None:
+                        rec["seconds"] = sec_val
+                    tok_val = safe_int(row.get("tokens"))
+                    if tok_val is not None:
+                        rec["tokens"] = tok_val
             for field_name in (
                 "parent_run_id",
                 "session_id",
@@ -947,15 +960,16 @@ def _coalesce_worker_runs(bundle: LedgerBundle) -> list[TraceNode]:
             )
             if issue:
                 rec["issue"] = issue
-            exit_val = safe_int(row.get("exit"))
-            if exit_val is not None:
-                rec["exit_code"] = exit_val
-            sec_val = safe_float(row.get("seconds"))
-            if sec_val is not None:
-                rec["seconds"] = sec_val
-            tok_val = safe_int(row.get("tokens"))
-            if tok_val is not None:
-                rec["tokens"] = tok_val
+            if status == "started":
+                exit_val = safe_int(row.get("exit"))
+                if exit_val is not None and rec["exit_code"] is None:
+                    rec["exit_code"] = exit_val
+                sec_val = safe_float(row.get("seconds"))
+                if sec_val is not None and rec["seconds"] is None:
+                    rec["seconds"] = sec_val
+                tok_val = safe_int(row.get("tokens"))
+                if tok_val is not None and rec["tokens"] is None:
+                    rec["tokens"] = tok_val
             att_val = safe_int(row.get("attempt"))
             if att_val is not None and att_val > 0:
                 rec["attempt"] = max(rec["attempt"] or 0, att_val)
@@ -1197,53 +1211,76 @@ def build_trace(
         windowed.append(node)
 
     windowed.sort(key=lambda item: (item.ts or "9999", item.node_id))
-    runs_all: dict[str, TraceNode] = {}
+    runs_all_by_source: dict[tuple[str, str], TraceNode] = {}
+    runs_all_unique: dict[str, TraceNode] = {}
+    ambiguous_all_run_ids: set[str] = set()
     for node in windowed:
-        if node.kind == "run" and node.run_id and node.run_id not in runs_all:
-            runs_all[node.run_id] = node
+        if node.kind == "run" and node.run_id:
+            src_key = (node.source, node.run_id)
+            if src_key not in runs_all_by_source:
+                runs_all_by_source[src_key] = node
+            if node.run_id in ambiguous_all_run_ids:
+                continue
+            if node.run_id in runs_all_unique:
+                del runs_all_unique[node.run_id]
+                ambiguous_all_run_ids.add(node.run_id)
+            else:
+                runs_all_unique[node.run_id] = node
 
-    anchor_cache: dict[str, tuple[str, str]] = {}
+    anchor_cache: dict[int, tuple[str, str]] = {}
+
+    def _resolve_parent_all(
+        source: str, run_id: str, *, prefer_source: bool
+    ) -> TraceNode | None:
+        if not run_id:
+            return None
+        if prefer_source:
+            same_src = runs_all_by_source.get((source, run_id))
+            if same_src is not None:
+                return same_src
+        if run_id in ambiguous_all_run_ids:
+            return None
+        return runs_all_unique.get(run_id)
 
     def _effective_anchor(node: TraceNode) -> tuple[str, str]:
-        is_canonical = (
-            node.kind == "run"
-            and bool(node.run_id)
-            and runs_all.get(node.run_id) is node
-        )
-        if is_canonical and node.run_id in anchor_cache:
-            return anchor_cache[node.run_id]
+        if id(node) in anchor_cache:
+            return anchor_cache[id(node)]
         eff_issue = node.issue
         eff_session = node.session_id
-        seen_runs: set[str] = {node.run_id} if is_canonical else set()
-        cursor_id = (
-            node.parent_run_id
-            if node.kind == "run"
-            else (node.run_id or node.parent_run_id)
-        )
+        seen_ids: set[int] = {id(node)}
+        if node.kind == "run":
+            parent = _resolve_parent_all(
+                node.source, node.parent_run_id, prefer_source=True
+            )
+        else:
+            parent = _resolve_parent_all(
+                node.source,
+                node.run_id or node.parent_run_id,
+                prefer_source=False,
+            )
         hit_cycle = False
-        while cursor_id and (not eff_issue or not eff_session):
-            if cursor_id in anchor_cache:
-                cached_issue, cached_session = anchor_cache[cursor_id]
+        while parent is not None and (not eff_issue or not eff_session):
+            if id(parent) in anchor_cache:
+                cached_issue, cached_session = anchor_cache[id(parent)]
                 if not eff_issue and cached_issue:
                     eff_issue = cached_issue
                 if not eff_session and cached_session:
                     eff_session = cached_session
                 break
-            if cursor_id in seen_runs:
+            if id(parent) in seen_ids:
                 hit_cycle = True
                 break
-            seen_runs.add(cursor_id)
-            parent = runs_all.get(cursor_id)
-            if parent is None:
-                break
+            seen_ids.add(id(parent))
             if not eff_issue and parent.issue:
                 eff_issue = parent.issue
             if not eff_session and parent.session_id:
                 eff_session = parent.session_id
-            cursor_id = parent.parent_run_id
+            parent = _resolve_parent_all(
+                parent.source, parent.parent_run_id, prefer_source=True
+            )
         result = (eff_issue, eff_session)
-        if is_canonical and not hit_cycle:
-            anchor_cache[node.run_id] = result
+        if node.kind == "run" and not hit_cycle:
+            anchor_cache[id(node)] = result
         return result
 
     filtered: list[TraceNode] = []
@@ -1261,29 +1298,55 @@ def build_trace(
     if truncated:
         filtered = filtered[-limit:]
 
-    runs_by_id: dict[str, TraceNode] = {}
+    runs_by_source: dict[tuple[str, str], TraceNode] = {}
+    runs_by_id_unique: dict[str, TraceNode] = {}
+    ambiguous_filtered_run_ids: set[str] = set()
     for node in filtered:
-        if node.kind == "run" and node.run_id and node.run_id not in runs_by_id:
-            runs_by_id[node.run_id] = node
+        if node.kind == "run" and node.run_id:
+            src_key = (node.source, node.run_id)
+            if src_key not in runs_by_source:
+                runs_by_source[src_key] = node
+            if node.run_id in ambiguous_filtered_run_ids:
+                continue
+            if node.run_id in runs_by_id_unique:
+                del runs_by_id_unique[node.run_id]
+                ambiguous_filtered_run_ids.add(node.run_id)
+            else:
+                runs_by_id_unique[node.run_id] = node
+
+    def _resolve_parent_filtered(
+        source: str, run_id: str, *, prefer_source: bool
+    ) -> TraceNode | None:
+        if not run_id:
+            return None
+        if prefer_source:
+            same_src = runs_by_source.get((source, run_id))
+            if same_src is not None:
+                return same_src
+        if run_id in ambiguous_filtered_run_ids:
+            return None
+        return runs_by_id_unique.get(run_id)
 
     parent_of: dict[int, int] = {}
     unattached: list[TraceNode] = []
     for node in filtered:
         attached = False
-        if (
-            node.kind == "run"
-            and node.parent_run_id
-            and node.parent_run_id in runs_by_id
-        ):
-            parent = runs_by_id[node.parent_run_id]
-            if not _creates_cycle(id(node), id(parent), parent_of):
+        if node.kind == "run" and node.parent_run_id:
+            parent = _resolve_parent_filtered(
+                node.source, node.parent_run_id, prefer_source=True
+            )
+            if parent is not None and not _creates_cycle(
+                id(node), id(parent), parent_of
+            ):
                 parent.children.append(node)
                 parent_of[id(node)] = id(parent)
                 attached = True
         elif node.kind in ("guard", "egress"):
             target_run = node.run_id or node.parent_run_id
-            if target_run and target_run in runs_by_id:
-                parent = runs_by_id[target_run]
+            parent = _resolve_parent_filtered(
+                node.source, target_run, prefer_source=False
+            )
+            if parent is not None:
                 parent.children.append(node)
                 parent_of[id(node)] = id(parent)
                 attached = True
@@ -1657,6 +1720,12 @@ FRICTION_ATTRIBUTIONS: Mapping[str, Mapping[str, str]] = {
         "surface": "hooks/status",
         "action": "Inspect `shit hooks status --since 24h` for misconfigured client hooks or rules.",
     },
+    "rule_deny_spike": {
+        "rule": "guard-rule-deny-spike",
+        "doc": "docs/hooks.md",
+        "surface": "hooks/status",
+        "action": "Inspect recurring rule denials with `shit hooks status --since 24h --rule RULE`.",
+    },
     "repeated_loop_retries": {
         "rule": "bounded-retry-loop",
         "doc": "docs/review-gate.md",
@@ -1824,7 +1893,7 @@ def detect_anomalies(
                     ),
                 }
             )
-            flagged_codes.add(rule_name)
+            flagged_codes.add("rule_deny_spike")
 
     # 3. Repeated loop retries across worker ledgers
     run_nodes = _coalesce_worker_runs(bundle)

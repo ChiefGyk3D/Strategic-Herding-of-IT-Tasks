@@ -327,6 +327,23 @@ class LedgerQueryTests(unittest.TestCase):
                 max_result_bytes=700,
             )
 
+    def test_override_caps_reject_values_above_hard_maxima(self):
+        # Copilot 5095101309: callers cannot bypass MAX_POPULATED_ROWS or MAX_RESULT_BYTES
+        bundle = observability.load_ledgers(self.state)
+        for kw in (
+            {"max_populated_rows": 0},
+            {"max_populated_rows": query_spec.MAX_POPULATED_ROWS + 1},
+            {"max_populated_rows": True},
+            {"max_result_bytes": 0},
+            {"max_result_bytes": query_spec.MAX_RESULT_BYTES + 1},
+            {"max_result_bytes": True},
+        ):
+            with (
+                self.subTest(kw=kw),
+                self.assertRaises(query_spec.QueryRefusedError),
+            ):
+                lq.execute_query(bundle, "SELECT 1", now=NOW, **kw)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -744,6 +744,120 @@ class AnomalyDigestTests(unittest.TestCase):
             "repeated_loop_retries", {a["kind"] for a in anom_rep["anomalies"]}
         )
 
+    def test_copilot_colliding_run_id_out_of_order_status_and_rule_attribution(self):
+        # Copilot 5095101282: colliding run_ids across sources never cross-attach child or guard nodes
+        _write_jsonl(
+            self.state / "codex-runs.jsonl",
+            [
+                {
+                    "run": "dup-1",
+                    "status": "finished",
+                    "ts": "2026-12-30T10:00:00Z",
+                    "issue": "org/repo#10",
+                    "exit": 0,
+                }
+            ],
+        )
+        _write_jsonl(
+            self.state / "agy-runs.jsonl",
+            [
+                {
+                    "run": "dup-1",
+                    "status": "finished",
+                    "ts": "2026-12-30T10:00:01Z",
+                    "issue": "org/repo#20",
+                    "exit": 0,
+                },
+                {
+                    "run": "agy-child",
+                    "parent_run_id": "dup-1",
+                    "status": "finished",
+                    "ts": "2026-12-30T10:00:02Z",
+                    "exit": 0,
+                },
+            ],
+        )
+        _write_jsonl(
+            self.state / "hooks" / "log.jsonl",
+            [
+                {
+                    "ts": "2026-12-30T10:00:03Z",
+                    "decision": "deny",
+                    "run_id": "dup-1",
+                    "rules": ["issue-card"],
+                },
+                {
+                    "ts": "2026-12-30T10:00:04Z",
+                    "decision": "deny",
+                    "rules": ["issue-card"],
+                },
+                {
+                    "ts": "2026-12-30T10:00:05Z",
+                    "decision": "deny",
+                    "rules": ["issue-card"],
+                },
+                {
+                    "ts": "2026-12-30T10:00:06Z",
+                    "decision": "deny",
+                    "rules": ["issue-card"],
+                },
+            ],
+        )
+        # Copilot 5095101338: newer ok completion is not overwritten by older failed row
+        _write_jsonl(
+            self.state / "worker-runs.jsonl",
+            [
+                {
+                    "run": "r-term",
+                    "status": "ok",
+                    "ts": "2026-12-30T11:30:00Z",
+                    "issue": "org/repo#30",
+                    "exit": 0,
+                    "seconds": 5.0,
+                    "tokens": 100,
+                },
+                {
+                    "run": "r-term",
+                    "status": "failed",
+                    "ts": "2026-12-30T10:00:00Z",
+                    "issue": "org/repo#30",
+                    "exit": 1,
+                    "seconds": 99.0,
+                    "tokens": 999,
+                },
+            ],
+        )
+
+        bundle = observability.load_ledgers(self.state)
+        rep20 = observability.build_trace(bundle, now=NOW, issue="#20")
+        self.assertEqual(rep20["summary"]["total_runs"], 2)
+        agy_parent = rep20["roots"][0]["children"][0]
+        self.assertEqual(agy_parent["node_id"], "agy-runs:dup-1")
+        self.assertEqual(
+            [c["node_id"] for c in agy_parent["children"]], ["agy-runs:agy-child"]
+        )
+        # Source-less guard referencing ambiguous dup-1 must not attach to #10 or #20
+        rep10 = observability.build_trace(bundle, now=NOW, issue="#10")
+        self.assertEqual(rep10["summary"]["guard_denies"], 0)
+        self.assertEqual(rep20["summary"]["guard_denies"], 0)
+
+        # Out-of-order terminal status stays ok / exit=0 from newest timestamp
+        rep30 = observability.build_trace(bundle, now=NOW, issue="#30")
+        term_node = rep30["roots"][0]["children"][0]
+        self.assertEqual(term_node["status"], "ok")
+        self.assertEqual(term_node["exit_code"], 0)
+        self.assertEqual(term_node["seconds"], 5.0)
+        self.assertEqual(term_node["tokens"], 100)
+
+        # Copilot 5095101379: rule_deny_spike maps to documented rule_deny_spike attribution
+        anom = observability.detect_anomalies(bundle, now=NOW, since="24h")
+        attr_by_code = {a["code"]: a for a in anom["attributions"]}
+        self.assertIn("rule_deny_spike", attr_by_code)
+        self.assertEqual(
+            attr_by_code["rule_deny_spike"]["rule"], "guard-rule-deny-spike"
+        )
+        self.assertNotIn("issue-card", attr_by_code)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -512,8 +512,22 @@ def execute_query(
     """Execute one strictly read-only SQLite SELECT query over local JSONL ledgers in an ephemeral :memory: DB."""
     validated = validate_sql_text(sql)
     limit, timeout_s = validate_query_bounds(limit=limit, timeout_s=timeout_s)
-    if max_result_bytes <= 0:
-        raise QueryRefusedError("max_result_bytes must be positive")
+    if (
+        isinstance(max_populated_rows, bool)
+        or not isinstance(max_populated_rows, int)
+        or not 1 <= max_populated_rows <= MAX_POPULATED_ROWS
+    ):
+        raise QueryRefusedError(
+            f"max_populated_rows must be between 1 and {MAX_POPULATED_ROWS}"
+        )
+    if (
+        isinstance(max_result_bytes, bool)
+        or not isinstance(max_result_bytes, int)
+        or not 1 <= max_result_bytes <= MAX_RESULT_BYTES
+    ):
+        raise QueryRefusedError(
+            f"max_result_bytes must be between 1 and {MAX_RESULT_BYTES}"
+        )
     since_dt = parse_since(since, now) if since else None
 
     started = time.monotonic()
