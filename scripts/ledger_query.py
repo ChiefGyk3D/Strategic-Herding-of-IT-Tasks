@@ -498,16 +498,6 @@ def _apply_engine_limits(conn: sqlite3.Connection) -> None:
         conn.setlimit(code, cap)
 
 
-def _cell_byte_cost(value: Any) -> int:
-    if value is None:
-        return 4
-    if isinstance(value, bool):
-        return 5
-    if isinstance(value, (int, float)):
-        return len(str(value))
-    return len(str(value).encode("utf-8", errors="replace"))
-
-
 def execute_query(
     bundle: LedgerBundle,
     sql: str,
@@ -560,8 +550,13 @@ def execute_query(
             if cursor.description is None:
                 raise QueryRefusedError("query returned no result columns")
             columns = disambiguate_columns([str(col[0]) for col in cursor.description])
-            total_bytes = sum(
-                len(col.encode("utf-8", errors="replace")) for col in columns
+            total_bytes = len(
+                json.dumps(
+                    list(columns),
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ).replace("::", r":\u003a")
             )
             if total_bytes > max_result_bytes:
                 raise QueryRefusedError(
@@ -579,12 +574,17 @@ def execute_query(
                     truncated = True
                     break
                 clean_row = tuple(sanitize_cell(cell) for cell in raw_row)
-                for cell in clean_row:
-                    total_bytes += _cell_byte_cost(cell) + 4
-                    if total_bytes > max_result_bytes:
-                        raise QueryRefusedError(
-                            f"query result exceeded byte limit ({max_result_bytes} bytes)"
-                        )
+                row_json = json.dumps(
+                    dict(zip(columns, clean_row, strict=True)),
+                    separators=(",", ":"),
+                    ensure_ascii=True,
+                    allow_nan=False,
+                ).replace("::", r":\u003a")
+                total_bytes += len(row_json) + 1
+                if total_bytes > max_result_bytes:
+                    raise QueryRefusedError(
+                        f"query result exceeded byte limit ({max_result_bytes} bytes)"
+                    )
                 rows_acc.append(clean_row)
         except sqlite3.OperationalError as exc:
             msg = str(exc)

@@ -918,16 +918,19 @@ def _coalesce_worker_runs(bundle: LedgerBundle) -> list[TraceNode]:
             ts = parse_timestamp(row.get("ts"))
             status = clean_str(row.get("status"), 32)
             if status == "started":
-                if rec["ts_start"] is None:
+                if ts is not None and (rec["ts_start"] is None or ts < rec["ts_start"]):
                     rec["ts_start"] = ts
                 if not rec["status"]:
                     rec["status"] = "started"
             else:
-                rec["ts_end"] = ts or rec["ts_end"]
+                if ts is not None:
+                    rec["ts_end"] = (
+                        ts if rec["ts_end"] is None else max(rec["ts_end"], ts)
+                    )
+                    if rec["ts_start"] is None or ts < rec["ts_start"]:
+                        rec["ts_start"] = ts
                 if status:
                     rec["status"] = status
-                if rec["ts_start"] is None:
-                    rec["ts_start"] = ts
             for field_name in (
                 "parent_run_id",
                 "session_id",

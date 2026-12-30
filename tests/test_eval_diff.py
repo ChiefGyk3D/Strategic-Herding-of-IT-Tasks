@@ -364,6 +364,29 @@ class EvalDiffTests(unittest.TestCase):
         ):
             eval_diff.write_text_private(unsafe_target, '{"ok":true}\n')
 
+    def test_fchmod_failure_closes_fd_and_raises_eval_diff_error(self):
+        # R2-03: fchmod failure after mkdir closes nxt fd and maps OSError -> EvalDiffError
+        from unittest import mock
+
+        closed_fds: list[int] = []
+        real_close = os.close
+
+        def track_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        target = self.work / "fchmod_fail_dir" / "out.json"
+        with (
+            mock.patch.object(
+                eval_diff.os, "fchmod", side_effect=OSError("fchmod blocked")
+            ),
+            mock.patch.object(eval_diff.os, "close", side_effect=track_close),
+            self.assertRaises(eval_diff.EvalDiffError) as caught,
+        ):
+            eval_diff.write_text_private(target, '{"ok":true}\n')
+        self.assertEqual(caught.exception.code, 5)
+        self.assertGreaterEqual(len(closed_fds), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

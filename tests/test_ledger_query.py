@@ -303,6 +303,30 @@ class LedgerQueryTests(unittest.TestCase):
         # R1-04 defense-in-depth on SQL cells
         self.assertEqual(query_spec.sanitize_cell("ok\ud800bad"), "okbad")
 
+    def test_result_byte_cap_accounts_for_ascii_json_expansion_and_column_keys(self):
+        # R2-01: emoji (4 UTF-8 bytes -> 12 ASCII JSON bytes) + repeated column keys
+        emoji_val = "\U0001f600" * 30  # 120 UTF-8 bytes -> 360 ASCII JSON bytes
+        _write_jsonl(
+            self.state / "hooks" / "log.jsonl",
+            [
+                {
+                    "ts": "2026-12-30T10:00:00Z",
+                    "decision": "allow",
+                    "session_id": emoji_val,
+                }
+                for _ in range(3)
+            ],
+        )
+        bundle = observability.load_ledgers(self.state)
+        # Raw UTF-8 is ~360 bytes, but ASCII JSON serialization is > 1200 bytes
+        with self.assertRaises(query_spec.QueryRefusedError):
+            lq.execute_query(
+                bundle,
+                "SELECT session_id AS very_long_column_alias_name FROM hooks_log",
+                now=NOW,
+                max_result_bytes=700,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

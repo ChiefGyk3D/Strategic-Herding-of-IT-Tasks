@@ -704,6 +704,38 @@ class AnomalyDigestTests(unittest.TestCase):
             "repeated_loop_retries", {a["kind"] for a in anom_rep["anomalies"]}
         )
 
+    def test_out_of_order_finish_rows_preserve_latest_ts_end(self):
+        # R2-02: later row with older timestamp must not overwrite newer ts_end
+        _write_jsonl(
+            self.state / "worker-runs.jsonl",
+            [
+                {
+                    "run": "r-ooo",
+                    "status": "finished",
+                    "ts": "2026-12-30T11:30:00Z",
+                    "issue": "org/repo#88",
+                    "exit": 1,
+                    "attempt": 3,
+                },
+                {
+                    "run": "r-ooo",
+                    "status": "finished",
+                    "ts": "2026-12-10T01:00:00Z",
+                    "issue": "org/repo#88",
+                    "exit": 1,
+                    "attempt": 3,
+                },
+            ],
+        )
+        bundle = observability.load_ledgers(self.state)
+        trace_rep = observability.build_trace(bundle, now=NOW, since="7d")
+        self.assertEqual(trace_rep["summary"]["total_runs"], 1)
+        anom_rep = observability.detect_anomalies(bundle, now=NOW, since="7d")
+        self.assertEqual(anom_rep["counts"]["worker_runs"], 1)
+        self.assertIn(
+            "repeated_loop_retries", {a["kind"] for a in anom_rep["anomalies"]}
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

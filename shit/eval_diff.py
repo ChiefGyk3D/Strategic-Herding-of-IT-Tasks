@@ -457,7 +457,13 @@ def _open_or_create_private_dir(parent: Path) -> int:
                         "cannot open output directory", code=CONFINEMENT
                     ) from None
                 if created_here:
-                    os.fchmod(nxt, stat.S_IRWXU)
+                    try:
+                        os.fchmod(nxt, stat.S_IRWXU)
+                    except OSError:
+                        os.close(nxt)
+                        raise EvalDiffError(
+                            "cannot secure output directory", code=CONFINEMENT
+                        ) from None
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise EvalDiffError(
