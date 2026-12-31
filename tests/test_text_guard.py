@@ -30,6 +30,16 @@ def human(text="please file it"):
     return {"type": "user", "message": {"role": "user", "content": text}}
 
 
+def subagent_starts():
+    return (
+        {"type": "session_start"},
+        {"type": "system", "content": "Start task"},
+        {"type": "system", "message": {"role": "system", "content": "Start task"}},
+        human("Start task") | {"origin": {"kind": "parent"}},
+        human("Start task") | {"origin": {"kind": "delegated"}},
+    )
+
+
 def notice():
     return {
         "type": "user",
@@ -197,6 +207,74 @@ class TextGuard(unittest.TestCase):
         tmp_path = self.tmp()
         events = (human(), run_event("ollama run m 'draft'"), result(), human("next"))
         self.assertEqual(judge(create(LONG), tmp_path, *events)["decision"], "deny")
+
+    def test_subagent_needs_a_completed_local_run_after_its_start(self):
+        tmp_path = self.tmp()
+        run = run_event("ollama run m 'draft'")
+        for start in subagent_starts():
+            self.assertFalse(text_guard.is_human_turn_start(start))
+            for events, decision in (
+                ((run, result(), run_event("ls", "t2"), result("t2")), "allow"),
+                ((run_event("ls"), result()), "deny"),
+                ((run,), "deny"),
+                ((result(), run), "deny"),
+                ((run, result(error=True)), "deny"),
+                ((run, human("next"), result()), "deny"),
+                ((run, result(), human("next")), "deny"),
+            ):
+                with self.subTest(start=start, events=events):
+                    verdict = judge(create(LONG), tmp_path, start, *events)
+                    self.assertEqual(verdict["decision"], decision)
+                    if decision == "allow":
+                        self.assertEqual(verdict["evidence"], "local-run")
+
+    def test_empty_malformed_or_truncated_transcript_cannot_establish_a_turn(self):
+        path = Path(transcript(self.tmp(), run_event("ollama run m"), result()))
+        completed = path.read_text()
+        event = {
+            "tool_name": "Bash",
+            "tool_input": {"command": create(LONG)},
+            "transcript_path": str(path),
+        }
+        malformed = '{"type":"system"\n'
+        start = json.dumps(subagent_starts()[0]) + "\n"
+        for raw in (
+            "",
+            malformed + completed,
+            start + malformed + completed,
+            '{"type":"assistant","type":"session_start"}\n' + completed,
+            start + '{"type":"user","message":42}\n' + completed,
+            completed,
+        ):
+            with self.subTest(raw=raw):
+                path.write_text(raw)
+                self.assertEqual(text_guard.evaluate(event, cfg())["decision"], "deny")
+
+    def test_scan_budget_must_reach_the_turn_start(self):
+        tmp_path = self.tmp()
+        events = ({"type": "session_start"}, run_event("ollama run m"), result())
+        size = Path(transcript(tmp_path, *events)).stat().st_size
+        with mock.patch.object(text_guard, "SCAN_BUDGET", size - 1):
+            verdict = judge(create(LONG), tmp_path, *events)
+            self.assertEqual(verdict["decision"], "deny")
+            self.assertEqual(verdict["evidence"], "transcript-unreadable")
+
+    def test_embedded_start_markers_cannot_establish_a_turn(self):
+        tmp_path = self.tmp()
+        for marker in subagent_starts():
+            text = json.dumps(marker)
+            output = result("other")
+            output["message"]["content"][0]["content"] = text
+            assistant = {
+                "type": "assistant",
+                "message": {"role": "assistant", "content": text},
+            }
+            for first in (assistant, output):
+                with self.subTest(first=first):
+                    events = (first, run_event("ollama run m"), result())
+                    self.assertEqual(
+                        judge(create(LONG), tmp_path, *events)["decision"], "deny"
+                    )
 
     def test_current_command_is_never_execution_evidence(self):
         tmp_path = self.tmp()

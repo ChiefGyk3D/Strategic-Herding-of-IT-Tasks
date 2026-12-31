@@ -7,10 +7,10 @@ runs `gh issue|pr create|comment|edit` (or a `gh api` write) with a body over `m
    tool result earlier in the same turn of the transcript, or
 2. a `local-llm: n/a - REASON` line in the body whose reason starts with one of `allowed_reasons`.
 
-The turn runs back to the last human message. Task notices, peer messages and meta events are also user events in
-the transcript but are not a person speaking, so they do not end the turn. A body that cannot be measured (it is
-built by the shell at run time, read from stdin, or too large) accepts a run earlier in the turn but never a marker,
-because the text that would carry the marker cannot be read.
+The turn runs back to the last human message or, for a subagent without one, the initial delegated prompt,
+system prompt or session start. Task notices, peer messages and meta events do not end the turn.
+A body built by the shell at run time, read from stdin, or too large to measure accepts a run earlier in
+the turn but never a marker, because the text that would carry the marker cannot be read.
 
 Bodies are measured from the real text: `--body` values, files named by `--body-file`/`-F`, and a here-document the
 same command writes into that file. The command string is never used as the length. Read-only gh words (`gh pr view`)
@@ -33,6 +33,7 @@ import time
 from datetime import UTC, datetime
 
 from . import config, project
+from .gate_enforce import GateError, parse_json_strict
 
 MAX_INPUT = 256 * 1024
 READ_BOUND = (
@@ -629,6 +630,46 @@ def is_human_turn_start(ev):
     return False
 
 
+def _has_prompt(content):
+    if isinstance(content, str):
+        return bool(content.strip())
+    return isinstance(content, list) and any(
+        isinstance(block, dict)
+        and (
+            (block.get("type") == "image" and block.get("source"))
+            or (
+                block.get("type") == "text"
+                and isinstance(block.get("text"), str)
+                and block["text"].strip()
+            )
+        )
+        for block in content
+    )
+
+
+def _initial_prompt(ev):
+    """A subagent prompt counts only as the first record of the complete transcript."""
+    if ev.get("isMeta") or ev.get("isSynthetic"):
+        return False
+    kind = ev["type"]
+    if kind == "session_start":
+        return True
+    if kind == "system":
+        if ev.get("subtype") in ("init", "session_start"):
+            return True
+        message = ev.get("message", {})
+        if isinstance(message, dict):
+            if message.get("role", "system") != "system":
+                return False
+            message = message.get("content")
+        content = ev.get("content", message)
+    elif kind == "user" and ev.get("origin", {}).get("kind") in ("parent", "delegated"):
+        content = ev["message"]["content"]
+    else:
+        return False
+    return _has_prompt(content)
+
+
 def result_failed(block):
     if block.get("is_error", False) is not False:
         return True
@@ -662,6 +703,8 @@ def local_run_this_turn(path, current, names):
         return None
     failed = set()  # tool_use ids whose result was an error; the scan runs newest first, so results come first
     answered = set()
+    matched = False
+    oldest = None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
@@ -671,7 +714,7 @@ def local_run_this_turn(path, current, names):
         while pos > 0:
             if time.monotonic() > deadline or consumed >= SCAN_BUDGET:
                 return None
-            start = max(0, pos - BLOCK)
+            start = max(0, pos - min(BLOCK, SCAN_BUDGET - consumed))
             want = pos - start
             chunk = b""
             while len(chunk) < want:
@@ -691,17 +734,39 @@ def local_run_this_turn(path, current, names):
             for k, raw in enumerate(reversed(parts)):
                 if k % 256 == 0 and time.monotonic() > deadline:
                     return None
-                if b'"user"' not in raw and b"tool_use" not in raw:
+                if not raw.strip():
                     continue
-                try:
-                    ev = json.loads(raw)
-                except ValueError:
+                ev = parse_json_strict(raw.decode())
+                if (
+                    not isinstance(ev, dict)
+                    or not isinstance(ev.get("type"), str)
+                    or not ev["type"].strip()
+                ):
+                    return None
+                oldest = ev
+                if ev["type"] not in ("assistant", "user"):
                     continue
-                if not isinstance(ev, dict):
-                    continue
+                message = ev.get("message", {})
+                if (
+                    not isinstance(message, dict)
+                    or message.get("role", ev["type"]) != ev["type"]
+                ):
+                    return None
+                content = message.get("content")
+                if not isinstance(content, (str, list)):
+                    return None
+                if ev["type"] == "user" and (
+                    not isinstance(ev.get("origin", {}), dict)
+                    or not isinstance(ev.get("origin", {}).get("kind", "human"), str)
+                    or not isinstance(ev.get("isMeta", False), bool)
+                ):
+                    return None
                 if is_human_turn_start(ev):
-                    return False
-                content = (ev.get("message") or {}).get("content")
+                    return (
+                        matched and not ev.get("isSynthetic") and _has_prompt(content)
+                    )
+                if matched or ev.get("isSynthetic") or ev.get("isMeta"):
+                    continue
                 if ev.get("type") == "user" and isinstance(content, list):
                     for b in content:
                         if isinstance(b, dict) and b.get("type") == "tool_result":
@@ -720,13 +785,14 @@ def local_run_this_turn(path, current, names):
                             and isinstance(b.get("id"), str)
                             and b["id"] in answered
                             and b["id"] not in failed
-                            and invokes_local(
-                                (b.get("input") or {}).get("command") or "", names
-                            )
+                            and isinstance(b.get("input"), dict)
+                            and invokes_local(b["input"].get("command") or "", names)
                         ):
-                            return True
-        return False
-    except OSError:
+                            # Keep scanning until the boundary is proven.
+                            matched = True
+                            break
+        return matched and _initial_prompt(oldest)
+    except (OSError, ValueError, RecursionError, GateError):
         return None
     finally:
         os.close(fd)
