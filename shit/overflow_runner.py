@@ -8,8 +8,8 @@ from fractions import Fraction
 
 from shit_overflow import transport
 
+from . import approval_leases, dlp_policy, overflow, privacy
 from . import approvalbroker as wire
-from . import dlp_policy, overflow, privacy
 
 _LIMITS = {
     "max_prompt_bytes": wire.MAX_TEXT_BYTES,
@@ -28,6 +28,30 @@ _FIELDS = set(_LIMITS) | {
     "data_classes_allowed",
 }
 _RATES = {"input_usd_per_million", "output_usd_per_million"}
+_CLASS_HEADER = re.compile(
+    r"\s*(?:data[-_ ]class|sensitivity|classification)\s*:\s*(\w*)", re.IGNORECASE
+)
+
+
+def _source_class(cfg, issue):
+    """Bind policy lookup to the same issue the lease store verifies at debit."""
+    approval_leases._issues([issue])
+    repo = issue.partition("#")[0].lower()
+    classes = []
+    for section in (cfg, cfg.get("dlp", {})):
+        for name, entry in section.get("repos", {}).items():
+            if name.lower() == repo:
+                label = entry.get("data_class") if isinstance(entry, dict) else None
+                classes.append(label if label in dlp_policy.DATA_CLASSES else "private")
+    return max(classes, key=dlp_policy.CLASS_RANK.__getitem__, default="private")
+
+
+def _effective_class(cfg, issue, data_class, prompt):
+    effective = dlp_policy.stricter_class(_source_class(cfg, issue), data_class)
+    for line in prompt.splitlines():
+        if match := _CLASS_HEADER.match(line):
+            effective = dlp_policy.stricter_class(effective, match[1].lower())
+    return effective
 
 
 def _charge(provider):
@@ -169,9 +193,10 @@ def run(
         if section.get("enabled") is not True:
             raise ValueError
         policy = section["providers"][provider]
-        if data_class not in policy["data_classes_allowed"]:
-            raise ValueError
         if type(prompt) is not str or len(prompt.encode()) > policy["max_prompt_bytes"]:
+            raise ValueError
+        effective = _effective_class(cfg, issue, data_class, prompt)
+        if effective not in policy["data_classes_allowed"]:
             raise ValueError
         deny = privacy.resolve_deny_path(None)
         terms = privacy.load_deny(deny, os.getcwd()) if deny else ()

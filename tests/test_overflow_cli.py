@@ -61,6 +61,18 @@ class OverflowCli(unittest.TestCase):
             },
         )
 
+    def test_single_caller_label_forwarded(self):
+        self.call.return_value = {"content": "answer"}
+        for label in ("public", "internal", "private", "sensitive"):
+            with (
+                self.subTest(label=label),
+                patch.object(self, "args", self.args[:-1] + [label]),
+            ):
+                self.call.reset_mock()
+                self.assertEqual(self.invoke(b"sample")[0], 0)
+                self.call.assert_called_once()
+                self.assertEqual(self.call.call_args.args[2]["data_class"], label)
+
     def test_rejected_stdin(self):
         for raw in (b"", b" \n", b"\xff", b"x" * (MAX_TEXT_BYTES + 1)):
             self.assertEqual(
@@ -72,6 +84,8 @@ class OverflowCli(unittest.TestCase):
         for args in (
             ["--prompt", "hidden"],
             ["--base-url", "hidden"],
+            ["--repo", "org/other"],
+            ["--data-class", "public"],
             ["--data-class", "private"],
         ):
             with patch.object(self, "args", self.args + args):

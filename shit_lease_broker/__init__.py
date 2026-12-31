@@ -117,6 +117,9 @@ def read_config(path, *, server):
             budgets = policy.get("budgets", {})
             overflow_runner.validate_config(overflow, budgets)
             cfg.update(overflow=overflow, budgets=budgets)
+            for key in ("repos", "dlp"):
+                if key in policy:
+                    cfg[key] = policy[key]
     return cfg
 
 

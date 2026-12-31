@@ -6,7 +6,8 @@ from pathlib import Path
 
 from . import _cli
 from .approvalbroker import MAX_TEXT_BYTES
-from .errors import LEASE_REFUSED, OK
+from .dlp_policy import DATA_CLASSES
+from .errors import LEASE_REFUSED, OK, USAGE
 
 
 def _parser():
@@ -17,7 +18,9 @@ def _parser():
     parser.add_argument("--lease-id", required=True)
     parser.add_argument("--issue", required=True)
     parser.add_argument("--provider", required=True)
-    parser.add_argument("--data-class", required=True, choices=["public", "internal"])
+    parser.add_argument(
+        "--data-class", required=True, choices=DATA_CLASSES, action="append"
+    )
     parser.set_defaults(func=_execute)
     return parser
 
@@ -25,6 +28,8 @@ def _parser():
 def _execute(args):
     import shit_lease_broker as broker
 
+    if len(args.data_class) != 1:
+        return USAGE, []
     try:
         cfg = broker.read_config(args.config, server=False)
         raw = sys.stdin.buffer.read(MAX_TEXT_BYTES + 1)
@@ -37,7 +42,7 @@ def _execute(args):
                 "lease_id": args.lease_id,
                 "issue": args.issue,
                 "provider": args.provider,
-                "data_class": args.data_class,
+                "data_class": args.data_class[0],
                 "prompt": raw.decode("utf-8"),
             },
         )

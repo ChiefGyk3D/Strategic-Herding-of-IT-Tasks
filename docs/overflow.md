@@ -3,12 +3,15 @@
 ## One completion through the lease broker
 
 Add the following tables to the broker's private [shit.toml](config.md#lease-broker)
-and restart the broker. Replace the example endpoint, model, environment
-variable name and rates with approved settings. Each provider needs every
+and restart the broker. Replace the example repository, endpoint, model,
+environment variable name and rates with approved settings. Each provider needs every
 field shown. To leave broker overflow off, omit the entire `[overflow]`
 section and its subtables, or set `enabled = false`.
 
 ```toml
+[repos."org/project"]
+data_class = "public"
+
 [overflow]
 enabled = true
 
@@ -45,18 +48,41 @@ path, the lease ID, an issue such as `org/project#1`, and a provider name.
 Read the prompt from UTF-8 standard input.
 
 ```sh
-shit overflow --config PATH --lease-id ID --issue ISSUE --provider NAME --data-class public
+shit overflow --config PATH --lease-id ID --issue 'org/project#1' --provider example --data-class public
 ```
 
 The command prints a JSON object with one `content` string. A broker
-refusal exits 12. Classify the input before invoking the command. The
-caller declares the class and the broker cannot verify the source repository.
-Only explicit `public` and `internal` labels listed by the provider are
-accepted. Include `internal` only with approval to send that data.
+refusal exits 12. Classify the input before invoking the command.
+
+### How the broker classifies a request
+
+The broker takes the repository from the exact issue on the lease. For
+`org/project#1` it looks up `org/project` in its own `shit.toml`. There is
+no separate caller-supplied repository. An existing
+`[dlp.repos."org/project"]` entry also works. If both tables apply, the
+stricter class wins. A missing or unknown classification defaults to
+`private`, so unclassified repositories cannot use overflow.
+
+Scope each lease to an issue in the intended source repository. The issue
+binding cannot verify where the bytes on standard input came from.
+
+The broker uses the strictest of the repository class, `--data-class` and
+every `data_class:`, `sensitivity:` and `classification:` header in the
+prompt. In increasing order of restriction, the classes are `public`,
+`internal`, `private` and `sensitive`. Only `public` and `internal` can leave
+the broker, and the provider's `data_classes_allowed` must explicitly
+include the effective class. Add `internal` only with approval to send it.
+
+For example, a prompt containing `sensitivity: internal` followed by
+`classification: public` is still internal for the example repository.
+The public-only provider above cannot receive it. The broker checks the
+provider policy and requires a matching lease before debiting the budget,
+reading the provider credential or sending an HTTP request.
 
 ### Spending and safeguards
 
-- **Confidentiality.** The broker checks prompts and replies with the
+- **Confidentiality.** Callers and prompt headers can only tighten the
+  repository class. The broker checks prompts and replies with the
   deterministic content scanner, including the broker's optional
   `SHIT_DENY_FILE`. It withholds the entire reply on a hit, a private or
   sensitive classification header, or an echoed credential. Scanning cannot
@@ -68,7 +94,8 @@ accepted. Include `internal` only with approval to send that data.
   configured charge before key lookup or network access. The optional
   `[budgets]` limits apply per lease, across providers. Either positive integer
   limit can tighten the lease. Treat all returned content as untrusted data.
-- **Availability.** Requests have a deadline and bounded reads. A missing
+- **Availability.** New repositories must have an explicit eligible class
+  before overflow can run. Requests have a deadline and bounded reads. A missing
   credential, timeout, rejected reply or other failure after debit still
   consumes the reservation. There is no automatic retry or refund.
   The broker handles one request at a time, so a slow provider can delay

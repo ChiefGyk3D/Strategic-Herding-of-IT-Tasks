@@ -15,13 +15,15 @@ from unittest.mock import Mock, patch
 import _netguard
 from test_approval_leases import CLIENT, ISSUE, OWNER, TestSignerStub, trusted_ancestors
 
-from shit import approval_leases, audit_chain, overflow, overflow_runner
+import shit_lease_broker as broker
+from shit import approval_leases, audit_chain, cli, overflow, overflow_runner
 from shit_overflow import transport
 
 KEY = "OVERFLOW_TEST_API_KEY"
 SECRET = "fake-provider-credential"
 PROMPT = "sample question"
 COST = 1024 + 2 * 64
+REPO = ISSUE.split("#")[0]
 
 
 def completion(content):
@@ -48,7 +50,10 @@ class RunnerCase(unittest.TestCase):
             "secret_key": KEY,
             "data_classes_allowed": ["public", "internal"],
         }
-        self.cfg = {"overflow": {"enabled": True, "providers": {"demo": self.provider}}}
+        self.cfg = {
+            "overflow": {"enabled": True, "providers": {"demo": self.provider}},
+            "repos": {REPO: {"data_class": "public"}},
+        }
         self.lease = self.grant()
 
     def grant(self, **changes):
@@ -87,16 +92,94 @@ class Refusals(RunnerCase):
         self.guard = _netguard.NetGuard().install()
         self.addCleanup(self.guard.uninstall)
         self.read = self.enterContext(patch.object(overflow_runner, "_read_secret"))
+        self.post = self.enterContext(patch.object(transport, "post"))
 
     def refuse(self, **changes):
         before = self.store.list_leases(caller_uid=CLIENT)
         with self.assertRaises(ValueError):
             self.call(**changes)
+        self.assert_no_effects(before)
+
+    def assert_no_effects(self, before):
         self.read.assert_not_called()
+        self.post.assert_not_called()
         self.assertEqual(self.guard.attempts, [])
         self.assertEqual(self.store.list_leases(caller_uid=CLIENT), before)
 
+    def refuse_cli(self, label):
+        before = self.store.list_leases(caller_uid=CLIENT)
+        args = [
+            "overflow",
+            "--config",
+            "/client.toml",
+            "--lease-id",
+            self.lease["lease_id"],
+            "--issue",
+            ISSUE,
+            "--provider",
+            "demo",
+            "--data-class",
+            label,
+        ]
+        out, err = io.StringIO(), io.StringIO()
+
+        def dispatch(client, action, fields):
+            self.assertEqual(action, "overflow")
+            self.assertEqual(fields["data_class"], label)
+            return overflow_runner.run(
+                self.store, self.cfg, CLIENT, **fields, _test_loopback=True
+            )
+
+        with (
+            patch.object(broker, "read_config", return_value={}),
+            patch.object(broker, "call", side_effect=dispatch) as call,
+            patch("sys.stdin", io.TextIOWrapper(io.BytesIO(PROMPT.encode()))),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            self.assertEqual(cli.main(args), 12)
+        call.assert_called_once()
+        self.assertEqual(
+            (out.getvalue(), err.getvalue()), ("", "shit: lease refused (exit 12)\n")
+        )
+        self.assert_no_effects(before)
+
+    def test_public_caller_cannot_relax_source(self):
+        with patch.dict(self.cfg):
+            del self.cfg["repos"]
+            self.refuse_cli("public")
+        for repos in (
+            {"org/other": {"data_class": "public"}},
+            {REPO: {}},
+            {REPO: {"data_class": "unknown"}},
+            {REPO: {"data_class": "private"}},
+            {REPO: {"data_class": "sensitive"}},
+        ):
+            with self.subTest(repos=repos), patch.dict(self.cfg, repos=repos):
+                self.refuse_cli("public")
+                self.refuse(prompt="classification: public\n" + PROMPT)
+
+    def test_stricter_source_wins_in_both_directions(self):
+        for direct, nested in (("public", "private"), ("sensitive", "public")):
+            with self.subTest(direct=direct, nested=nested):
+                self.cfg["repos"] = {REPO: {"data_class": direct}}
+                self.cfg["dlp"] = {"repos": {REPO: {"data_class": nested}}}
+                self.refuse()
+
+    def test_prompt_headers_tighten_public_source(self):
+        self.provider["data_classes_allowed"] = ["public"]
+        for header in ("data_class", "sensitivity", "classification"):
+            for label in ("internal", "private", "sensitive"):
+                with self.subTest(header=header, label=label):
+                    self.refuse(prompt=f"{header}: {label}\n" + PROMPT)
+
+    def test_internal_source_requires_provider_permission(self):
+        self.provider["data_classes_allowed"] = ["public"]
+        self.cfg["repos"][REPO]["data_class"] = "internal"
+        self.refuse()
+
     def test_data_classes(self):
+        self.refuse_cli("private")
         for label in ("private", "sensitive", "unknown", None, ""):
             with self.subTest(label=label):
                 self.refuse(data_class=label)
@@ -108,6 +191,8 @@ class Refusals(RunnerCase):
         self.refuse(lease_id=None)
         self.refuse(lease_id="0" * 32)
         self.refuse(issue="org/demo#13")
+        self.cfg["repos"]["org/other"] = {"data_class": "public"}
+        self.refuse(issue="org/other#12")
         self.refuse(lease_id=self.grant(scope="branch-push")["lease_id"])
         with patch("time.time", return_value=self.lease["expires_at"]):
             self.refuse()
@@ -174,6 +259,45 @@ class Refusals(RunnerCase):
 
 class Exchanges(RunnerCase):
     """Keep urllib, HTTPResponse and the real request serialization in the loop."""
+
+    def test_server_loads_public_source_from_either_table(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "broker.toml"
+        policy = f'''[leases]
+broker_uid = {os.geteuid()}
+operator_uid = {OWNER}
+caller_uid = {CLIENT}
+socket_path = "{root}/broker.sock"
+store_path = "{root}/state"
+signer = "external"
+helper = "/example"
+allowed_scopes = ["api-overflow"]
+[overflow]
+enabled = true
+[overflow.providers.demo]
+base_url = "https://example.invalid/v1"
+allowed_hosts = ["example.invalid"]
+model = "demo"
+pricing = {{input_usd_per_million = 1, output_usd_per_million = 2}}
+timeout_seconds = 2
+max_response_bytes = 256
+max_prompt_bytes = 128
+max_output_tokens = 64
+max_input_tokens = 1024
+secrets_backend = "env"
+secret_key = "{KEY}"
+data_classes_allowed = ["public"]
+'''
+        for count, table in enumerate(("repos", "dlp.repos"), 1):
+            with self.subTest(table=table), patch.object(broker, "_trusted_parent"):
+                path.write_text(policy + f'[{table}."{REPO}"]\ndata_class = "public"\n')
+                path.chmod(0o600)
+                self.cfg = broker.read_config(path, server=True)
+                with patch.object(transport, "post", return_value=completion("answer")):
+                    self.assertEqual(
+                        self.call(_test_loopback=False), {"content": "answer"}
+                    )
+                self.check_debit(count)
 
     def exchange(self, body, *, status=200, headers=None, fails=False):
         if headers is None:
