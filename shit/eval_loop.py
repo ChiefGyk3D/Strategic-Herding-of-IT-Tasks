@@ -126,10 +126,31 @@ _REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         r"\1[REDACTED]\2",
     ),
     (
+        "credential-assign-dquote",
+        re.compile(
+            r"(?i)(\b(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|"
+            r'auth[_-]?token|token)s?["\'`]?[ \t]{0,20}[:=][ \t]{0,20}")'
+            r'(?!\[REDACTED\](?:"|\r|\n|$))'
+            r'(?:[^"\\\r\n]|\\[^\r\n]){8,}("?)'
+        ),
+        r"\1[REDACTED]\2",
+    ),
+    (
+        "credential-assign-squote",
+        re.compile(
+            r"(?i)(\b(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|"
+            r"auth[_-]?token|token)s?[\"'`]?[ \t]{0,20}[:=][ \t]{0,20}')"
+            r"(?!\[REDACTED\](?:'|\r|\n|$))"
+            r"(?:[^'\\\r\n]|\\[^\r\n]){8,}('?)"
+        ),
+        r"\1[REDACTED]\2",
+    ),
+    (
         "credential-assign",
         re.compile(
             r"(?i)(\b(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|"
-            r"auth[_-]?token|token)s?[\"'`]?[ \t]{0,20}[:=][ \t]{0,20}[\"']?)[^\s\"'<>{}$()\[\],]{8,}"
+            r"auth[_-]?token|token)s?[\"'`]?[ \t]{0,20}[:=][ \t]{0,20})"
+            r"[^\s\"'<>{}$()\[\],;]{8,}"
         ),
         r"\1[REDACTED]",
     ),
@@ -1341,6 +1362,9 @@ def build_review_queue(
             continue
         rid = _deterministic_run_id(idx, run)
         clipped = output_text[:MAX_FIXTURE_INPUT_CHARS]
+        out_sha = _item_output_sha(clipped)
+        full_sha = _item_output_sha(output_text)
+        output_truncated = len(output_text) > MAX_FIXTURE_INPUT_CHARS
         items.append(
             {
                 "id": rid,
@@ -1349,7 +1373,9 @@ def build_review_queue(
                 "fixture": clean_str(run.get("fixture"), 128) or f"fixture-{idx}",
                 "scored_passed": passed,
                 "output": clipped,
-                "output_sha256": _item_output_sha(clipped),
+                "output_sha256": out_sha,
+                "output_truncated": output_truncated,
+                "full_output_sha256": full_sha,
                 "verdict": "",
                 "tags": [],
                 "note": "",
@@ -1438,6 +1464,8 @@ def verify_review_queue(
         "scored_passed",
         "output",
         "output_sha256",
+        "output_truncated",
+        "full_output_sha256",
         "verdict",
         "tags",
         "note",
@@ -1466,11 +1494,30 @@ def verify_review_queue(
         out_sha = item["output_sha256"]
         if (
             not isinstance(out_text, str)
+            or len(out_text) > MAX_FIXTURE_INPUT_CHARS
             or not isinstance(out_sha, str)
             or not _SHA256_RE.fullmatch(out_sha)
             or not hmac.compare_digest(out_sha, _item_output_sha(out_text))
         ):
             raise EvalLoopError(f"review queue item {iid!r} output_sha256 mismatch")
+        out_truncated = item["output_truncated"]
+        if type(out_truncated) is not bool:
+            raise EvalLoopError(
+                f"review queue item {iid!r} output_truncated must be a boolean"
+            )
+        full_sha = item["full_output_sha256"]
+        if not isinstance(full_sha, str) or not _SHA256_RE.fullmatch(full_sha):
+            raise EvalLoopError(
+                f"review queue item {iid!r} has invalid full_output_sha256"
+            )
+        if not out_truncated and not hmac.compare_digest(full_sha, out_sha):
+            raise EvalLoopError(
+                f"review queue item {iid!r} full_output_sha256 must match output_sha256 when not truncated"
+            )
+        if out_truncated and len(out_text) != MAX_FIXTURE_INPUT_CHARS:
+            raise EvalLoopError(
+                f"review queue item {iid!r} marked output_truncated must carry full prefix"
+            )
         verdict = item["verdict"]
         tags = item["tags"]
         if verdict not in ("", "ok", "wrong"):

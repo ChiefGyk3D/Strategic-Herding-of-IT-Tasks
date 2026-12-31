@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import datetime as dt
 import io
 import json
@@ -557,6 +558,17 @@ class FindingDedupTests(TempDirCase):
         _write_private(store_path, json.dumps(tampered))
         with self.assertRaisesRegex(diff_pack.DiffPackError, "SHA-256 integrity"):
             diff_pack.load_finding_store(store_path)
+
+        # R2-04: Resealed prior_store with mismatched finding fields vs fingerprint key must fail.
+        resealed = copy.deepcopy(r3)
+        resealed["entries"][fp1]["path"] = "shit/other_module.py"
+        resealed["store_sha256"] = diff_pack._store_digest(resealed)
+        with self.assertRaisesRegex(
+            diff_pack.DiffPackError, "does not match its finding fields"
+        ):
+            diff_pack.deduplicate_findings(
+                [f1_a], prior_store=resealed, current_round=4
+            )
 
     def test_dedup_open_precedence_over_fixed_in_same_round(self) -> None:
         f_open = diff_pack.parse_finding(

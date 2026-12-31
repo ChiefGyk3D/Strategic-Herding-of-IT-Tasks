@@ -1030,7 +1030,9 @@ def deduplicate_findings(
                 or set(entry) != _STORE_ENTRY_KEYS
             ):
                 raise DiffPackError("prior_store contains malformed entry")
-            if entry["fingerprint"] != fp:
+            if not isinstance(entry["fingerprint"], str) or not hmac.compare_digest(
+                entry["fingerprint"], fp
+            ):
                 raise DiffPackError("prior_store entry fingerprint mismatch")
             if (
                 not isinstance(entry["rounds_seen"], list)
@@ -1070,6 +1072,21 @@ def deduplicate_findings(
             norm_entry_path = _normalize_repo_path(
                 entry["path"], "prior_store entry path"
             )
+            expected_fp = finding_fingerprint(
+                ReviewFinding(
+                    path=norm_entry_path,
+                    symbol=entry["symbol"],
+                    line_start=int(entry["line_start"]),
+                    line_end=int(entry["line_end"]),
+                    severity=entry["severity"],
+                    rule_class=entry["rule_class"],
+                    message=entry["message"],
+                )
+            )
+            if not hmac.compare_digest(fp, expected_fp):
+                raise DiffPackError(
+                    "prior_store entry fingerprint does not match its finding fields"
+                )
             records[fp] = {
                 "fingerprint": fp,
                 "path": norm_entry_path,
