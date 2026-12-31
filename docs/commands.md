@@ -17,6 +17,7 @@
 | `shit queue hold` | place a task on owner hold | [queue.md](queue.md) |
 | `shit queue retry` | retry a failed task | [queue.md](queue.md) |
 | `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
+| `shit lease` | grant, list, revoke or use a bounded approval lease | [approval.md](approval.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |
 | `shit mem` | manage local memory by zone | [memory.md](memory.md) |
 | `shit init` | create the .shit store or manage the privacy hook | [init.md](init.md) |
@@ -65,6 +66,20 @@ Settings for every command live in [config.md](config.md).
 6. `shit privacy-scan` before you publish anything.
 
 `tests/test_docs.py` also checks that no document names a `shit` command that is not routed.
+
+## Lease
+
+See [task-scoped leases](approval.md#task-scoped-leases) for examples and [broker configuration](config.md#lease-broker) for account separation. Use `shit lease list --json` for a JSON array. Each reply must fit in one 256 KiB frame. For large lists, request a page with `shit lease list --json --offset 0 --limit 5` and advance the offset by the number of rows returned. Each page is a fresh snapshot.
+
+```text
+shit lease serve --config /absolute/path/shit.toml
+shit lease grant --scope SCOPE --issues OWNER/REPO#N[,OWNER/REPO#N] --ttl DURATION --budget-usd USD --max-calls N [--note TEXT]
+shit lease list [--offset N] [--limit N]
+shit lease authorize ID --scope SCOPE --issue OWNER/REPO#N --cost-microusd N
+shit lease revoke ID
+```
+
+Every client command accepts `--config` and `--json`. Durations use whole seconds or the suffix `s`, `m`, `h` or `d`. Budgets accept up to six decimal places. Authorizations take integer millionths of a dollar.
 
 ## Doctor
 

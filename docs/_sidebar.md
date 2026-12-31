@@ -86,4 +86,5 @@
 - [Podman Stage 2 architecture](podman-stage2-architecture.md)
 - [Pre-clone guard](clone-guard.md)
 - [Approval tier record](approval.md)
+- [Task-scoped leases](approval.md#task-scoped-leases)
 - [Key approval UX](key-approval-ux.md)

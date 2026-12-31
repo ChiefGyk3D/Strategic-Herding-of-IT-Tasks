@@ -1,0 +1,330 @@
+"""Approval lease transport tests including real kernel peer credentials on Linux."""
+
+import io
+import json
+import os
+import socket
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import _bootstrap  # noqa: F401
+
+import shit_lease_broker as broker
+from shit import cli_lease
+from shit.approval_leases import LeaseStore
+
+OPERATOR = 41
+CALLER = 42
+POLICY = {"operator_uid": OPERATOR, "caller_uid": CALLER}
+GRANT = [
+    "grant",
+    "--scope",
+    "review",
+    "--issues",
+    "org/repo#10,org/repo#11",
+    "--ttl",
+    "2m",
+    "--max-calls",
+    "3",
+    "--note",
+    "private",
+    "--budget-usd",
+    "1.000001",
+]
+LEASE = "a" * 32
+
+
+def endpoint(uid):
+    conn = mock.MagicMock()
+    conn.getsockopt.return_value = struct.pack("iII", 1, uid, 1)
+    return conn
+
+
+class BrokerTests(unittest.TestCase):
+    def setUp(self):
+        self.store = mock.Mock()
+        self.store.grant.return_value = {"lease_id": LEASE}
+        self.store.authorize_lease.return_value = {
+            "lease_id": LEASE,
+            "scope": "review",
+            "issues": ["org/repo#10"],
+            "calls_used": 1,
+            "budget_microusd_spent": 130001,
+            "revoked_at": None,
+        }
+        self.store.revoke.return_value = {"lease_id": LEASE}
+        self.store.list_leases.return_value = [{"lease_id": LEASE}]
+
+    def invoke(self, uid, argv, *, expected=0, broker_uid=80):
+        client = endpoint(broker_uid)
+        server = endpoint(uid)
+
+        def exchange(frame):
+            server.recv.side_effect = io.BytesIO(frame).read
+            broker._handle(server, self.store, POLICY)
+            client.recv.side_effect = io.BytesIO(server.sendall.call_args.args[0]).read
+
+        client.sendall.side_effect = exchange
+        config = {"broker_uid": 80, "socket_path": "/example", "timeout_seconds": 5}
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(broker, "read_config", return_value=config),
+            mock.patch.object(
+                broker.wire, "verify_socket_path", return_value="/example"
+            ),
+            mock.patch.object(socket, "socket") as connect,
+        ):
+            connect.return_value.__enter__.return_value = client
+            code = cli_lease.main([*argv, "--json"], out, err)
+        self.assertEqual(code, expected, err.getvalue())
+        if expected:
+            self.assertEqual(out.getvalue(), "")
+            self.assertNotIn("private", err.getvalue())
+            return None
+        self.assertEqual(err.getvalue(), "")
+        return json.loads(out.getvalue())
+
+    def test_cli_frames_and_exact_charge(self):
+        self.assertEqual(self.invoke(OPERATOR, GRANT), {"lease_id": LEASE})
+        self.store.grant.assert_called_once_with(
+            caller_uid=OPERATOR,
+            target_uid=CALLER,
+            scope="review",
+            issues=["org/repo#10", "org/repo#11"],
+            ttl_seconds=120,
+            budget_microusd_cap=1_000_001,
+            max_calls=3,
+            note="private",
+        )
+        self.assertEqual(self.invoke(CALLER, ["list"]), [{"lease_id": LEASE}])
+        args = [
+            "authorize",
+            LEASE,
+            "--scope",
+            "review",
+            "--issue",
+            "org/repo#10",
+            "--cost-microusd",
+            "130001",
+        ]
+        self.assertEqual(self.invoke(CALLER, args)["calls_used"], 1)
+        self.store.authorize_lease.assert_called_once_with(
+            caller_uid=CALLER,
+            lease_id=LEASE,
+            scope="review",
+            issue="org/repo#10",
+            cost_microusd=130001,
+        )
+        self.invoke(OPERATOR, ["revoke", LEASE])
+        self.store.revoke.assert_called_once_with(caller_uid=OPERATOR, lease_id=LEASE)
+
+    def test_framed_lease_lifecycle(self):
+        from test_approval_leases import TestSignerStub, trusted_ancestors
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.store = LeaseStore(
+            root / "leases", TestSignerStub(), allowed_scopes=["review"]
+        )
+        with trusted_ancestors():
+            grant = self.invoke(OPERATOR, GRANT)
+            lease_id = grant["lease_id"]
+            self.assertEqual(grant["target_uid"], CALLER)
+            self.assertNotIn("note", grant)
+            self.assertNotIn("signature", grant)
+            self.assertEqual(self.invoke(CALLER, ["list"]), [grant])
+            charge = [
+                "authorize",
+                lease_id,
+                "--scope",
+                "review",
+                "--issue",
+                "org/repo#10",
+                "--cost-microusd",
+                "130001",
+            ]
+            debit = self.invoke(CALLER, charge)
+            self.assertEqual(debit["calls_used"], 1)
+            self.assertEqual(debit["budget_microusd_spent"], 130001)
+            revoked = self.invoke(OPERATOR, ["revoke", lease_id])
+            self.assertIsNotNone(revoked["revoked_at"])
+            self.invoke(CALLER, charge, expected=12)
+            self.assertEqual(self.invoke(OPERATOR, ["list"]), [revoked])
+
+    def test_page_and_malformed_result(self):
+        self.store.list_leases.return_value *= 5
+        self.assertEqual(
+            len(self.invoke(CALLER, ["list", "--offset", "4", "--limit", "2"])), 1
+        )
+        self.store.authorize_lease.return_value = {"lease_id": LEASE}
+        self.invoke(
+            CALLER,
+            [
+                "authorize",
+                LEASE,
+                "--scope",
+                "review",
+                "--issue",
+                "org/repo#10",
+                "--cost-microusd",
+                "1",
+            ],
+            expected=12,
+        )
+
+    def test_bad_money_and_untrusted_peers_never_reach_store(self):
+        for amount in ("1.0000001", "1e-5", "NaN", "-0.5"):
+            self.invoke(OPERATOR, [*GRANT[:-1], amount], expected=2)
+        self.invoke(OPERATOR, GRANT, broker_uid=81, expected=12)
+        self.invoke(99, ["list"], expected=12)
+        self.invoke(CALLER, GRANT, expected=12)
+        self.invoke(CALLER, ["revoke", LEASE], expected=12)
+        self.invoke(
+            OPERATOR,
+            [
+                "authorize",
+                LEASE,
+                "--scope",
+                "review",
+                "--issue",
+                "org/repo#10",
+                "--cost-microusd",
+                "3",
+            ],
+            expected=12,
+        )
+        self.assertEqual(
+            self.store.mock_calls,
+            [mock.call.refuse(caller_uid=u) for u in (99, CALLER, CALLER, OPERATOR)],
+        )
+
+    def test_no_identity_or_policy_in_request(self):
+        for body in (
+            b'{"action":"list","fields":{"caller_uid":41}}',
+            b'{"action":"list","fields":{},"signer":"external"}',
+            b'{"action":"grant","action":"list","fields":{}}',
+            b"[]",
+            b'{"action":"list","fields":null}',
+        ):
+            conn = endpoint(CALLER)
+            conn.recv.side_effect = io.BytesIO(struct.pack(">I", len(body)) + body).read
+            broker._handle(conn, self.store, POLICY)
+            self.assertEqual(conn.sendall.call_args.args[0][4:], b'{"refused":true}')
+        self.assertEqual(
+            self.store.mock_calls, [mock.call.refuse(caller_uid=CALLER)] * 5
+        )
+
+    def test_refusal_does_not_leak_or_retry(self):
+        self.store.grant.side_effect = ValueError("private")
+        self.invoke(OPERATOR, GRANT, expected=12)
+        self.store.grant.assert_called_once()
+
+    def test_serve_reads_policy_and_binds_before_accepting(self):
+        from shit_lease_broker import signer
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "shit.toml"
+        uid = os.geteuid()
+        helper = root / "helper"
+        helper.touch(mode=0o700)
+        address = root / "broker.sock"
+        path.write_text(f'''[leases]
+broker_uid = {uid}
+operator_uid = {uid + 1}
+caller_uid = {uid + 2}
+socket_path = "{address}"
+store_path = "{root}/state"
+signer = "external"
+helper = "{helper}"
+''')
+        path.chmod(0o600)
+        with (
+            mock.patch.object(broker, "_trusted_parent"),
+            mock.patch.object(signer, "_trusted", return_value=str(helper)) as verify,
+            mock.patch.object(socket, "socket") as create,
+        ):
+            listener = create.return_value.__enter__.return_value
+            listener.bind.side_effect = lambda name: Path(name).touch()
+            listener.accept.side_effect = OSError("stop")
+            out, err = io.StringIO(), io.StringIO()
+            code = cli_lease.main(["serve", "--config", str(path)], out, err)
+            self.assertEqual(code, 12)
+            self.assertNotIn("stop", err.getvalue())
+            verify.assert_called_once_with(helper)
+            listener.bind.assert_called_once_with(str(address))
+            listener.accept.assert_called_once()
+            self.assertFalse(address.exists())
+
+    def test_config_requires_separate_users_and_protected_policy(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "shit.toml"
+        uid = os.geteuid()
+        config = f'''[leases]
+broker_uid = {uid}
+operator_uid = {uid + 1}
+caller_uid = {uid + 2}
+socket_path = "{root}/broker.sock"
+store_path = "{root}/state"
+allowed_scopes = ["review"]
+max_ttl_seconds = 600
+signer = "external"
+helper = "/example"
+'''
+        path.write_text(config)
+        path.chmod(0o600)
+        with mock.patch.object(broker, "_trusted_parent"):
+            self.assertEqual(
+                broker.read_config(path, server=True)["operator_uid"], uid + 1
+            )
+            with self.assertRaises(PermissionError):
+                broker.read_config(path, server=False)
+            path.chmod(0o666)
+            with self.assertRaises(PermissionError):
+                broker.read_config(path, server=True)
+            path.chmod(0o600)
+            for invalid in (
+                config.replace(f"caller_uid = {uid + 2}", f"caller_uid = {uid + 1}"),
+                config + "allow_same_uid_for_tests = true\n",
+                config + "timeout_seconds = true\n",
+            ):
+                path.write_text(invalid)
+                with self.assertRaises(ValueError):
+                    broker.read_config(path, server=True)
+
+    @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "requires SO_PEERCRED")
+    def test_kernel_credentials_and_framing(self):
+        client, server = socket.socketpair()
+        with client, server:
+            uid = os.geteuid()
+            self.assertEqual(broker._peer_uid(client), uid)
+            client.settimeout(2)
+            broker._send(
+                client, {"action": "list", "fields": {"offset": 0, "limit": None}}
+            )
+            broker._handle(
+                server, self.store, {"operator_uid": uid, "caller_uid": uid + 1}
+            )
+            self.assertEqual(
+                broker._receive(client, 2), {"result": [{"lease_id": LEASE}]}
+            )
+            self.store.list_leases.assert_called_once_with(caller_uid=uid)
+
+    @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "requires SO_PEERCRED")
+    def test_filesystem_socket(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = str(root / "broker.sock")
+        with (
+            socket.socket(socket.AF_UNIX) as listener,
+            socket.socket(socket.AF_UNIX) as client,
+        ):
+            listener.settimeout(2)
+            client.settimeout(2)
+            listener.bind(path)
+            listener.listen()
+            client.connect(path)
+            conn, _ = listener.accept()
+            with conn:
+                self.assertEqual(broker._peer_uid(conn), os.geteuid())
+                self.assertEqual(broker._peer_uid(client), os.geteuid())
