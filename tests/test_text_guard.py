@@ -241,6 +241,34 @@ class TextGuard(unittest.TestCase):
                     judge(create(LONG), tmp_path, *events)["decision"], "deny"
                 )
 
+    def test_flagged_system_start_rejects_prior_and_fresh_local_runs(self):
+        tmp_path = self.tmp()
+        run = (run_event("ollama run m"), result())
+        for flag in ("isMeta", "isSynthetic"):
+            start = {"type": "system", "content": "Start task", flag: True}
+            for position, events in (
+                ("before", (*run, start)),
+                ("after", (start, *run)),
+            ):
+                with self.subTest(flag=flag, run=position):
+                    verdict = judge(create(LONG), tmp_path, human(), *events)
+                    self.assertEqual(verdict["decision"], "deny")
+
+    def test_malformed_turn_flags_reject_local_runs_on_either_side(self):
+        tmp_path = self.tmp()
+        run = (run_event("ollama run m"), result())
+        for start in (*subagent_starts(), human("next")):
+            for flag in ("isMeta", "isSynthetic"):
+                for value in (0, "", "false", None):
+                    event = start | {flag: value}
+                    for position, events in (
+                        ("before", (*run, event)),
+                        ("after", (event, *run)),
+                    ):
+                        with self.subTest(event=event, run=position):
+                            verdict = judge(create(LONG), tmp_path, human(), *events)
+                            self.assertEqual(verdict["decision"], "deny")
+
     def test_only_a_run_after_the_latest_subagent_start_counts(self):
         tmp_path = self.tmp()
         for start in subagent_starts():

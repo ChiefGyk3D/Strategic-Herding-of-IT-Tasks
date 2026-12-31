@@ -658,8 +658,6 @@ def _is_subagent_prompt(ev):
     """Recognize a subagent prompt anywhere in the transcript."""
     kind = ev["type"]
     if kind == "system":
-        if ev.get("isMeta") or ev.get("isSynthetic"):
-            return False
         message = ev.get("message", {})
         if isinstance(message, dict):
             if message.get("role", "system") != "system":
@@ -743,19 +741,16 @@ def local_run_this_turn(path, current, names):
                     not isinstance(ev, dict)
                     or not isinstance(ev.get("type"), str)
                     or not ev["type"].strip()
+                    or not isinstance(ev.get("isMeta", False), bool)
+                    or not isinstance(ev.get("isSynthetic", False), bool)
                 ):
                     return None
+                flagged = ev.get("isMeta", False) or ev.get("isSynthetic", False)
                 # Newest first, so the first boundary closes the current turn.
                 if ev["type"] not in ("assistant", "user"):
-                    if _is_session_start(ev):
+                    if _is_session_start(ev) or _is_subagent_prompt(ev):
                         # A flagged start resets credit but cannot prove a new turn.
-                        return (
-                            matched
-                            and not ev.get("isMeta")
-                            and not ev.get("isSynthetic")
-                        )
-                    if _is_subagent_prompt(ev):
-                        return matched
+                        return matched and not flagged
                     continue
                 message = ev.get("message", {})
                 if (
@@ -769,18 +764,13 @@ def local_run_this_turn(path, current, names):
                 if ev["type"] == "user" and (
                     not isinstance(ev.get("origin", {}), dict)
                     or not isinstance(ev.get("origin", {}).get("kind", "human"), str)
-                    or not isinstance(ev.get("isMeta", False), bool)
                 ):
                     return None
                 if is_human_turn_start(ev):
-                    return (
-                        matched and not ev.get("isSynthetic") and _has_prompt(content)
-                    )
+                    return matched and not flagged and _has_prompt(content)
                 if ev["type"] == "user" and _is_subagent_prompt(ev):
-                    return (
-                        matched and not ev.get("isMeta") and not ev.get("isSynthetic")
-                    )
-                if matched or ev.get("isSynthetic") or ev.get("isMeta"):
+                    return matched and not flagged
+                if matched or flagged:
                     continue
                 if ev.get("type") == "user" and isinstance(content, list):
                     for b in content:
