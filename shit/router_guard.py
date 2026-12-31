@@ -2,11 +2,27 @@
 
 import ast
 import os
+import re
 from contextlib import ExitStack, contextmanager
 
 from . import frameworks, pool_guard, router, router_activity
 
 _HOST_SIGNALS = frozenset({"labels", "file_count", "diff_lines", "target_paths"})
+_BRIEFS = ("brief", "Brief", "prompt", "Prompt")
+_AGENTS = ("subagent_type", "subagentType", "agent", "agent_type", "agentType")
+_CLASSES = ("task_class", "taskClass", "class")
+_ROLES = ("role", "Role")
+_DESCRIPTIONS = ("description", "Description")
+_TASK_FIELDS = {*_BRIEFS, *_AGENTS, *_CLASSES, *_ROLES, *_DESCRIPTIONS}
+_SECURITY_CUE = re.compile(
+    r"security|adversarial|(?:\b|_)pen(?:etration)?[\s_-]*test|audit|vulnerab|"
+    r"threat[\s_-]*model|daybreak|cyber",
+    re.IGNORECASE,
+)
+_ORDINARY_MARKER = re.compile(
+    r"^[ \t]*(?i:class|task_class)[ \t]*:[ \t]*review-non-security[ \t]*\r?$",
+    re.MULTILINE,
+)
 
 
 def _field(data, *keys, default=None):
@@ -67,21 +83,31 @@ def workflow_children(data):
     return children
 
 
-def _class(cfg, data, env_class):
-    brief = _field(data, "brief", "prompt", "Prompt", default="")
-    agent = _field(
-        data, "subagent_type", "subagentType", "agent", "agent_type", "agentType"
-    )
-    declared = _field(data, "task_class", "class")
+def _class(cfg, data, verified):
+    brief = _field(data, *_BRIEFS, default="")
+    agent = _field(data, *_AGENTS)
+    declared = _field(data, *_CLASSES)
+    role = _field(data, *_ROLES, default="")
+    description = _field(data, *_DESCRIPTIONS, default="")
+    if not all(isinstance(value, str) for value in (brief, role, description)):
+        raise ValueError("invalid dispatch text")
     if declared is not None:
         if (
             not isinstance(declared, str)
-            or not isinstance(brief, str)
             or len(declared.splitlines()) != 1
+            or (verified is not None and declared != verified)
         ):
             raise ValueError("invalid class")
         brief = f"class: {declared}\n{brief}"
-    return router.attest(cfg, env_class, brief, agent)
+    task_class = router.attest(cfg, verified, brief, agent)
+    # A class marker can name the built-in ordinary review class.
+    cues = [_ORDINARY_MARKER.sub("", brief), description]
+    cues.extend(
+        text for text in (agent, role) if text and text != "review-non-security"
+    )
+    if any(_SECURITY_CUE.search(text) for text in cues):
+        return "security"
+    return task_class
 
 
 def _check_cyber_effort(cfg, data):
@@ -93,16 +119,25 @@ def _check_cyber_effort(cfg, data):
         raise ValueError("below cyber effort floor")
 
 
-def _target(cfg, data, env_class, trusted_evidence=None, *, switching=False):
+def _target(
+    cfg, data, env_class, trusted_evidence=None, *, switching=False, lead=False
+):
     _check_cyber_effort(cfg, data)
     if trusted_evidence is None:
         trusted_evidence = {}
     if not isinstance(trusted_evidence, dict) or trusted_evidence.keys() - {
         *_HOST_SIGNALS,
+        "task_class",
         "round_number",
         "escalation_proof",
     }:
         raise ValueError("invalid host evidence")
+    verified = _field(trusted_evidence, "task_class", default=env_class)
+    if env_class is not None and verified != env_class:
+        raise ValueError("conflicting host classes")
+    task_class = _class(cfg, data, verified)
+    if lead and verified is None and _TASK_FIELDS.isdisjoint(data):
+        return None
     model = _field(data, "model", "Model")
     matches = {key for key, row in cfg["tiers"].items() if row["model"] == model}
     pools = {cfg["tiers"][key]["pool"] for key in matches}
@@ -111,7 +146,10 @@ def _target(cfg, data, env_class, trusted_evidence=None, *, switching=False):
     pool = pools.pop()
     if _field(data, "pool", default=pool) != pool or "extra_models" in data:
         raise ValueError("ambiguous pool")
-    task_class = _class(cfg, data, env_class)
+    if verified is not None:
+        floor = router.route(verified, config=cfg)["deterministic_tier"]
+        if max(map(router.TIERS.index, matches)) < router.TIERS.index(floor):
+            raise ValueError("below verified class floor")
     paths = trusted_evidence.get("target_paths", ())
     recommendation = router.route(
         task_class,
@@ -125,7 +163,9 @@ def _target(cfg, data, env_class, trusted_evidence=None, *, switching=False):
         config=cfg,
     )
     tier = recommendation["deterministic_tier"]
-    if not switching and (tier == "CYBER_SECURITY") != ("CYBER_SECURITY" in matches):
+    # A worker switch can retain an existing cyber binding without restating its class.
+    cyber_model = "CYBER_SECURITY" in matches
+    if not (switching and cyber_model) and (tier == "CYBER_SECURITY") != cyber_model:
         raise ValueError("wrong security tier")
     if (
         paths
@@ -194,6 +234,7 @@ def admit(
     )
     if not isinstance(data, dict):
         raise pool_guard.EventError("invalid tool input")
+    env_class = os.environ.get("SHIT_TASK_CLASS")
     if tool in (
         "switch_model",
         "set_model",
@@ -203,7 +244,7 @@ def admit(
     ):
         if approved_by_user is not True:
             raise ValueError("lead switch needs approval")
-        _check_cyber_effort(cfg, data)
+        _target(cfg, data, env_class, trusted_evidence, lead=True)
         return []
     if tool not in pool_guard.AGENT_TOOLS | pool_guard.ORCHESTRATION_TOOLS:
         return []
@@ -220,9 +261,8 @@ def admit(
     ):
         if approved_by_user is not True:
             raise ValueError("lead switch needs approval")
-        _check_cyber_effort(cfg, data)
+        _target(cfg, data, env_class, trusted_evidence, lead=True)
         return []
-    env_class = os.environ.get("SHIT_TASK_CLASS")
     if tool == "run_workflow":
         if data.keys() - _HOST_SIGNALS != {"Script"}:
             raise ValueError("ambiguous workflow")

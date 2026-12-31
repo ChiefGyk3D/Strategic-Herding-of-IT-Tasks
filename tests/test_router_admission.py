@@ -183,6 +183,92 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             admit(cfg, event("SwarmModel", target="audit", model="small"))
 
+    def test_implementer_declaration_cannot_mask_security_intent(self):
+        for key in ("task_class", "class"):
+            for field, value in (
+                ("prompt", "Perform a security review of this change."),
+                ("prompt", "Prepare a threat-model for this change."),
+                ("prompt", "Run the Daybreak review."),
+                ("description", "Security review"),
+                ("role", "security-review"),
+                ("subagent_type", "security-review"),
+            ):
+                with self.subTest(key=key, field=field):
+                    body = event(model="small", **{key: "implementer", field: value})
+                    with self.assertRaises(ValueError):
+                        admit(self.cfg, body)
+        self.assertFalse(self.path.exists())
+
+    def test_prompt_alone_can_require_cyber(self):
+        body = event(
+            model="cyber",
+            task_class="implementer",
+            prompt="Perform a security review of this change.",
+        )
+        self.assertEqual(admit(self.cfg, body), [{"pool": "cyber"}])
+
+    def test_nonsecurity_host_and_tool_classes_must_agree(self):
+        body = event(model="small", task_class="implementer")
+        with self.assertRaises(ValueError):
+            admit(self.cfg, body, trusted_evidence={"task_class": "researcher"})
+        with (
+            patch.dict(os.environ, SHIT_TASK_CLASS="researcher"),
+            self.assertRaises(ValueError),
+        ):
+            admit(self.cfg, body)
+        self.assertEqual(
+            admit(self.cfg, body, trusted_evidence={"task_class": "implementer"}),
+            [{"pool": "general"}],
+        )
+
+    def test_host_security_rejects_conflicting_class_even_on_cyber(self):
+        for source in ("environment", "trusted_evidence"):
+            with self.subTest(source=source), patch.dict(os.environ):
+                evidence = {}
+                if source == "environment":
+                    os.environ["SHIT_TASK_CLASS"] = "security"
+                else:
+                    evidence["task_class"] = "security"
+                for key in ("task_class", "class"):
+                    with self.subTest(key=key), self.assertRaises(ValueError):
+                        admit(
+                            self.cfg,
+                            event(model="cyber", **{key: "implementer"}),
+                            trusted_evidence=evidence,
+                        )
+                self.assertEqual(
+                    admit(self.cfg, event(model="cyber"), trusted_evidence=evidence),
+                    [{"pool": "cyber"}],
+                )
+
+    def test_ordinary_implementer_admitted(self):
+        body = event(
+            model="small",
+            task_class="implementer",
+            prompt="Open tests/test_router.py and fix a typo.",
+        )
+        self.assertEqual(admit(self.cfg, body), [{"pool": "general"}])
+
+    def test_verified_design_requires_complex_model(self):
+        evidence = {"task_class": "design"}
+        with self.assertRaises(ValueError):
+            admit(self.cfg, event(model="small"), trusted_evidence=evidence)
+        self.assertEqual(
+            admit(self.cfg, event(model="complex"), trusted_evidence=evidence),
+            [{"pool": "scarce"}],
+        )
+
+    def test_conflicting_host_classes_denied(self):
+        with (
+            patch.dict(os.environ, SHIT_TASK_CLASS="implementer"),
+            self.assertRaises(ValueError),
+        ):
+            admit(
+                self.cfg,
+                event(model="small"),
+                trusted_evidence={"task_class": "researcher"},
+            )
+
     def test_routing_evidence_sources(self):
         signals = {
             "labels": ["security", "architecture"],
