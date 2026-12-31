@@ -53,6 +53,7 @@ DEFAULT_TOKEN_BUDGET = 24_000
 MIN_TOKEN_BUDGET = 128
 MAX_TOKEN_BUDGET = 500_000
 S3_REPEAT_ROUNDS = 3
+STORE_LOCK_TIMEOUT_S = 10.0
 
 VALID_SEVERITIES: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
 VALID_FINDING_STATUSES: tuple[str, ...] = ("open", "fixed", "closed", "resolved")
@@ -288,16 +289,15 @@ def classify_diff_path(
         req = frameworks.required_frameworks(
             [norm], enabled=enabled_frameworks, extra_rules=extra_rules
         )
-    except frameworks.FrameworkError:
-        req = ("CIA",)
+    except frameworks.FrameworkError as exc:
+        # Never lower the risk tier on a classification error: fail closed with the pack error.
+        raise DiffPackError(
+            f"cannot classify {norm!r}: {clean_line(str(exc), 160)}"
+        ) from None
     req_set = set(req)
     if is_lockfile(norm) and "STRIDE" not in req_set:
         return 4, "generated-or-lockfile", req
     low = norm.lower()
-    if (low.startswith("docs/") and low.endswith(".md")) or (
-        low.startswith("tests/") and low.endswith(".py")
-    ):
-        return 3, "tests-or-docs", req
     if "STRIDE" in req_set or "OWASP_CICD" in req_set:
         return 0, "security-critical", req
     if req_set & {"MITRE_ATTACK", "MITRE_ATLAS", "OWASP_LLM", "OWASP_WEB_API"}:
@@ -1139,6 +1139,10 @@ def deduplicate_findings(
         seen_open_this_round.add(fp)
         seen_closed_this_round.discard(fp)
         if fp not in records:
+            if len(records) >= MAX_FINDINGS:
+                raise DiffPackError(
+                    f"combined unique finding count exceeds cap ({MAX_FINDINGS})"
+                )
             records[fp] = {
                 "fingerprint": fp,
                 "path": item.path,
@@ -1370,8 +1374,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not isinstance(loaded, list):
                 raise DiffPackError("findings file must contain a JSON array")
             parsed = [parse_finding(item) for item in loaded]
-            prior = None
-            if args.store is not None:
+            if args.store is None:
+                store = deduplicate_findings(
+                    parsed, prior_store=None, current_round=args.round_num
+                )
+            else:
                 if ".." in args.store.parts or not args.store.name:
                     raise DiffPackError(
                         "store path must not contain parent traversal", code=CONFINEMENT
@@ -1379,13 +1386,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 store_path = (
                     args.store if args.store.is_absolute() else args.store.absolute()
                 )
-                if store_path.exists() or store_path.is_symlink():
-                    prior = load_finding_store(store_path)
-            store = deduplicate_findings(
-                parsed, prior_store=prior, current_round=args.round_num
-            )
-            if args.store is not None:
-                save_finding_store(args.store, store, overwrite=True)
+                try:
+                    # One per-store lock spans load, dedup and save so concurrent rounds serialize.
+                    with eval_diff.advisory_lock(
+                        store_path, timeout=STORE_LOCK_TIMEOUT_S
+                    ):
+                        prior = None
+                        if store_path.exists() or store_path.is_symlink():
+                            prior = load_finding_store(store_path)
+                        store = deduplicate_findings(
+                            parsed, prior_store=prior, current_round=args.round_num
+                        )
+                        save_finding_store(store_path, store, overwrite=True)
+                except eval_diff.EvalDiffError as exc:
+                    raise DiffPackError(exc.message, code=exc.code) from None
             if args.as_json:
                 print(
                     format_json_payload("shit diff-pack dedup", store, ok=True),

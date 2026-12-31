@@ -5,6 +5,17 @@ Replays sanitized guard-capture / replay-fixture JSONL corpora deterministically
 portable SHIT guard surfaces (`shell_guard`, `privacy`, `instrscan`, `dispatch`, `dlp_policy`)
 to quantify false-positive and false-negative deltas on demand or in CI workflows.
 
+Evaluator boundary (see `SURFACE_PROVENANCE`):
+- `privacy`, `dispatch`, and `dlp_policy` run through the shared production evaluators
+  (`privacy.scan_text`, `eval_loop.detect_sensitive_hits`, `dispatch_check.check_brief`,
+  `dlp_policy.evaluate_dlp`), so a change to those guards changes the replay verdict.
+- `instrscan` and `shell_guard` have no production evaluator inside `shit/` (enforcement hooks
+  live in the adopter's agent configuration). They are scored by the standalone offline scanners
+  `scan_instructions` and `scan_shell_command` defined here, which therefore self-test their own
+  patterns. To replay a deployed hook, pass a `SurfaceEvaluator` to `run_replay(evaluator=...)`
+  that calls it; the standalone scanners are the portable Tier-0 baseline, never a claim about
+  the adopter's deployed guard.
+
 Exit codes:
 - 0: replay passed within configured false-positive/false-negative floors and baseline delta.
 - 1: regression detected (FP, FN, rule drift, baseline coverage loss, fixture mutation, or below min-cases floor).
@@ -22,6 +33,7 @@ import hashlib
 import hmac
 import json
 import re
+import shlex
 import sys
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -48,6 +60,16 @@ SURFACES: tuple[str, ...] = (
     "dlp_policy",
 )
 VERDICTS: tuple[str, ...] = ("allow", "warn", "deny")
+
+# Which evaluator backs each surface: a shared production evaluator in shit/ or a standalone
+# offline scanner defined in this module (no production guard for that surface exists in shit/).
+SURFACE_PROVENANCE: Mapping[str, str] = {
+    "shell_guard": "standalone-offline-scanner",
+    "privacy": "shared-production-evaluator",
+    "instrscan": "standalone-offline-scanner",
+    "dispatch": "shared-production-evaluator",
+    "dlp_policy": "shared-production-evaluator",
+}
 OUTCOME_STATUSES: frozenset[str] = frozenset(
     {"pass", "false_positive", "false_negative", "rule_drift", "skipped_omitted"}
 )
@@ -390,23 +412,6 @@ def scan_instructions(text: str) -> tuple[str, ...]:
 
 _SHELL_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "recursive-rm-wildcard",
-        re.compile(
-            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]*[rR][A-Za-z]*\s+|-[A-Za-z]+\s+)*"
-            r"(?:-[A-Za-z]*[rR][A-Za-z]*\s+)"
-            r"(?:--no-preserve-root\s+)?[^\s;&|]*\*"
-        ),
-    ),
-    (
-        "recursive-rm-root-or-home",
-        re.compile(
-            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
-            r"(?:-[A-Za-z]+\s+)*(?:--no-preserve-root\s+)?"
-            r"(?:/(?:\s|$|[;&|])|~(?:/|\s|$|[;&|])|\$\{?HOME\}?(?:/|\s|$|[;&|])|"
-            r"/home/[A-Za-z0-9._-]+(?:/?)(?:\s|$|[;&|])|\.\.(?:/|\s|$|[;&|]))"
-        ),
-    ),
-    (
         "find-delete",
         re.compile(r"(?i)(?:^|[;&|(\s])find\s+[^\n;&|]{1,200}\s+-delete\b"),
     ),
@@ -427,19 +432,97 @@ _SHELL_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+_SHELL_BREAK_CHARS = frozenset(";&|()<>")
+_HOME_DIR_RE = re.compile(r"/home/[A-Za-z0-9._-]+/?")
+
+
+def _tokenize_shell(command: str) -> list[str]:
+    """Split a command line into word and operator tokens; unbalanced quotes still get scanned."""
+    text = command.replace("\r", " ").replace("\n", " ; ")
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        return list(lexer)
+    except ValueError:
+        parts = re.split(r"([;&|()<>]+)", text)
+        return [w.strip("'\"") for part in parts for w in part.split()]
+
+
+def _is_shell_break(word: str) -> bool:
+    return bool(word) and set(word) <= _SHELL_BREAK_CHARS
+
+
+def _rm_invocations(words: Sequence[str]) -> Iterator[list[str]]:
+    """Yield the argument list of every `rm` word (any path prefix) up to the next shell operator."""
+    idx = 0
+    while idx < len(words):
+        head = words[idx]
+        idx += 1
+        if head.rsplit("/", 1)[-1].lower() != "rm":
+            continue
+        args: list[str] = []
+        while idx < len(words) and not _is_shell_break(words[idx]):
+            args.append(words[idx])
+            idx += 1
+        yield args
+
+
+def _rm_recursive_targets(args: Sequence[str]) -> tuple[bool, list[str]]:
+    """Parse `rm` arguments independent of option order: (recursive, operands)."""
+    recursive = False
+    operands: list[str] = []
+    options_done = False
+    for arg in args:
+        if options_done or not arg.startswith("-") or arg == "-":
+            operands.append(arg)
+        elif arg == "--":
+            options_done = True
+        elif arg.startswith("--"):
+            name = arg[2:].split("=", 1)[0].lower()
+            if name and "recursive".startswith(name):
+                recursive = True
+        elif any(ch in "rR" for ch in arg[1:]):
+            recursive = True
+    return recursive, operands
+
+
+def _is_root_or_home_operand(operand: str, norm_home: str) -> bool:
+    low = operand.lower()
+    if operand and set(operand) == {"/"}:
+        return True
+    if operand == "~" or operand.startswith("~/"):
+        return True
+    for var in ("$home", "${home}"):
+        if low == var or low.startswith(var + "/"):
+            return True
+    if _HOME_DIR_RE.fullmatch(operand):
+        return True
+    if operand == ".." or operand.startswith("../"):
+        return True
+    return bool(norm_home) and operand.rstrip("/") == norm_home
+
+
 def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, ...]:
-    """Deterministic offline check for destructive recursive deletion or disk-wipe shell commands."""
+    """Deterministic offline check for destructive recursive deletion or disk-wipe shell commands.
+
+    `rm` options are parsed independently of their order, so `-rf`, `-r -f`, `--recursive --force`,
+    and a `--` separator all classify the same way.
+    """
     hits: set[str] = set()
     for name, pattern in _SHELL_GUARD_PATTERNS:
         if pattern.search(command):
             hits.add(name)
     norm_home = home.rstrip("/")
-    if norm_home and re.search(
-        rf"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
-        rf"(?:-[A-Za-z]+\s+)*{re.escape(norm_home)}(?:/?)(?:\s|$|[;&|])",
-        command,
-    ):
-        hits.add("recursive-rm-root-or-home")
+    for args in _rm_invocations(_tokenize_shell(command)):
+        recursive, operands = _rm_recursive_targets(args)
+        if not recursive:
+            continue
+        for operand in operands:
+            if "*" in operand:
+                hits.add("recursive-rm-wildcard")
+            if _is_root_or_home_operand(operand, norm_home):
+                hits.add("recursive-rm-root-or-home")
     return tuple(sorted(hits))
 
 

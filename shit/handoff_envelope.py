@@ -262,7 +262,11 @@ def _check_safe_str(
 
 
 def _check_rel_path(value: Any, label: str) -> str:
-    text = _check_safe_str(value, label, min_len=1, max_len=256).strip()
+    text = _check_safe_str(value, label, min_len=1, max_len=256)
+    if text != text.strip():
+        raise HandoffEnvelopeError(
+            f"{label} must not have leading or trailing whitespace"
+        )
     if "\\" in text or text.startswith(("/", "~")) or _WINDOWS_DRIVE_RE.match(text):
         raise HandoffEnvelopeError(f"{label} must be a repo-relative POSIX path")
     if unicodedata.normalize("NFKC", text) != text:

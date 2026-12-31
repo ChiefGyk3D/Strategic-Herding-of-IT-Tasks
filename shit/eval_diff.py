@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import errno
+import fcntl
 import hashlib
 import hmac
 import json
@@ -20,8 +21,9 @@ import re
 import secrets
 import stat
 import statistics
+import time
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -484,6 +486,51 @@ def _open_or_create_private_dir(parent: Path) -> int:
     finally:
         if dfd >= 0:
             os.close(dfd)
+
+
+@contextlib.contextmanager
+def advisory_lock(path: Path, *, timeout: float = 10.0) -> Iterator[None]:
+    """Hold an exclusive advisory flock for `path` across a load, update and save sequence.
+
+    The lock lives in a private sidecar file (`.<name>.lock`, mode 0600) beside `path` and is opened
+    with O_NOFOLLOW through a verified directory descriptor. Acquisition is bounded: after `timeout`
+    seconds the call fails closed with `EvalDiffError` instead of waiting forever.
+    """
+    if ".." in path.parts or path.name in ("", ".", ".."):
+        raise EvalDiffError(
+            "lock target must not contain parent traversal", code=CONFINEMENT
+        )
+    abs_path = path if path.is_absolute() else Path(os.path.abspath(path))
+    dfd = _open_or_create_private_dir(abs_path.parent)
+    lock_fd = -1
+    try:
+        try:
+            lock_fd = os.open(
+                f".{abs_path.name}.lock",
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _CLOEXEC,
+                0o600,
+                dir_fd=dfd,
+            )
+        except OSError:
+            raise EvalDiffError("cannot open store lock", code=CONFINEMENT) from None
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise EvalDiffError(
+                        "timed out waiting for the store lock", code=CONFINEMENT
+                    ) from None
+                time.sleep(0.01)
+            except OSError:
+                raise EvalDiffError("cannot lock store", code=CONFINEMENT) from None
+        yield
+    finally:
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        os.close(dfd)
 
 
 def write_text_private(path: Path, text: str, *, overwrite: bool = False) -> None:

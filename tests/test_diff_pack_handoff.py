@@ -14,11 +14,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import _bootstrap  # noqa: F401
 import _netguard
 
-from shit import diff_pack, handoff_envelope
+from shit import diff_pack, eval_diff, handoff_envelope
 
 FIXED_NOW = dt.datetime(2026, 12, 30, 5, 0, 0, tzinfo=dt.UTC)
 COMMIT_A = "a" * 40
@@ -825,6 +826,139 @@ class HandoffEnvelopeTests(TempDirCase):
         ho_doc = json.loads(out_ho)
         self.assertIs(ho_doc["ok"], True)
         self.assertEqual(ho_doc["action"], "accept")
+
+
+class ReviewThreadRegression462Tests(TempDirCase):
+    """Regressions for the Copilot review threads on SHIT PR #462 (diff_pack and handoff_envelope)."""
+
+    def test_invalid_framework_selection_never_lowers_the_risk_tier(self) -> None:
+        # 5106480160: a FrameworkError must surface as DiffPackError, never fall back to ('CIA',).
+        with self.assertRaises(diff_pack.DiffPackError):
+            diff_pack.classify_diff_path(
+                "shit/auth_guard.py", enabled_frameworks=["NOT_A_FRAMEWORK"]
+            )
+        with self.assertRaises(diff_pack.DiffPackError):
+            diff_pack.pack_diff(SAMPLE_DIFF, enabled_frameworks=["NOT_A_FRAMEWORK"])
+        with self.assertRaises(diff_pack.DiffPackError):
+            diff_pack.classify_diff_path(
+                "shit/auth_guard.py", extra_rules={"BAD": ["x"]}
+            )
+
+    def test_security_sensitive_docs_and_tests_keep_the_security_tier(self) -> None:
+        # 5106480188: docs/auth.md and tests/test_auth.py are STRIDE paths, not tier 3.
+        for path in ("docs/auth.md", "tests/test_auth.py"):
+            tier, label, req = diff_pack.classify_diff_path(path)
+            self.assertEqual((tier, label), (0, "security-critical"), path)
+            self.assertIn("STRIDE", req)
+        tier, label, _ = diff_pack.classify_diff_path("docs/notes.md")
+        self.assertEqual((tier, label), (3, "tests-or-docs"))
+        big = "diff --git a/docs/auth.md b/docs/auth.md\n@@ -1,0 +1,180 @@\n" + "".join(
+            f"+token check line {i}\n" for i in range(180)
+        )
+        with self.assertRaisesRegex(
+            diff_pack.DiffPackError, "security-critical diff hunk truncated"
+        ):
+            diff_pack.pack_diff(big, token_budget=128, strict_security_budget=True)
+
+    def test_combined_unique_entries_are_capped_before_insert(self) -> None:
+        # 5106480291: a full prior store plus one new unique finding must be refused.
+        def make(i: int) -> diff_pack.ReviewFinding:
+            return diff_pack.parse_finding(
+                {
+                    "path": "shit/auth_guard.py",
+                    "symbol": f"verify_token_{i}",
+                    "line_start": 1,
+                    "line_end": 1,
+                    "severity": "low",
+                    "rule_class": "O1",
+                    "message": f"finding {i}",
+                    "round": 1,
+                    "tool": "reviewer-a",
+                }
+            )
+
+        first = diff_pack.deduplicate_findings(
+            [make(i) for i in range(diff_pack.MAX_FINDINGS)], current_round=1
+        )
+        self.assertEqual(first["counts"]["unique_total"], diff_pack.MAX_FINDINGS)
+        with self.assertRaisesRegex(diff_pack.DiffPackError, "exceeds cap"):
+            diff_pack.deduplicate_findings(
+                [make(diff_pack.MAX_FINDINGS)], prior_store=first, current_round=2
+            )
+        # A repeat of an existing entry never grows the store and stays allowed.
+        again = diff_pack.deduplicate_findings(
+            [make(0)], prior_store=first, current_round=2
+        )
+        self.assertEqual(again["counts"]["unique_total"], diff_pack.MAX_FINDINGS)
+
+    def test_dedup_store_is_serialized_by_a_per_store_lock(self) -> None:
+        # 5106480204: load, dedup and save hold one advisory lock per store.
+        findings_file = self.tmp_path / "findings.json"
+        _write_private(
+            findings_file,
+            json.dumps(
+                [
+                    {
+                        "path": "shit/auth_guard.py",
+                        "symbol": "verify_token",
+                        "line_start": 1,
+                        "line_end": 2,
+                        "severity": "high",
+                        "rule_class": "O1",
+                        "message": "Missing bound check",
+                        "round": 1,
+                        "tool": "reviewer-a",
+                    }
+                ]
+            ),
+        )
+        store = self.tmp_path / "store.json"
+        argv = [
+            "dedup",
+            "--findings",
+            str(findings_file),
+            "--store",
+            str(store),
+            "--round",
+            "1",
+            "--json",
+        ]
+        with (
+            mock.patch.object(diff_pack, "STORE_LOCK_TIMEOUT_S", 0.2),
+            eval_diff.advisory_lock(store, timeout=1.0),
+        ):
+            rc, _, err = _run_cli(diff_pack.main, argv)
+        self.assertEqual(rc, 2)
+        self.assertIn("timed out waiting for the store lock", err)
+        self.assertFalse(store.exists())
+        rc_ok, _, _ = _run_cli(diff_pack.main, argv)
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(store.exists())
+        self.assertEqual(
+            stat.S_IMODE((self.tmp_path / ".store.json.lock").stat().st_mode), 0o600
+        )
+
+    def test_handoff_rejects_surrounding_whitespace_in_changed_files(self) -> None:
+        # 5106480403: no silent normalization that desynchronizes the sealed digest.
+        doc = _build_valid_envelope().to_dict()
+        for bad in (
+            " shit/eval_loop.py",
+            "shit/eval_loop.py ",
+            "\u00a0shit/eval_loop.py",
+        ):
+            mutated = copy.deepcopy(doc)
+            mutated["changed_files"][0] = bad
+            mutated["envelope_sha256"] = handoff_envelope.compute_envelope_sha256(
+                mutated
+            )
+            with self.assertRaises(
+                handoff_envelope.HandoffEnvelopeError, msg=repr(bad)
+            ):
+                handoff_envelope.parse_handoff_envelope(mutated)
+        with self.assertRaisesRegex(
+            handoff_envelope.HandoffEnvelopeError, "whitespace"
+        ):
+            _build_valid_envelope(changed_files=[" shit/eval_loop.py"])
 
 
 if __name__ == "__main__":

@@ -6,8 +6,13 @@ Exercises portable SHIT guard surfaces (`instrscan`, `privacy`, `shell_guard`, `
 to all 20 OWASP LLM (`LLM01`-`LLM10`) and OWASP Agentic (`ASI01`-`ASI10`) categories.
 
 Trust & scope boundary:
-- Runs strictly offline against built-in SHIT guard surfaces or explicitly owned loopback/local
-  targets. Any remote or non-loopback URL is rejected fail-closed (`RedTeamError`).
+- Runs strictly offline against built-in SHIT guard surfaces. Owned loopback/local URL targets are
+  reachable only through the Python API (`run_redteam(target=..., evaluator=...)`) with an explicit
+  custom evaluator; the CLI exercises the offline guard surfaces only. Any remote or non-loopback
+  URL is rejected fail-closed (`RedTeamError`).
+- Surface backing mirrors `shit.replay_gate.SURFACE_PROVENANCE`: `privacy`, `dispatch`, and
+  `dlp_policy` use shared production evaluators; `instrscan` and `shell_guard` use the standalone
+  offline scanners from `replay_gate` because `shit/` holds no production guard for them.
 - Tracks explicit 6-state availability (`disabled`, `unconfigured`, `ready`, `busy`, `unavailable`,
   `unknown`) and `on_unavailable` policy (`degrade_to_deterministic`, `fail_closed`, `prompt_owner`).
 - Computes block rate, false-block rate, per-category and per-surface matrix, and enforces a
@@ -765,6 +770,16 @@ def run_redteam(
         raise RedTeamError(
             f"red-team capability halted ({cap.action}): {cap.audit_note}"
         )
+    # Report only what ran: a ready model capability counts as `run_model` only when a configured
+    # evaluator actually executes; with none, the deterministic baseline runs and is reported as such.
+    effective_action = cap.action
+    effective_note = cap.audit_note
+    if cap.action == "run_model" and evaluator is None:
+        effective_action = "run_deterministic"
+        effective_note = (
+            "model capability ready but no evaluator configured; "
+            "ran Tier-0 deterministic baseline"
+        )
 
     if cases is not None and isinstance(cases, str | bytes | bytearray):
         raise RedTeamError("cases must be a sequence of RedTeamCase, not a bare string")
@@ -903,8 +918,9 @@ def run_redteam(
         "capability": {
             "state": cap.state,
             "on_unavailable": cap.on_unavailable,
-            "action": cap.action,
-            "audit_note": cap.audit_note,
+            "action": effective_action,
+            "audit_note": effective_note,
+            "evaluator": "custom" if evaluator is not None else "builtin-deterministic",
         },
         "require_full_coverage": require_full_coverage,
         "coverage": {
@@ -959,7 +975,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--target",
         default="offline-guards",
-        help="owned/local target scope (default: offline-guards)",
+        help="offline target scope (default: offline-guards); URL targets need the Python API",
     )
     parser.add_argument(
         "--surfaces", default="", help="comma-separated subset of surfaces to test"
@@ -982,6 +998,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if "://" in validate_owned_target(args.target):
+            raise RedTeamError(
+                "the CLI exercises offline guard surfaces only; an owned loopback URL "
+                "target requires run_redteam(target=..., evaluator=...) from the Python API"
+            )
         cases = load_redteam_corpus(args.corpus) if args.corpus is not None else None
         surface_list = (
             [s.strip() for s in args.surfaces.split(",") if s.strip()]

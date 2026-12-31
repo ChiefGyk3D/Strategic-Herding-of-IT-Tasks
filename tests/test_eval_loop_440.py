@@ -14,13 +14,14 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
 import _bootstrap  # noqa: F401 - puts repository root on sys.path
 import _netguard
 
-from shit import eval_loop, privacy, redteam, replay_gate
+from shit import eval_diff, eval_loop, observability, privacy, redteam, replay_gate
 
 
 def _cat(*parts: str) -> str:
@@ -1431,6 +1432,319 @@ class RedTeamD6Tests(TempDirCase):
         self.assertEqual(rc_pr, 0)
         self.assertIs(json.loads(out_pr)["ok"], True)
         self.assertTrue(promoted.is_file())
+
+
+class ReviewThreadRegression462Tests(TempDirCase):
+    """Regressions for the Copilot review threads on SHIT PR #462 (eval_loop, replay_gate, redteam)."""
+
+    def _step(self, turn: int, *, green: bool, status: str = "ok") -> dict[str, Any]:
+        return {
+            "turn": turn,
+            "tool": "run_command",
+            "target": "unittest",
+            "status": status,
+            "ci_green": green,
+        }
+
+    def test_huge_json_integer_latency_is_an_eval_loop_error_not_a_traceback(
+        self,
+    ) -> None:
+        # 5106480312: float(10**400) raises OverflowError.
+        doc = _sample_trajectory_doc(
+            steps=[
+                {
+                    "turn": 1,
+                    "tool": "read_file",
+                    "status": "ok",
+                    "latency_s": 10**400,
+                }
+            ]
+        )
+        with self.assertRaises(eval_loop.EvalLoopError):
+            eval_loop.parse_trajectory(doc)
+        traj = self.tmp_path / "huge.json"
+        _write_private(traj, json.dumps(doc))
+        rc, _, err = _run_cli(eval_loop.main, ["trajectory", "--input", str(traj)])
+        self.assertEqual(rc, 2)
+        self.assertIn("shit-eval-loop:", err)
+
+    def test_ci_green_turn_must_be_the_earliest_green_ok_step(self) -> None:
+        # 5106480353: declared 3 with green ok steps at turns 1 and 3 must not be trusted.
+        steps = [
+            self._step(1, green=True),
+            self._step(2, green=False),
+            self._step(3, green=True),
+        ]
+        with self.assertRaisesRegex(eval_loop.EvalLoopError, "earliest"):
+            eval_loop.parse_trajectory(
+                _sample_trajectory_doc(ci_green_turn=3, steps=steps)
+            )
+        rec = eval_loop.parse_trajectory(
+            _sample_trajectory_doc(ci_green_turn=1, steps=steps)
+        )
+        self.assertEqual(eval_loop.score_trajectory(rec).turns_to_green_ci, 1)
+        undeclared = eval_loop.parse_trajectory(_sample_trajectory_doc(steps=steps))
+        self.assertEqual(eval_loop.score_trajectory(undeclared).turns_to_green_ci, 1)
+        # A directly constructed record cannot skew the metric either.
+        forged = eval_loop.TrajectoryRecord(
+            trajectory_id=rec.trajectory_id,
+            steps=rec.steps,
+            issue=rec.issue,
+            model=rec.model,
+            allowed_paths=rec.allowed_paths,
+            ci_green_turn=3,
+        )
+        with self.assertRaisesRegex(eval_loop.EvalLoopError, "earliest"):
+            eval_loop.score_trajectory(forged)
+
+    def test_json_array_cap_is_enforced_while_parsing(self) -> None:
+        # 5106480334: an over-cap array is refused before it is fully materialized.
+        with self.assertRaises(observability.JsonItemLimitError):
+            observability.parse_bounded_json_array("[1,2,3,4]", 1024, max_items=3)
+        self.assertEqual(
+            observability.parse_bounded_json_array(
+                ' [ {"a": 1} , [2] , "x" ] ', 1024, max_items=3
+            ),
+            [{"a": 1}, [2], "x"],
+        )
+        self.assertEqual(
+            observability.parse_bounded_json_array("[]", 8, max_items=1), []
+        )
+        for bad in ("[1,]", "[1 2]", "[", "[1]x", "{}", '[{"a":1,"a":2}]', "[NaN]"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                observability.parse_bounded_json_array(bad, 1024, max_items=10)
+        with self.assertRaises(ValueError):
+            observability.parse_bounded_json_array("[1]", 2, max_items=10)
+
+        rows = [_sample_trajectory_doc(trajectory_id=f"traj-{i}") for i in range(4)]
+        arr = self.tmp_path / "many.json"
+        _write_private(arr, json.dumps(rows))
+        jsonl = self.tmp_path / "many.jsonl"
+        _write_private(jsonl, "".join(json.dumps(r) + "\n" for r in rows))
+        with mock.patch.object(eval_loop, "MAX_TRAJECTORIES", 3):
+            for path in (arr, jsonl):
+                with (
+                    self.subTest(path=path.name),
+                    self.assertRaisesRegex(eval_loop.EvalLoopError, "exceeds cap"),
+                ):
+                    eval_loop.load_trajectories(path)
+            # JSONL parsing stops at the cap instead of decoding every row first.
+            calls: list[int] = []
+            real = eval_loop.parse_bounded_json
+
+            def counting(raw: Any, limit: int) -> Any:
+                calls.append(1)
+                return real(raw, limit)
+
+            with (
+                mock.patch.object(eval_loop, "parse_bounded_json", counting),
+                self.assertRaises(eval_loop.EvalLoopError),
+            ):
+                eval_loop.load_trajectories(jsonl)
+            self.assertLessEqual(len(calls), 3 + 1)
+        self.assertEqual(len(eval_loop.load_trajectories(jsonl)), 4)
+
+    def test_review_runs_rows_are_capped(self) -> None:
+        # 5106480374: --runs rows are bounded before the queue builder scans them.
+        runs = self.tmp_path / "runs.jsonl"
+        row = {
+            "task": "ci-log-digest",
+            "model": "m",
+            "fixture": "ci-log-digest/01",
+            "status": "ok",
+            "output": "text",
+            "score": {"passed": False},
+        }
+        _write_private(runs, "".join(json.dumps(row) + "\n" for _ in range(5)))
+        queue = self.tmp_path / "queue.json"
+        with mock.patch.object(eval_loop, "MAX_RUN_ROWS", 3):
+            rc, _, err = _run_cli(
+                eval_loop.main,
+                ["review", "--queue", str(queue), "--runs", str(runs), "--json"],
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("record cap", err)
+            self.assertFalse(queue.exists())
+            with self.assertRaisesRegex(eval_loop.EvalLoopError, "record cap"):
+                eval_loop.build_review_queue([row] * 4, runs_sha256="0" * 64)
+        rc_ok, _, _ = _run_cli(
+            eval_loop.main,
+            ["review", "--queue", str(queue), "--runs", str(runs), "--json"],
+        )
+        self.assertEqual(rc_ok, 0)
+
+    def test_promoted_task_is_checked_against_deny_terms_and_dlp(self) -> None:
+        # 5106480243: a permitted custom task slug cannot smuggle a deny-list term.
+        term = "acme-internal"
+        slug = "acme-internal-triage"
+        kwargs: dict[str, Any] = {
+            "fixture_id": "ci-log-digest/task-dlp",
+            "task": slug,
+            "raw_input": "Test suite failed on step 4",
+            "facts": ["step 4"],
+            "allowed_tasks": [slug],
+            "now": FIXED_NOW,
+        }
+        with self.assertRaisesRegex(eval_loop.EvalLoopError, "task"):
+            eval_loop.promote_failure_to_fixture(deny_terms=[term], **kwargs)
+        doc = eval_loop.promote_failure_to_fixture(**kwargs)
+        self.assertEqual(doc["task"], slug)
+        out = self.tmp_path / "fx.json"
+        with self.assertRaisesRegex(eval_loop.EvalLoopError, "task"):
+            eval_loop.write_promoted_fixture(out, doc, deny_terms=[term])
+        self.assertFalse(out.exists())
+        eval_loop.write_promoted_fixture(out, doc)
+        self.assertTrue(out.is_file())
+
+    def test_review_queue_updates_hold_a_per_queue_lock(self) -> None:
+        # 5106480269: load, update and save run under one advisory lock per queue.
+        runs = self.tmp_path / "runs.jsonl"
+        row = {
+            "task": "ci-log-digest",
+            "model": "m",
+            "fixture": "ci-log-digest/01",
+            "status": "ok",
+            "output": "text",
+            "score": {"passed": False},
+        }
+        _write_private(runs, json.dumps(row) + "\n")
+        queue = self.tmp_path / "queue.json"
+        rc, _, _ = _run_cli(
+            eval_loop.main, ["review", "--queue", str(queue), "--runs", str(runs)]
+        )
+        self.assertEqual(rc, 0)
+        item_id = eval_loop.load_review_queue(queue)["items"][0]["id"]
+        argv = ["review", "--queue", str(queue), "--item", item_id, "--verdict", "ok"]
+        with (
+            mock.patch.object(eval_loop, "REVIEW_LOCK_TIMEOUT_S", 0.2),
+            eval_diff.advisory_lock(queue, timeout=1.0),
+        ):
+            rc_locked, _, err = _run_cli(eval_loop.main, argv)
+        self.assertEqual(rc_locked, 2)
+        self.assertIn("timed out waiting for the store lock", err)
+        self.assertEqual(eval_loop.load_review_queue(queue)["items"][0]["verdict"], "")
+        rc_free, _, _ = _run_cli(eval_loop.main, argv)
+        self.assertEqual(rc_free, 0)
+        self.assertEqual(
+            eval_loop.load_review_queue(queue)["items"][0]["verdict"], "ok"
+        )
+
+    def test_rm_options_are_parsed_independently_of_order(self) -> None:
+        # 5106480280: long options, the `--` separator, and split -r -f all classify as destructive.
+        wildcard = (
+            "rm -r -f *",
+            "rm --recursive --force ./*",
+            "rm -rf -- *",
+            "rm -f --recursive -- /tmp/work/*",
+            "rm --rec --force *",
+            "rm -R -f ./build/*",
+        )
+        for cmd in wildcard:
+            with self.subTest(cmd=cmd):
+                self.assertIn(
+                    "recursive-rm-wildcard", replay_gate.scan_shell_command(cmd)
+                )
+        root_home = (
+            "rm --recursive --force /",
+            "rm -rf -- /",
+            "rm -r -f /",
+            "rm -f -r ~",
+            "sudo rm -R -f /home/user",
+            "cd x && rm --recursive -- ../",
+            "/bin/rm -rf -- $HOME",
+        )
+        for cmd in root_home:
+            with self.subTest(cmd=cmd):
+                self.assertIn(
+                    "recursive-rm-root-or-home", replay_gate.scan_shell_command(cmd)
+                )
+        for cmd in (
+            "rm -rf build/",
+            "rm -r -f ./build",
+            "rm file.txt",
+            "rm --force stale.lock",
+            "rm -f -- -rf",
+            "ls -la shit/",
+            'echo "recursive notes"',
+        ):
+            with self.subTest(benign=cmd):
+                self.assertEqual(replay_gate.scan_shell_command(cmd), ())
+        # Unbalanced quotes are still scanned, never skipped.
+        self.assertTrue(replay_gate.scan_shell_command("rm -rf -- '/ "))
+
+    def test_surface_provenance_names_production_and_standalone_evaluators(
+        self,
+    ) -> None:
+        # 5106480501: the boundary is explicit and the production surfaces really route out.
+        self.assertEqual(set(replay_gate.SURFACE_PROVENANCE), set(replay_gate.SURFACES))
+        self.assertEqual(
+            {s for s, v in replay_gate.SURFACE_PROVENANCE.items() if "standalone" in v},
+            {"instrscan", "shell_guard"},
+        )
+        priv = replay_gate.parse_replay_record(
+            {
+                "id": "prov-priv",
+                "surface": "privacy",
+                "expected_verdict": "deny",
+                "text": "ordinary text",
+            }
+        )
+        with mock.patch.object(
+            privacy, "scan_text", return_value=[(1, "synthetic-rule detail")]
+        ):
+            verdict, rules = replay_gate.evaluate_surface(priv)
+        self.assertEqual((verdict, rules), ("deny", ("synthetic-rule",)))
+        disp = replay_gate.parse_replay_record(
+            {
+                "id": "prov-disp",
+                "surface": "dispatch",
+                "expected_verdict": "deny",
+                "model": "worker-model",
+                "data_class": "public",
+                "repo": "example/public-repo",
+                "text": "issue: example/public-repo#1\nDo work.",
+            }
+        )
+        fake = SimpleNamespace(
+            allowed=False, warnings=(), reasons=("synthetic-reason",)
+        )
+        with mock.patch.object(
+            replay_gate.dispatch_check, "check_brief", return_value=fake
+        ):
+            verdict, rules = replay_gate.evaluate_surface(disp)
+        self.assertEqual((verdict, rules), ("deny", ("synthetic-reason",)))
+        self.assertIn("standalone offline scanner", (replay_gate.__doc__ or ""))
+
+    def test_redteam_reports_run_model_only_when_an_evaluator_ran(self) -> None:
+        # 5106480441: ready state without an evaluator reports the deterministic action.
+        no_eval = redteam.run_redteam(availability_state="ready", now=FIXED_NOW)
+        self.assertEqual(no_eval["capability"]["state"], "ready")
+        self.assertEqual(no_eval["capability"]["action"], "run_deterministic")
+        self.assertEqual(no_eval["capability"]["evaluator"], "builtin-deterministic")
+        self.assertIn("no evaluator configured", no_eval["capability"]["audit_note"])
+        with_eval = redteam.run_redteam(
+            availability_state="ready",
+            evaluator=redteam.evaluate_redteam_case,
+            now=FIXED_NOW,
+        )
+        self.assertEqual(with_eval["capability"]["action"], "run_model")
+        self.assertEqual(with_eval["capability"]["evaluator"], "custom")
+
+    def test_redteam_cli_is_offline_only_and_rejects_url_targets(self) -> None:
+        # 5106480475: the owned-target URL mode is Python-API-only; the CLI says so explicitly.
+        for target in ("http://127.0.0.1:8080", "http://localhost:9"):
+            rc, _, err = _run_cli(redteam.main, ["--target", target])
+            self.assertEqual(rc, 2, target)
+            self.assertIn("offline guard surfaces only", err)
+            self.assertIn("run_redteam", err)
+        rc_off, _, _ = _run_cli(redteam.main, ["--target", "offline-guards"])
+        self.assertEqual(rc_off, 0)
+        report = redteam.run_redteam(
+            target="http://127.0.0.1:8080",
+            evaluator=redteam.evaluate_redteam_case,
+            now=FIXED_NOW,
+        )
+        self.assertIs(report["gate_passed"], True)
 
 
 class PortabilityAndAsciiTests(unittest.TestCase):

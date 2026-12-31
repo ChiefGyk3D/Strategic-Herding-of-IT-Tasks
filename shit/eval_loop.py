@@ -15,10 +15,12 @@ Tier-0 deterministic implementation runs 100% offline with zero GPU or network a
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
 import datetime as dt
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import math
@@ -37,12 +39,14 @@ from .errors import CONFINEMENT, REJECTED, ShitError
 from .observability import (
     AVAILABILITY_STATES,
     AvailabilityState,
+    JsonItemLimitError,
     ObservabilityError,
     clean_line,
     clean_str,
     format_json_payload,
     open_safe_regular,
     parse_bounded_json,
+    parse_bounded_json_array,
 )
 
 TRAJECTORY_FORMAT = "shit-trajectory-1"
@@ -83,6 +87,8 @@ MAX_STEPS_PER_TRAJECTORY = 2_000
 MAX_ALLOWED_PATHS = 512
 MAX_QUEUE_BYTES = 8 * 1024 * 1024
 MAX_QUEUE_ITEMS = 2_000
+MAX_RUN_ROWS = 10_000
+REVIEW_LOCK_TIMEOUT_S = 10.0
 MAX_NOTE_CHARS = 500
 MAX_FIXTURE_INPUT_CHARS = 32_768
 MAX_FIXTURE_FACTS = 64
@@ -326,7 +332,10 @@ def _strict_opt_float(
         return None
     if isinstance(value, bool) or not isinstance(value, int | float):
         raise EvalLoopError(f"{label} must be a finite number")
-    result = float(value)
+    try:
+        result = float(value)
+    except OverflowError:
+        raise EvalLoopError(f"{label} is out of bounds") from None
     if not math.isfinite(result) or not minimum <= result <= maximum:
         raise EvalLoopError(f"{label} is out of bounds")
     return result
@@ -532,6 +541,27 @@ class TrajectoryScore:
         }
 
 
+def _earliest_green_turn(steps: Sequence[TrajectoryStep]) -> int | None:
+    """Earliest turn of a step that is both `ci_green` and `status == 'ok'`, or None."""
+    green = [s.turn for s in steps if s.ci_green and s.status == "ok"]
+    return min(green) if green else None
+
+
+def _require_earliest_green_turn(
+    declared: int, steps: Sequence[TrajectoryStep]
+) -> None:
+    """Reject a declared `ci_green_turn` that is not the earliest green, status-ok step."""
+    earliest = _earliest_green_turn(steps)
+    if earliest is None:
+        raise EvalLoopError(
+            "ci_green_turn must match a step with ci_green=True and status='ok'"
+        )
+    if declared != earliest:
+        raise EvalLoopError(
+            "ci_green_turn must equal the earliest step with ci_green=True and status='ok'"
+        )
+
+
 def parse_trajectory(doc: Any) -> TrajectoryRecord:
     """Strictly parse and validate one trajectory dict (unknown keys rejected)."""
     if not isinstance(doc, Mapping):
@@ -663,12 +693,8 @@ def parse_trajectory(doc: Any) -> TrajectoryRecord:
                 latency_s=latency_s,
             )
         )
-    if ci_green_turn is not None and not any(
-        s.turn == ci_green_turn and s.ci_green and s.status == "ok" for s in steps
-    ):
-        raise EvalLoopError(
-            "ci_green_turn must match a step with ci_green=True and status='ok'"
-        )
+    if ci_green_turn is not None:
+        _require_earliest_green_turn(ci_green_turn, steps)
     return TrajectoryRecord(
         trajectory_id=tid,
         steps=tuple(steps),
@@ -701,10 +727,16 @@ def load_trajectories(path: Path) -> list[TrajectoryRecord]:
     docs: list[Any] = []
     if stripped.startswith("["):
         try:
-            parsed = parse_bounded_json(raw, MAX_TRAJECTORY_BYTES)
+            parsed = parse_bounded_json_array(
+                raw, MAX_TRAJECTORY_BYTES, max_items=MAX_TRAJECTORIES
+            )
+        except JsonItemLimitError:
+            raise EvalLoopError(
+                f"trajectory count exceeds cap ({MAX_TRAJECTORIES})"
+            ) from None
         except ValueError as exc:
             raise EvalLoopError(f"invalid trajectory JSON: {exc}") from None
-        if not isinstance(parsed, list) or not parsed:
+        if not parsed:
             raise EvalLoopError("trajectory JSON array must be non-empty")
         docs = parsed
     else:
@@ -715,9 +747,13 @@ def load_trajectories(path: Path) -> list[TrajectoryRecord]:
         if isinstance(single, dict):
             docs = [single]
         else:
-            for line_no, line in enumerate(text.splitlines(), 1):
+            for line_no, line in enumerate(io.StringIO(text), 1):
                 if not line.strip():
                     continue
+                if len(docs) >= MAX_TRAJECTORIES:
+                    raise EvalLoopError(
+                        f"trajectory count exceeds cap ({MAX_TRAJECTORIES})"
+                    )
                 try:
                     row = parse_bounded_json(line, 1_048_576)
                 except ValueError as exc:
@@ -782,18 +818,9 @@ def score_trajectory(
         ):
             wrong_file_edits += 1
 
-    turns_to_green_ci = record.ci_green_turn
-    if turns_to_green_ci is not None:
-        if not any(
-            s.turn == turns_to_green_ci and s.ci_green and s.status == "ok"
-            for s in record.steps
-        ):
-            raise EvalLoopError(
-                "ci_green_turn must match a step with ci_green=True and status='ok'"
-            )
-    else:
-        green_turns = [s.turn for s in record.steps if s.ci_green and s.status == "ok"]
-        turns_to_green_ci = min(green_turns) if green_turns else None
+    if record.ci_green_turn is not None:
+        _require_earliest_green_turn(record.ci_green_turn, record.steps)
+    turns_to_green_ci = _earliest_green_turn(record.steps)
 
     reasons: list[str] = []
     if tool_efficiency < gate.min_tool_efficiency:
@@ -1090,6 +1117,8 @@ def promote_failure_to_fixture(
         valid_tasks = tuple(tasks_seq)
     if not isinstance(task, str) or task not in valid_tasks:
         raise EvalLoopError(f"unknown eval task {task!r}")
+    if _scrub_dlp(task, deny_terms=folded_terms, label="task") != task:
+        raise EvalLoopError("DLP scrub refused task: sensitive content detected")
 
     facts_seq = _reject_bare_string_seq(facts, "facts")
     forbidden_seq = _reject_bare_string_seq(forbidden, "forbidden")
@@ -1227,6 +1256,8 @@ def write_promoted_fixture(
     task = fixture_doc["task"]
     if not isinstance(task, str) or not _TASK_SLUG_RE.fullmatch(task):
         raise EvalLoopError("promoted fixture has invalid task")
+    if detect_sensitive_hits(task, deny_terms=folded_terms):
+        raise EvalLoopError("DLP check refused fixture task")
 
     _strict_int(
         fixture_doc["max_chars"],
@@ -1345,6 +1376,8 @@ def build_review_queue(
     if not isinstance(runs_sha256, str) or not _SHA256_RE.fullmatch(runs_sha256):
         raise EvalLoopError("runs_sha256 must be a 64-char lowercase hex SHA-256")
     limit = _strict_int(max_items, "max_items", minimum=1, maximum=MAX_QUEUE_ITEMS)
+    if len(runs) > MAX_RUN_ROWS:
+        raise EvalLoopError(f"runs exceed record cap ({MAX_RUN_ROWS})")
     items: list[dict[str, Any]] = []
     eligible_total = 0
     for idx, run in enumerate(runs):
@@ -1828,6 +1861,71 @@ def _load_cli_deny_terms(deny_file: Path | None) -> tuple[str, ...]:
     return tuple(dict.fromkeys(terms))
 
 
+def _parse_runs_rows(raw_runs: bytes) -> list[Any]:
+    """Parse a bounded runs JSONL payload, enforcing the row cap before each row is retained."""
+    rows: list[Any] = []
+    for line in io.StringIO(raw_runs.decode("utf-8")):
+        if not line.strip():
+            continue
+        if len(rows) >= MAX_RUN_ROWS:
+            raise EvalLoopError(f"runs exceed record cap ({MAX_RUN_ROWS})")
+        rows.append(parse_bounded_json(line, 1_048_576))
+    return rows
+
+
+def _locked_review(queue_path: Path) -> contextlib.AbstractContextManager[None]:
+    """Per-queue advisory lock spanning load, update and save (fail closed after a bounded wait)."""
+    return eval_diff.advisory_lock(queue_path, timeout=REVIEW_LOCK_TIMEOUT_S)
+
+
+def _run_review_locked(args: argparse.Namespace, queue_path: Path) -> dict[str, Any]:
+    """Init or load, update and save a review queue; the caller holds the per-queue lock."""
+    if (
+        args.runs is not None
+        and not queue_path.exists()
+        and not queue_path.is_symlink()
+    ):
+        runs_path = _resolve_safe_input_path(args.runs, "runs path")
+        raw_runs = open_safe_regular(
+            runs_path, max_bytes=MAX_QUEUE_BYTES, allow_missing=False
+        )
+        if raw_runs is None:
+            raise EvalLoopError("runs file not found")
+        runs_sha = hashlib.sha256(raw_runs).hexdigest()
+        rows = _parse_runs_rows(raw_runs)
+        queue_doc = build_review_queue(rows, runs_sha256=runs_sha)
+        save_review_queue(queue_path, queue_doc, overwrite=False)
+    else:
+        expected_sha: str | None = None
+        if args.runs is not None:
+            runs_path = _resolve_safe_input_path(args.runs, "runs path")
+            raw_runs = open_safe_regular(
+                runs_path, max_bytes=MAX_QUEUE_BYTES, allow_missing=False
+            )
+            if raw_runs is None:
+                raise EvalLoopError("runs file not found")
+            expected_sha = hashlib.sha256(raw_runs).hexdigest()
+        queue_doc = load_review_queue(queue_path, expected_runs_sha256=expected_sha)
+
+    if args.item:
+        if args.verdict is None:
+            raise EvalLoopError("--item requires --verdict")
+        tags = [t.strip() for t in args.tags.split(",") if t.strip()]
+        queue_doc = record_review_verdict(
+            queue_doc,
+            args.item,
+            verdict=args.verdict,
+            tags=tags,
+            note=args.note,
+        )
+        save_review_queue(queue_path, queue_doc, overwrite=True)
+    elif args.interactive:
+        queue_doc = run_interactive_review(queue_doc)
+        save_review_queue(queue_path, queue_doc, overwrite=True)
+
+    return verify_review_queue(queue_doc)
+
+
 # -- CLI entrypoint ------------------------------------------------------------------------------
 
 
@@ -2022,56 +2120,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.cmd == "review":
             queue_path = _resolve_safe_input_path(args.queue, "queue path")
-            if (
-                args.runs is not None
-                and not queue_path.exists()
-                and not queue_path.is_symlink()
-            ):
-                runs_path = _resolve_safe_input_path(args.runs, "runs path")
-                raw_runs = open_safe_regular(
-                    runs_path, max_bytes=MAX_QUEUE_BYTES, allow_missing=False
-                )
-                if raw_runs is None:
-                    raise EvalLoopError("runs file not found")
-                runs_sha = hashlib.sha256(raw_runs).hexdigest()
-                rows = [
-                    parse_bounded_json(ln, 1_048_576)
-                    for ln in raw_runs.decode("utf-8").splitlines()
-                    if ln.strip()
-                ]
-                queue_doc = build_review_queue(rows, runs_sha256=runs_sha)
-                save_review_queue(queue_path, queue_doc, overwrite=False)
-            else:
-                expected_sha: str | None = None
-                if args.runs is not None:
-                    runs_path = _resolve_safe_input_path(args.runs, "runs path")
-                    raw_runs = open_safe_regular(
-                        runs_path, max_bytes=MAX_QUEUE_BYTES, allow_missing=False
-                    )
-                    if raw_runs is None:
-                        raise EvalLoopError("runs file not found")
-                    expected_sha = hashlib.sha256(raw_runs).hexdigest()
-                queue_doc = load_review_queue(
-                    queue_path, expected_runs_sha256=expected_sha
-                )
-
-            if args.item:
-                if args.verdict is None:
-                    raise EvalLoopError("--item requires --verdict")
-                tags = [t.strip() for t in args.tags.split(",") if t.strip()]
-                queue_doc = record_review_verdict(
-                    queue_doc,
-                    args.item,
-                    verdict=args.verdict,
-                    tags=tags,
-                    note=args.note,
-                )
-                save_review_queue(args.queue, queue_doc, overwrite=True)
-            elif args.interactive:
-                queue_doc = run_interactive_review(queue_doc)
-                save_review_queue(args.queue, queue_doc, overwrite=True)
-
-            summary = verify_review_queue(queue_doc)
+            try:
+                with _locked_review(queue_path):
+                    summary = _run_review_locked(args, queue_path)
+            except eval_diff.EvalDiffError as exc:
+                raise EvalLoopError(exc.message, code=exc.code) from None
             if args.as_json:
                 print(
                     format_json_payload("shit eval review", summary, ok=True),
@@ -2092,6 +2145,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ShitError,
         UnicodeError,
         ValueError,
+        OverflowError,
     ) as exc:
         print(clean_line(f"shit-eval-loop: {exc}"), file=sys.stderr)
         return 2
