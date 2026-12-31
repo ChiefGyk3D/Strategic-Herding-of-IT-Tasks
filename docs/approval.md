@@ -7,6 +7,20 @@
 - `shit approval revoke-no-key` revokes an active acknowledgement without requiring a terminal.
 - `shit approval enable-key` is unavailable and writes nothing.
 
+## Unattended runs and prompt deadlines
+
+Set `non_interactive = true` in `[approval]` for unattended runs. The default is `false`. For a single run, `SHIT_NON_INTERACTIVE=1` disables the prompt before repository lookup. Neither setting can grant approval. The acknowledgement command also refuses immediately if either terminal or the prompt handler is missing. Status and revocation remain available.
+
+Interactive acknowledgement waits up to `[approval] prompt_timeout_seconds` seconds for the complete phrase (integer 1 to 300, default 60). An unavailable prompt, timeout or refused answer exits 2 without writing an acknowledgement. Standard error contains one JSON object with fixed fields and no request or answer text.
+
+```json
+{"decision": "deny", "reason": "non-interactive", "next_action": "retry-interactively"}
+```
+
+Other prompt reasons are `no-terminal`, `no-handler`, `timeout` and `refused`. A person can review the request and retry in an interactive session. The handoff never authorizes a retry. The [hook wrapper](failclosed.md) also denies `ask` because it has no prompt handler. At the execution boundary, `Gate.run` still requires the configured tier. Missing approval or acknowledgement raises `GateRefused` with the original reason and a `no-handler` handoff in `.handoff`.
+
+## Status and storage
+
 Status lines are `approval-tier: unset`, `approval-tier: no-key (acknowledged YYYY-MM-DD)`, or `approval-tier: no-key (expired YYYY-MM-DD)`. `shit check` also prints the status and fails verification for a damaged chain. A missing record is fine.
 
 Acknowledgements expire after `[approval] no_key_ack_days` days (default 90, range 1–365). Revocation takes effect immediately. See the [hardware-key gate design](design/hardware-key-gate.md).
@@ -49,7 +63,7 @@ The Python-only `allow_same_uid_for_tests=True` option warns about loss of isola
 
 ## Reason-based approval preflight
 
-The future reason-based approval command has a pre-prompt helper, `gate_preflight.require_ready`; it does not yet have a command or enforce approvals. Its caller must provide configuration containing `method`, `key_location`, and `lifetime_seconds` (30–3600), a terminal status, and a probe that checks the configured signing method and key or token location. The helper refuses before prompting when configuration, the probe, or the terminal is unusable. Its refusal explains setup, says a prompt without a terminal cannot approve, and reports the configured challenge lifetime. The future command must call it before requesting confirmation or a reason and handle refusal as a non-zero exit.
+The future reason-based approval command has a pre-prompt helper, `gate_preflight.require_ready`; it does not yet have a command or enforce approvals. Its caller must provide configuration containing `method`, `key_location`, and `lifetime_seconds` (30–3600), a terminal status, a callable prompt `handler`, and a probe that checks the configured signing method and key or token location. With `non_interactive = true`, no terminal or no callable handler, it raises `PreflightError` with the denial in `.handoff` before probing. The helper refuses before prompting when configuration, the probe, or the terminal is unusable. Its refusal explains setup, says a prompt without a terminal cannot approve, and reports the configured challenge lifetime. The future command must call it before requesting confirmation or a reason and handle refusal as a non-zero exit.
 
 ## Enrolled keys and the prompt helper (tools, not the package)
 

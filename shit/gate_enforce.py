@@ -17,7 +17,7 @@ import stat
 import time
 from dataclasses import dataclass
 
-from . import gate_paths, gate_policy, gate_verify
+from . import gate_paths, gate_policy, gate_preflight, gate_verify
 from .gate_policy import FrozenMap
 from .log import GENESIS
 
@@ -37,6 +37,12 @@ class GateRefused(Exception):
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
+        # This boundary accepts existing approvals only. It has no prompt handler.
+        self.handoff = (
+            gate_preflight.handoff("no-handler")
+            if reason in ("approval-required", "no-key-not-acknowledged")
+            else None
+        )
 
 
 class ExecutedUnrecorded(GateError):
