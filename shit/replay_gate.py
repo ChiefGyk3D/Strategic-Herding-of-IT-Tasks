@@ -36,7 +36,7 @@ import re
 import shlex
 import sys
 import unicodedata
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -411,42 +411,12 @@ def scan_instructions(text: str) -> tuple[str, ...]:
 # -- Portable offline destructive shell guard (Tier-0) -------------------------------------------
 
 _SHELL_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    # Legacy raw-string rm patterns stay as an additional source so the token parser below can only
-    # widen detection (for example inside `bash -c '...'` payloads), never narrow it.
-    (
-        "recursive-rm-wildcard",
-        re.compile(
-            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]+\s+)*"
-            r"(?:-[A-Za-z]*[rR][A-Za-z]*\s+)"
-            r"(?:--no-preserve-root\s+)?[^\s;&|]*\*"
-        ),
-    ),
-    (
-        "recursive-rm-root-or-home",
-        re.compile(
-            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[a-qs-zA-QS-Z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
-            r"(?:-[A-Za-z]+\s+)*(?:--no-preserve-root\s+)?"
-            r"(?:/(?:\s|$|[;&|])|~(?:/|\s|$|[;&|])|\$\{?HOME\}?(?:/|\s|$|[;&|])|"
-            r"/home/[A-Za-z0-9._-]+(?:/?)(?:\s|$|[;&|])|\.\.(?:/|\s|$|[;&|]))"
-        ),
-    ),
-    (
-        "find-delete",
-        re.compile(r"(?i)(?:^|[;&|(\s])find\s+[^\n;&|]{1,200}\s+-delete\b"),
-    ),
-    (
-        "find-exec-rm",
-        re.compile(r"(?i)(?:^|[;&|(\s])find\s+[^\n;&|]{1,200}\s+-exec\s+rm\b"),
-    ),
+    # Only linear patterns live here. `rm`, `find`, `dd`, and `mkfs` are matched on shell words by
+    # `_scan_shell_words`: overlapping option groups make backtracking regexes quadratic or
+    # exponential on long flags and long runs of whitespace.
     (
         "inline-rmtree",
         re.compile(r"(?i)\b(?:shutil\.rmtree|fs\.rmSync|FileUtils\.rm_rf|rmtree\s*\()"),
-    ),
-    (
-        "raw-disk-wipe",
-        re.compile(
-            r"(?i)(?:^|[;&|(\s])(?:mkfs(?:\.[a-z0-9]+)?\s+|dd\s+[^\n;&|]{0,120}\bof=/dev/)"
-        ),
     ),
 )
 
@@ -456,6 +426,10 @@ _SHELL_NEST_DEPTH = 3
 # Hard cap on the whole command; longer input fails closed instead of being skipped or half-scanned.
 _SHELL_MAX_COMMAND_CHARS = 262_144
 _HOME_DIR_RE = re.compile(r"/home/[A-Za-z0-9._-]+/?")
+_FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir"})
+_MKFS_RE = re.compile(r"mkfs(?:\.[a-z0-9]+)?")
+_DD_OUTPUT_RE = re.compile(r"\bof=/dev/", re.IGNORECASE)
+_RM_WORD_RE = re.compile(r"rm\b", re.IGNORECASE)
 
 
 def _tokenize_shell(command: str) -> list[str]:
@@ -475,38 +449,36 @@ def _is_shell_break(word: str) -> bool:
     return bool(word) and set(word) <= _SHELL_BREAK_CHARS
 
 
-def _rm_invocations(words: Sequence[str]) -> Iterator[list[str]]:
-    """Yield the argument list of every `rm` word (any path prefix) up to the next shell operator."""
-    idx = 0
-    while idx < len(words):
-        head = words[idx]
-        idx += 1
-        if head.rsplit("/", 1)[-1].lower() != "rm":
-            continue
-        args: list[str] = []
-        while idx < len(words) and not _is_shell_break(words[idx]):
-            args.append(words[idx])
-            idx += 1
-        yield args
+def _basename(word: str) -> str:
+    return word.rsplit("/", 1)[-1].lower()
 
 
-def _rm_recursive_targets(args: Sequence[str]) -> tuple[bool, list[str]]:
-    """Parse `rm` arguments independent of option order: (recursive, operands)."""
-    recursive = False
-    operands: list[str] = []
-    options_done = False
-    for arg in args:
-        if options_done or not arg.startswith("-") or arg == "-":
-            operands.append(arg)
-        elif arg == "--":
-            options_done = True
-        elif arg.startswith("--"):
-            name = arg[2:].split("=", 1)[0].lower()
-            if name and "recursive".startswith(name):
-                recursive = True
-        elif any(ch in "rR" for ch in arg[1:]):
-            recursive = True
-    return recursive, operands
+def _segments(words: Sequence[str]) -> Iterator[list[str]]:
+    """Split shell words into command segments at operators (`;`, `&&`, `|`, parentheses, redirects)."""
+    segment: list[str] = []
+    for word in words:
+        if _is_shell_break(word):
+            if segment:
+                yield segment
+                segment = []
+        else:
+            segment.append(word)
+    if segment:
+        yield segment
+
+
+def _prefix_counts(flags: Iterable[bool]) -> list[int]:
+    counts = [0]
+    for flag in flags:
+        counts.append(counts[-1] + (1 if flag else 0))
+    return counts
+
+
+def _is_recursive_option(word: str) -> bool:
+    if word.startswith("--"):
+        name = word[2:].split("=", 1)[0].lower()
+        return bool(name) and "recursive".startswith(name)
+    return any(ch in "rR" for ch in word[1:])
 
 
 def _is_root_or_home_operand(operand: str, norm_home: str) -> bool:
@@ -525,25 +497,82 @@ def _is_root_or_home_operand(operand: str, norm_home: str) -> bool:
     return bool(norm_home) and operand.rstrip("/") == norm_home
 
 
-def _scan_rm_words(command: str, norm_home: str, depth: int, hits: set[str]) -> None:
-    """Token-based rm scan; payloads quoted into one word (`bash -c '...'`) are re-scanned."""
-    words = _tokenize_shell(command)
-    for args in _rm_invocations(words):
-        recursive, operands = _rm_recursive_targets(args)
-        if not recursive:
+def _scan_rm_segment(segment: Sequence[str], norm_home: str, hits: set[str]) -> None:
+    """Linear-time `rm` scan of one segment: option order is irrelevant, `--` ends the options."""
+    heads = [i for i, word in enumerate(segment) if _basename(word) == "rm"]
+    if not heads:
+        return
+    size = len(segment)
+    option_like = [w.startswith("-") and w not in ("-", "--") for w in segment]
+    first_sep = [size] * (size + 1)
+    for idx in range(size - 1, -1, -1):
+        first_sep[idx] = idx if segment[idx] == "--" else first_sep[idx + 1]
+    recursive_opt = _prefix_counts(
+        opt and _is_recursive_option(w) for w, opt in zip(segment, option_like)
+    )
+    wild = ["*" in w for w in segment]
+    root = [_is_root_or_home_operand(w, norm_home) for w in segment]
+    wild_operand = _prefix_counts(w and not o for w, o in zip(wild, option_like))
+    root_operand = _prefix_counts(r and not o for r, o in zip(root, option_like))
+    wild_all = _prefix_counts(wild)
+    root_all = _prefix_counts(root)
+    for head in heads:
+        lo = head + 1
+        sep = first_sep[lo]
+        if recursive_opt[sep] - recursive_opt[lo] <= 0:
             continue
-        for operand in operands:
-            if "*" in operand:
-                hits.add("recursive-rm-wildcard")
-            if _is_root_or_home_operand(operand, norm_home):
-                hits.add("recursive-rm-root-or-home")
+        if wild_operand[sep] - wild_operand[lo] > 0 or (
+            sep < size and wild_all[size] - wild_all[sep + 1] > 0
+        ):
+            hits.add("recursive-rm-wildcard")
+        if root_operand[sep] - root_operand[lo] > 0 or (
+            sep < size and root_all[size] - root_all[sep + 1] > 0
+        ):
+            hits.add("recursive-rm-root-or-home")
+
+
+def _scan_find_segment(segment: Sequence[str], hits: set[str]) -> None:
+    """`find ... -delete` and `find ... -exec rm`; the first `find` word sees every later argument."""
+    for idx, word in enumerate(segment):
+        if _basename(word) != "find":
+            continue
+        args = segment[idx + 1 :]
+        lowered = [a.lower() for a in args]
+        if "-delete" in lowered:
+            hits.add("find-delete")
+        for pos in range(len(args) - 1):
+            if lowered[pos] in _FIND_EXEC_FLAGS and (
+                _basename(args[pos + 1]) == "rm" or _RM_WORD_RE.match(args[pos + 1])
+            ):
+                hits.add("find-exec-rm")
+        return
+
+
+def _scan_disk_wipe_segment(segment: Sequence[str], hits: set[str]) -> None:
+    """`mkfs[.fs]` on any word, or `dd ... of=/dev/...` (the first `dd` word sees every later argument)."""
+    if any(_MKFS_RE.fullmatch(_basename(w)) for w in segment):
+        hits.add("raw-disk-wipe")
+    for idx, word in enumerate(segment):
+        if _basename(word) == "dd":
+            if any(_DD_OUTPUT_RE.search(a) for a in segment[idx + 1 :]):
+                hits.add("raw-disk-wipe")
+            return
+
+
+def _scan_shell_words(command: str, norm_home: str, depth: int, hits: set[str]) -> None:
+    """Word-based scan; payloads quoted into one word (`bash -c '...'`) are re-scanned."""
+    words = _tokenize_shell(command)
+    for segment in _segments(words):
+        _scan_rm_segment(segment, norm_home, hits)
+        _scan_find_segment(segment, hits)
+        _scan_disk_wipe_segment(segment, hits)
     if depth >= _SHELL_NEST_DEPTH:
         return
     for word in words:
         if _is_shell_break(word):
             continue
         if any(ch.isspace() or ch in _SHELL_BREAK_CHARS for ch in word):
-            _scan_rm_words(word, norm_home, depth + 1, hits)
+            _scan_shell_words(word, norm_home, depth + 1, hits)
 
 
 def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, ...]:
@@ -551,8 +580,9 @@ def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, .
 
     `rm` options are parsed independently of their order, so `-rf`, `-r -f`, `--recursive --force`,
     and a `--` separator all classify the same way. Commands nested in a quoted word (for example
-    `bash -c 'echo ok; rm -rf /'`) are tokenized again up to `_SHELL_NEST_DEPTH` levels, and the
-    raw-string patterns still run on the whole command, so this is a superset of the plain regex scan.
+    `bash -c 'echo ok; rm -rf /'`) are tokenized again up to `_SHELL_NEST_DEPTH` levels, and
+    unbalanced quotes fall back to a quote-stripping split, so nothing is skipped. `rm` detection is
+    purely token based (no backtracking regex), so run time is linear in the command length.
     A command over `_SHELL_MAX_COMMAND_CHARS` returns the single hit `oversized-command` (fail closed).
     """
     hits: set[str] = set()
@@ -562,14 +592,7 @@ def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, .
     for name, pattern in _SHELL_GUARD_PATTERNS:
         if pattern.search(command):
             hits.add(name)
-    norm_home = home.rstrip("/")
-    if norm_home and re.search(
-        rf"(?i)(?:^|[;&|(\s])rm\s+(?:-[a-qs-zA-QS-Z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
-        rf"(?:-[A-Za-z]+\s+)*{re.escape(norm_home)}(?:/?)(?:\s|$|[;&|])",
-        command,
-    ):
-        hits.add("recursive-rm-root-or-home")
-    _scan_rm_words(command, norm_home, 0, hits)
+    _scan_shell_words(command, home.rstrip("/"), 0, hits)
     return tuple(sorted(hits))
 
 

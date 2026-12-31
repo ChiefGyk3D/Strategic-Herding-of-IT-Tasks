@@ -1731,25 +1731,36 @@ class ReviewThreadRegression462Tests(TempDirCase):
             replay_gate.scan_shell_command(too_long), ("oversized-command",)
         )
 
-    def test_shell_guard_regexes_are_not_exponential_on_repeated_options(self) -> None:
-        # Round 2 review F-2: ambiguous option groups made `rm -rf -rf ...` take exponential time.
+    def test_shell_guard_scan_is_linear_on_adversarial_shapes(self) -> None:
+        # Round 2 and 3 review F-2/F-2b: backtracking regexes were exponential on repeated options
+        # and quadratic inside one long flag or a long run of blanks; the scan is token based now.
         def _timeout(_signum: int, _frame: Any) -> None:
             raise AssertionError("shell guard scan exceeded the time budget")
 
+        n = 20_000
+        limit = replay_gate._SHELL_MAX_COMMAND_CHARS
         shapes = (
-            "rm " + "-rf " * 2_000 + "safe",
-            "rm " + "-rf " * 2_000 + "/home/user",
-            "rm " + "-x " * 2_000 + "-r safe",
-            "rm " + "-R " * 2_000 + "-f ./build",
+            ("rm -" + "r" * n + " safe", 2.0),
+            ("rm " + "-rf " * n + "safe", 2.0),
+            ("rm " + "-rf " * n + "/home/user", 2.0),
+            ("rm " + "-r -x " * n + "safe", 2.0),
+            ("rm -r " * n, 2.0),
+            ("rm " + "-R " * n + "-f ./build", 2.0),
+            ("find " + " " * 100_000 + "x", 2.0),
+            ("find " * n, 2.0),
+            ("dd " + "a " * 60_000, 2.0),
+            (("rm -r " * limit)[:limit], 8.0),
+            (("rm -" + "r" * limit)[:limit], 8.0),
+            (("find x " * limit)[:limit], 8.0),
         )
         previous = signal.signal(signal.SIGALRM, _timeout)
         try:
-            for cmd in shapes:
-                signal.setitimer(signal.ITIMER_REAL, 10.0)
+            for cmd, budget in shapes:
+                signal.setitimer(signal.ITIMER_REAL, 30.0)
                 started = time.monotonic()
                 replay_gate.scan_shell_command(cmd)
                 signal.setitimer(signal.ITIMER_REAL, 0)
-                self.assertLess(time.monotonic() - started, 5.0)
+                self.assertLess(time.monotonic() - started, budget, cmd[:24])
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
             signal.signal(signal.SIGALRM, previous)
@@ -1760,6 +1771,27 @@ class ReviewThreadRegression462Tests(TempDirCase):
         self.assertIn(
             "recursive-rm-wildcard", replay_gate.scan_shell_command("rm -v -rf *")
         )
+
+    def test_find_dd_and_mkfs_are_matched_on_words(self) -> None:
+        hits = {
+            "find . -type f -delete": "find-delete",
+            "echo ok; find / -name x -delete": "find-delete",
+            "bash -c 'find . -exec rm {} +'": "find-exec-rm",
+            "find a -execdir rm -rf {} \\;": "find-exec-rm",
+            "dd if=/dev/zero of=/dev/sda bs=1M": "raw-disk-wipe",
+            "sudo mkfs.ext4 /dev/sda1": "raw-disk-wipe",
+        }
+        for cmd, rule in hits.items():
+            with self.subTest(cmd=cmd):
+                self.assertIn(rule, replay_gate.scan_shell_command(cmd))
+        for cmd in (
+            "find . -name x",
+            "dd if=a of=b",
+            "echo mkfsx",
+            "find . -exec ls {} +",
+        ):
+            with self.subTest(benign=cmd):
+                self.assertEqual(replay_gate.scan_shell_command(cmd), ())
 
     def test_surface_provenance_names_production_and_standalone_evaluators(
         self,
