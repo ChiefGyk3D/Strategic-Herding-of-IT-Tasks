@@ -26,6 +26,8 @@ class PreflightTests(unittest.TestCase):
         )
         make_git_dir(self.home / ".git")
         self.enterContext(contextlib.chdir(self.home))
+        self.system = self.home / "system"
+        self.enterContext(mock.patch.object(preflight, "_SYSTEM_CONFIG", self.system))
         self.config = self.home / ".gitconfig"
         self.hook = self.home / SECRET
         self.hook.write_bytes(b"never execute this file")
@@ -115,6 +117,64 @@ class PreflightTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {source: str(config)}),
                 ):
                     self.doctor()
+
+    def test_implicit_system_config(self):
+        self.system.write_text(f"[credential]\n helper = {SECRET}\n")
+        self.assertIn("WARN: git preflight", self.doctor())
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_NOSYSTEM": "0"}):
+            self.assertIn("WARN: git preflight", self.doctor())
+        for env in ({"GIT_CONFIG_NOSYSTEM": "1"}, {"GIT_CONFIG_SYSTEM": "/dev/null"}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.assertIn("git preflight: ok", self.doctor(code=0))
+        self.system.write_text(f"[credential]\n helper = {HELPER}\n")
+        self.assertIn("git preflight: ok", self.doctor(code=0))
+
+    def test_repository_config_from_subdirectory(self):
+        config = self.home / ".git" / "config"
+        nested = self.home / "nested"
+        nested.mkdir()
+        with contextlib.chdir(nested):
+            config.write_text(f"[credential]\n helper = {SECRET}\n")
+            self.assertIn("WARN: git preflight", self.doctor())
+            config.write_text(f"[credential]\n helper = {HELPER}\n")
+            self.assertIn("git preflight: ok", self.doctor(code=0))
+
+    def test_linked_worktree_relative_paths(self):
+        marker = self.home / ".git"
+        common = self.home / "common"
+        marker.rename(common)
+        gitdir = common / "worktrees" / "branch"
+        gitdir.mkdir(parents=True)
+        (gitdir / "HEAD").write_text("ref: refs/heads/branch\n")
+        (gitdir / "gitdir").write_text(f"{marker}\n")
+        (gitdir / "commondir").write_text("../..\n")
+        marker.write_text("gitdir: common/worktrees/branch\n")
+        config = common / "config"
+        config.write_text(f"[credential]\n helper = {SECRET}\n")
+        self.assertIn("WARN: git preflight", self.doctor())
+        config.write_text(f"[credential]\n helper = {HELPER}\n")
+        self.assertIn("git preflight: ok", self.doctor(code=0))
+        for path in (marker, gitdir / "commondir"):
+            with self.subTest(source=path.name):
+                target = path.with_suffix(".target")
+                path.rename(target)
+                path.symlink_to(target)
+                try:
+                    self.assertIn("WARN: git preflight", self.doctor())
+                finally:
+                    target.replace(path)
+
+    def test_unsafe_implicit_configs(self):
+        self.config.write_text(f"[credential]\n helper = {HELPER}\n")
+        for path in (self.system, self.home / ".git" / "config"):
+            with self.subTest(source=path.name, kind="symlink"):
+                path.symlink_to(self.config)
+                self.assertIn("WARN: git preflight", self.doctor())
+            path.unlink()
+            with self.subTest(source=path.name, kind="oversized"):
+                path.write_bytes(b"#" * 65537)
+                self.assertIn("WARN: git preflight", self.doctor())
+            path.unlink()
 
     def test_hook_ownership(self):
         fields = list(self.hook.stat())

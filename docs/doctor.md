@@ -19,7 +19,14 @@ Ordinary `shit doctor` checks each absolute path supplied with repeatable `--hoo
 
 The check covers up to 128 paths. It walks directories without following symlinks. Only root and the effective user may own components. World writes are refused. Group writes require a verified Linux single-member user private group. The final file must be regular, free of set-user-ID and set-group-ID bits, and executable by its owner for user-owned files or by others for root-owned files checked by a non-root user. This is a mode check. Mount restrictions and script interpreters are outside its scope.
 
-The Git check reads the user's `~/.gitconfig` and XDG Git config unless `GIT_CONFIG_GLOBAL` replaces them. Explicit `GIT_CONFIG_SYSTEM` and `GIT_CONFIG` files are checked too. The `/dev/null` character device disables a file source. The check is scoped to these sources and the environment. It does not enumerate repository or implicit system settings. Each file is limited to 64 KiB. Doctor compares every nonempty `credential.helper`, including host-specific entries, with the [clone guard](clone-guard.md) defaults or the exact `[clone_guard].allowed_credential_helpers` list in `--clone-guard-config FILE`. An empty helper resets the list and cannot hide a previous finding.
+Doctor checks Git configuration at these locations.
+
+- The system file defaults to `/etc/gitconfig`. Setting `GIT_CONFIG_NOSYSTEM=1` skips the system file even when `GIT_CONFIG_SYSTEM` overrides its path.
+- Doctor checks `~/.gitconfig` and the XDG Git config unless `GIT_CONFIG_GLOBAL` replaces both.
+- Doctor checks the repository's `.git/config` even when run from a subdirectory. In a linked worktree, it uses `commondir` to locate the shared repository config. Doctor does not support `GIT_DIR` or `GIT_COMMON_DIR`. If either is set, it warns and exits with code 8.
+- Doctor also checks any file named by `GIT_CONFIG`.
+
+The `/dev/null` character device disables a file source. Each file is limited to 64 KiB. Doctor compares every nonempty `credential.helper`, including host-specific entries, with the [clone guard](clone-guard.md) defaults or the exact `[clone_guard].allowed_credential_helpers` list in `--clone-guard-config FILE`. An empty helper resets the list and cannot hide a previous finding.
 
 Doctor reads up to 128 numbered `GIT_CONFIG_COUNT` settings. Includes such as `include.path` and `includeIf.*.path`, any `GIT_CONFIG_PARAMETERS`, malformed numbered settings, unsupported syntax such as continued lines, and unreadable explicit files produce a warning and exit 8. Includes are never followed. These checks use fixed messages and omit paths, arguments, values, and exception text. Run the separate synthetic check below to exercise the client protocols.
 

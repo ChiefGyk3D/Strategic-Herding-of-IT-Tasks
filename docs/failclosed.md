@@ -134,8 +134,13 @@ Per-client keys under `[clients.<name>]`:
 
 ## Denial categories
 
-A failed launch with the example policy can produce
-`shit fail-closed: denied: hook-missing hook=my-guard`. The name appears
+With the example policy, a failed launch can produce this diagnostic.
+
+```text
+shit fail-closed: denied: hook-missing hook=my-guard
+```
+
+The hook name appears
 only when the invoked command matches the configured `guard` exactly and
 the executable basename is in `diagnostic_hooks`. If the command starts an
 interpreter, the executable is the interpreter. Arguments stay private.

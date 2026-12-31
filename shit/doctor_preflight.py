@@ -10,6 +10,7 @@ from .errors import PRECONDITION, ShitError
 from .highwater import _private_group
 
 _LIMIT = 65536
+_SYSTEM_CONFIG = Path("/etc/gitconfig")
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -140,6 +141,60 @@ def _check_environment(allowed):
         _check_setting(key, value, allowed)
 
 
+def _optional_file(path, limit=_LIMIT):
+    try:
+        return dlp_policy._open_regular_bounded(path, limit)
+    except ShitError as exc:
+        if exc.code != PRECONDITION:
+            raise
+        return None
+
+
+def _directory_pointer(base, data, prefix=""):
+    target = data.decode("utf-8").removesuffix("\n").removesuffix("\r")
+    if not target.startswith(prefix) or "\n" in target or "\r" in target:
+        raise ValueError
+    target = target.removeprefix(prefix)
+    if not target:
+        raise ValueError
+    path = base / target
+    if path.anchor != "/" or len(path.parts) > 128:
+        raise ValueError
+    # Walk before normalizing. A symlink followed by ".." must still fail.
+    fd = os.open("/", _DIR)
+    try:
+        for part in path.parts[1:]:
+            previous = fd
+            fd = os.open(part, _DIR, dir_fd=previous)
+            os.close(previous)
+    finally:
+        os.close(fd)
+    return Path(os.path.normpath(path))
+
+
+def _check_repository(allowed):
+    if "GIT_DIR" in os.environ or "GIT_COMMON_DIR" in os.environ:
+        raise ValueError
+    cwd = Path.cwd()
+    for root in (cwd, *cwd.parents):
+        marker = root / ".git"
+        try:
+            mode = marker.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(mode):
+            data = dlp_policy._open_regular_bounded(marker, 4096)
+            admin = _directory_pointer(root, data, "gitdir: ")
+        elif stat.S_ISDIR(mode):
+            admin = marker
+        else:
+            raise ValueError
+        pointer = _optional_file(admin / "commondir", 4096)
+        common = admin if pointer is None else _directory_pointer(admin, pointer)
+        _check_file(_optional_file(common / "config") or b"", allowed)
+        return
+
+
 def git(policy):
     try:
         cfg = (
@@ -151,12 +206,19 @@ def git(policy):
         )
         allowed = cfg.allowed_credential_helpers
         _check_environment(allowed)
-        explicit = [
-            os.environ[k]
-            for k in ("GIT_CONFIG", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL")
-            if k in os.environ
-        ]
-        for name in explicit:
+        explicit = ["GIT_CONFIG", "GIT_CONFIG_GLOBAL"]
+        nosystem = os.environ.get("GIT_CONFIG_NOSYSTEM", "0").lower()
+        if nosystem in ("", "0", "false", "no", "off"):
+            if "GIT_CONFIG_SYSTEM" in os.environ:
+                explicit.append("GIT_CONFIG_SYSTEM")
+            else:
+                _check_file(_optional_file(_SYSTEM_CONFIG) or b"", allowed)
+        elif nosystem not in ("1", "true", "yes", "on"):
+            raise ValueError
+        for key in explicit:
+            if key not in os.environ:
+                continue
+            name = os.environ[key]
             if name == "/dev/null" and stat.S_ISCHR(os.lstat(name).st_mode):
                 continue
             _check_file(dlp_policy._open_regular_bounded(name, _LIMIT), allowed)
@@ -164,13 +226,8 @@ def git(policy):
             home = Path.home()
             xdg = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
             for path in (home / ".gitconfig", xdg / "git" / "config"):
-                try:
-                    data = dlp_policy._open_regular_bounded(path, _LIMIT)
-                except ShitError as exc:
-                    if exc.code == PRECONDITION:
-                        continue
-                    raise
-                _check_file(data, allowed)
+                _check_file(_optional_file(path) or b"", allowed)
+        _check_repository(allowed)
         return True, "git preflight: ok"
     except Exception:  # noqa: BLE001 - suppress all untrusted exception text
         return (
