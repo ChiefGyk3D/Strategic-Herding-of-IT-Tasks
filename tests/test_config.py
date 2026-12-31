@@ -792,5 +792,70 @@ class ConfigTemplateTests(unittest.TestCase):
         self.assertNotRegex(text, r"Not imported: `config\.toml`")
 
 
+class ConfigBudgetsTests(unittest.TestCase):
+    def test_valid_budgets_section_parses_and_roundtrips(self):
+        from shit import budgets
+
+        section = """
+[budgets]
+max_turns = 25
+max_tool_calls = 120
+max_wall_minutes = 30
+max_cost_per_task = 2.5
+max_tokens = 50000
+max_subagents = 4
+max_retries = 3
+soft_warn_pct = 80
+"""
+        parsed = config.parse(GOOD + section)["budgets"]
+        self.assertEqual(parsed["max_turns"], 25)
+        self.assertEqual(parsed["max_tool_calls"], 120)
+        self.assertEqual(parsed["max_wall_minutes"], 30)
+        self.assertEqual(parsed["max_wall_seconds"], 1800)
+        self.assertEqual(parsed["max_cost_per_task"], 2.5)
+        self.assertEqual(parsed["max_cost_microunits"], 2_500_000)
+        self.assertEqual(parsed["max_tokens"], 50000)
+        self.assertEqual(parsed["max_subagents"], 4)
+        self.assertEqual(parsed["max_retries"], 3)
+        self.assertEqual(parsed["soft_warn_pct"], 80)
+        self.assertEqual(parsed["hard_pause_pct"], 100)
+        limits = budgets.limits_from_config(parsed)
+        self.assertEqual(limits.max_wall_seconds, 1800)
+        self.assertEqual(limits.max_cost_microunits, 2_500_000)
+
+    def test_budgets_default_soft_warn_pct_is_75_and_optional_when_absent(self):
+        self.assertNotIn("budgets", config.parse(GOOD))
+        parsed = config.parse(GOOD + "\n[budgets]\nmax_turns = 10\n")["budgets"]
+        self.assertEqual(parsed["soft_warn_pct"], 75)
+        self.assertEqual(parsed["hard_pause_pct"], 100)
+        self.assertIsNone(parsed["max_cost_per_task"])
+
+    def test_budgets_rejects_booleans_unknown_keys_empty_and_conflicts(self):
+        bad_sections = [
+            "[budgets]\n",
+            "[budgets]\nsoft_warn_pct = 75\n",
+            "[budgets]\nmax_turns = true\n",
+            "[budgets]\nmax_tool_calls = false\n",
+            "[budgets]\nmax_wall_minutes = true\n",
+            "[budgets]\nmax_cost_per_task = true\n",
+            "[budgets]\nmax_turns = 10\nsoft_warn_pct = true\n",
+            "[budgets]\nmax_turns = 0\n",
+            "[budgets]\nmax_turns = -1\n",
+            "[budgets]\nmax_turns = 1.5\n",
+            "[budgets]\nmax_cost_per_task = 0\n",
+            "[budgets]\nmax_cost_per_task = -2.0\n",
+            "[budgets]\nmax_cost_per_task = nan\n",
+            "[budgets]\nmax_cost_per_task = inf\n",
+            "[budgets]\nmax_turns = 5\nsoft_warn_pct = 0\n",
+            "[budgets]\nmax_turns = 5\nsoft_warn_pct = 100\n",
+            "[budgets]\nmax_wall_minutes = 5\nmax_wall_seconds = 300\n",
+            "[budgets]\nmax_cost_per_task = 1.0\nmax_cost_microunits = 1000000\n",
+            "[budgets]\nmax_turns = 5\nunknown_field = 1\n",
+        ]
+        for section in bad_sections:
+            with self.subTest(section=section):
+                self.assertEqual(code_of(config.parse, GOOD + "\n" + section), 3)
+
+
 if __name__ == "__main__":
     unittest.main()
