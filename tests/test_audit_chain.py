@@ -85,6 +85,24 @@ class AuditChain(unittest.TestCase):
             self.assert_corrupt(before)
             self.assertEqual(self.command("export")[:2], (2, ""))
 
+    def test_sealed_segments_across_batches(self):
+        with (
+            mock.patch.object(chain, "_SEGMENT_BATCH", 2),
+            mock.patch.object(chain, "MAX_LEDGER_BYTES", 350),
+            mock.patch.object(chain.os, "listdir", side_effect=AssertionError),
+        ):
+            rows = [
+                chain.append(self.ledger, "review", "worker", rotate=True)
+                for _ in range(6)
+            ]
+            self.assertEqual(chain.export_since(self.ledger), rows)
+            extra = Path(str(self.ledger) + ".sealed.z")
+            extra.touch(mode=0o600)
+            with self.assertRaisesRegex(chain.AuditChainError, "invalid sealed"):
+                chain.verify(self.ledger)
+            with self.assertRaisesRegex(chain.AuditChainError, "invalid sealed"):
+                self.append(7)
+
     def test_export_byte_budget(self):
         first = self.append(1)
         size = self.ledger.stat().st_size

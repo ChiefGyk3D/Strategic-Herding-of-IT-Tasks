@@ -86,5 +86,5 @@
 - [Podman worker threat model](podman-threat-model.md)
 - [Podman Stage 2 architecture](podman-stage2-architecture.md)
 - [Pre-clone guard](clone-guard.md)
-- [Approval tier record](approval.md)
+- [Approval tier record and task-scoped leases](approval.md)
 - [Key approval UX](key-approval-ux.md)
