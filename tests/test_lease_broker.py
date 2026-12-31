@@ -7,7 +7,9 @@ import socket
 import struct
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest import mock
 
 import _bootstrap  # noqa: F401
@@ -37,9 +39,9 @@ GRANT = [
 LEASE = "a" * 32
 
 
-def endpoint(uid):
+def endpoint(uid, pid=1):
     conn = mock.MagicMock()
-    conn.getsockopt.return_value = struct.pack("iII", 1, uid, 1)
+    conn.getsockopt.return_value = struct.pack("iII", pid, uid, 1)
     return conn
 
 
@@ -110,7 +112,6 @@ class BrokerTests(unittest.TestCase):
                 conn.recv.side_effect = io.BytesIO(conn.sendall.call_args.args[0]).read
                 self.assertEqual(broker._receive(conn, 1), expected)
             run.assert_called_once_with(self.store, POLICY, CALLER, **fields)
-
     def test_cli_frames_and_exact_charge(self):
         self.assertEqual(self.invoke(OPERATOR, GRANT), {"lease_id": LEASE})
         self.store.grant.assert_called_once_with(
@@ -295,6 +296,117 @@ class BrokerTests(unittest.TestCase):
         self.invoke(OPERATOR, GRANT, expected=12)
         self.store.grant.assert_called_once()
 
+    def test_partial_client_does_not_block_valid_request(self):
+        slow, first = socket.socketpair()
+        client, second = socket.socketpair()
+        listener = mock.Mock()
+        listener.accept.side_effect = [(first, None), (second, None), OSError("stop")]
+        with (
+            first,
+            second,
+            mock.patch.object(broker, "_peer_credentials", return_value=(1, CALLER)),
+            ThreadPoolExecutor(max_workers=1) as server,
+            slow,
+            client,
+        ):
+            slow.sendall(b"\x00")
+            serving = server.submit(
+                broker._serve_connections, listener, self.store, POLICY
+            )
+            client.settimeout(2)
+            broker._send(
+                client, {"action": "list", "fields": {"offset": 0, "limit": None}}
+            )
+            self.assertEqual(
+                broker._receive(client, 2), {"result": [{"lease_id": LEASE}]}
+            )
+            self.store.refuse.assert_not_called()
+            slow.shutdown(socket.SHUT_WR)
+            self.assertEqual(broker._receive(slow, 2), {"refused": True})
+            with self.assertRaisesRegex(OSError, "stop"):
+                serving.result(timeout=2)
+            self.assertEqual((first.fileno(), second.fileno()), (-1, -1))
+
+    @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "requires SO_PEERCRED")
+    def test_partial_frames_leave_capacity_for_other_peers(self):
+        callers = [(CALLER, 1)] * 4 + [(CALLER, 2)] * 4
+        operators = [(OPERATOR, 3)] * 4 + [(OPERATOR, 4)] * 4
+        for peers, admitted in (
+            ([(CALLER, 1)] * 16, 4),
+            ([(OPERATOR, 1)] * 16, 4),
+            (callers + [(CALLER, 3)] * 8, 8),
+            (callers + operators, 16),
+        ):
+            with self.subTest(admitted=admitted, uid=peers[0][0]):
+                self._check_admission(peers, admitted)
+
+    def _check_admission(self, peers, admitted):
+        release = Event()
+        answered = Event()
+
+        def partial():
+            yield b"\x00"
+            release.wait(5)
+            yield b""
+
+        slow = [endpoint(uid, pid) for uid, pid in peers]
+        for conn in slow:
+            conn.recv.side_effect = partial()
+        fields = {
+            "scope": "review",
+            "issues": ["org/repo#10"],
+            "ttl_seconds": 120,
+            "budget_microusd_cap": 1000000,
+            "max_calls": 3,
+            "note": "private",
+        }
+        valid = endpoint(OPERATOR, 5)
+        request = {"action": "grant", "fields": fields}
+        body = broker.wire.encode_canonical(request).encode()
+        valid.recv.side_effect = io.BytesIO(struct.pack(">I", len(body)) + body).read
+        valid.sendall.side_effect = lambda reply: answered.set()
+        valid.close.side_effect = answered.set
+        listener = mock.Mock()
+        listener.accept.side_effect = [
+            *((conn, None) for conn in slow),
+            (valid, None),
+            OSError("stop"),
+        ]
+        self.store.grant.reset_mock()
+        with ThreadPoolExecutor(max_workers=1) as server:
+            serving = server.submit(
+                broker._serve_connections, listener, self.store, POLICY
+            )
+            try:
+                self.assertTrue(answered.wait(2))
+                for conn in slow[:admitted]:
+                    conn.close.assert_not_called()
+                for conn in slow[admitted:]:
+                    conn.close.assert_called_once_with()
+                    conn.recv.assert_not_called()
+                if admitted == 16:
+                    valid.close.assert_called_once_with()
+                    self.store.grant.assert_not_called()
+                else:
+                    self.store.grant.assert_called_once_with(
+                        caller_uid=OPERATOR, target_uid=CALLER, **fields
+                    )
+                    self.assertEqual(
+                        json.loads(valid.sendall.call_args.args[0][4:]),
+                        {"result": {"lease_id": LEASE}},
+                    )
+            finally:
+                release.set()
+            with self.assertRaisesRegex(OSError, "stop"):
+                serving.result(timeout=2)
+
+    def test_write_timeout_does_not_restart_reply(self):
+        conn = endpoint(CALLER)
+        conn.sendall.side_effect = TimeoutError
+        with mock.patch.object(broker, "_request", return_value=("list", {})):
+            broker._handle(conn, self.store, POLICY)
+        conn.settimeout.assert_called_once_with(broker.wire.DEFAULT_TIMEOUT_SECONDS)
+        conn.sendall.assert_called_once()
     def test_serve_reads_policy_and_binds_before_accepting(self):
         from shit_lease_broker import signer
 
@@ -374,6 +486,7 @@ helper = "/example"
         client, server = socket.socketpair()
         with client, server:
             uid = os.geteuid()
+            self.assertEqual(broker._peer_credentials(client), (os.getpid(), uid))
             self.assertEqual(broker._peer_uid(client), uid)
             client.settimeout(2)
             broker._send(

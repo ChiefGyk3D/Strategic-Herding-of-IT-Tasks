@@ -5,12 +5,18 @@ import re
 import socket
 import stat
 import struct
+import threading
 import time
 import tomllib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from shit import approvalbroker as wire
 
+_MAX_CONNECTIONS = 16
+_MAX_PER_PID = 4
+_MAX_PER_UID = 8
+_MAX_UNKNOWN = 4
 _CLIENT = {"broker_uid", "socket_path"}
 _SERVER = {
     "operator_uid",
@@ -123,13 +129,25 @@ def read_config(path, *, server):
     return cfg
 
 
-def _peer_uid(conn):
+def _peer_credentials(conn):
     if not hasattr(socket, "SO_PEERCRED"):
         raise PermissionError
-    return struct.unpack(
-        "iII",
-        conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")),
-    )[1]
+    try:
+        pid, uid, _ = struct.unpack(
+            "iII",
+            conn.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")
+            ),
+        )
+    except struct.error as exc:
+        raise PermissionError from exc
+    if pid <= 0 or uid == 2**32 - 1:
+        raise PermissionError
+    return pid, uid
+
+
+def _peer_uid(conn):
+    return _peer_credentials(conn)[1]
 
 
 def _send(conn, value):
@@ -243,7 +261,7 @@ def _dispatch(store, cfg, uid, action, fields):
 
 
 class _RefusalLimiter:
-    """Bound refusal audit writes for one serial broker, without blocking requests."""
+    """Share refusal audit limits across the broker's connection workers."""
 
     WINDOW_SECONDS = 60
     BURST = 8
@@ -253,8 +271,13 @@ class _RefusalLimiter:
         # Keep the two configured peers independent even during UID churn.
         self.reserved = (cfg["operator_uid"], cfg["caller_uid"], None)
         self.deadline = None
+        self.lock = threading.Lock()
 
     def __call__(self, uid):
+        with self.lock:
+            return self._decide(uid)
+
+    def _decide(self, uid):
         now = time.monotonic()
         if self.deadline is None or now >= self.deadline:
             self.deadline = now + self.WINDOW_SECONDS
@@ -273,20 +296,24 @@ class _RefusalLimiter:
         return "marker" if count == self.BURST else "record"
 
 
-def _handle(conn, store, cfg):
+def _handle(conn, store, cfg, uid=None):
     if store.refusal_limiter is None:
         store.refusal_limiter = _RefusalLimiter(cfg)
-    uid = None
     try:
         try:
-            uid = _peer_uid(conn)
+            if uid is None:
+                uid = _peer_uid(conn)
             action, fields = _request(conn, cfg, uid)
         except (ValueError, OSError):
             store.refuse(caller_uid=uid)
             raise
         result = _dispatch(store, cfg, uid, action, fields)
-        conn.settimeout(wire.DEFAULT_TIMEOUT_SECONDS)
-        _send(conn, {"result": result})
+        try:
+            conn.settimeout(wire.DEFAULT_TIMEOUT_SECONDS)
+            _send(conn, {"result": result})
+        except OSError:
+            # Never restart a partial frame with a second write deadline.
+            return
     except (ValueError, RecursionError, OverflowError, TypeError, OSError):
         try:
             conn.settimeout(wire.DEFAULT_TIMEOUT_SECONDS)
@@ -295,6 +322,49 @@ def _handle(conn, store, cfg):
             pass
 
 
+def _connection(conn, store, cfg, uid):
+    with conn:
+        _handle(conn, store, cfg, uid)
+
+
+def _has_capacity(peers, cfg, pid, uid):
+    # Unknown peers share four workers for audited refusals. Even with one
+    # configured UID at its limit, four workers remain for the other role.
+    known = (cfg["operator_uid"], cfg["caller_uid"])
+    return (
+        len(peers) < _MAX_CONNECTIONS
+        and sum(p == pid for p, _ in peers) < _MAX_PER_PID
+        and sum(u == uid for _, u in peers) < _MAX_PER_UID
+        and (uid in known or sum(u not in known for _, u in peers) < _MAX_UNKNOWN)
+    )
+
+
+def _serve_connections(listener, store, cfg):
+    store.refusal_limiter = _RefusalLimiter(cfg)
+    with ThreadPoolExecutor(max_workers=_MAX_CONNECTIONS) as pool:
+        # Only the accept loop owns this bounded map. Reap without waiting
+        # so a full pool never stops admission of the next eligible peer.
+        pending = {}
+        while True:
+            conn, _ = listener.accept()
+            try:
+                try:
+                    pid, uid = _peer_credentials(conn)
+                except OSError:
+                    conn.close()
+                    continue
+                for task in tuple(pending):
+                    if task.done():
+                        del pending[task]
+                        task.result()
+                if not _has_capacity(pending.values(), cfg, pid, uid):
+                    conn.close()
+                    continue
+                task = pool.submit(_connection, conn, store, cfg, uid)
+            except Exception:
+                conn.close()
+                raise
+            pending[task] = (pid, uid)
 def serve(cfg):
     from shit.approval_leases import LeaseStore
 
@@ -310,10 +380,7 @@ def serve(cfg):
         listener.bind(str(path))
         try:
             path.chmod(0o660)
-            listener.listen()
-            while True:
-                conn, _ = listener.accept()
-                with conn:
-                    _handle(conn, store, cfg)
+            listener.listen(_MAX_CONNECTIONS)
+            _serve_connections(listener, store, cfg)
         finally:
             path.unlink()

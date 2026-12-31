@@ -37,7 +37,7 @@ The trusted action handler must derive the scope, issue and upper bound on cost 
 
 To stop future authorizations, the operator runs `shit lease revoke "$LEASE_ID"`. Revoking cannot cancel work already authorized. A new grant requires a new signature.
 
-After a signer or policy change, `list` may show only a lease ID and `"status": "unverified"` for an older record. The broker withholds its terms and refuses to debit it. Investigate unexpected entries before issuing replacement grants. A listing also includes expired and revoked records, so use `authorize` for every call.
+`list` shows only verified leases you issued or received. The broker omits malformed records and leases it can no longer verify after a signer or policy change. It refuses to debit them. Check for missing records before issuing replacement grants. Listings include expired and revoked leases, so use `authorize` for every call.
 
 ### Custody and recovery
 

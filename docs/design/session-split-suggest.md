@@ -58,8 +58,8 @@ A deterministic evaluator accepts normalized observations, applies operator conf
 There are exactly two suggestion kinds:
 
 ```text
-SUGGEST COMPACT — Context is getting long; compact now and continue this workstream.
-SUGGEST SPLIT — A distinct workstream has emerged; start a new session with a reviewed handoff.
+SUGGEST COMPACT - Context is getting long; compact now and continue this workstream.
+SUGGEST SPLIT - A distinct workstream has emerged; start a new session with a reviewed handoff.
 ```
 
 These are illustrative configured strings, not hard-coded defaults. Each emission is exactly one line. The renderer permits fixed text plus the enum placeholders `{kind}` and `{action}` only. It does not interpolate issue ids, task titles, branches, repository names, paths, worker labels, source errors, counts, prompts, or outputs. Control characters, line breaks, terminal escapes, and workflow-command prefixes are rejected when configuration is loaded.
@@ -67,13 +67,13 @@ These are illustrative configured strings, not hard-coded defaults. Each emissio
 When `warn_first` is enabled, the first sustained crossing uses the configured warning wording for that kind; only a later qualifying evaluation uses the configured suggestion wording. For example:
 
 ```text
-SESSION WARNING — Context is nearing the compact threshold.
+SESSION WARNING - Context is nearing the compact threshold.
 ```
 
 An unreadable configured size source produces at most one visible line per degraded episode:
 
 ```text
-SESSION CHECK DEGRADED — Context size is unavailable; other configured signals remain active.
+SESSION CHECK DEGRADED - Context size is unavailable; other configured signals remain active.
 ```
 
 That line is fixed safe text or separately validated operator wording. It never contains an exception, source name, path, URL, command, or value. A missing signal that was never configured is normal and emits nothing.

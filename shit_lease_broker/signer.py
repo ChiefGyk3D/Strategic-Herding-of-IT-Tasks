@@ -6,6 +6,7 @@ import json
 import os
 import re
 import selectors
+import signal
 import stat
 import subprocess
 import tempfile
@@ -67,6 +68,20 @@ def _keygen(override):
     raise ValueError("trusted ssh-keygen required")
 
 
+def _wait_for_success(pid: int, deadline: float) -> None:
+    # Keep the leader unreaped until group cleanup so its PID cannot be reused.
+    while True:
+        status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if status is not None:
+            if status.si_code != os.CLD_EXITED or status.si_status != 0:
+                raise ValueError("lease signer refused")
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError("lease signer timed out")
+        time.sleep(min(remaining, 0.01))
+
+
 def _run(command: list[str], raw: bytes, *, timeout: int) -> bytes:
     # A private, anonymous input file avoids blocking on a helper that never
     # reads stdin. Bound output before buffering it and share one deadline.
@@ -83,6 +98,7 @@ def _run(command: list[str], raw: bytes, *, timeout: int) -> bytes:
                 env={"LC_ALL": "C"},
                 cwd="/",
                 shell=False,
+                start_new_session=True,
             ) as child:
                 try:
                     assert child.stdout is not None
@@ -94,14 +110,17 @@ def _run(command: list[str], raw: bytes, *, timeout: int) -> bytes:
                             raise ValueError("lease signer timed out")
                         block = os.read(child.stdout.fileno(), _LIMIT + 2 - len(output))
                         if not block:
-                            if child.wait(timeout=deadline - time.monotonic()) != 0:
-                                raise ValueError("lease signer refused")
+                            _wait_for_success(child.pid, deadline)
                             return bytes(output)
                         output.extend(block)
                     raise ValueError("oversize signer output")
                 finally:
-                    if child.poll() is None:
-                        child.kill()
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    finally:
+                        child.wait()
     except (OSError, subprocess.SubprocessError):
         raise ValueError("lease signer unavailable or refused") from None
 
@@ -140,19 +159,37 @@ class _Hardware:
             raise ValueError("unexpected lease signing key")
 
     def sign(self, payload):
-        raw = _run(
-            [
-                _keygen(self.binary),
-                "-Y",
-                "sign",
-                "-f",
-                _trusted(self.key, executable=False),
-                "-n",
-                _NAMESPACE,
-            ],
-            payload,
-            timeout=self.timeout,
-        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                message = Path(directory) / "lease"
+                message.touch(mode=0o600, exist_ok=False)
+                message.write_bytes(payload)
+                _run(
+                    [
+                        _keygen(self.binary),
+                        "-Y",
+                        "sign",
+                        "-f",
+                        _trusted(self.key, executable=False),
+                        "-n",
+                        _NAMESPACE,
+                        str(message),
+                    ],
+                    b"",
+                    timeout=self.timeout,
+                )
+                fd = os.open(
+                    message.with_suffix(".sig"),
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                )
+                with os.fdopen(fd, "rb") as signed:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise ValueError("invalid lease signature file")
+                    raw = signed.read(_LIMIT + 1)
+                    if len(raw) > _LIMIT:
+                        raise ValueError("oversize lease signature")
+        except OSError:
+            raise ValueError("lease signature unavailable") from None
         self._check(raw)
         return base64.b64encode(raw).decode("ascii")
 

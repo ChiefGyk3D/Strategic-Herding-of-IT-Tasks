@@ -174,12 +174,15 @@ class LeaseListingTests(unittest.TestCase):
                     {"lease_id": lease_id, "state_hash": digest},
                 )
                 self.assertEqual(self.store._latest({lease_id}), {lease_id: None})
-                self.assertEqual(
-                    self.store.list_leases(caller_uid=CLIENT),
-                    [{"lease_id": lease_id, "status": "unverified"}],
-                )
+                self.assertEqual(self.store.list_leases(caller_uid=CLIENT), [])
 
-    def test_offset_counts_visible_rows_including_unverified(self):
+    def test_malformed_lease_for_another_user_stays_private(self):
+        other = self.grant(CLIENT + 1)
+        visible = self.grant()
+        (self.store.path / other["lease_id"] / "lease.json").write_bytes(b"{")
+        self.assertEqual(self.store.list_leases(caller_uid=CLIENT), [visible])
+
+    def test_offset_counts_only_verified_visible_rows(self):
         with patch.object(leases, "secrets") as tokens:
             tokens.token_hex.side_effect = (f"{i:032x}" for i in range(1, 9))
             self.grant(CLIENT + 1)
@@ -194,7 +197,7 @@ class LeaseListingTests(unittest.TestCase):
         self.assertEqual(self.store.list_leases(caller_uid=CLIENT, limit=1), [first])
         self.assertEqual(
             self.store.list_leases(caller_uid=CLIENT, offset=1, limit=2),
-            [{"lease_id": lease_id, "status": "unverified"}, third],
+            [third],
         )
 
     def test_page_caps_and_continuation(self):
