@@ -647,39 +647,33 @@ def send_request_on_socket(
 
 
 def verify_socket_path(socket_path: str | Path, *, expected_uid: int | None = 0) -> str:
-    """Verify socket path confinement, ancestor ownership/permissions, and S_ISSOCK."""
+    """Verify socket path confinement, all ancestor directories via lstat, and S_ISSOCK."""
     raw = os.fspath(socket_path)
     if not isinstance(raw, str) or not raw or "\x00" in raw or not raw.startswith("/"):
         raise ValueError("socket-invalid")
     path = Path(raw)
     if any(part == ".." for part in path.parts):
         raise ValueError("socket-invalid")
-    if expected_uid == 0:
-        for ancestor in path.parents:
-            try:
-                anc_info = os.lstat(ancestor)
-            except OSError as exc:
-                raise PermissionError("socket-untrusted") from exc
-            if (
-                not stat.S_ISDIR(anc_info.st_mode)
-                or anc_info.st_uid != 0
-                or (anc_info.st_mode & 0o022)
-            ):
+    for ancestor in path.parents:
+        try:
+            anc_info = os.lstat(ancestor)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError("socket-missing") from exc
+        except OSError as exc:
+            raise PermissionError("socket-untrusted") from exc
+        if not stat.S_ISDIR(anc_info.st_mode):
+            raise PermissionError("socket-untrusted")
+        if expected_uid == 0:
+            if anc_info.st_uid != 0 or (anc_info.st_mode & 0o022):
                 raise PermissionError("socket-untrusted")
-    parent = path.parent
-    try:
-        parent_info = os.lstat(parent)
-    except OSError as exc:
-        raise FileNotFoundError("socket-missing") from exc
-    if not stat.S_ISDIR(parent_info.st_mode):
-        raise PermissionError("socket-untrusted")
-    if expected_uid is not None:
-        if parent_info.st_uid not in (0, expected_uid):
+        elif expected_uid is not None:
+            sticky = anc_info.st_uid == 0 and bool(anc_info.st_mode & stat.S_ISVTX)
+            if anc_info.st_uid not in (0, expected_uid):
+                raise PermissionError("socket-untrusted")
+            if (anc_info.st_mode & 0o022) and not sticky:
+                raise PermissionError("socket-untrusted")
+        elif anc_info.st_mode & stat.S_IWOTH and not (anc_info.st_mode & stat.S_ISVTX):
             raise PermissionError("socket-untrusted")
-        if expected_uid == 0 and (parent_info.st_mode & stat.S_IWOTH):
-            raise PermissionError("socket-untrusted")
-    elif parent_info.st_mode & stat.S_IWOTH and not parent_info.st_mode & stat.S_ISVTX:
-        raise PermissionError("socket-untrusted")
     try:
         info = os.lstat(path)
     except FileNotFoundError:

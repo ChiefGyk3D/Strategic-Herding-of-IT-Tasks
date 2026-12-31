@@ -194,16 +194,22 @@ def _extract_shell_command(payload):
     tool = payload["tool_name"]
     if not isinstance(tool, str) or not tool.strip():
         raise ValueError("missing tool")
-    if tool not in ("Bash", "run_command"):
-        return None, None
     fields = payload["tool_input"]
     if not isinstance(fields, dict):
-        raise TypeError("invalid tool input")
+        if tool in ("Bash", "run_command"):
+            raise TypeError("invalid tool input")
+        return None, None
     commands = [
         fields[k] for k in ("command", "CommandLine", "command_line") if k in fields
     ]
+    if tool in ("Bash", "run_command"):
+        if len(commands) != 1 or not isinstance(commands[0], str):
+            raise ValueError("missing or ambiguous command")
+        return commands[0], fields
+    if not commands:
+        return None, None
     if len(commands) != 1 or not isinstance(commands[0], str):
-        raise ValueError("missing or ambiguous command")
+        raise ValueError("ambiguous or invalid command field")
     return commands[0], fields
 
 
@@ -379,39 +385,48 @@ def _run_core(args, payload=None):
         if (current_head, current_repo) != (verified_head, verified_repo):
             raise ValueError("worktree identity changed")
 
-    diff_entries = None
-    if args.base_sha or not broker:
-        diff = git(
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-            "--merge-base",
-            resolved_base_sha,
-            "HEAD",
-            "--",
-        )
-        if (
-            git("rev-parse", "--verify", "HEAD").decode().strip() != commit
-            or git("rev-parse", "--verify", "HEAD^{tree}").decode().strip() != tree
-        ):
-            raise ValueError("HEAD changed")
-        diff_entries = gate.parse_diff(diff) if diff else []
-        if (
-            not args.record
-            and diff
-            and not gate.requires_review(diff_entries, args.docs or gate.DOCS)
-        ):
-            if args.prompt:
-                return {
-                    "docs_only": True,
-                    "required_frameworks": [],
-                    "prompt": "",
-                }
-            return gate.ReceiptVerdict(True, "Documentation only.")
+    diff = git(
+        "diff",
+        "--raw",
+        "-z",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "--merge-base",
+        resolved_base_sha,
+        "HEAD",
+        "--",
+    )
+    if (
+        git("rev-parse", "--verify", "HEAD").decode().strip() != commit
+        or git("rev-parse", "--verify", "HEAD^{tree}").decode().strip() != tree
+    ):
+        raise ValueError("HEAD changed")
+    diff_entries = gate.parse_diff(diff) if diff else []
+    docs_only_allowed = not args.record and (args.base_sha is not None or not broker)
+    if (
+        docs_only_allowed
+        and diff
+        and not gate.requires_review(diff_entries, args.docs or gate.DOCS)
+    ):
+        if args.prompt:
+            return {
+                "docs_only": True,
+                "required_frameworks": [],
+                "prompt": "",
+            }
+        if args.hook:
+            broker_verdict = _check_approval_broker(
+                args,
+                commit=commit,
+                tree=tree,
+                base=base,
+                resolved_base_sha=resolved_base_sha,
+            )
+            if not broker_verdict.ok:
+                return broker_verdict
+        return gate.ReceiptVerdict(True, "Documentation only.")
 
     if args.prompt:
         if not diff_entries:
@@ -427,7 +442,12 @@ def _run_core(args, payload=None):
         )
         req_fw = _resolve_required_frameworks(diff_entries, args)
         prompt_text = frameworks.format_framework_prompt(
-            changed_paths, enabled=enabled, extra_rules=extra_rules
+            changed_paths,
+            enabled=enabled,
+            extra_rules=extra_rules,
+            extra_required=tuple(args.require_framework)
+            if args.require_framework
+            else None,
         )
         return {
             "docs_only": False,
@@ -435,11 +455,7 @@ def _run_core(args, payload=None):
             "prompt": prompt_text,
         }
 
-    req_frameworks = None
-    if diff_entries is not None:
-        req_frameworks = _resolve_required_frameworks(diff_entries, args)
-    elif args.require_framework:
-        req_frameworks = _resolve_required_frameworks([], args)
+    req_frameworks = _resolve_required_frameworks(diff_entries, args)
 
     key = hashlib.sha256(base.encode()).hexdigest()
     path = args.receipts_dir / f"{commit}-{tree}-{resolved_base_sha}-{key}.json"

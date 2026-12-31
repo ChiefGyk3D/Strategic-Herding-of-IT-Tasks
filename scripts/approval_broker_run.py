@@ -267,6 +267,20 @@ def _read_bounded_stdin(limit: int = 256 * 1024, timeout_s: float = 2.0) -> byte
         os.set_blocking(fd, blocking)
 
 
+def _check_json_depth(value: object, *, max_depth: int = broker.MAX_DEPTH) -> None:
+    stack: list[tuple[object, int]] = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            raise ValueError("nesting depth exceeded")
+        if isinstance(current, dict):
+            for item in current.values():
+                stack.append((item, depth + 1))
+        elif isinstance(current, list):
+            for item in current:
+                stack.append((item, depth + 1))
+
+
 def _strict_json_object(raw: bytes) -> dict:
     def unique(pairs):
         out = dict(pairs)
@@ -277,11 +291,15 @@ def _strict_json_object(raw: bytes) -> dict:
     def reject_const(_token):
         raise ValueError("invalid constant")
 
-    data = json.loads(
-        raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_const
-    )
+    try:
+        data = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_const
+        )
+    except (ValueError, UnicodeError, RecursionError, OverflowError) as exc:
+        raise ValueError("invalid json") from exc
     if not isinstance(data, dict):
         raise TypeError("expected JSON object")
+    _check_json_depth(data)
     return data
 
 
@@ -360,30 +378,77 @@ def _run_hook(args: argparse.Namespace) -> tuple[bool, str]:
         if pre.refuse:
             return False, pre.message
 
-    route = str(fields.get("route") or args.route or "").strip().lower()
-    model = str(fields.get("model") or args.model or "").strip().lower()
-    action = str(fields.get("action") or tool).strip().lower()
-    prompt_raw = (
-        fields.get("prompt")
-        or fields.get("description")
-        or command
-        or json.dumps(fields, sort_keys=True, separators=(",", ":"))
+    cli_route = str(args.route or "").strip().lower()
+    cli_model = str(args.model or "").strip().lower()
+    field_route = (
+        fields["route"].strip().lower() if isinstance(fields.get("route"), str) else ""
     )
-    prompt = str(prompt_raw)[:4096]
-    issue = str(fields.get("issue") or "")[: broker.MAX_ISSUE_CHARS]
+    field_model = (
+        fields["model"].strip().lower() if isinstance(fields.get("model"), str) else ""
+    )
+    tool_action = tool.strip().lower()
+    field_action = (
+        fields["action"].strip().lower()
+        if isinstance(fields.get("action"), str)
+        else ""
+    )
+    # Operator CLI flags and tool_name can never be suppressed by untrusted tool_input.
+    gated = args.require_always or any(
+        (
+            policy.requires_broker(route=cli_route),
+            policy.requires_broker(route=field_route),
+            policy.requires_broker(model=cli_model),
+            policy.requires_broker(model=field_model),
+            policy.requires_broker(action=tool_action),
+            policy.requires_broker(action=field_action),
+        )
+    )
+    effective_route = cli_route or field_route or "hook-action"
+    effective_model = cli_model or field_model or "hook-tool"
+    effective_action = (
+        tool_action
+        if policy.requires_broker(action=tool_action)
+        else (field_action or tool_action)
+    )
 
-    decision = broker.evaluate_broker_gate(
-        policy,
-        route=route or "hook-action",
-        model=model or "hook-tool",
-        action=action,
-        prompt=prompt,
-        client=args.client,
-        issue=issue,
-        task=args.task,
-        require_always=args.require_always,
-        transport_fn=send_body_with_policy,
-    )
+    if command is not None:
+        prompt = command
+    elif isinstance(fields.get("prompt"), str):
+        prompt = fields["prompt"]
+    else:
+        prompt = json.dumps(
+            {"tool_name": tool, "tool_input": fields},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    if len(prompt.encode("utf-8")) > broker.MAX_TEXT_BYTES:
+        return False, "Approval broker refused (request-too-large)."
+
+    raw_issue = fields.get("issue", "")
+    if raw_issue is None:
+        issue = ""
+    elif not isinstance(raw_issue, str):
+        return False, "Approval broker refused (invalid-issue)."
+    elif len(raw_issue) > broker.MAX_ISSUE_CHARS:
+        return False, "Approval broker refused (issue-too-large)."
+    else:
+        issue = raw_issue
+
+    if not gated:
+        decision = broker.BrokerDecision(True, "approved", "not-gated", "")
+    else:
+        decision = broker.evaluate_broker_gate(
+            policy,
+            route=effective_route,
+            model=effective_model,
+            action=effective_action,
+            prompt=prompt,
+            client=args.client,
+            issue=issue,
+            task=args.task,
+            require_always=True,
+            transport_fn=send_body_with_policy,
+        )
     ok = decision.approved
     reason = (
         "Approval broker verified."
@@ -510,6 +575,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         TypeError,
         KeyError,
         TimeoutError,
+        RecursionError,
+        OverflowError,
         broker.Refusal,
     ):
         ok, reason = False, "Approval broker hook failed closed."

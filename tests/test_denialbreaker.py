@@ -219,6 +219,16 @@ class DenialBreakerTests(unittest.TestCase):
         self.assertEqual(result.window_trips, 1)
         self.assertEqual(result.unknown, 1)
 
+    def test_ensure_dir_refuses_symlinked_ancestor(self) -> None:
+        real_target = self.root / "real-target"
+        real_target.mkdir(mode=0o700)
+        link = self.root / "link-ancestor"
+        os.symlink(real_target, link)
+        nested = link / "new-child" / "breaker"
+        with self.assertRaises((OSError, PermissionError)):
+            db.ensure_dir(nested)
+        self.assertFalse((real_target / "new-child").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

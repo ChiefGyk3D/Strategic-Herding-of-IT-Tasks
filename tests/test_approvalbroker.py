@@ -390,6 +390,134 @@ class ApprovalBrokerProtocolTests(unittest.TestCase):
             )
             self.assertEqual(ok_res["decision"], "allow")
 
+    def test_round1_review_regressions_precedence_truncation_depth_and_ancestors(
+        self,
+    ) -> None:
+        uid = os.geteuid()
+        # Finding 8: verify_socket_path rejects symlinked grandparent for non-zero expected_uid.
+        real_parent = self.root / "real-gp" / "child"
+        real_parent.mkdir(parents=True, mode=0o700)
+        real_sock = real_parent / "b.sock"
+        link_gp = self.root / "link-gp"
+        os.symlink(self.root / "real-gp", link_gp)
+        with _MockUnixBroker(
+            real_sock, lambda _body: b'{"code":"ok","status":"approved"}\n'
+        ):
+            self.assertTrue(broker.socket_available(real_sock, expected_uid=uid))
+            with self.assertRaises(PermissionError):
+                broker.verify_socket_path(
+                    link_gp / "child" / "b.sock", expected_uid=uid
+                )
+
+        # Findings 1, 2, 6: CLI/tool_name precedence, no silent 4096 truncation, deep JSON fail-closed.
+        sock_path = self.root / "r1-broker.sock"
+        policy_dir = self.root / "r1-policy"
+        policy_dir.mkdir(mode=0o700)
+        policy_file = policy_dir / "broker.json"
+        policy_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "method_floor": "broker",
+                    "socket_path": str(sock_path),
+                    "expected_uid": uid,
+                    "expected_peer_uid": uid,
+                    "timeout_seconds": 3.0,
+                    "ttl_seconds": 60,
+                    "gated_routes": ["pr-create"],
+                    "gated_actions": ["deploy"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        policy_file.chmod(0o600)
+
+        def invoke_raw(raw_stdin: str, extra: tuple[str, ...] = ()) -> dict:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(RUNNER_SCRIPT),
+                    "--hook",
+                    "--client",
+                    "antigravity",
+                    "--user-policy",
+                    str(policy_file),
+                    *extra,
+                ],
+                input=raw_stdin,
+                text=True,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            return json.loads(proc.stdout)
+
+        # Finding 1a: untrusted tool_input.route="benign" cannot suppress gated CLI --route pr-create.
+        res_cli_override = invoke_raw(
+            json.dumps(
+                {
+                    "tool_name": "run_command",
+                    "tool_input": {
+                        "route": "benign",
+                        "action": "read",
+                        "command": "echo hi",
+                    },
+                }
+            ),
+            extra=("--route", "pr-create"),
+        )
+        self.assertEqual(res_cli_override["decision"], "deny")
+
+        # Finding 1b: untrusted tool_input.action="read" cannot suppress gated tool_name="deploy".
+        res_tool_override = invoke_raw(
+            json.dumps(
+                {
+                    "tool_name": "deploy",
+                    "tool_input": {"action": "read", "command": "deploy prod"},
+                }
+            )
+        )
+        self.assertEqual(res_tool_override["decision"], "deny")
+
+        # Finding 2a: > MAX_TEXT_BYTES fails closed instead of silently truncating.
+        oversize_cmd = "x" * (broker.MAX_TEXT_BYTES + 10)
+        res_over = invoke_raw(
+            json.dumps(
+                {
+                    "tool_name": "deploy",
+                    "tool_input": {"command": oversize_cmd},
+                }
+            )
+        )
+        self.assertEqual(res_over["decision"], "deny")
+        self.assertIn("request-too-large", res_over["reason"])
+
+        # Finding 2b: 5000-byte command (> 4096, <= MAX_TEXT_BYTES) is delivered in full to broker.
+        full_cmd = "echo " + ("a" * 5000)
+        with _MockUnixBroker(
+            sock_path, lambda _body: b'{"code":"ok","status":"approved"}\n'
+        ) as srv:
+            res_full = invoke_raw(
+                json.dumps(
+                    {
+                        "tool_name": "deploy",
+                        "tool_input": {"command": full_cmd},
+                    }
+                )
+            )
+            self.assertEqual(res_full["decision"], "allow")
+            self.assertEqual(len(srv.received), 1)
+            sent_req = broker.parse_request(srv.received[0])
+            self.assertEqual(sent_req["messages"][0]["content"], full_cmd)
+
+        # Finding 6: deeply nested JSON never crashes with uncaught RecursionError.
+        for depth in (30, 1500):
+            deep_json = ('{"a":' * depth) + "1" + ("}" * depth)
+            res_deep = invoke_raw(deep_json)
+            self.assertEqual(res_deep["decision"], "deny")
+
 
 if __name__ == "__main__":
     unittest.main()

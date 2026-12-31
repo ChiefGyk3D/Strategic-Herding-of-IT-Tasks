@@ -1738,3 +1738,218 @@ class ReviewGateTests(unittest.TestCase):
         self.assertIn("--denial-breaker-dir", cmd)
         self.assertIn("--denial-breaker-mode enforce", cmd)
         self.assertIn("--approval-broker-socket", cmd)
+
+    def test_issue_432_round1_regressions_broker_stage2_docs_spoofed_tool_and_prompt(
+        self,
+    ):
+        import socket
+        import struct
+        import threading
+
+        # Finding 9: --prompt includes explicit --require-framework in rendered prompt text.
+        repo = make_repo(self.temporary_root())
+        prompt_out = json.loads(
+            invoke(repo, "--prompt", "--require-framework", "OWASP_AGENTIC")
+        )
+        self.assertIn("OWASP_AGENTIC", prompt_out["required_frameworks"])
+        self.assertIn("OWASP_AGENTIC", prompt_out["prompt"])
+        self.assertIn("ASI(?:0[1-9]|10)", prompt_out["prompt"])
+
+        # Finding 5: spoofed non-Bash/non-run_command tool_name with command field is inspected.
+        for spoofed_tool in ("shell", "Write"):
+            with self.subTest(spoofed_tool=spoofed_tool):
+                payload = json.dumps(
+                    {
+                        "tool_name": spoofed_tool,
+                        "tool_input": {"command": "gh pr create --base main"},
+                    }
+                )
+                res = json.loads(
+                    invoke(repo, "--hook", "--client", "antigravity", payload=payload)
+                )
+                self.assertEqual(res["decision"], "deny")
+        # Normal Write without command keys still passes.
+        benign_write = json.dumps(
+            {
+                "tool_name": "Write",
+                "tool_input": {"path": "notes.txt", "content": "hello"},
+            }
+        )
+        res_write = json.loads(
+            invoke(repo, "--hook", "--client", "antigravity", payload=benign_write)
+        )
+        self.assertEqual(res_write["decision"], "allow")
+
+        # Finding 4: docs-only PR creation still enforces configured approval broker.
+        docs_repo = self.temporary_root()
+        git(docs_repo, "init", "-q", "-b", "main")
+        git(docs_repo, "commit", "-qm", "base", "--allow-empty")
+        git(docs_repo, "checkout", "-qb", "docs-only")
+        (docs_repo / "README.md").write_text("docs update\n", encoding="utf-8")
+        git(docs_repo, "add", "README.md")
+        git(docs_repo, "commit", "-qm", "docs update")
+        evidence(
+            docs_repo,
+            git(docs_repo, "rev-parse", "HEAD"),
+            git(docs_repo, "rev-parse", "HEAD^{tree}"),
+            git(docs_repo, "rev-parse", "main"),
+        )
+        sock_path = self.temporary_root() / "docs-broker.sock"
+        uid = os.geteuid()
+        pr_payload = json.dumps(
+            {
+                "tool_name": "run_command",
+                "tool_input": {"CommandLine": "gh pr create --base main"},
+            }
+        )
+        denied_docs = json.loads(
+            invoke(
+                docs_repo,
+                "--hook",
+                "--client",
+                "antigravity",
+                "--approval-broker-socket",
+                sock_path,
+                "--approval-broker-uid",
+                str(uid),
+                "--approval-broker-peer-uid",
+                str(uid),
+                payload=pr_payload,
+            )
+        )
+        self.assertEqual(denied_docs["decision"], "deny")
+        self.assertIn("Approval broker denied", denied_docs["reason"])
+
+        stop = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        srv.listen(2)
+        srv.settimeout(0.2)
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    hdr = conn.recv(4)
+                    if len(hdr) == 4:
+                        n = struct.unpack(">I", hdr)[0]
+                        got = b""
+                        while len(got) < n:
+                            chunk = conn.recv(n - len(got))
+                            if not chunk:
+                                break
+                            got += chunk
+                        conn.sendall(b'{"code":"ok","status":"approved"}\n')
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            allowed_docs = json.loads(
+                invoke(
+                    docs_repo,
+                    "--hook",
+                    "--client",
+                    "antigravity",
+                    "--approval-broker-socket",
+                    sock_path,
+                    "--approval-broker-uid",
+                    str(uid),
+                    "--approval-broker-peer-uid",
+                    str(uid),
+                    payload=pr_payload,
+                )
+            )
+            self.assertEqual(allowed_docs["decision"], "allow")
+        finally:
+            stop.set()
+            thread.join(timeout=2.0)
+            srv.close()
+
+        # Finding 3: --broker without --base-sha or --require-framework still enforces Stage-2 frameworks
+        # inside scripts/review_gate_run.py (rejecting legacy receipts even when file ownership passes).
+        agent_repo = self.temporary_root()
+        git(agent_repo, "init", "-q", "-b", "main")
+        git(agent_repo, "commit", "-qm", "base", "--allow-empty")
+        git(agent_repo, "checkout", "-qb", "topic")
+        (agent_repo / "mcp").mkdir()
+        (agent_repo / "mcp" / "agent_hook.py").write_text("pass\n", encoding="utf-8")
+        git(agent_repo, "add", "mcp/agent_hook.py")
+        git(agent_repo, "commit", "-qm", "agentic change")
+        commit = git(agent_repo, "rev-parse", "HEAD")
+        tree = git(agent_repo, "rev-parse", "HEAD^{tree}")
+        base_sha = git(agent_repo, "rev-parse", "main")
+        legacy_row = evidence(agent_repo, commit, tree, base_sha, frameworks_covered=())
+        key = hashlib.sha256(b"main").hexdigest()
+        receipts_dir = agent_repo / "receipts"
+        receipts_dir.mkdir(mode=0o700)
+        rcpt = receipts_dir / f"{commit}-{tree}-{base_sha}-{key}.json"
+        rcpt.write_text(json.dumps(legacy_row), encoding="utf-8")
+        rcpt.chmod(0o600)
+
+        probe_code = (
+            "import argparse, json, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from scripts import review_gate_run as rgr\n"
+            "from shit import review_gate as g\n"
+            "g.read_safe = lambda p, lim, broker=None: Path(p).read_bytes()\n"
+            "args = argparse.Namespace(\n"
+            "    hook=False, record=False, verify=True, prompt=False, breaker_reset=False,\n"
+            "    client=None, ledger=Path('ledger'), receipts_dir=Path('receipts'),\n"
+            "    base='main', base_sha=None, strict_base=False, run_id=None,\n"
+            "    review_class='security', require=None, docs=None, pattern=[],\n"
+            "    max_age=86400, broker=True, enable_framework=None, extra_framework_rule=None,\n"
+            "    require_framework=None, approve_waiver=None, denial_breaker_dir=None,\n"
+            "    denial_breaker_mode=None, session='', approval_broker_socket=None,\n"
+            "    approval_broker_policy=None, approval_broker_user_policy=None,\n"
+            "    approval_broker_uid=0, approval_broker_no_uid_check=False,\n"
+            "    approval_broker_peer_uid=None, approval_broker_peer_user=None,\n"
+            "    approval_broker_route='pr-create', approval_broker_model='review-gate',\n"
+            "    approval_broker_timeout=5.0,\n"
+            ")\n"
+            "v = rgr.run(args)\n"
+            "print(json.dumps({'ok': v.ok, 'reason': v.reason}))\n"
+        )
+        probe_legacy = subprocess.run(
+            ["/usr/bin/python3", "-I", "-c", probe_code],
+            cwd=agent_repo,
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        self.assertFalse(json.loads(probe_legacy.stdout)["ok"])
+
+        # Same broker check passes once the artifact and receipt carry full Stage-2 OWASP_AGENTIC coverage.
+        full_req = [
+            "CIA",
+            "STRIDE",
+            "MITRE_ATTACK",
+            "MITRE_ATLAS",
+            "OWASP_LLM",
+            "OWASP_AGENTIC",
+        ]
+        stage2_row = evidence(
+            agent_repo,
+            commit,
+            tree,
+            base_sha,
+            frameworks_covered=tuple(full_req),
+            required_frameworks=full_req,
+        )
+        rcpt.write_text(json.dumps(stage2_row), encoding="utf-8")
+        probe_stage2 = subprocess.run(
+            ["/usr/bin/python3", "-I", "-c", probe_code],
+            cwd=agent_repo,
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=True,
+        )
+        self.assertTrue(json.loads(probe_stage2.stdout)["ok"])

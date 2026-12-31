@@ -283,17 +283,44 @@ def _dir_writable(folder: Path) -> bool:
 
 
 def ensure_dir(folder: Path) -> None:
-    """Create the private 0700 state directory if absent and verify trust."""
+    """Walk from `/` with O_NOFOLLOW, creating missing components via dir_fd without following symlinks."""
     if not folder.is_absolute() or ".." in folder.parts:
         raise ValueError("invalid state folder")
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    dfd = os.open(folder, _DIR_FLAGS)
+    parts = [part for part in folder.parts if part not in ("", "/")]
+    if not parts:
+        raise ValueError("invalid state folder")
+    euid = os.geteuid()
+    dfd = os.open("/", _DIR_FLAGS)
     try:
-        info = os.fstat(dfd)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
-            raise PermissionError("untrusted state folder")
-        if stat.S_IMODE(info.st_mode) & 0o077:
-            os.fchmod(dfd, 0o700)
+        for index, part in enumerate(parts):
+            dinfo = os.fstat(dfd)
+            sticky = dinfo.st_uid == 0 and bool(dinfo.st_mode & stat.S_ISVTX)
+            if (
+                not stat.S_ISDIR(dinfo.st_mode)
+                or dinfo.st_uid not in (0, euid)
+                or (dinfo.st_mode & 0o022 and not sticky)
+            ):
+                raise PermissionError("untrusted state folder ancestor")
+            try:
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=dfd)
+            except FileNotFoundError:
+                os.mkdir(part, 0o700, dir_fd=dfd)
+                os.fsync(dfd)
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=dfd)
+                ninfo = os.fstat(nxt)
+                if not stat.S_ISDIR(ninfo.st_mode) or ninfo.st_uid != euid:
+                    os.close(nxt)
+                    raise PermissionError("untrusted state folder") from None
+                if stat.S_IMODE(ninfo.st_mode) != 0o700:
+                    os.fchmod(nxt, 0o700)
+            os.close(dfd)
+            dfd = nxt
+            if index == len(parts) - 1:
+                info = os.fstat(dfd)
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != euid:
+                    raise PermissionError("untrusted state folder")
+                if stat.S_IMODE(info.st_mode) & 0o077:
+                    os.fchmod(dfd, 0o700)
     finally:
         os.close(dfd)
     if not _trusted_dir(folder):

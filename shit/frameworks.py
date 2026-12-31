@@ -571,9 +571,15 @@ def format_framework_prompt(
     *,
     enabled: Sequence[str] | None = None,
     extra_rules: Mapping[str, Sequence[str]] | None = None,
+    extra_required: Sequence[str] | None = None,
 ) -> str:
     """Build the multi-framework review prompt block without interpolating repository paths."""
-    required = required_frameworks(paths, enabled=enabled, extra_rules=extra_rules)
+    base_required = set(
+        required_frameworks(paths, enabled=enabled, extra_rules=extra_rules)
+    )
+    if extra_required is not None:
+        base_required.update(_canonical_names(extra_required))
+    required = tuple(fw for fw in FRAMEWORKS if fw in base_required)
     lines = [
         "FRAMEWORKS: " + ", ".join(required),
         "Return one FRAMEWORKS_COVERED: line starting at column one listing the covered names, separated by commas.",
