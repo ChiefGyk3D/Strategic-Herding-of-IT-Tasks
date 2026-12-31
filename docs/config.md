@@ -542,6 +542,55 @@ on_unavailable = "degrade_to_deterministic"
 
 When rolling out stricter workflow checks on non-sensitive repositories, start by setting configurable workflow rules (such as `missing-issue-ref` or `strict-brief-format`) to `"warn"` under `[dlp.rule_strictness.public]` while keeping immutable security controls (`secret-shape`, `private-term`, `local-only`, `unclassified`, `path-unconfined`) strictly at `"block"`. Run `shit doctor --strict-data-class --expect-data-class owner/repo=public` in CI to catch missing or drifted repository classifications offline.
 
+## `[budgets]`
+
+Optional per-task and per-swarm budget circuit breakers (`shit/budgets.py`, `#434`) enforcing bounded execution limits (OWASP ASI08/ASI10) offline with zero GPU dependency. When `[budgets]` is present in `config.toml`, at least one `max_*` limit must be configured; unknown keys, boolean values for numeric fields, non-finite numbers, negative or zero limits, and conflicting unit pairs (`max_wall_minutes` with `max_wall_seconds`, or `max_cost_per_task` with `max_cost_microunits`) are rejected with exit code 3.
+
+| Key | Default | Effect |
+|---|---|---|
+| `max_turns` | unset | Optional positive integer ceiling (1 to 100000) on agent turns per task or swarm. |
+| `max_tool_calls` | unset | Optional positive integer ceiling (1 to 10000000) on tool invocations. |
+| `max_wall_minutes` | unset | Optional positive integer ceiling (1 to 43200) on wall-clock duration in minutes (converted to `max_wall_seconds`; cannot be combined with `max_wall_seconds`). |
+| `max_wall_seconds` | unset | Optional positive integer ceiling (1 to 2592000) on wall-clock duration in seconds (cannot be combined with `max_wall_minutes`). |
+| `max_cost_per_task` | unset | Optional positive finite number (up to 1000000) on cost/credit spend per task, converted to exact integer microunits (`max_cost_microunits`; cannot be combined with `max_cost_microunits`). |
+| `max_cost_microunits` | unset | Optional positive integer ceiling (1 to 1000000000000) on cost in integer microunits (cannot be combined with `max_cost_per_task`). |
+| `max_tokens` | unset | Optional positive integer ceiling (1 to 1000000000000) on token usage. |
+| `max_subagents` | unset | Optional positive integer ceiling (1 to 100000) on spawned subagents. |
+| `max_retries` | unset | Optional positive integer ceiling (1 to 100000) on retry attempts. |
+| `soft_warn_pct` | `75` | Integer percentage (1 to 99) at which budget evaluation returns `verdict = "warn"` (`action = "warn"`, exit 0). Hard pause-and-escalate is fixed at `100%` (`verdict = "trip"`, `action = "pause_and_escalate"`, exit 1) and stays tripped until an audited `reset_budget(..., reason=...)`. |
+
+State files live in a caller-owned `0700` directory verified component-by-component with `O_NOFOLLOW`, serialized under an advisory `flock` lock (`.budgets.lock`, mode `0600`), written atomically as exact `0600` regular single-link files with embedded canonical `state_sha256` (unkeyed `integrity = "sha256"`, or keyed `integrity = "hmac-sha256"` when `hmac_key` is passed), and verified fail-closed on every read (`BudgetTamperError` on tampering, key/mode mismatch, symlinks, hardlinks, wrong modes, duplicate JSON keys, or file swaps). Same-user trust boundary: unkeyed `sha256` detects accidental corruption and naive edits; cryptographic tamper resistance against same-user processes requires passing an out-of-process or separate-UID `hmac_key` (16 to 4096 bytes) or running budget enforcement behind a separate broker. Task usage updates can cascade atomically to a parent swarm budget (`swarm_id=...`) with swarm-first replacement and explicit rollback on error.
+
+### `[budgets]` example
+
+```toml
+[budgets]
+max_turns = 40
+max_tool_calls = 200
+max_wall_minutes = 30
+max_cost_per_task = 5.0
+soft_warn_pct = 75
+```
+
+### Worker stdout and artifact DLP (`shit.stdout_dlp`)
+
+`shit/stdout_dlp.py` provides deterministic, bounded O(n) streaming redaction (`StreamRedactor`, `redact_text`, `scan_for_secrets`, `redact_stream`, `redact_file`) sharing secret shapes with `shit/privacy.py` and custom terms with `[dlp]` (`shit/dlp_policy.py`, `#425`).
+
+- **Mask or block:** supports `mode = "mask"` (default, deterministic `[REDACTED:<class>]` placeholders) and sticky `mode = "block"` (raises `DlpBlockedError` with class labels only, never echoing raw secret text, and keeps blocking all subsequent `feed()`/`flush()` calls).
+- **Split-boundary and obfuscation safety:** maintains a visible-character overlap window (`overlap_chars`, default 256, configurable 64 to 4096), collapses consecutive invisible characters, holds open partial secret/PEM/URL-credential/JSON-assignment anchors, handles linear-time open `eyJ` JWT tails (failing closed as `[REDACTED:jwt]` with continuation drain past 4096 visible characters), collapses multi-line PEM blocks with bounded memory, and scans both raw text and an NFKD + invisible/combining-mark-stripped projection mapped back to raw offsets (matching `DlpPolicy.custom_terms` diacritic folding).
+- **Configurable deny terms:** accepts `policy` (`DlpPolicy`), explicit `deny_terms`, or `load_private_terms_from_env()` reading `SHIT_DENY_FILE` (exact mode `0600`, single-link regular file owned by caller) and `SHIT_DENY_TERMS` (fail-closed on untrusted paths, non-`0600` files, or folded term lengths outside 3 to 200 characters).
+- **Artifact I/O:** `redact_file` opens regular single-link sources with `O_NOFOLLOW | O_NONBLOCK`, enforces byte limits, and writes redacted output atomically with mode `0600`.
+
+### Per-swarm read-only shared context index (`shit.shared_index`)
+
+`shit/shared_index.py` builds and verifies content-addressed, read-only SHA-256 context bundles (`build_bundle`, `verify_bundle`, `load_verified_manifest`, `read_bundle_file`, `search_bundle_symbols`) so parallel swarm workers share one verified snapshot without duplicate repository reads or forge fetches.
+
+- **Contents:** verified repository blobs (`blobs/<sha256>`), stdlib symbol outlines (Python AST classes/functions/methods, Markdown headings, shell functions), optional DLP-checked forge `issues_json`, and optional `data_class`-isolated `memory_snapshot_json`.
+- **Confinement and DLP:** refuses bundle directories inside the repository, enforces the `DlpPolicy` classification floor (cannot relax below `dlp.data_class` or `dlp.default_data_class`), walks repository files with `O_NOFOLLOW` confinement (`shit.dlp_policy.confine_repo_path`), skips sensitive paths and credential filenames (`.git`, `.env`, `.ssh`, `.netrc`, `.pgpass`, `.htpasswd`, `id_rsa`, `*.pem`, `*.key`, `secrets`, `credentials`, case-insensitively), scans file contents, filenames, repository basenames, forge issues, and memory snapshots through `shit.stdout_dlp` (recording DLP skips by class only with hashed path labels for secret-bearing filenames), and cleans up partial artifacts on error.
+- **Read-only integrity and `data_class` isolation:** defaults to `data_class = "private"` with exact `0400` files inside exact `0700` directories (`0444` inside `0755` is permitted only with `world_readable = True` on scoped `data_class = "public"` bundles without `issues_json` or `memory_snapshot_json`). Both `issues_json` entries and `memory_snapshot_json` entries default fail-closed to `"private"` when `data_class` is omitted; entries stricter than the bundle `data_class` are excluded at build time and verified at read time, and `max_data_class` on `verify_bundle`, `load_verified_manifest`, `read_bundle_file`, and `search_bundle_symbols` fails closed (`BundleIsolationError`) on cross-class reads.
+
+- Readers rescan the decoded manifest and blob text with built-in DLP defaults and reject matches even when the digests agree. The digests cannot authenticate the author. Custom deny terms apply at build time and are never stored in the bundle.
+
 ## `[pool_guard]`
 
 Optional policy for `shit pool-guard` (see [pool-guard.md](pool-guard.md)). The same table can live in a standalone `.toml` or `.json` file passed with `--config FILE`, which may hold only `schema_version` and `pool_guard` and is limited to 64 KiB; inside `.shit/config.toml` it shares that file's 8 KiB limit. Unknown keys, duplicate keys, `NaN` and out-of-range numbers are rejected, and a corrupt policy always makes the gate exit 2.
@@ -603,6 +652,5 @@ The core 3-axis `[dlp]` policy (`#425`) is live and enforced above. Follow-on is
 |---|---|---|
 | Multi-node local LLM queue and affinity | `#393`, `#392`, `#382` | Priority queue, model affinity, busy-skip for public helper text, workstation GPU pause/yield toggle, and local-first routing policy. |
 | Adapter telemetry and project budgets | `#420`, `#421` | Configurable adapter token/cache/reasoning telemetry and per-project budget scorecards. |
-| Per-task / swarm `[budgets]` circuit breakers | `#434` | Configurable turn, tool-call, wall-clock, and credit caps with soft warning and hard pause thresholds. |
 | Declarative policy-as-code engine | `#438`, `#431` | Unified policy schema with optional Cedar/OPA PDP sidecar and typed worker capability manifests. |
 | Config file size limit or template split | `#319` | Revisit the 8192-byte `config.toml` ceiling or move commented examples out of `templates/config.toml`. |
