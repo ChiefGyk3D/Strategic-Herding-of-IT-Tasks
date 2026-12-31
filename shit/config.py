@@ -1507,10 +1507,7 @@ def _validate_config(raw, *, dispatch_defaults, standalone=False):
     out["routing"] = _check_routing(raw.get("routing", {}))
     from .context_rot import validate_config
 
-    out["router"] = _check_router(
-        raw.get("router", {}),
-        out["routing"]["cyber_model"] if "router" in raw else None,
-    )
+    out["router"] = _check_router(raw.get("router", {}), out["routing"]["cyber_model"])
 
     try:
         out["context_rot"] = validate_config(raw.get("context_rot", {}))
@@ -1568,8 +1565,5 @@ def read_router(path, base=None):
     }
     if standalone:
         raw.setdefault("schema_version", 1)
-    else:
-        # Even an implicit router must honor a project's operator-pinned cyber model.
-        raw.setdefault("router", {})
     settings = _validate_config(raw, dispatch_defaults=True, standalone=standalone)
     return {key: settings[key] for key in ("router", "pace_guard")}

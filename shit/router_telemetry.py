@@ -1,5 +1,6 @@
 """Local outcome metrics. Each group compares like tiers, models and efforts."""
 
+import io
 import json
 import os
 
@@ -34,11 +35,11 @@ def record(path, row):
     _validate(row)
     data = json.dumps(row, sort_keys=True, allow_nan=False).encode() + b"\n"
     with locked_file(path, append=True) as f:
-        size = f.seek(0, os.SEEK_END)
+        size = f.seek(0, io.SEEK_END)
         if size + len(data) > MAX_FILE_BYTES:
             raise ValueError("router: outcome file full")
         if size:
-            f.seek(-1, os.SEEK_END)
+            f.seek(-1, io.SEEK_END)
             if f.read(1) != b"\n":
                 raise ValueError("router: incomplete previous outcome")
         f.write(data)

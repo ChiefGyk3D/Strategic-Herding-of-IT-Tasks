@@ -14,8 +14,9 @@ from unittest.mock import patch
 from uuid import UUID
 
 import _bootstrap  # noqa: F401
+from test_config import GOOD
 
-from shit import cli, pool_guard, router, router_guard
+from shit import cli, config, pool_guard, router, router_guard
 from shit.router_activity import apply, locked_file
 
 
@@ -46,6 +47,20 @@ class AdmissionTests(unittest.TestCase):
 
     def rows(self):
         return [json.loads(line) for line in self.path.read_text().splitlines()]
+
+    def test_project_pin_without_router_table(self):
+        settings = config.parse(
+            GOOD
+            + """
+[routing]
+models = ["pinned"]
+cyber_model = "pinned"
+[routing.tasks.adversarial-security-review]
+models = ["pinned"]
+"""
+        )
+        tier = settings["router"]["tiers"]["CYBER_SECURITY"]
+        self.assertEqual(tier["model"], "pinned")
 
     def test_shared_launch(self):
         cfg = self.cfg

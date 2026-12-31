@@ -5,7 +5,7 @@ import os
 import re
 from contextlib import ExitStack, contextmanager
 
-from . import frameworks, pool_guard, router, router_activity
+from . import frameworks, pool_guard, router, router_activity, routing
 
 _HOST_SIGNALS = frozenset({"labels", "file_count", "diff_lines", "target_paths"})
 _BRIEFS = ("brief", "Brief", "prompt", "Prompt")
@@ -136,9 +136,18 @@ def _target(
     if env_class is not None and verified != env_class:
         raise ValueError("conflicting host classes")
     task_class = _class(cfg, data, verified)
+    model = _field(data, "model", "Model")
+    floor = None
+    if verified is not None:
+        floor = router.route(verified, config=cfg)["deterministic_tier"]
+    if (
+        lead
+        and floor != "CYBER_SECURITY"
+        and routing.same_model(model, cfg["tiers"]["CYBER_SECURITY"]["model"])
+    ):
+        raise ValueError("cyber switch requires a verified security class")
     if lead and verified is None and _TASK_FIELDS.isdisjoint(data):
         return None
-    model = _field(data, "model", "Model")
     matches = {key for key, row in cfg["tiers"].items() if row["model"] == model}
     pools = {cfg["tiers"][key]["pool"] for key in matches}
     if len(pools) != 1 or ("CYBER_SECURITY" in matches and len(matches) > 1):
@@ -146,10 +155,10 @@ def _target(
     pool = pools.pop()
     if _field(data, "pool", default=pool) != pool or "extra_models" in data:
         raise ValueError("ambiguous pool")
-    if verified is not None:
-        floor = router.route(verified, config=cfg)["deterministic_tier"]
-        if max(map(router.TIERS.index, matches)) < router.TIERS.index(floor):
-            raise ValueError("below verified class floor")
+    if floor is not None and max(map(router.TIERS.index, matches)) < router.TIERS.index(
+        floor
+    ):
+        raise ValueError("below verified class floor")
     paths = trusted_evidence.get("target_paths", ())
     recommendation = router.route(
         task_class,
