@@ -6,6 +6,36 @@ The whole file is checked on every command that reads settings, by `shit/config.
 
 "Used by" says which part of this edition reads the value today. Where it says "validated only", the key is checked and kept for future use and no command changes behavior because of it yet.
 
+## Lease broker
+
+`shit lease` uses a separate `[leases]` table in `shit.toml`. Use a trusted absolute path with `--config`. Clients default to `./shit.toml`. Keep the broker copy private to its service account. Clients need only `socket_path` and `broker_uid` under `[leases]`. The optional client `timeout_seconds` defaults to 120 (1 through 600). Use different UIDs for the broker, granting operator and caller.
+
+For `shit overflow`, add the [repository classes, provider settings and optional per-lease budgets](overflow.md) to the broker's private `shit.toml`. Clients use the same socket settings as `shit lease`. The prepaid policy in the project's `config.toml` remains separate.
+
+Set `data_class` under `[repos."owner/repo"]` or `[dlp.repos."owner/repo"]` in the broker file. The broker derives `owner/repo` from the lease issue `owner/repo#N`. The stricter entry wins if both apply. A missing or unknown class defaults to `private`. This blocks overflow until the operator classifies the repository, so a caller cannot authorize disclosure by labeling a prompt public. See [how the broker classifies a request](overflow.md#how-the-broker-classifies-a-request).
+
+
+Example broker configuration (replace the example UIDs and paths with local values)
+
+```toml
+[leases]
+socket_path = "/run/lease-broker/approval.sock"
+broker_uid = 2101
+operator_uid = 2102
+caller_uid = 2103
+store_path = "/var/lib/lease-broker/leases"
+allowed_scopes = ["api-overflow", "branch-push"]
+max_ttl_seconds = 43200
+signer = "external"
+helper = "/opt/lease-broker/bin/keychain-signer"
+```
+
+The [signer guide](key-approval-ux.md) describes the helper contract and the `fido2` alternative with `key`, `allowed_signers`, `principal` and optional `firmware`. Use absolute paths. Protect configuration files and their parent directories from other writers. Keep the socket directory separate from the private store. Give the operator and caller group access to the socket (0660) and traversal permission on its directory. Neither needs write permission on that directory.
+
+The example shows the defaults for `allowed_scopes` and `max_ttl_seconds`. The optional `signer_timeout_seconds` limits each signer invocation (default 20, range 1 through 600). For OpenSSH, `ssh_keygen` selects an absolute executable path.
+
+Run `shit lease serve --config /etc/lease-broker/shit.toml` as the configured broker UID on Linux with Unix socket peer credentials (`SO_PEERCRED`). The broker needs an existing parent directory for the store and creates its private store directory on first use. Restart the broker to load policy changes. See [task-scoped leases](approval.md#task-scoped-leases) for the grant and debit workflow.
+
 ## Top level
 
 | Key | Default | Effect |
@@ -17,6 +47,8 @@ The whole file is checked on every command that reads settings, by `shit/config.
 | Key | Default | Effect |
 |---|---|---|
 | `no_key_ack_days` | `90` | Integer from 1 to 365; expiry duration for a no-key acknowledgement. See [Approval tier record](approval.md). |
+| `non_interactive` | `false` | Set to `true` for unattended runs. Even with a terminal, `shit approval acknowledge-no-key` immediately refuses the request and writes a JSON handoff to stderr without prompting or recording an acknowledgement. |
+| `prompt_timeout_seconds` | `60` | Integer from 1 to 300. Limits how long the interactive no-key acknowledgement waits for input. A timeout leaves the request unapproved. |
 
 ## `[queue_providers]`
 
@@ -171,6 +203,10 @@ Weights for `shit yardstick --config config.toml` ([yardstick.md](yardstick.md))
 | `review_recorded` | reviews recorded |
 | `command_failed` | commands that failed |
 
+## `[router]`
+
+The [task router](router.md) reads `shit.toml` by default. Use `--config config.toml` to share project settings. Its tier tables map task sizes to pool, model and effort. The same file controls concurrency, weekly thresholds, local state paths and the advisory lead target. The optional `[pace_guard]` table supplies the weekly input and damping settings.
+
 ## `[routing]`
 
 Optional task-to-model routing; routing is off when the table is absent. Names are identifiers you define, not built-in providers. The resolver is a library used by adapters and is described in [routing.md](routing.md).
@@ -213,6 +249,7 @@ Trust-granting settings and operator overrides live in the user's environment, o
 | `SHIT_HOOK_STRICT` | Exactly `1` makes the optional `shit init --hooks` pre-commit hook fail with a non-zero exit code on privacy scan hits or scan errors. See [hooks.md](hooks.md). |
 | `SHIT_REVIEW_GATE_BROKER` | Exactly `1` enforces read-only broker verification mode in `scripts/review_gate_run.py` and rejects `--record`. See [review-gate.md](review-gate.md). |
 | `SHIT_APPROVAL_KEYS_DIR` | Default owner-only key roster directory for `tools/approval_keys.py` when `--dir` is omitted. |
+| `SHIT_NON_INTERACTIVE` | Set `SHIT_NON_INTERACTIVE=1` to refuse `shit approval acknowledge-no-key` without a prompt, even without a project configuration file. This switch can only deny a request. It cannot turn off `[approval].non_interactive` or grant approval. |
 | `SHIT_ASKPASS_TIMEOUT` | Askpass prompt timeout in whole seconds (`5` to `300`) for `tools/approval_askpass.py`. |
 | `SHIT_ASKPASS_CONTEXT` | Optional sanitized prompt context string (up to 300 characters) passed to `tools/approval_askpass.py`. |
 

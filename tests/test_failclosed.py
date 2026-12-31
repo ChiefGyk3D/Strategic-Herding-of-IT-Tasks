@@ -1387,6 +1387,36 @@ class SubprocessWrapperTests(unittest.TestCase):
             with self.subTest(client=client, case="no_guard"):
                 self.assert_denied(self.wrap([], client=client), client)
 
+    def test_ask_returns_only_fixed_handoff_for_both_clients(self) -> None:
+        for client in ("codex", "antigravity"):
+            for payload in (
+                {"decision": "ask", "reason": "private"},
+                {
+                    "hookSpecificOutput": {
+                        "permissionDecision": "ask",
+                        "permissionDecisionReason": "private",
+                    }
+                },
+            ):
+                with self.subTest(client=client, payload=payload):
+                    done = self.run_guard(
+                        f"print({json.dumps(payload)!r})\n", client=client
+                    )
+                    self.assert_denied(done, client)
+                    self.assertNotIn("private", done.stderr + done.stdout)
+                    self.assertEqual(
+                        json.loads(done.stderr.removeprefix(failclosed.DENY_PREFIX)),
+                        {
+                            "decision": "deny",
+                            "reason": "no-handler",
+                            "next_action": "retry-interactively",
+                        },
+                    )
+                    if client == "antigravity":
+                        self.assertEqual(
+                            json.loads(done.stdout)["reason"], done.stderr.strip()
+                        )
+
     def test_unsupported_codex_fields_become_deny(self) -> None:
         for payload in (
             {

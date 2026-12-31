@@ -1,6 +1,22 @@
 # Optional AI provider secret references
 
-SHIT never retrieves secrets. Configure a separate `[secrets.PROVIDER]` table for each optional provider. Provider names are lowercase slugs; backend names are `doppler`, `cyberark`, `azure-key-vault`, `gcp-secret-manager`, `aws-secrets-manager`, or `hashicorp-vault`. The reference is an operator-assigned identifier beginning `ref/`, followed by ASCII letters, digits, `.`, `_`, `-`, or `/`. It is metadata, not a CLI argument or a secret value. Map it to the actual backend path in your external secret delivery setup. Do not put secret values in configuration. Validation rejects unsafe characters, common credential prefixes and oversized components, but cannot identify every possible secret literal; review references before saving them. `shit check` prints these identifiers, so they must not themselves be confidential. With no table, `shit check` prints no secrets line.
+## Lease broker overflow
+
+The [overflow runner](overflow.md) supports the `env` adapter. Put only an
+environment variable name in `secret_key` under the broker's provider table.
+Inject the value into the dedicated broker's environment through your
+approved delivery service. Keep it out of the client and grant the broker
+only the provider keys it needs. Unsupported adapters fail closed.
+
+The broker reads that variable after a successful lease debit and uses the
+value as an in-process HTTPS bearer credential. Signer child processes
+receive a separate environment with only `LC_ALL=C`. The runner withholds
+credential echoes and reports fixed errors. Do not enable request tracing
+or environment dumps.
+
+## Project references
+
+The project configuration stores references only. Configure a separate `[secrets.PROVIDER]` table for each optional provider. Provider names are lowercase slugs; backend names are `doppler`, `cyberark`, `azure-key-vault`, `gcp-secret-manager`, `aws-secrets-manager`, or `hashicorp-vault`. The reference is an operator-assigned identifier beginning `ref/`, followed by ASCII letters, digits, `.`, `_`, `-`, or `/`. It is metadata, not a CLI argument or a secret value. Map it to the actual backend path in your external secret delivery setup. Do not put secret values in configuration. Validation rejects unsafe characters, common credential prefixes and oversized components, but cannot identify every possible secret literal; review references before saving them. `shit check` prints these identifiers, so they must not themselves be confidential. With no table, `shit check` prints no secrets line.
 
 ```toml
 [secrets.example-ai]

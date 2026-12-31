@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .gate_preflight import handoff
+
 FALLBACK_DENY_EXIT = 2
 DENY_PREFIX = "shit fail-closed: denied: "
 MAX_EVENT_BYTES = 4 * 1024 * 1024
@@ -935,6 +937,9 @@ def judge(
     if "hookSpecificOutput" in data and type(data["hookSpecificOutput"]) is not dict:
         raise Denied("hook-invalid-answer")
     hook: dict[str, Any] = data.get("hookSpecificOutput", {})
+    if hook.get("permissionDecision") == "ask" or data.get("decision") == "ask":
+        # The wrapper has no prompt channel. Discard any guard-supplied reason.
+        raise Denied(json.dumps(handoff("no-handler")))
     if hook.get("permissionDecision") == "deny" or data.get("decision") in (
         "block",
         "deny",

@@ -24,7 +24,7 @@ For privacy scan findings, output contains only the file path and line number. I
 | 9 | precondition_missing | `precondition missing` | A required record, file, directory, or prior state was not found. |
 | 10 | human_approval_required | `human approval required` | The operation requires an explicit human approval that is absent. |
 | 11 | tool_unavailable | `subprocess or tool unavailable` | An allowed subprocess or required local tool is unavailable or cannot start. |
-| 12 | lease_refused | `lease refused` | A queue operation presented a missing, wrong, stale, expired, inconsistent, or over-renewed lease. |
+| 12 | lease_refused | `lease refused` | A queue operation presented a missing, wrong, stale, expired, inconsistent, or over-renewed lease. An approval lease request was refused or the broker could not be verified. |
 | 13 | store_busy | `store busy` | The SQLite store (docs/store.md) could not take its write lock within the configured wait because another process holds it. Nothing was written (a rollback that itself fails is exit code 8 instead and the connection is closed). The operation is safe to retry. |
 | 14 | reported_command_failed | `reported command failed` | `shit digest` was told by `--exit-code` that the wrapped command failed (non-zero). The digest was still printed and saved. |
 

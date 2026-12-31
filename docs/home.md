@@ -27,6 +27,7 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [Adapters](adapters.md): provider-neutral client adapters (`antigravity`, `codex`, `copilot`, `prompt`, plus best-effort `claude`) and control-capability declarations.
 - [Local models](local-models.md): optional local-first helper tier for Ollama, `llama.cpp`, `llama-swap`, and LM Studio with multi-node ordered fallback.
 - [Routing](routing.md): configurable task-class model routing, cyber-tier isolation, and `web-read` / `live-host` rules.
+- [Task router](router.md) for model selection, shared reservations and outcome reports.
 - [Pool guard](pool-guard.md) and [Multi-pool load balancing](pool-balance.md): weekly spread, pace-based primary/spillover routing, readiness checks, and five-hour headroom.
 - [Pace guard](pace-guard.md): optional advisory dispatch pace warnings.
 - [Optional overflow provider](overflow.md): prepaid, public-only chat completion overflow with strict TLS and ledger bounds.

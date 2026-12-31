@@ -106,3 +106,75 @@ A refusal exits 2. A second use reports `receipt already used`.
   1 MiB ledger deny approval. Deleting or rolling back state loses replay
   protection. This fail-closed design can require a fresh signature after
   an interrupted verification.
+
+## Lease signers
+
+The [lease broker](config.md#lease-broker) signs the 32-byte SHA-256 digest
+of the canonical lease terms in namespace `shit-lease-v1`. The operator
+grants a batch once. Each debit verifies the signature again without another
+touch. Only the broker's private configuration selects a signer. Neither
+the standalone receipt nor a no-key acknowledgement grants a lease.
+Set `signer_timeout_seconds` to adjust the per-process deadline for either
+backend (default 20, range 1 through 600). Allow time in the client timeout
+for both signing and verification.
+
+### OpenSSH security keys
+
+Use these settings in the broker's `[leases]` table in place of the
+external signer and helper.
+
+```toml
+signer = "fido2"
+key = "/var/lib/lease-broker/keys/primary"
+allowed_signers = "/etc/lease-broker/allowed_signers"
+principal = "lease-operator"
+firmware = "5.8.0"
+```
+
+Keep the private handle owner-only and provide its public key in the
+sibling file `primary.pub`. Use the hardware-only allowed-signers format
+above with the lease namespace. Keep a controlling terminal available to
+the broker for PIN or passphrase prompts. Set `ssh_keygen` to an absolute
+path to select a particular root-owned OpenSSH executable. Otherwise the
+broker searches `/usr/bin`, `/usr/local/bin` and `/bin` in order. The verifier requires the enrolled key,
+authorized principal, lease namespace and signed user-presence flag.
+User verification by PIN or biometric is optional.
+
+For a mixed 5.7 and 5.8 fleet, enroll both public keys in the allowed-signers
+file. Configure one active handle at a time. The signed metadata records
+the SHA-256 fingerprint of its public key blob in hexadecimal, principal,
+backend and configured firmware (default `unknown`). Both generations use
+`fido2_ssh_keygen`. Firmware is an operator hint without device attestation.
+To switch to a backup, revoke open leases, change the handle and firmware
+together, restart the broker and issue new grants. A different active
+key cannot validate the previous key's grants. Removing an allowed key
+takes effect at the next verification.
+
+### OS keychain or team signing service
+
+Select `signer = "external"` and set `helper` to an absolute path to a
+trusted executable supplied by the organization. The helper and its
+ancestors must be owned by root or the broker, protected against other
+writers and free of symlinks. The broker invokes the helper directly from
+`/` with only `LC_ALL=C` in its environment. Use an absolute interpreter path for a script.
+
+The helper receives one argument and reads one JSON object from stdin
+through EOF. All binary fields use standard padded base64.
+
+- `sign` receives `namespace` and `payload`. Sign the decoded digest under
+  that namespace after operator approval. Return only a base64 signature
+  of at most 16,384 characters, optionally followed by one newline.
+- `verify` receives the same fields plus `signature`. Independently check
+  the namespace, signature, digest and current trusted signer policy.
+  Return exactly `OK` followed by one newline on success.
+
+Both operations require exit zero. On denial or error, exit nonzero.
+The helper owns key selection, operator authentication and revocation.
+The broker records the backend as `external` and makes no hardware claim.
+
+**Confidentiality.** The helper receives a digest and signature data.
+Keep key material and credentials out of configuration and responses.
+**Integrity.** The broker trusts the selected helper as an authorization
+authority. Never point it at a worker-controlled program.
+**Availability.** A missing key, failed verification or timeout denies
+the operation. No alternative signer is tried automatically.

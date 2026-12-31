@@ -4,8 +4,28 @@
 class PreflightError(Exception):
     """The approval prompt must not be shown."""
 
+    def __init__(self, message, *, handoff=None):
+        super().__init__(message)
+        self.handoff = handoff
 
-def require_ready(settings, *, terminal, key_usable):
+
+def handoff(reason: str) -> dict[str, str]:
+    """Use a fixed reason code only, never a prompt, request, or exception message."""
+    return {"decision": "deny", "reason": reason, "next_action": "retry-interactively"}
+
+
+def prompt_handoff(*, non_interactive=False, terminal, handler):
+    """Return a denial before any prompt or probe when no one can answer."""
+    if non_interactive is not False:
+        return handoff("non-interactive")
+    if terminal is not True:
+        return handoff("no-terminal")
+    if not callable(handler):
+        return handoff("no-handler")
+    return None
+
+
+def require_ready(settings, *, terminal, key_usable, handler=None):
     """Require configured, probed signing setup and a terminal before prompting.
 
     The caller supplies a probe that checks the configured method and location;
@@ -24,7 +44,16 @@ def require_ready(settings, *, terminal, key_usable):
         "A prompt without a terminal cannot approve. "
         f"Challenge lifetime: {duration}."
     )
-    if not valid_lifetime or terminal is not True or not callable(key_usable):
+    refusal = prompt_handoff(
+        non_interactive=settings.get("non_interactive", False)
+        if type(settings) is dict
+        else False,
+        terminal=terminal,
+        handler=handler,
+    )
+    if refusal:
+        raise PreflightError(denial, handoff=refusal)
+    if not valid_lifetime or not callable(key_usable):
         raise PreflightError(denial)
     method, location = settings.get("method"), settings.get("key_location")
     if any(type(value) is not str or not value.strip() for value in (method, location)):

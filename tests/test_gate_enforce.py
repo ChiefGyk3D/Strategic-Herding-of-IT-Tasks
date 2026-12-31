@@ -249,6 +249,14 @@ class EnforceTests(GateBase):
             ):
                 self.go(action_class, gated)
             self.assertEqual(caught.exception.reason, "approval-required")
+            self.assertEqual(
+                caught.exception.handoff,
+                {
+                    "decision": "deny",
+                    "reason": "no-handler",
+                    "next_action": "retry-interactively",
+                },
+            )
         self.assertEqual(self.effects.calls, [])
         self.assertEqual(self.records.decisions(), ["refuse"] * 5)
 
@@ -882,6 +890,7 @@ class TierBTests(GateBase):
         with self.assertRaises(gate_enforce.GateRefused) as caught:
             self.go("spend", gated)
         self.assertEqual(caught.exception.reason, "no-key-not-acknowledged")
+        self.assertEqual(caught.exception.handoff["reason"], "no-handler")
         self.assertEqual(self.effects.calls, [])
         self.ack = True
         self.go("spend", gated)
