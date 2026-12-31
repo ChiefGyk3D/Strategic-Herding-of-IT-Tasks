@@ -2,17 +2,29 @@
 
 ## What this is
 
-Strategic Herding of IT Tasks, or SHIT, is a portable, provider-neutral kit for working more clearly and safely with Antigravity, Codex, Copilot, or a local model (Ollama, `llama.cpp`, `llama-swap`, or LM Studio). It provides roles, which are working modes such as implementer or reviewer, and packs, which are short topic-specific reference documents the assistant can load. Claude Code support is maintained on a **secondary, best-effort** basis (if it works, it works; if not, operators are on their own, and it never blocks primary provider-neutral workflows). This is a pre-release project, so expected benefits should be measured rather than assumed.
+SHIT gives you a place to record what you asked for, what changed, how you checked it and who should review it. The same brief works with a coworker, any AI CLI or IDE, or no AI at all.
 
-For a structured coworker pilot, use the [team testing guide](team-testing.md). For live feature status and post-MVP roadmap items, see [roadmap.md](roadmap.md).
+For a structured coworker pilot, use the [team testing guide](team-testing.md). See the [roadmap](roadmap.md) for Public Beta scope and future work.
 
-## Install in five minutes
+## Install
 
-There are two parts: the `shit` command, and the role and pack files for your assistant. Follow the [installation guide](install.md) for prerequisites, installation, updates and removal without administrator rights.
+The CLI uses only the Python 3.13+ standard library. Follow the [installation guide](install.md) to install it without administrator rights. From your project's Git repository, run these commands in order.
 
-After installing, run `shit init` inside your project's Git repository, then `shit doctor` and `shit check`. All configuration keys and environment variables are documented in [config.md](config.md), and exit codes are in [exit-codes.md](exit-codes.md).
+```sh
+shit init
+shit doctor
+shit check
+```
 
-### Role and pack files
+`init` creates the project store. `doctor` checks the environment and `check` verifies the records. See the [configuration guide](configuration.md) for setup, the [reference](config.md) for individual settings and [exit codes](exit-codes.md) for failures.
+
+### Work without AI
+
+Skip the assistant files and go straight to [your first brief](#your-first-brief). For a complete offline example, the [human-only sample task](sample-task.md) walks through a rename, the test run, review and closure in a disposable project.
+
+### Optional role and pack files
+
+A role describes a job such as implementer or reviewer. A pack gives the assistant short instructions for a particular topic. Use a supported [adapter](adapters.md) or paste a role prompt into your client.
 
 The files ship inside the installed package, so no checkout is needed. From the root of your project, copy the set for your assistant (it refuses to overwrite an existing file, so merge by hand if you already have one):
 
@@ -28,13 +40,13 @@ The root `CLAUDE.md` and `AGENTS.md` in the SHIT checkout are that repository's 
 
 ## Your first brief
 
-Give the assistant a five-line task brief:
+Write a five-line task brief.
 
 1. **Goal:** Say exactly what should change.
 2. **Files:** Name the files it may inspect or edit.
 3. **Done:** Describe the result and the checks that must pass.
 4. **Do not touch:** Set clear boundaries.
-5. **Report:** Say what evidence the assistant must return.
+5. **Report:** Say what evidence the person or assistant doing the work must return.
 
 For example:
 

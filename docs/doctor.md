@@ -15,6 +15,15 @@ A project without a store reports `store: not initialized (run shit init)` as a 
 
 ## Hook and Git preflight
 
+Use the same policy file the [fail-closed wrapper](failclosed.md#denial-categories) loads. For example, to check a system policy and then test the client protocols, run these separately.
+
+```sh
+shit doctor --failclosed-config /etc/shit/failclosed.toml
+shit doctor --hooks-e2e --failclosed-config /etc/shit/failclosed.toml
+```
+
+If the wrapper overrides the configured guard on its command line, pass the actual executable's absolute path to `--hook-binary` on the first command. A passing synthetic test alone cannot tell you whether that executable exists.
+
 Ordinary `shit doctor` checks each absolute path supplied with repeatable `--hook-binary PATH`. Supply `--failclosed-config FILE` or `--user-failclosed-config FILE` to also check the executable in the wrapper policy's `guard` argument list. The [wrapper's trust rules](failclosed.md) apply to the policy file. With no binaries selected, doctor reports `hook binaries: none configured`. It does not discover client settings, interpret shell commands, or execute hooks.
 
 The check covers up to 128 paths. It walks directories without following symlinks. Only root and the effective user may own components. World writes are refused. Group writes require a verified Linux single-member user private group. The final file must be regular, free of set-user-ID and set-group-ID bits, and executable by its owner for user-owned files or by others for root-owned files checked by a non-root user. This is a mode check. Mount restrictions and script interpreters are outside its scope.

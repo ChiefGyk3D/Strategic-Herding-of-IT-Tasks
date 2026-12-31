@@ -2,9 +2,11 @@
 
 Run from one trusted working directory so hooks and launchers use the same configuration, usage sample and reservations. The router uses local Python rules and makes no model calls. A recommendation consumes no slot. Admission is a separate operation.
 
+The [pool guard](pool-guard.md) checks a proposed pool against a separate usage snapshot. The [routing policy](routing.md) defines which models a task class may use. Configure each check your launcher needs.
+
 ## Configure
 
-Save this example as `shit.toml`. An empty `[router]` table selects all defaults. Both commands accept `--config FILE` for an alternative standalone file or a complete [project configuration](config.md). Relative paths start at the working directory. Keep the file under the project configuration size limit of 8192 bytes.
+Save this example as `shit.toml` in the launcher's working directory. Keep [lease client settings](config.md#lease-broker) in a separate file. An empty `[router]` table selects all defaults. Both commands accept `--config FILE` for an alternative standalone file or a complete [project configuration](config.md). Relative paths start at the working directory. Keep the file under the project configuration size limit of 8192 bytes.
 
 ```toml
 [router]

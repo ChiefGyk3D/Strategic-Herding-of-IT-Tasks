@@ -1,11 +1,15 @@
 # Strategic Herding of IT Tasks
 
-SHIT is a portable, provider-neutral set of roles, packs and habits for working with AI assistants (Antigravity, Codex, Copilot, and optional local models, with Claude Code supported on a secondary, best-effort basis), with a small `shit` command that records the work and enforces the task lifecycle. These pages are generated from the `docs/` folder of the repository; edit the files there.
+SHIT is a portable, provider-neutral CLI that records the brief, evidence, review and decision for each task. The CLI uses only the Python 3.13+ standard library and has zero third-party runtime dependencies. Work with any AI CLI or IDE, or [run the sample task with no AI](sample-task.md).
+
+## Status
+
+**Public Beta ready on `main`.** The P0 checklist is 100% complete. Interfaces may still change during the beta.
 
 ## Start here
 
 - [Design principles](design-principles.md): weigh confidentiality, integrity and availability in every change.
-- [Roadmap](roadmap.md): the MVP definition, measured targets, and live shipped, in-progress, and planned feature status.
+- [Roadmap](roadmap.md): the MVP targets, shipped features and planned work.
 - [How it works](how-it-works.md): follow a task from creation through review and closure.
 - [Getting started](getting-started.md): install the command and export role, pack, and template files.
 - [Team testing](team-testing.md): run a small coworker pilot and report feedback.
@@ -13,9 +17,11 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 
 ## Core workflow and configuration
 
-- [Doctor](doctor.md): check local readiness without writing.
+- [Doctor](doctor.md) checks Git settings and hook binaries before launch. Use `shit doctor --hooks-e2e` for synthetic hook tests and the [fail-closed wrapper](failclosed.md) for safe diagnostic categories.
+- The [worktree guide](worktree.md) covers `shit-worktree`, checkout modes `0700` (default) and `0750`, and Linux user private group (UPG) verification for `0775` ancestors.
+- [Evaluation loop](eval-loop.md) covers offline scoring, guard replay, D6 red-team cases, diff-pack and handoffs. [Observability](observability.md) covers traces and benchmark comparisons.
 - [Command reference](commands.md): every `shit` command.
-- [Configuration](config.md): every `config.toml` setting, environment variable, standalone gate, and planned extension (`[dlp]`, pace damping, telemetry).
+- [Configure a project](configuration.md) and look up individual settings in the [configuration reference](config.md).
 - [Records](records.md): add evidence, reports, reviews and decisions, including review tool labels.
 - [Task lifecycle](lifecycle.md): states and the legal moves between them.
 - [Local memory](memory.md): trust-zone-isolated, hash-chained SQLite FTS5 evidence store (`shit mem`).
@@ -27,16 +33,17 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [Adapters](adapters.md): provider-neutral client adapters (`antigravity`, `codex`, `copilot`, `prompt`, plus best-effort `claude`) and control-capability declarations.
 - [Local models](local-models.md): optional local-first helper tier for Ollama, `llama.cpp`, `llama-swap`, and LM Studio with multi-node ordered fallback.
 - [Routing](routing.md): configurable task-class model routing, cyber-tier isolation, and `web-read` / `live-host` rules.
-- [Task router](router.md) for model selection, shared reservations and outcome reports.
+- [Task router](router.md) covers deterministic model selection, weekly pool limits, lead advice and shared reservations.
+- [Text guard](text-guard.md) starts a fresh evidence window for each session or delegated prompt, including a subagent’s first turn.
 - [Pool guard](pool-guard.md) and [Multi-pool load balancing](pool-balance.md): weekly spread, pace-based primary/spillover routing, readiness checks, and five-hour headroom.
 - [Pace guard](pace-guard.md): optional advisory dispatch pace warnings.
-- [Optional overflow provider](overflow.md): prepaid, public-only chat completion overflow with strict TLS and ledger bounds.
+- [Brokered API overflow](overflow.md) sends one authorized public or internal prompt after reserving the maximum charge against a lease.
 
 ## Security, review and isolation
 
 - [Dispatch check](dispatch-check.md) and [Privacy scan](privacy-scan.md): fail-closed brief validation, secret scanning, and `SHIT_DENY_FILE` enforcement.
 - [Multi-framework review](multi-framework-review.md): map changed paths to CIA, STRIDE, MITRE ATT&CK, MITRE ATLAS, and OWASP coverage.
-- [Pre-PR review gate](review-gate.md): enforce adversarial review evidence before PR creation.
+- [Stage 2 pre-PR review gate](review-gate.md) covers OWASP Agentic Top 10 checks, a denial circuit breaker and a separate approval broker.
 - [Revert proof](revert-proof.md): prove tests fail when production changes are reverted in a throwaway worktree (`shit revert-proof`).
 - [Merge queue](merge-queue.md): verify and orchestrate sequential head-pinned pull request queues without bypassing human approval (`shit merge-queue`).
 - [Threat model](threat-model.md): boundaries and residual risks.
@@ -45,4 +52,12 @@ SHIT is a portable, provider-neutral set of roles, packs and habits for working 
 - [Podman Stage 2 architecture](podman-stage2-architecture.md): portable implementation specification for Phases 2B-2D (hardened OCI image, configurable host auth/egress proxy, opt-in launcher wiring, and rollback contract).
 - [Pre-clone guard](clone-guard.md): configure trusted hosts, repository owners, and optional pinned `git-bouncer` checks.
 - [System policy](system-policy.md): read-only `/etc/shit/` vs `~/.config/shit/` precedence checks.
-- [Approval tier record](approval.md) and [Key approval UX](key-approval-ux.md): hardware-key approval tiers and Stage 1 signed receipt workflow.
+- The [approval guide](approval.md) explains how non-interactive mode immediately refuses the no-key acknowledgement and how [task-scoped leases](approval.md#task-scoped-leases) limit overnight work by issue, action, time, cost and call count. See [key approval UX](key-approval-ux.md) for signed receipts.
+
+## P2 / v1.1+ roadmap
+
+Planned work includes an Agent Client Protocol (ACP) adapter [#438](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/438), an optional Pi harness adapter or extension [#473](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/473) and Tier-3 microVM isolation [#441](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/441).
+
+## Related projects
+
+[SAFO (Scrum Around and Find Out)](https://github.com/ChiefGyk3D/scrum-around-and-find-out) is the maintainer's personal reference setup. Both projects share the same base design for tracking issues, reviewing changes, approving merges and measuring what saves time and tokens. SHIT keeps those features at parity in a portable, fully configurable enterprise edition with no hardcoded hosts or accounts and no vendor lock-in.

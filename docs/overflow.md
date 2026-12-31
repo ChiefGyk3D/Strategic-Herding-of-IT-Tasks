@@ -1,5 +1,7 @@
 # Optional overflow provider
 
+Use `shit overflow` for a single brokered request. The [prepaid library flow](#prepaid-library-flow-in-project-configtoml) has its own public-only project settings.
+
 ## One completion through the lease broker
 
 Add the following tables to the broker's private [shit.toml](config.md#lease-broker)
@@ -45,7 +47,7 @@ tokens. The broker also limits completion text to 65,536 UTF-8 bytes.
 Give the caller an [api-overflow lease](approval.md#task-scoped-leases)
 for the exact issue. The caller supplies an absolute client configuration
 path, the lease ID, an issue such as `org/project#1`, and a provider name.
-Read the prompt from UTF-8 standard input.
+Read the prompt from UTF-8 standard input. Skip any separate `shit lease authorize` call. The broker debits the lease as part of this request.
 
 ```sh
 shit overflow --config PATH --lease-id ID --issue 'org/project#1' --provider example --data-class public

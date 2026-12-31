@@ -23,7 +23,6 @@
 | `shit mem` | manage local memory by zone | [memory.md](memory.md) |
 | `shit init` | create the .shit store or manage the privacy hook | [init.md](init.md) |
 | `shit attach` | record a work attachment | [attach.md](attach.md) |
-| `shit init` | create the .shit store | [init.md](init.md) |
 | `shit task` | create, show or move a task | [task.md](task.md) |
 | `shit evidence` | add or show an evidence record | [records.md](records.md) |
 | `shit report` | add or show a report record | [records.md](records.md) |
@@ -59,6 +58,18 @@
 
 Settings for every command live in [config.md](config.md).
 
+## Working with agents
+
+| Task | Where to start |
+|---|---|
+| Give a worker a separate checkout | [`shit-worktree add AGENT BRANCH`](worktree.md) is a standalone command. It creates a new branch from `HEAD`. |
+| Choose a model and check capacity | [`shit router --task-class implementer`](router.md) recommends a model. The host reserves worker capacity separately. [`shit pool-guard`](pool-guard.md) checks weekly pool usage. `shit router --advice` only suggests a lead model. |
+| Check evidence for a long issue or PR body | [`shit text-guard`](text-guard.md#what-counts-as-a-turn) checks the current turn. A delegated prompt resets the worker's evidence. |
+| Run unattended | [`SHIT_NON_INTERACTIVE=1`](approval.md#unattended-runs-and-prompt-deadlines) makes `shit approval acknowledge-no-key` refuse immediately. A separate [lease](#lease) can authorize specific broker requests. |
+| Send a prompt to a configured provider | [`shit overflow`](overflow.md) reads stdin and requires an `api-overflow` lease for the issue. Only approved public or internal data can leave the broker. |
+| Check review evidence before opening a PR | The [review gate](review-gate.md) checks Stage 2 framework coverage, including OWASP Agentic for applicable changes. The same guide covers the denial circuit breaker and approval broker. |
+| Investigate a regression | Use [`shit eval`](observability.md) for benchmark snapshots and diffs. The [offline evaluation modules](eval-loop.md) cover trajectory scoring, guard replay, D6 tests, diff packing and handoff validation. |
+
 ## Typical order
 
 1. `shit init` once per project.
@@ -86,7 +97,7 @@ Every client command accepts `--config` and `--json`. Durations use whole second
 
 ## Doctor
 
-Run `shit doctor` for read-only readiness checks, including Git credential helpers and environment overrides. Repeat `--hook-binary PATH` for each hook executable or select a wrapper policy. See [hook and Git preflight](doctor.md#hook-and-git-preflight).
+Run `shit doctor` for read-only readiness checks, including Git credential helpers and environment overrides. Repeat `--hook-binary PATH` for each hook executable or select a wrapper policy. Run `shit doctor --hooks-e2e` separately to test the hook protocols with synthetic events. See [hook and Git preflight](doctor.md#hook-and-git-preflight) and [wrapper denial categories](failclosed.md#denial-categories).
 
 ## Dispatch
 

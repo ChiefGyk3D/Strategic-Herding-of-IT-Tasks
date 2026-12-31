@@ -13,7 +13,11 @@ If the guard cannot load or validate the project configuration, it cannot determ
 
 ## What counts as a turn
 
-The turn is everything after the last human message in the transcript. Task notices, peer messages and meta events are also user events in the transcript, but a person did not write them, so they do not end the turn. A local-model run before the last human message is not evidence.
+The guard reads backward to the latest human message, delegated prompt, system prompt or session start. A worker can establish its first turn from a parent or delegated prompt even if the transcript has no human message. If the parent ran a local model before handing off the task, the worker cannot count that run.
+
+The guard needs both the local tool call and its successful result after that boundary. Task notices, peer messages and ordinary metadata leave the turn open. A session start or delegated prompt marked `isMeta` or `isSynthetic` still resets earlier evidence, but cannot establish a valid turn. A transcript with no boundary earns no credit, even if it contains a successful run.
+
+Malformed events or an exhausted scan budget can make the transcript unreadable. Check the decision log for `transcript-unreadable` before retrying.
 
 ## How the body is measured
 

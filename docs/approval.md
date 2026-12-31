@@ -41,7 +41,9 @@ shit lease grant --scope api-overflow --issues 'team/project#12,team/project#13'
 shit lease list --json
 ```
 
-Use the returned lease ID for one action at a time. This request reserves $0.125 and one call. The broker charges integer millionths of a dollar. A paid `api-overflow` request requires a positive cost. For a cost-free `branch-push` batch, use a zero budget and a zero cost. The call limit still applies.
+For the built-in [overflow client](overflow.md), pass the lease ID directly to `shit overflow`. It requests its own debit. Running `shit lease authorize` first would spend an extra call and part of the budget.
+
+For a custom action handler, use the returned lease ID for one action at a time. This request reserves $0.125 and one call. The broker charges integer millionths of a dollar. A paid `api-overflow` request requires a positive cost. For a cost-free `branch-push` batch, use a zero budget and a zero cost. The call limit still applies.
 
 ```sh
 shit lease authorize "$LEASE_ID" --scope api-overflow --issue 'team/project#12' --cost-microusd 125000
@@ -51,7 +53,7 @@ The trusted action handler must derive the scope, issue and upper bound on cost 
 
 To stop future authorizations, the operator runs `shit lease revoke "$LEASE_ID"`. Revoking cannot cancel work already authorized. A new grant requires a new signature.
 
-`list` shows only verified leases you issued or received. The broker omits malformed records and leases it can no longer verify after a signer or policy change. It refuses to debit them. Check for missing records before issuing replacement grants. Listings include expired and revoked leases, so use `authorize` for every call.
+`list` shows only verified leases you issued or received. The broker omits malformed records and leases it can no longer verify after a signer or policy change. It refuses to debit them. Check for missing records before issuing replacement grants. Listings include expired and revoked leases, so each action still needs its own broker authorization.
 
 ### Custody and recovery
 
@@ -67,7 +69,7 @@ The future reason-based approval command has a pre-prompt helper, `gate_prefligh
 
 ## Enrolled keys and the prompt helper (tools, not the package)
 
-The package never launches a process. Two standalone tools carry the parts that do, and neither depends on any AI assistant: they run on your own terminal or desktop session.
+These two standalone tools run on your terminal or desktop session without an AI assistant.
 
 `tools/approval_keys.py` manages the roster of enrolled security keys (`list`, `add LABEL --pubkey FILE [--handle PATH]`, `revoke LABEL`, `remove LABEL`, `doctor`). The roster directory comes from `--dir` or `SHIT_APPROVAL_KEYS_DIR`; there is no default. The roster is one owner-only JSON file of public material: a label, the public key, its SHA256 fingerprint, an optional handle-file path and dates. Only `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com` keys are accepted. Create the key yourself with `ssh-keygen -O verify-required` and pass its `.pub` file. A duplicate label or fingerprint is refused and an existing key is never overwritten.
 

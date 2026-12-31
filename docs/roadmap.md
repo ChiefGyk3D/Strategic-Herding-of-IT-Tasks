@@ -1,5 +1,7 @@
 # Roadmap
 
+**Public Beta ready on `main`.** The P0 checklist is 100% complete. The original MVP issue count below measures a separate set of goals.
+
 ## MVP
 
 The MVP consists of:
@@ -18,29 +20,39 @@ Count closed issues over all issues under each epic, including the epic itself, 
 
 Run `python tools/mvp_percent.py issues.json` on a local JSON export produced by `gh issue list --state all --limit 1000 --json number,state,body`. The script requires a complete export. If the export reaches the limit, the script refuses it because it may be truncated; increase both the export limit and the script's `--warning-limit` (default 1000) and export again. No component of the input or optional config path may be a symlink. The script produces the count and integer percentage for each epic, the extra issues, and the total. Optionally pass a second JSON file with `epics` and `extra_issues` arrays to select other issue numbers. Empty groups report zero percent; an empty issue export is rejected.
 
-## Living Feature Status (Updated 2026-12-28)
-
-Beyond the MVP checklist above, SHIT tracks post-MVP capabilities across local-first workflows, multi-pool routing, worker isolation, DLP, observability, and portable enterprise governance. Every feature is designed to stay 100% configurable with zero hardcoded vendors, hosts, or accounts.
-
-### Shipped (On `main`)
+## Shipped on `main`
 
 | Area | Capabilities | Issues | Reference |
 |---|---|---|---|
 | Local model backends | Pluggable `ollama`, `llama.cpp` (`llama-server`), and `llama-swap` backends with ordered multi-node fallback pools, shared probe deadlines, and lock-coordinated unload helper | `#413`, `#414` | [local-models.md](local-models.md), [config.md](config.md) |
 | Tier-2 Podman isolation (Stages 1 and 2A) | Standalone rootless Podman launcher (`scripts/podman_run.py`) with `--network=none`, `--read-only`, `--cap-drop=ALL`, worktree boundary checks, living OWASP Threat Dragon v2 threat model (`P01`-`P14`), and Stage 2B-2D architecture spec | `#408`, `#414`, `#403` | [podman-isolation.md](podman-isolation.md), [podman-threat-model.md](podman-threat-model.md), [podman-stage2-architecture.md](podman-stage2-architecture.md) |
-| Multi-pool balance and overflow | `shit pool-guard` PreToolUse gate, pace-based primary/spillover routing, readiness verification, 5-hour headroom weighting, monotonic high-water marks, and optional prepaid public-only overflow provider | `#351`, `#356`, `#365`, `#380`, `#381`, `#383` | [pool-guard.md](pool-guard.md), [pool-balance.md](pool-balance.md), [overflow.md](overflow.md) |
+| Multi-pool balance and overflow | `shit pool-guard` PreToolUse gate, pace-based primary/spillover routing, readiness verification, 5-hour headroom weighting, monotonic high-water marks, and early-window pace damping | `#351`, `#356`, `#365`, `#380`, `#381`, `#383`, `#417` | [pool-guard.md](pool-guard.md), [pool-balance.md](pool-balance.md), [pace guard](pace-guard.md) |
 | Pre-PR review gate and frameworks | Fail-closed pre-PR adversarial review gate (`scripts/review_gate_run.py`), multi-framework path mapping (CIA floor + STRIDE, MITRE ATT&CK, MITRE ATLAS, OWASP), and fail-closed hook wrapper (`scripts/failclosed_run.py`) | `#343`, `#364`, `#369`, `#370`, `#404` | [review-gate.md](review-gate.md), [multi-framework-review.md](multi-framework-review.md), [failclosed.md](failclosed.md) |
 | Dispatch check and pre-clone guard | Fail-closed `shit dispatch-check` brief validator (with optional `shit run` enforcement) and pre-clone guard with optional pinned `git-bouncer` integration | `#345`, `#373` | [dispatch-check.md](dispatch-check.md), [clone-guard.md](clone-guard.md) |
 | Trust-zone memory and audit chain | Separate-database SQLite FTS5 local memory (`shit mem`) and append-only hash-chained audit ledger (`shit audit-chain`) with checkpoint verification | `#353`, `#363` | [memory.md](memory.md), [audit-chain.md](audit-chain.md) |
-| Context rot and text guard | Advisory `shit context-rot` stop hook with configurable JSONL transcript schemas, and `shit text-guard` full-turn local-model evidence enforcement | `#295`, `#308`, `#379`, `#384` | [context-rot.md](context-rot.md), [text-guard.md](text-guard.md) |
+| Context rot and text guard | Advisory `shit context-rot` stop hook with configurable JSONL transcript schemas, and `shit text-guard` local-model evidence checks that reset at session and delegated prompt boundaries | `#295`, `#308`, `#379`, `#384`, `#389` | [context-rot.md](context-rot.md), [text-guard.md](text-guard.md) |
 | Provider-neutral adapters and CI | Antigravity adapter entry, strict adapter control-capability declarations, `live-host` routing class, and Python 3.13-3.14 CI matrix | `#339`, `#341`, `#371`, `#445` | [adapters.md](adapters.md), [routing.md](routing.md) |
+| Worktrees | Standalone `shit-worktree` helper with default mode `0700` and verified Linux user private group checks | `#386` | [Worktrees](worktree.md) |
+| Hook checks | Safe denial categories, Git and hook binary preflight and synthetic hook tests | `#385`, `#442` | [Doctor](doctor.md), [wrapper](failclosed.md) |
+| Approvals | Immediate refusal of the no-key acknowledgement in non-interactive mode and signed, task-scoped leases for overnight batches | `#387`, `#465` | [Approvals](approval.md) |
+| Brokered API overflow | Per-call authorization and cost reservation for approved public or internal prompts | `#463` | [Overflow](overflow.md) |
+| Model selection | Deterministic recommendations, weekly pool limits, reservations and lead advice | `#464` | [Router](router.md) |
+| Evaluation loop | Offline trajectory scoring, guard replay, D6 red-team cases, diff-pack and typed handoffs | `#440` | [Evaluation loop](eval-loop.md) |
+| Stage 2 review | OWASP Agentic Top 10 coverage, denial circuit breaker and approval broker | `#432`, `#320`, `#294` | [Review gate](review-gate.md) |
+| Review threads | Read-first digests, severity policy and lightweight status queries | `#446` | [Threads](threads.md) |
+| Tools and registry | Offline pin verification, cooldown advisories and isolated checks | `#435` | [Tools](tools-verify.md) |
+| Data loss prevention | Provider allowlists, per-class rule strictness, path overrides and data class drift checks | `#425` | [DLP](config.md#dlp) |
+| Observability | Trace trees, hook status, read-only ledger queries, anomaly digests and benchmark comparisons | `#439` | [Observability](observability.md) |
+| Verification | Isolated test checks against reverted changes and sequential, head-pinned pull request verification | `#433` | [Revert proof](revert-proof.md), [merge queue](merge-queue.md) |
 
-### In Progress
+## P2 / v1.1+ roadmap
+
+Planned work includes an Agent Client Protocol (ACP) adapter [#438](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/438), an optional Pi harness adapter or extension [#473](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/473) and Tier-3 microVM isolation [#441](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/441).
+
+## Other tracked work
 
 | Area | Scope | Issues / PRs | Notes |
 |---|---|---|---|
-| Early-window pace damping | Configurable damping for `pace_guard` and `pool_guard` right after quota reset so early bursts do not trigger false pace alarms | `#417`, `PR #418` | Open PR under review |
-| Docs, config sync, and wiki refresh | Living feature-status roadmap, full `docs/config.md` sync against live `shit/config.py` and `shit/pool_guard.py`, provider-neutral onboarding refresh, and wiki verification | `#423`, `#391` | Active documentation refresh |
 | `v0.1.0` release preparation | Release workflow, packaging checks, and changelog readiness | `#416` | Pre-release stabilization |
 | Tier-2 Podman isolation (Stages 2B-2D) | Hardened digest-pinned OCI worker image, configurable host auth/egress broker, and opt-in launcher wiring (`--backend podman`) | `#354` | Builds on shipped Stage 2A spec (`#408`) |
 | Hardware-key approval UX and gate wiring | Stage 1 signed receipt workflow shipped ([key-approval-ux.md](key-approval-ux.md)); remaining CTAP 2.3 / `<5.8` fallback integration, multi-key firmware duality and rotation, CLI gate wiring, and macOS test set | `#355`, `#436`, `#334`, `#278` | Builds on [approval.md](approval.md) |
@@ -51,14 +63,13 @@ Beyond the MVP checklist above, SHIT tracks post-MVP capabilities across local-f
 | Area | Scope | Issues |
 |---|---|---|
 | Large local model guide (30B-35B class) | Configurable benchmark recipe, VRAM/KV-cache sizing, prefix-caching concurrency matrix, and routing guide for 30B-35B models (for example Qwen4 35B over `llama.cpp` / `llama-swap`) | `#424` |
-| Unified 3-axis `[dlp]` policy | Decoupled data-class provider allowlist matrix, per-class DLP strictness (`block`, `warn`, `off`) with tunable custom/allow patterns, sub-repo path overrides, and `shit doctor` public-repo `data_class` drift check | `#425`, `#111` |
 | Multi-node local LLM scheduling | Priority queue, model affinity, busy-skip for public helper text, workstation GPU pause/yield toggle, `text_guard` saturation policy, and local-first vs frontier-quality routing policy | `#393`, `#392`, `#382` |
 | Adapter telemetry and project budgets | Configurable token, cache, reasoning, and tool-burn telemetry for `shit yardstick` and `shit context-rot`, plus per-project token budgets, outcome-per-token scorecards, and multi-week trend export | `#420`, `#421`, `#390` |
-| Guard friction and multi-client parity | Configurable guard friction fixes, work-dir allowlist sync, read-only inspection exemptions, binary/image asset local-model exemptions, temp-dir exemption scoping, `pool-guard` heredoc parsing, `hooks.json` detection, pre-clone hook wiring, and multi-client transcript schemas | `#422`, `#427`, `#428`, `#429`, `#395`, `#396`, `#397`, `#378`, `#385`-`#389` |
+| Guard friction and multi-client parity | Configurable guard friction fixes, work-dir allowlist sync, read-only inspection exemptions, binary/image asset local-model exemptions, temp-dir exemption scoping, `pool-guard` heredoc parsing, `hooks.json` detection, pre-clone hook wiring, and multi-client transcript schemas | `#422`, `#427`, `#428`, `#429`, `#395`, `#396`, `#397`, `#378`, `#388` |
 | Multi-layer sandbox handbook | Configurable multi-layer sandbox matrix, workflow verification, and security hardening handbook | `#398` |
 | Zero-trust / VPN failover resilience | Configurable failover behavior for local LLM probes, CI watchers, and remote test offload across segmented or VPN-backed networks | `#394` |
 | Confined MCP and system policy enforcement | Confined MCP server launcher with per-server read/write tool registry, enforced read-only system policy directory, and portable memory/contract evaluation | `#362`, `#361`, `#338` |
-| Runtime safety nets and config scaling | Configurable denial circuit breaker, root-owned approval broker for gated models, owner-signed guard exemptions, and `config.toml` size limit / template split | `#320`, `#294`, `#335`, `#319` |
+| Runtime safety nets and config scaling | Owner-signed guard exemptions, and `config.toml` size limit / template split | `#335`, `#319` |
 
 ### Planned: Ecosystem Security, Observability and Autonomous Harness Waves
 
@@ -74,19 +85,12 @@ Every model-backed capability across Waves 1-3 follows a **hardware-agnostic, ou
 
 | Area | Scope | Issues |
 |---|---|---|
-| Live installed-hook E2E smoke check | Synthetic throwaway-directory E2E verification (`--hooks-e2e` mode for `shit doctor`) exercising installed hooks against public, private, and hostile payloads | `#442` |
-| Tool pins, 7-day post-cooldown advisory, and registry verify | Configurable approved-tool manifest, out-of-band release cache (default 7-day cooldown), offline non-blocking launch/`shit doctor` advisories, post-upgrade CLI flag verification, API/model registry freshness checks, and skill/hook/MCP digest verification | `#435` |
-| OWASP Agentic Top 10 and safety-net wiring | Add `OWASP_AGENTIC` (`ASI01`-`ASI10`) to `shit/frameworks.py`, wire multi-framework checks into the pre-PR review gate, and connect configurable denial circuit breakers (`#320`) and approval brokers (`#294`) | `#432`, `#320`, `#294` |
-| 3-axis decoupled DLP | Provider allowlist matrix, per-class rule strictness (`block`, `warn`, `off`), sub-repo path overrides, and public-repo `data_class` drift detection in `shit doctor` | `#425`, `#111` |
-| Local trace trees, SQLite analytics, and experiment diffs | Hierarchical multi-agent trace trees, local read-only SQLite ledger queries, windowed hook status, deterministic anomaly digests, side-by-side local model experiment diffs (supporting `#424`), and uniform `--json` CLI output | `#439`, `#430` |
-| Revert proofs and multi-PR merge queue | Automated revert-proof verification (confirming new tests fail without production hunks) and sequential owner-approved multi-PR rebase/merge queue orchestration | `#433` |
 | Budgets, stdout DLP redaction, and shared read index | Configurable per-task and per-swarm `[budgets]` circuit breakers, real-time worker stdout/artifact DLP redaction, and per-swarm read-only shared context bundles | `#434` |
 
 #### Wave 2: Closed-Loop Evals, MCP Protocol Hardening and Prompt-Injection Defense
 
 | Area | Scope | Issues |
 |---|---|---|
-| Closed-loop evals, red-teaming, and review automation | Multi-step trajectory scoring, CI smoke eval and anonymized guard-capture replay gates, production failure-to-fixture promotion, interactive calibration review queue, automated adversarial red-teaming corpus, semantic diff compression, cross-round finding deduplication, and typed handoff envelopes | `#440`, `#430` |
 | MCP JSON-RPC hardening and prompt-injection rails | Inline MCP tool-schema hash pinning and response quarantine (`#362`), structural taint / least-agency isolation ([untrusted-model-paths.md](untrusted-model-paths.md)), fast local prompt-injection classifier, inline pre-review SAST, retrieval rails with reversible pseudonymization, invisible-Unicode and browser DOM/ARIA quarantine, and per-role file-glob write confinement | `#437`, `#431`, `#362` |
 
 #### Wave 3: Declarative Policy Engine, Durable Execution and Optional Self-Hosted Control Plane
