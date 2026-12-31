@@ -42,7 +42,6 @@ import os
 import re
 import secrets
 import stat
-import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -59,7 +58,12 @@ from .dlp_policy import (
     confine_repo_path,
 )
 from .errors import CONFINEMENT, FAILED_CLOSED, INPUT_LIMIT, ShitError, rejected
-from .stdout_dlp import BUILTIN_ALLOW_TERMS, StreamRedactor, scan_for_secrets
+from .stdout_dlp import (
+    BUILTIN_ALLOW_TERMS,
+    StreamRedactor,
+    _normalize_with_map,
+    scan_for_secrets,
+)
 
 SCHEMA_VERSION = 1
 EXIT_OK = 0
@@ -92,11 +96,11 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _GROUP_OR_OTHER_WRITE = stat.S_IWGRP | stat.S_IWOTH
 
-_INVISIBLE_CATS: frozenset[str] = frozenset({"Cc", "Cf", "Mn", "Me"})
 _SECRET_KEY_RE = re.compile(
-    r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential)"
+    r"password|passwd|pwd|passphrase|secret|token|apikey|privatekey|accesskey|"
+    r"credential|authorization|authheader|bearer|cookie|sessionid|signingkey|"
+    r"hmackey|dbpass|masterkey"
 )
-_KV_VALUE_TOKEN_RE = re.compile(r"[A-Za-z0-9+/_.=~!@#$%^&*-]{12,}")
 _SCAN_BATCH_CHARS = 65_536
 
 _SKIP_DIR_NAMES: frozenset[str] = frozenset(
@@ -603,30 +607,22 @@ def _write_readonly_file(
         raise
 
 
-def _clean_kv_text(text: str) -> str:
-    norm = unicodedata.normalize("NFKC", text)
-    return "".join(
-        ch
-        for ch in norm
-        if ch in ("\n", "\r") or unicodedata.category(ch) not in _INVISIBLE_CATS
-    ).strip()
+def _is_secret_key(key: str) -> bool:
+    normalized, _ = _normalize_with_map(key)
+    compact = "".join(ch for ch in normalized.casefold() if ch.isalnum())
+    return _SECRET_KEY_RE.search(compact) is not None
 
 
-def _walk_json_strings(node: Any, secret_key_context: bool = False) -> Iterable[str]:
+def _walk_json_strings(
+    node: Any, secret_key_context: bool = False
+) -> Iterable[tuple[str, bool]]:
+    """Carry sensitive field context through nested objects and arrays."""
     if isinstance(node, str):
-        yield node
-        if secret_key_context:
-            cleaned = _clean_kv_text(node)
-            for tok in dict.fromkeys(_KV_VALUE_TOKEN_RE.findall(cleaned)):
-                yield f"secret={tok}"
+        yield node, secret_key_context
     elif isinstance(node, dict):
         for k, v in node.items():
-            next_secret_ctx = secret_key_context
-            if isinstance(k, str):
-                yield k
-                if not next_secret_ctx and _SECRET_KEY_RE.search(_clean_kv_text(k)):
-                    next_secret_ctx = True
-            yield from _walk_json_strings(v, next_secret_ctx)
+            yield k, False
+            yield from _walk_json_strings(v, secret_key_context or _is_secret_key(k))
     elif isinstance(node, list):
         for item in node:
             yield from _walk_json_strings(item, secret_key_context)
@@ -648,9 +644,14 @@ def _scan_json_item_dlp(
     )
     batch: list[str] = []
     batch_chars = 0
-    for piece in _walk_json_strings(item):
+    for piece, secret_value in _walk_json_strings(item):
         if not piece:
             continue
+        if secret_value:
+            # Structured fields need no entropy or minimum-length heuristic.
+            normalized, _ = _normalize_with_map(piece)
+            if normalized.strip() not in ("", "[REDACTED]"):
+                classes.add("assignment")
         batch.append(piece)
         batch_chars += len(piece) + 1
         if batch_chars >= _SCAN_BATCH_CHARS:

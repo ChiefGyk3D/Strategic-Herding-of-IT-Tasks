@@ -22,6 +22,10 @@ Storage and integrity guarantees:
 - Same-user trust boundary: unkeyed `sha256` detects accidental corruption and naive edits;
   cryptographic tamper resistance against same-user processes requires passing an out-of-process or
   separate-UID `hmac_key` (16..4096 bytes) or running budget enforcement behind a separate broker.
+- Keyed writes append and fsync a signed sequence journal before publishing state. A per-path
+  process high-water mark rejects joint replay while the process lives. Across processes, protect
+  the journal against replacement and truncation with operator-enforced append-only storage or
+  run the budget broker under a separate UID. A same-UID writer can otherwise restore both files.
 - Atomic updates use `O_CREAT | O_EXCL | O_NOFOLLOW` temp files inside the pinned directory descriptor,
   `fchmod(0600)`, `fsync`, `os.rename(..., src_dir_fd=..., dst_dir_fd=...)`, and directory `fsync`.
 - Fail-closed: tampered, symlinked, hardlinked, wrong-mode, corrupt, or untrusted state always raises
@@ -597,7 +601,7 @@ def _sign_state(
     return signed
 
 
-def _open_state_dir(state_dir: Path | str, *, create: bool) -> int:
+def _open_state_dir(state_dir: Path | str, *, create: bool) -> _Store:
     """Open and verify `state_dir` component-by-component with O_NOFOLLOW; leaf must be owner-only 0o700."""
     raw_str = os.fspath(state_dir)
     if (
@@ -672,16 +676,102 @@ def _open_state_dir(state_dir: Path | str, *, create: bool) -> int:
                 raise BudgetTamperError(
                     "budget state directory ancestor is writable by group or others"
                 )
-        return fd
+        # Normalize a double leading slash too, without following symlinks.
+        return _Store(fd, Path(abs_dir.anchor[0], *parts[1:]))
     except BaseException:
         os.close(fd)
         raise
 
 
+@dataclass(frozen=True)
+class _Store:
+    fd: int
+    path: Path
+
+
+# Each record contains a big-endian sequence, the state HMAC and a chained journal HMAC.
+_RECORD_SIZE = 8 + 32 + 32
+_HIGH_WATER: dict[Path, tuple[int, bytes]] = {}
+
+
+def _require_no_journal(store: _Store, filename: str) -> None:
+    """Never reinitialize or downgrade a budget with evidence of keyed history."""
+    if store.path / filename in _HIGH_WATER:
+        raise BudgetTamperError("missing previously verified keyed budget state")
+    try:
+        os.lstat(filename + ".journal", dir_fd=store.fd)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise BudgetTamperError("cannot check budget journal") from None
+    raise BudgetTamperError("missing keyed state for existing budget journal")
+
+
+def _journal_tag(key: bytes, filename: str, previous: bytes, entry: bytes) -> bytes:
+    message = b"budget-journal-v1:" + filename.encode() + previous + entry
+    return hmac.digest(key, message, "sha256")
+
+
+def _journal(
+    store: _Store, filename: str, state: dict[str, Any], key: bytes, *, append: bool
+) -> None:
+    """Verify the signed history on read or durably extend the verified head under flock."""
+    path = store.path / filename
+    seq = state["seq"]
+    digest = bytes.fromhex(state["state_sha256"])
+    seen, head = _HIGH_WATER.get(path, (0, b""))
+    if seq < seen or (append and seq != seen + 1):
+        raise BudgetTamperError("budget sequence rollback or gap")
+    flags = _FILE_READ_FLAGS
+    if append:
+        flags = os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        if seq == 1:
+            flags |= os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(filename + ".journal", flags, 0o600, dir_fd=store.fd)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size != (seq - int(append)) * _RECORD_SIZE
+            ):
+                raise BudgetTamperError("budget journal metadata or length mismatch")
+            if append:
+                entry = seq.to_bytes(8, "big") + digest
+                tag = _journal_tag(key, filename, head, entry)
+                if os.write(fd, entry + tag) != _RECORD_SIZE:
+                    raise BudgetTamperError("incomplete budget journal append")
+                os.fsync(fd)
+                if seq == 1:
+                    os.fsync(store.fd)
+            else:
+                tag = b""
+                for index in range(1, seq + 1):
+                    record = os.read(fd, _RECORD_SIZE)
+                    entry = record[:40]
+                    tag = _journal_tag(key, filename, tag, entry)
+                    if (
+                        int.from_bytes(entry[:8], "big") != index
+                        or not hmac.compare_digest(record[40:], tag)
+                        or (index == seen and not hmac.compare_digest(tag, head))
+                        or (index == seq and not hmac.compare_digest(entry[8:], digest))
+                    ):
+                        raise BudgetTamperError("budget journal verification failed")
+            _HIGH_WATER[path] = seq, tag
+        finally:
+            os.close(fd)
+    except OSError:
+        raise BudgetTamperError("cannot access trusted budget journal") from None
+
+
 @contextlib.contextmanager
-def _locked_state_dir(state_dir: Path | str, *, create: bool) -> Iterator[int]:
+def _locked_state_dir(state_dir: Path | str, *, create: bool) -> Iterator[_Store]:
     """Pin `state_dir` fd and hold an exclusive flock on `.budgets.lock` inside it."""
-    dir_fd = _open_state_dir(state_dir, create=create)
+    store = _open_state_dir(state_dir, create=create)
+    dir_fd = store.fd
     lock_fd: int | None = None
     try:
         try:
@@ -719,7 +809,7 @@ def _locked_state_dir(state_dir: Path | str, *, create: bool) -> Iterator[int]:
                         "budget state lock timed out", code=BUSY
                     ) from None
                 time.sleep(0.01)
-        yield dir_fd
+        yield store
     finally:
         if lock_fd is not None:
             with contextlib.suppress(OSError):
@@ -729,7 +819,7 @@ def _locked_state_dir(state_dir: Path | str, *, create: bool) -> Iterator[int]:
 
 
 def _read_state_fd(
-    dir_fd: int,
+    store: _Store,
     filename: str,
     expected_scope: str,
     expected_id: str,
@@ -738,8 +828,9 @@ def _read_state_fd(
 ) -> dict[str, Any]:
     """Read, validate, and integrity-verify one budget state file from pinned `dir_fd`."""
     try:
-        fd = os.open(filename, _FILE_READ_FLAGS, dir_fd=dir_fd)
+        fd = os.open(filename, _FILE_READ_FLAGS, dir_fd=store.fd)
     except FileNotFoundError:
+        _require_no_journal(store, filename)
         raise BudgetError("budget state not initialized", code=PRECONDITION) from None
     except OSError as exc:
         if exc.errno == errno.ELOOP:
@@ -775,12 +866,17 @@ def _read_state_fd(
     except (ValueError, UnicodeDecodeError):
         raise BudgetTamperError("budget state file is not valid bounded JSON") from None
 
-    return _validate_state_payload(
+    state = _validate_state_payload(
         data,
         expected_scope=expected_scope,
         expected_id=expected_id,
         hmac_key=hmac_key,
     )
+    if hmac_key is not None:
+        _journal(store, filename, state, hmac_key, append=False)
+    else:
+        _require_no_journal(store, filename)
+    return state
 
 
 def _validate_state_payload(
@@ -790,8 +886,13 @@ def _validate_state_payload(
     expected_id: str,
     hmac_key: bytes | None = None,
 ) -> dict[str, Any]:
-    if not isinstance(data, dict) or set(data) != _STATE_KEYS:
+    keys = _STATE_KEYS if hmac_key is None else _STATE_KEYS | {"seq"}
+    if not isinstance(data, dict) or set(data) != keys:
         raise BudgetTamperError("budget state has invalid schema keys")
+    if hmac_key is not None and (
+        type(data["seq"]) is not int or not 1 <= data["seq"] < 2**64
+    ):
+        raise BudgetTamperError("budget state sequence is invalid")
     if type(data["v"]) is not int or data["v"] != SCHEMA_VERSION:
         raise BudgetTamperError("budget state has unsupported schema version")
     if data["scope"] != expected_scope or data["budget_id"] != expected_id:
@@ -861,12 +962,9 @@ def _validate_state_payload(
 def _stage_state_fd(
     dir_fd: int,
     filename: str,
-    state: dict[str, Any],
-    *,
-    hmac_key: bytes | None = None,
+    signed: dict[str, Any],
 ) -> str:
     """Write and fsync signed 0600 JSON state to a unique exclusive temp file in `dir_fd`."""
-    signed = _sign_state(state, hmac_key=hmac_key)
     encoded = (_canonical_json(signed) + "\n").encode("utf-8")
     if len(encoded) > MAX_STATE_BYTES:
         raise BudgetError("serialized budget state exceeds size cap", code=INPUT_LIMIT)
@@ -896,21 +994,83 @@ def _stage_state_fd(
         raise
 
 
+def _stage_next_state(
+    store: _Store,
+    filename: str,
+    state: dict[str, Any],
+    key: bytes | None,
+) -> tuple[str, dict[str, Any]]:
+    if key is not None:
+        seen, _ = _HIGH_WATER.get(store.path / filename, (0, b""))
+        if seen >= 2**64 - 1:
+            raise BudgetError("budget sequence exhausted")
+        state = dict(state, seq=seen + 1)
+    signed = _sign_state(state, hmac_key=key)
+    return _stage_state_fd(store.fd, filename, signed), signed
+
+
+def _publish_state(
+    store: _Store, filename: str, staged: tuple[str, dict[str, Any]], key: bytes | None
+) -> None:
+    """Publish only after a durable journal append, including compensating updates."""
+    tmp_name, signed = staged
+    if key is not None:
+        _journal(store, filename, signed, key, append=True)
+    os.rename(tmp_name, filename, src_dir_fd=store.fd, dst_dir_fd=store.fd)
+
+
 def _write_state_fd(
-    dir_fd: int,
+    store: _Store,
     filename: str,
     state: dict[str, Any],
     *,
     hmac_key: bytes | None = None,
 ) -> None:
-    """Atomically write signed 0600 JSON state into pinned `dir_fd`."""
-    tmp_name = _stage_state_fd(dir_fd, filename, state, hmac_key=hmac_key)
+    staged = _stage_next_state(store, filename, state, hmac_key)
     try:
-        os.rename(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        os.fsync(dir_fd)
+        _publish_state(store, filename, staged, hmac_key)
+        os.fsync(store.fd)
     except BaseException:
         with contextlib.suppress(OSError):
-            os.unlink(tmp_name, dir_fd=dir_fd)
+            os.unlink(staged[0], dir_fd=store.fd)
+        raise
+
+
+def _write_cascade(
+    store: _Store,
+    updates: tuple[tuple[str, dict[str, Any], dict[str, Any]], ...],
+    key: bytes | None,
+) -> None:
+    """Stage both files before publishing the swarm, then the task."""
+    staged = {}
+    replaced = set()
+    try:
+        for name, _, state in updates:
+            staged[name] = _stage_next_state(store, name, state, key)
+        for name, _, _ in updates:
+            _publish_state(store, name, staged[name], key)
+            replaced.add(name)
+        os.fsync(store.fd)
+    except BaseException:
+        rollback_failed = False
+        for name, prior, _ in reversed(updates):
+            if name in staged and name not in replaced:
+                with contextlib.suppress(OSError):
+                    os.unlink(staged[name][0], dir_fd=store.fd)
+            # A journal may have advanced even if the rename failed. Restore
+            # counters under a fresh sequence without rewinding the journal.
+            advanced = (
+                key is not None and _HIGH_WATER[store.path / name][0] > prior["seq"]
+            )
+            if name in replaced or advanced:
+                try:
+                    _write_state_fd(store, name, prior, hmac_key=key)
+                except (OSError, BudgetError):
+                    rollback_failed = True
+        if rollback_failed:
+            raise BudgetError(
+                "dual budget rollback failed after write error; inspect state before retrying"
+            ) from None
         raise
 
 
@@ -1034,21 +1194,22 @@ def init_budget(
         raise rejected("budgets: limits must be a BudgetLimits instance")
     ts = _check_timestamp(now)
     filename = _state_filename(clean_scope, clean_id)
-    with _locked_state_dir(state_dir, create=True) as dir_fd:
+    with _locked_state_dir(state_dir, create=True) as store:
         prior_reset_count = 0
         prior_reason = ""
         exists = True
         try:
-            os.stat(filename, dir_fd=dir_fd, follow_symlinks=False)
+            os.stat(filename, dir_fd=store.fd, follow_symlinks=False)
         except FileNotFoundError:
             exists = False
+            _require_no_journal(store, filename)
         if exists:
             if not overwrite:
                 raise BudgetError(
                     "budget already exists; use reset or overwrite explicitly"
                 )
             existing_state = _read_state_fd(
-                dir_fd, filename, clean_scope, clean_id, hmac_key=key
+                store, filename, clean_scope, clean_id, hmac_key=key
             )
             existing_verdict, _, _ = _evaluate_state(existing_state, now=ts)
             if existing_verdict.tripped:
@@ -1077,7 +1238,7 @@ def init_budget(
             "integrity": "hmac-sha256" if key is not None else "sha256",
             "state_sha256": "",
         }
-        _write_state_fd(dir_fd, filename, state, hmac_key=key)
+        _write_state_fd(store, filename, state, hmac_key=key)
         verdict, _, _ = _evaluate_state(state, now=ts)
         return verdict
 
@@ -1105,10 +1266,10 @@ def record_usage(
     delta_map = delta.to_dict()
 
     def _prepare_update(
-        dir_fd: int, s_scope: str, s_id: str
+        store: _Store, s_scope: str, s_id: str
     ) -> tuple[str, dict[str, Any], dict[str, Any], BudgetVerdict]:
         filename = _state_filename(s_scope, s_id)
-        prior_state = _read_state_fd(dir_fd, filename, s_scope, s_id, hmac_key=key)
+        prior_state = _read_state_fd(store, filename, s_scope, s_id, hmac_key=key)
         state = dict(prior_state)
         updated_used = dict(prior_state["used"])
         for usage_key in USAGE_KEYS:
@@ -1122,62 +1283,24 @@ def record_usage(
         state["trip_reasons"] = trip_reasons
         return filename, prior_state, state, verdict
 
-    with _locked_state_dir(state_dir, create=False) as dir_fd:
+    with _locked_state_dir(state_dir, create=False) as store:
         primary_file, primary_prior, primary_state, primary = _prepare_update(
-            dir_fd, clean_scope, clean_id
+            store, clean_scope, clean_id
         )
         if clean_swarm is not None:
             swarm_file, swarm_prior, swarm_state, swarm_v = _prepare_update(
-                dir_fd, "swarm", clean_swarm
+                store, "swarm", clean_swarm
             )
-            swarm_tmp: str | None = None
-            primary_tmp: str | None = None
-            swarm_replaced = False
-            primary_replaced = False
-            try:
-                swarm_tmp = _stage_state_fd(
-                    dir_fd, swarm_file, swarm_state, hmac_key=key
-                )
-                primary_tmp = _stage_state_fd(
-                    dir_fd, primary_file, primary_state, hmac_key=key
-                )
-                os.rename(swarm_tmp, swarm_file, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                swarm_tmp = None
-                swarm_replaced = True
-                os.rename(
-                    primary_tmp, primary_file, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
-                )
-                primary_tmp = None
-                primary_replaced = True
-                os.fsync(dir_fd)
-            except BaseException:
-                for leftover in (swarm_tmp, primary_tmp):
-                    if leftover is not None:
-                        with contextlib.suppress(OSError):
-                            os.unlink(leftover, dir_fd=dir_fd)
-                can_rollback_swarm = not primary_replaced
-                rollback_failed = False
-                if primary_replaced:
-                    try:
-                        _write_state_fd(
-                            dir_fd, primary_file, primary_prior, hmac_key=key
-                        )
-                        can_rollback_swarm = True
-                    except (OSError, BudgetError):
-                        can_rollback_swarm = False
-                        rollback_failed = True
-                if swarm_replaced and can_rollback_swarm:
-                    try:
-                        _write_state_fd(dir_fd, swarm_file, swarm_prior, hmac_key=key)
-                    except (OSError, BudgetError):
-                        rollback_failed = True
-                if rollback_failed:
-                    raise BudgetError(
-                        "dual budget rollback failed after write error; inspect state before retrying"
-                    ) from None
-                raise
+            _write_cascade(
+                store,
+                (
+                    (swarm_file, swarm_prior, swarm_state),
+                    (primary_file, primary_prior, primary_state),
+                ),
+                key,
+            )
             return _combine_with_swarm(primary, swarm_v)
-        _write_state_fd(dir_fd, primary_file, primary_state, hmac_key=key)
+        _write_state_fd(store, primary_file, primary_state, hmac_key=key)
         return primary
 
 
@@ -1200,21 +1323,21 @@ def check_budget(
         raise rejected("budgets: swarm_id cascade is only valid when scope is task")
     ts = _check_timestamp(now)
 
-    def _check_one(dir_fd: int, s_scope: str, s_id: str) -> BudgetVerdict:
+    def _check_one(store: _Store, s_scope: str, s_id: str) -> BudgetVerdict:
         filename = _state_filename(s_scope, s_id)
-        state = _read_state_fd(dir_fd, filename, s_scope, s_id, hmac_key=key)
+        state = _read_state_fd(store, filename, s_scope, s_id, hmac_key=key)
         verdict, newly_tripped, trip_reasons = _evaluate_state(state, now=ts)
         if newly_tripped and persist_wall_trip:
             state["tripped"] = True
             state["trip_reasons"] = trip_reasons
             state["updated_at"] = max(float(state["updated_at"]), ts)
-            _write_state_fd(dir_fd, filename, state, hmac_key=key)
+            _write_state_fd(store, filename, state, hmac_key=key)
         return verdict
 
-    with _locked_state_dir(state_dir, create=False) as dir_fd:
-        primary = _check_one(dir_fd, clean_scope, clean_id)
+    with _locked_state_dir(state_dir, create=False) as store:
+        primary = _check_one(store, clean_scope, clean_id)
         if clean_swarm is not None:
-            swarm_v = _check_one(dir_fd, "swarm", clean_swarm)
+            swarm_v = _check_one(store, "swarm", clean_swarm)
             return _combine_with_swarm(primary, swarm_v)
         return primary
 
@@ -1236,8 +1359,8 @@ def reset_budget(
     ts = _check_timestamp(now)
 
     filename = _state_filename(clean_scope, clean_id)
-    with _locked_state_dir(state_dir, create=False) as dir_fd:
-        state = _read_state_fd(dir_fd, filename, clean_scope, clean_id, hmac_key=key)
+    with _locked_state_dir(state_dir, create=False) as store:
+        state = _read_state_fd(store, filename, clean_scope, clean_id, hmac_key=key)
         current_resets = int(state["reset_count"])
         if current_resets >= MAX_RESET_COUNT:
             raise BudgetError("reset_count cap reached", code=INPUT_LIMIT)
@@ -1248,7 +1371,7 @@ def reset_budget(
         state["trip_reasons"] = []
         state["reset_count"] = current_resets + 1
         state["last_reset_reason"] = clean_reason
-        _write_state_fd(dir_fd, filename, state, hmac_key=key)
+        _write_state_fd(store, filename, state, hmac_key=key)
         verdict, _, _ = _evaluate_state(state, now=ts)
         return verdict
 

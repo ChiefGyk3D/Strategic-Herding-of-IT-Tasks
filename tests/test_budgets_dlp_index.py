@@ -406,6 +406,110 @@ class BudgetCircuitBreakerTests(unittest.TestCase):
         self.assertEqual(v.reset_count, 1)
         self.assertEqual(v.limits["max_turns"], 8)
 
+    def test_persistent_task_rename_failure_restores_swarm(self) -> None:
+        real_rename = os.rename
+        for key, task in ((None, "plain"), (b"K" * 32, "keyed")):
+            with self.subTest(task=task):
+                for scope in ("task", "swarm"):
+                    budgets.init_budget(
+                        self.state_dir,
+                        scope=scope,
+                        budget_id=task,
+                        limits=budgets.BudgetLimits(max_turns=1),
+                        hmac_key=key,
+                    )
+
+                def fail_task(src: str, dst: str, **kwargs: Any) -> None:
+                    if dst.startswith("task-"):
+                        raise OSError("persistent task rename failure")
+                    real_rename(src, dst, **kwargs)
+
+                with (
+                    mock.patch.object(budgets.os, "rename", side_effect=fail_task),
+                    self.assertRaises(OSError if key is None else budgets.BudgetError),
+                ):
+                    budgets.record_usage(
+                        self.state_dir,
+                        scope="task",
+                        budget_id=task,
+                        delta=budgets.BudgetDelta(turns=1),
+                        swarm_id=task,
+                        hmac_key=key,
+                    )
+                swarm = budgets.check_budget(
+                    self.state_dir, scope="swarm", budget_id=task, hmac_key=key
+                )
+                self.assertEqual(swarm.used["turns"], 0)
+                if key is not None:
+                    with self.assertRaises(budgets.BudgetTamperError):
+                        budgets.check_budget(
+                            self.state_dir, scope="task", budget_id=task, hmac_key=key
+                        )
+
+    def test_keyed_budget_rejects_replayed_state_and_journal(self) -> None:
+        args: dict[str, Any] = {
+            "scope": "task",
+            "budget_id": "replay",
+            "hmac_key": b"K" * 32,
+        }
+        initial = budgets.init_budget(
+            self.state_dir, limits=budgets.BudgetLimits(max_turns=1), **args
+        )
+        self.assertEqual(initial.verdict, "ok")
+        state = self.state_dir / budgets._state_filename("task", "replay")
+        journal = state.with_suffix(".json.journal")
+        old_state, old_journal = state.read_bytes(), journal.read_bytes()
+        result = budgets.record_usage(
+            self.state_dir, delta=budgets.BudgetDelta(turns=1), **args
+        )
+        self.assertEqual(result.verdict, "trip")
+        self.assertEqual(json.loads(state.read_bytes())["seq"], 2)
+        state.write_bytes(old_state)
+        # A fresh reader relies on the persistent journal alone.
+        with (
+            mock.patch.dict(budgets._HIGH_WATER, clear=True),
+            self.assertRaises(budgets.BudgetTamperError),
+        ):
+            budgets.check_budget(self.state_dir, **args)
+        journal.write_bytes(old_journal)
+        with self.assertRaises(budgets.BudgetTamperError):
+            budgets.check_budget(self.state_dir, **args)
+
+    def test_keyed_budget_requires_intact_journal(self) -> None:
+        args: dict[str, Any] = {
+            "scope": "task",
+            "budget_id": "history",
+            "hmac_key": b"K" * 32,
+        }
+        limits = budgets.BudgetLimits(max_turns=1)
+        budgets.init_budget(self.state_dir, limits=limits, **args)
+        budgets.reset_budget(self.state_dir, reason="approved", **args)
+        budgets.init_budget(
+            self.state_dir, limits=limits, overwrite=True, reason="approved", **args
+        )
+        state = self.state_dir / budgets._state_filename("task", "history")
+        self.assertEqual(json.loads(state.read_bytes())["seq"], 3)
+        journal = state.with_suffix(".json.journal")
+        self.assertEqual(journal.stat().st_mode & 0o777, 0o600)
+        raw = journal.read_bytes()
+        for invalid in (raw[:-1], bytes([raw[0] ^ 1]) + raw[1:], raw + raw):
+            journal.write_bytes(invalid)
+            with self.assertRaises(budgets.BudgetTamperError):
+                budgets.check_budget(self.state_dir, **args)
+        journal.unlink()
+        with self.assertRaises(budgets.BudgetTamperError):
+            budgets.check_budget(self.state_dir, **args)
+
+        state.unlink()
+        with self.assertRaises(budgets.BudgetTamperError):
+            budgets.init_budget(self.state_dir, limits=limits, **args)
+        journal.write_bytes(raw)
+        with (
+            mock.patch.dict(budgets._HIGH_WATER, clear=True),
+            self.assertRaises(budgets.BudgetTamperError),
+        ):
+            budgets.init_budget(self.state_dir, limits=limits, **args)
+
     def test_keyed_hmac_sha256_prevents_same_user_rewrite_and_downgrade(self) -> None:
         key = b"K" * 32
         wrong_key = b"X" * 32
@@ -607,6 +711,70 @@ class StdoutDlpRedactionTests(unittest.TestCase):
                     out, f"before\r\n{field}=[REDACTED:assignment]\rafter\n"
                 )
 
+    def test_ansi_projection_preserves_raw_offsets_and_line_breaks(self) -> None:
+        for control in (
+            "\x1b[38;5;123m",
+            "\x9b?25l",
+            "\x1b]0;title\x07",
+            "\x1b]0;ti\r\ntle\x1b\\",
+            "\x1bPline\nbreak\x1b\\",
+            "\x9d8;;link\x9c",
+            "\x1bPdata\x1b\\",
+            "\x1bXdata\x9c",
+            "\x1b^data\x1b\\",
+            "\x1b_data\x9c",
+            "\x1bM",
+        ):
+            with self.subTest(control=control):
+                sample = f"a{control}\ufb01\r\n"
+                end = 1 + len(control)
+                self.assertEqual(
+                    stdout_dlp._normalize_with_map(sample),
+                    ("afi\r\n", [0, end, end, end + 1, end + 2]),
+                )
+
+    def test_ansi_inside_assignments_whole_and_split(self) -> None:
+        for control in (
+            "\x1b[31m",
+            "\x9b0m",
+            "\x1b]0;title\x07",
+            "\x1b]8;;" + "x" * 512 + "\x1b\\",
+        ):
+            with self.subTest(control_length=len(control)):
+                value = _fixture(_LEFT, control, _RIGHT)
+                sample = f"before\r\npassword={value}\nafter"
+                expected = "before\r\npassword=[REDACTED:assignment]\nafter"
+                self.assertEqual(stdout_dlp.redact_text(sample)[0], expected)
+                redactor = stdout_dlp.StreamRedactor(overlap_chars=64)
+                streamed = "".join(redactor.feed(ch) for ch in sample)
+                self.assertEqual(streamed + redactor.flush(), expected)
+
+    def test_ansi_inside_github_token_whole_and_split(self) -> None:
+        for kind, token in (
+            (
+                "SGR",
+                _fixture(
+                    FAKE_GH[:10], "\x1b[31m", FAKE_GH[10:24], "\x1b[0m", FAKE_GH[24:]
+                ),
+            ),
+            ("OSC", _fixture(FAKE_GH[:10], "\x1b]0;label\x07", FAKE_GH[10:])),
+        ):
+            with self.subTest(kind=kind):
+                sample = f"before {token} after" + "." * 96
+                expected = "before [REDACTED:secret] after" + "." * 96
+                self.assertEqual(stdout_dlp.redact_text(sample)[0], expected)
+                redactor = stdout_dlp.StreamRedactor(overlap_chars=64)
+                streamed = "".join(redactor.feed(ch) for ch in sample)
+                self.assertEqual(streamed + redactor.flush(), expected)
+
+    def test_ansi_formatting_and_unterminated_control_at_eof(self) -> None:
+        redactor = stdout_dlp.StreamRedactor()
+        styled = "\x1b[32mok\x1b[0m\r\n"
+        self.assertEqual(redactor.feed(styled + "\x1b]"), "")
+        self.assertEqual(redactor.feed("x" * stdout_dlp.MAX_WINDOW_STEP), "")
+        self.assertEqual(redactor.flush(), styled)
+        self.assertEqual(redactor.feed("next") + redactor.flush(), "next")
+
     def test_json_quoted_secret_assignments_redacted_including_1_byte_chunks(
         self,
     ) -> None:
@@ -784,9 +952,33 @@ class SharedContextIndexTests(unittest.TestCase):
         sh_syms = shared_index.search_bundle_symbols(bundle, "run_check")
         self.assertEqual(sh_syms[0]["path"], "ops.sh")
 
+    _SENSITIVE_FIELDS = (
+        ("password", _fixture("short", "123")),
+        ("api_key", _fixture("abc", "123")),
+        ("Api.Key", "!"),
+        ("auth-Header", [{"inner": ["x"]}]),
+        ("session id", "1"),
+        ("pw\x1b[31md", "a"),
+        ("note", _fixture(FAKE_GH[:10], "\x1b[31m", FAKE_GH[10:])),
+        ("note", _fixture(FAKE_GH[:10], "\x1b]0;label\x07", FAKE_GH[10:])),
+    )
+
+    @staticmethod
+    def _cache_record(field: str, value: Any) -> dict[str, Any]:
+        if field == "password":
+            return {"data_class": "public", field: value}
+        return {"data_class": "public", "meta": [{field: value}]}
+
     def test_public_bundle_excludes_nested_assignments_from_both_caches(self) -> None:
-        clean = {"data_class": "public", "meta": [{"note": "safe"}]}
+        clean = {
+            "data_class": "public",
+            "title": _fixture("short", "123"),
+            "password": "[REDACTED]",
+            "cookie": "\x1b[0m \t",
+        }
         entries = [clean]
+        for field, value in self._SENSITIVE_FIELDS:
+            entries.append(self._cache_record(field, value))
         for field, value in _ASSIGNMENTS:
             for nested in ({field: value}, {"note": f"{field}={value}"}):
                 entries.append({"data_class": "public", "meta": [nested]})
@@ -859,22 +1051,25 @@ class SharedContextIndexTests(unittest.TestCase):
         path = bundle / "manifest.json"
         original = path.read_text(encoding="utf-8")
         for target in ("issues_cache", "memory_snapshot", "symbols"):
-            for field, value in (*_ASSIGNMENTS, ("note", FAKE_GH)):
+            fields = (*_ASSIGNMENTS, ("note", FAKE_GH))
+            if target != "symbols":
+                fields += self._SENSITIVE_FIELDS
+            for field, value in fields:
                 with self.subTest(target=target, field=field, value=value):
                     doc = json.loads(original)
                     if target == "symbols":
                         doc["files"][0]["symbols"][0]["name"] = f"{field}={value}"
                     else:
-                        doc[target].append(
-                            {"data_class": "public", "meta": [{field: value}]}
-                        )
+                        doc[target].append(self._cache_record(field, value))
                     doc["manifest_sha256"] = shared_index._manifest_digest(doc)
                     path.chmod(0o600)
                     path.write_text(
                         shared_index._canonical_json(doc) + "\n", encoding="utf-8"
                     )
                     path.chmod(0o400)
-                    with self.assertRaises(shared_index.BundleIntegrityError):
+                    with self.assertRaisesRegex(
+                        shared_index.BundleIntegrityError, "manifest failed DLP"
+                    ):
                         shared_index.load_verified_manifest(bundle)
                     with self.assertRaises(shared_index.BundleIntegrityError):
                         shared_index.search_bundle_symbols(bundle, "Worker")

@@ -36,7 +36,7 @@ import re
 import secrets
 import stat
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
@@ -49,6 +49,7 @@ MIN_OVERLAP_CHARS = 64
 MAX_OVERLAP_CHARS = 4096
 MAX_WINDOW_STEP = 16_384
 MAX_TOKEN_HOLD = 1024
+_MAX_ANSI_RUN = 256
 MAX_ANCHOR_LOOKBACK = 4096
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_DENY_BYTES = 65_536
@@ -301,6 +302,55 @@ def _is_invisible(ch: str) -> bool:
     return ch not in ("\n", "\r") and unicodedata.category(ch) in _INVISIBLE_CATS
 
 
+_ANSI_START = re.compile(r"[\x1b\x90\x98\x9b\x9d-\x9f]")
+
+
+def _ansi_step(state: str, ch: str) -> str | None:
+    """Return the next state, empty on completion, or None for ordinary text."""
+    if state in ("osc", "string", "osc-esc", "string-esc"):
+        osc = state.startswith("osc")
+        if (
+            ch == "\x9c"
+            or (osc and ch == "\x07")
+            or (state.endswith("-esc") and ch == "\\")
+        ):
+            return ""
+        if ch == "\x1b":
+            return "osc-esc" if osc else "string-esc"
+        return "osc" if osc else "string"
+    if ch == "\x1b":
+        return "esc"
+    if ch == "\x9b" or (state == "esc" and ch == "["):
+        return "csi"
+    if ch == "\x9d" or (state == "esc" and ch == "]"):
+        return "osc"
+    if ch in "\x90\x98\x9e\x9f" or (state == "esc" and ch in "PX^_"):
+        return "string"
+    if state == "esc" and "@" <= ch <= "_":
+        return ""
+    if state == "csi" and "0" <= ch <= "?":
+        return state
+    if state in ("csi", "intermediate"):
+        if " " <= ch <= "/":
+            return "intermediate"
+        if "@" <= ch <= "~":
+            return ""
+    return None
+
+
+def _outside_ansi(text: str) -> Iterator[tuple[int, str]]:
+    """Yield original character offsets outside terminal controls."""
+    if not _ANSI_START.search(text):
+        yield from enumerate(text)
+        return
+    state = ""
+    for idx, ch in enumerate(text):
+        following = _ansi_step(state, ch)
+        if following is None:
+            yield idx, ch
+        state = following or ""
+
+
 def _matches_charset(ch: str, charset: frozenset[str]) -> bool:
     if ch in charset or _is_invisible(ch):
         return True
@@ -360,7 +410,8 @@ def _continuation_predicate(matched_text: str, cls: str) -> Callable[[str], bool
 
 def _reaches_span_end(buf: str, ce: int, sp_end: int) -> bool:
     return ce == sp_end or (
-        0 <= ce < sp_end and all(_is_invisible(c) for c in buf[ce:sp_end])
+        0 <= ce < sp_end
+        and all(_is_invisible(c) for _, c in _outside_ansi(buf[ce:sp_end]))
     )
 
 
@@ -410,7 +461,7 @@ def _looks_secret_value(raw: str) -> bool:
 def _normalize_with_map(text: str) -> tuple[str, list[int]]:
     chars: list[str] = []
     idx_map: list[int] = []
-    for orig_idx, ch in enumerate(text):
+    for orig_idx, ch in _outside_ansi(text):
         if _is_invisible(ch):
             continue
         expanded = unicodedata.normalize("NFKD", ch)
@@ -431,7 +482,7 @@ def _normalize_casefold_with_map(text: str) -> tuple[str, list[int]]:
     """Return (NFKD + invisible-stripped + casefolded text, map from folded index -> raw index)."""
     chars: list[str] = []
     idx_map: list[int] = []
-    for orig_idx, ch in enumerate(text):
+    for orig_idx, ch in _outside_ansi(text):
         if _skip_in_custom_term(ch):
             continue
         expanded = unicodedata.normalize("NFKD", ch).casefold()
@@ -451,6 +502,9 @@ def _fold_deny_term(raw: str) -> str:
 
 
 def _visible_cut_index(text: str, keep_visible: int) -> int:
+    if _ANSI_START.search(text):
+        offsets = [i for i, ch in _outside_ansi(text) if not _is_invisible(ch)]
+        return offsets[-keep_visible] if len(offsets) >= keep_visible else 0
     visible = 0
     for idx in range(len(text) - 1, -1, -1):
         if not _is_invisible(text[idx]):
@@ -465,7 +519,7 @@ def _find_open_jwt_tail(buf: str) -> tuple[int, int] | None:
     if not buf:
         return None
     last = buf[-1]
-    if ord(last) < 128 and last not in _CONT_JWT:
+    if ord(last) < 128 and last not in _CONT_JWT and not _ANSI_START.search(buf):
         return None
     norm_buf, idx_map = _normalize_with_map(buf)
     if not norm_buf or not idx_map:
@@ -809,6 +863,9 @@ class StreamRedactor:
         init=False, default=None, repr=False
     )
     _invisible_run: int = field(init=False, default=0, repr=False)
+    _ansi_state: str = field(init=False, default="", repr=False)
+    _ansi_pending: str = field(init=False, default="", repr=False)
+    _ansi_run: int = field(init=False, default=0, repr=False)
     _counts: dict[str, int] = field(init=False, default_factory=dict, repr=False)
     _chars_in: int = field(init=False, default=0, repr=False)
     _chars_out: int = field(init=False, default=0, repr=False)
@@ -854,6 +911,22 @@ class StreamRedactor:
         # Bound each mixed run even when it spans many feed calls.
         run = self._invisible_run
         for ch in piece:
+            # Keep short formatting intact. Count neither its bytes nor string
+            # payloads toward the visible overlap. Discard oversized controls
+            # through their terminator without buffering the remaining bytes.
+            following = _ansi_step(self._ansi_state, ch)
+            self._ansi_state = following or ""
+            if following is not None:
+                if self._ansi_run < _MAX_ANSI_RUN:
+                    self._ansi_pending += ch
+                    self._ansi_run += 1
+                    if not following:
+                        out.append(self._ansi_pending)
+                        self._ansi_pending = ""
+                else:
+                    self._ansi_pending = ""
+                continue
+            self._ansi_pending = ""
             if _is_invisible(ch):
                 if run == 0 or (ch == "\t" and run < 32):
                     out.append(ch)
@@ -861,6 +934,7 @@ class StreamRedactor:
             else:
                 out.append(ch)
                 run = 0
+                self._ansi_run = 0
         self._invisible_run = run
         return "".join(out)
 
@@ -965,10 +1039,10 @@ class StreamRedactor:
         while True:
             if self._draining_token_pred is not None:
                 pred = self._draining_token_pred
-                idx = 0
                 buf_len = len(self._buf)
-                while idx < buf_len and pred(self._buf[idx]):
-                    idx += 1
+                idx = next(
+                    (i for i, ch in _outside_ansi(self._buf) if not pred(ch)), buf_len
+                )
                 if idx == buf_len:
                     self._buf = ""
                     if final:
@@ -1099,6 +1173,8 @@ class StreamRedactor:
             collapsed = self._collapse_invisibles(
                 chunk[offset : offset + MAX_WINDOW_STEP]
             )
+            if not collapsed:
+                continue
             self._buf += collapsed
             emitted = self._drain_pem_and_emit(final=False)
             if emitted:
@@ -1110,6 +1186,8 @@ class StreamRedactor:
         if self._blocked:
             raise DlpBlockedError(tuple(self._counts.keys()))
         self._invisible_run = 0
+        self._ansi_state = self._ansi_pending = ""
+        self._ansi_run = 0
         return self._drain_pem_and_emit(final=True)
 
     def summary(self) -> RedactionSummary:
