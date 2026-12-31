@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import errno
 import hashlib
 import io
 import json
@@ -74,7 +75,7 @@ _BAD_TEXT_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 _CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _DIR_OPEN_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _CLOEXEC
 _FILE_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
-_WRITE_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | _CLOEXEC
+_WRITE_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | _CLOEXEC
 
 
 class HooksE2EError(ShitError):
@@ -471,10 +472,18 @@ def _mkdir_private(path: Path) -> Path:
 
 
 def write_private_file(path: Path, text: str) -> None:
-    """Write UTF-8 text to a private 0600 single-link regular file without following symlinks."""
+    """Write UTF-8 text to a private 0600 single-link regular file without following symlinks or blocking on FIFOs."""
     _mkdir_private(path.parent)
     euid = os.geteuid()
-    fd = os.open(str(path), _WRITE_FILE_FLAGS, 0o600)
+    try:
+        fd = os.open(str(path), _WRITE_FILE_FLAGS, 0o600)
+    except OSError as exc:
+        if exc.errno in (errno.ENXIO, errno.ELOOP, errno.EISDIR):
+            raise HooksE2EError(
+                "refused FIFO, symlink, or non-regular fixture target",
+                code=CONFINEMENT,
+            ) from None
+        raise
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != euid:

@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import stat
 import sys
 import tempfile
@@ -136,6 +137,21 @@ class IsolationAndSanitizationTests(unittest.TestCase):
         self.assertEqual(cm.exception.code, CONFINEMENT)
         self.assertEqual(victim.read_text(encoding="utf-8"), "original-live-data\n")
         self.assertEqual(stat.S_IMODE(victim.lstat().st_mode), 0o644)
+
+    def test_write_private_file_rejects_fifo_without_blocking(self):
+        fifo = self.base / "pipe.txt"
+        os.mkfifo(fifo, 0o600)
+
+        def _on_alarm(_sig, _frame):
+            raise TimeoutError("write_private_file blocked on FIFO")
+
+        old_handler = signal.signal(signal.SIGALRM, _on_alarm)
+        signal.alarm(3)
+        self.addCleanup(signal.alarm, 0)
+        self.addCleanup(signal.signal, signal.SIGALRM, old_handler)
+        with self.assertRaises(hooks_e2e.HooksE2EError) as cm:
+            hooks_e2e.write_private_file(fifo, "should-not-block\n")
+        self.assertEqual(cm.exception.code, CONFINEMENT)
 
     def test_create_private_tempdir_enforces_0700_and_cleanup_removes_readonly_dirs(
         self,
