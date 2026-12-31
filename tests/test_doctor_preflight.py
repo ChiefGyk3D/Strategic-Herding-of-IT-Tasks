@@ -139,7 +139,7 @@ class PreflightTests(unittest.TestCase):
             config.write_text(f"[credential]\n helper = {HELPER}\n")
             self.assertIn("git preflight: ok", self.doctor(code=0))
 
-    def test_linked_worktree_relative_paths(self):
+    def _linked_worktree(self):
         marker = self.home / ".git"
         common = self.home / "common"
         marker.rename(common)
@@ -149,6 +149,10 @@ class PreflightTests(unittest.TestCase):
         (gitdir / "gitdir").write_text(f"{marker}\n")
         (gitdir / "commondir").write_text("../..\n")
         marker.write_text("gitdir: common/worktrees/branch\n")
+        return marker, common, gitdir
+
+    def test_linked_worktree_relative_paths(self):
+        marker, common, gitdir = self._linked_worktree()
         config = common / "config"
         config.write_text(f"[credential]\n helper = {SECRET}\n")
         self.assertIn("WARN: git preflight", self.doctor())
@@ -163,6 +167,50 @@ class PreflightTests(unittest.TestCase):
                     self.assertIn("WARN: git preflight", self.doctor())
                 finally:
                     target.replace(path)
+
+    def test_main_worktree_config(self):
+        gitdir = self.home / ".git"
+        self._check_worktree_config(gitdir, gitdir)
+
+    def test_linked_worktree_config(self):
+        _, common, gitdir = self._linked_worktree()
+        self._check_worktree_config(common, gitdir)
+
+    def _check_worktree_config(self, common, gitdir):
+        config = common / "config"
+        config.write_text("[extensions]\n worktreeConfig = true\n")
+        local = gitdir / "config.worktree"
+        for kind, data in (
+            ("missing", None),
+            ("helper", f"[credential]\n helper = {SECRET}\n"),
+            ("include", f"[include]\n path = {SECRET}\n"),
+        ):
+            with self.subTest(kind=kind):
+                if data is not None:
+                    local.write_text(data)
+                self.assertIn("WARN: git preflight", self.doctor())
+
+        local.write_text(f"[credential]\n helper = {HELPER}\n")
+        self.assertIn("git preflight: ok", self.doctor(code=0))
+
+        # Exercise permission failure even when the test runner is root.
+        original_open = os.open
+
+        def deny_worktree(path, *args, **kwargs):
+            if Path(path).name == local.name:
+                raise PermissionError(str(local))
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=deny_worktree):
+            self.assertIn("WARN: git preflight", self.doctor())
+
+        local.rename(self.config)
+        local.symlink_to(self.config)
+        self.assertIn("WARN: git preflight", self.doctor())
+        local.unlink()
+        config.write_text("[core]\n bare = false\n")
+        local.write_text(f"[credential]\n helper = {SECRET}\n")
+        self.assertIn("WARN: git preflight", self.doctor())
 
     def test_unsafe_implicit_configs(self):
         self.config.write_text(f"[credential]\n helper = {HELPER}\n")

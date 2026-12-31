@@ -99,8 +99,10 @@ def _check_setting(key, value, allowed):
 
 
 def _check_file(data, allowed):
-    """Accept a small unambiguous subset of Git syntax. Never expand includes."""
+    """Validate a small Git syntax subset and report worktree config activation."""
     section = None
+    extensions = False
+    worktree_config = False
     if b"\x00" in data:
         raise ValueError
     for raw in data.decode("utf-8-sig").split("\n"):
@@ -111,20 +113,28 @@ def _check_file(data, allowed):
             raise ValueError
         if line.startswith("["):
             match = re.fullmatch(
-                r'\[([a-zA-Z0-9.-]+)(?:[ \t]+"[^"\\]*")?\][ \t]*(?:[#;].*)?', line
+                r'\[([a-zA-Z0-9.-]+)([ \t]+"[^"\\]*")?\][ \t]*(?:[#;].*)?', line
             )
             if not match:
                 raise ValueError
             section = match[1]
+            extensions = section.lower() == "extensions" and match[2] is None
             continue
         key, sep, value = line.partition("=")
         key = key.rstrip(" \t")
         if not section or not re.fullmatch("[a-zA-Z][a-zA-Z0-9-]*", key):
             raise ValueError
-        value = value.strip(" \t")
+        value = value.strip(" \t") if sep else "true"
+        is_flag = extensions and key.lower() == "worktreeconfig"
+        if is_flag:
+            value = re.split(r"[#;]", value, maxsplit=1)[0].rstrip(" \t")
         if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
             value = value[1:-1]
-        _check_setting(section + "." + key, value if sep else "true", allowed)
+        if is_flag:
+            # Require the additional file unless the setting is clearly false.
+            worktree_config = value.lower() not in ("", "0", "false", "no", "off")
+        _check_setting(section + "." + key, value, allowed)
+    return worktree_config
 
 
 def _check_environment(allowed):
@@ -191,7 +201,12 @@ def _check_repository(allowed):
             raise ValueError
         pointer = _optional_file(admin / "commondir", 4096)
         common = admin if pointer is None else _directory_pointer(admin, pointer)
-        _check_file(_optional_file(common / "config") or b"", allowed)
+        required = _check_file(_optional_file(common / "config") or b"", allowed)
+        worktree = _optional_file(admin / "config.worktree")
+        if worktree is not None:
+            _check_file(worktree, allowed)
+        elif required:
+            raise ValueError
         return
 
 
