@@ -5,12 +5,15 @@ import re
 import socket
 import stat
 import struct
+import threading
 import time
 import tomllib
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from shit import approvalbroker as wire
 
+_MAX_CONNECTIONS = 16
 _CLIENT = {"broker_uid", "socket_path"}
 _SERVER = {
     "operator_uid",
@@ -221,7 +224,7 @@ def _dispatch(store, cfg, uid, action, fields):
 
 
 class _RefusalLimiter:
-    """Bound refusal audit writes for one serial broker, without blocking requests."""
+    """Share refusal audit limits across the broker's connection workers."""
 
     WINDOW_SECONDS = 60
     BURST = 8
@@ -231,8 +234,13 @@ class _RefusalLimiter:
         # Keep the two configured peers independent even during UID churn.
         self.reserved = (cfg["operator_uid"], cfg["caller_uid"], None)
         self.deadline = None
+        self.lock = threading.Lock()
 
     def __call__(self, uid):
+        with self.lock:
+            return self._decide(uid)
+
+    def _decide(self, uid):
         now = time.monotonic()
         if self.deadline is None or now >= self.deadline:
             self.deadline = now + self.WINDOW_SECONDS
@@ -263,14 +271,42 @@ def _handle(conn, store, cfg):
             store.refuse(caller_uid=uid)
             raise
         result = _dispatch(store, cfg, uid, action, fields)
-        conn.settimeout(wire.DEFAULT_TIMEOUT_SECONDS)
-        _send(conn, {"result": result})
+        try:
+            conn.settimeout(wire.DEFAULT_TIMEOUT_SECONDS)
+            _send(conn, {"result": result})
+        except OSError:
+            # Never restart a partial frame with a second write deadline.
+            return
     except (ValueError, RecursionError, OverflowError, TypeError, OSError):
         try:
             conn.settimeout(wire.DEFAULT_TIMEOUT_SECONDS)
             _send(conn, {"refused": True})
         except OSError:
             pass
+
+
+def _connection(conn, store, cfg):
+    with conn:
+        _handle(conn, store, cfg)
+
+
+def _serve_connections(listener, store, cfg):
+    store.refusal_limiter = _RefusalLimiter(cfg)
+    with ThreadPoolExecutor(max_workers=_MAX_CONNECTIONS) as pool:
+        pending = set()
+        while True:
+            # Bound accepted sockets as well as running threads.
+            if len(pending) == _MAX_CONNECTIONS:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            conn, _ = listener.accept()
+            try:
+                task = pool.submit(_connection, conn, store, cfg)
+            except Exception:
+                conn.close()
+                raise
+            pending.add(task)
 
 
 def serve(cfg):
@@ -288,10 +324,7 @@ def serve(cfg):
         listener.bind(str(path))
         try:
             path.chmod(0o660)
-            listener.listen()
-            while True:
-                conn, _ = listener.accept()
-                with conn:
-                    _handle(conn, store, cfg)
+            listener.listen(_MAX_CONNECTIONS)
+            _serve_connections(listener, store, cfg)
         finally:
             path.unlink()

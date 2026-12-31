@@ -86,11 +86,11 @@ def _public(row):
     return {k: v for k, v in row.items() if k not in {"signature", "note"}}
 
 
-def _scan_ids(root, *, reserve_grant=False):
+def _scan_ids(store_fd: int, *, reserve_grant=False):
     """Count every root entry under the store lock, including audit and debris."""
     ids = set()
     capacity = MAX_SCAN_ENTRIES - int(reserve_grant)
-    with os.scandir(root) as entries:
+    with os.scandir(store_fd) as entries:
         for count, entry in enumerate(entries, 1):
             if count > capacity:
                 raise ValueError("lease store scan limit exceeded")
@@ -409,8 +409,8 @@ class LeaseStore:
                             continue
                         item = _public(row)
                 except (ValueError, OSError):
-                    # A retired signer or policy cannot hide unrelated valid leases.
-                    item = {"lease_id": name, "status": "unverified"}
+                    # Without verified ownership, even the ID is private.
+                    continue
                 if offset:
                     offset -= 1
                     continue

@@ -247,11 +247,9 @@ class LeaseTests(unittest.TestCase):
             self.file.write_bytes(leases._bytes(edited))
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "signature"):
                 self.use()
-        old = self.lease_id
-        self.grant()
+        valid = self.grant()
         records = self.store.list_leases(caller_uid=CLIENT)
-        self.assertIn({"lease_id": old, "status": "unverified"}, records)
-        self.assertEqual(len(records), 2)
+        self.assertEqual(records, [valid])
         before = self.file.read_bytes()
         self.use()
         self.file.write_bytes(before)

@@ -1,12 +1,14 @@
 """Broker signer tests. Synthetic envelopes establish policy checks only."""
 
 import base64
+import fcntl
 import json
 import os
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -60,21 +62,67 @@ class SignerTests(unittest.TestCase):
             "principal": "operator",
         }
 
+    def keygen_run(self, command, stdin, *, timeout):
+        if command[2] == "sign":
+            message = Path(command[-1])
+            self.assertEqual(
+                command[1:-1],
+                ["-Y", "sign", "-f", str(self.key), "-n", "shit-lease-v1"],
+            )
+            self.assertEqual(stdin, b"")
+            self.assertEqual(stat.S_IMODE(message.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(message.stat().st_mode), 0o600)
+            message.with_suffix(".sig").write_bytes(self.signature)
+            return b"ignored"
+        self.assertEqual(command[1:4], ["-Y", "verify", "-f"])
+        self.assertEqual(Path(command[4]).read_bytes(), self.allowed.read_bytes())
+        self.assertEqual(command[5:-1], ["-I", "operator", "-n", "shit-lease-v1", "-s"])
+        self.assertEqual(Path(command[-1]).read_bytes(), self.signature)
+        self.assertEqual(stdin, b"canonical")
+        return b""
+
     def test_same_hardware_path_across_generations(self):
         for version in ("5.7.4", "5.8.0"):
             device = signer.signer_from_config(dict(self.config, firmware=version))
             self.assertEqual(device.metadata["backend"], "fido2_ssh_keygen")
             self.assertEqual(device.metadata["firmware"], version)
             self.assertEqual(len(device.metadata["fingerprint"]), 64)
-            with mock.patch.object(
-                signer, "_run", side_effect=[self.signature, b""]
-            ) as run:
+
+            def run_keygen(command, stdin, *, timeout):
+                if command[2] == "sign":
+                    self.assertEqual(Path(command[-1]).read_bytes(), b"canonical")
+                return self.keygen_run(command, stdin, timeout=timeout)
+
+            with mock.patch.object(signer, "_run", side_effect=run_keygen) as run:
                 signature = device.sign(b"canonical")
                 self.assertTrue(device.verify(b"canonical", signature))
                 self.assertEqual(run.call_count, 2)
                 for call in run.call_args_list:
-                    self.assertEqual(call.args[1], b"canonical")
-                    self.assertIn("shit-lease-v1", call.args[0])
+                    self.assertFalse(Path(call.args[0][-1]).parent.exists())
+
+    def test_signature_file_refusal_and_cleanup(self):
+        device = signer.signer_from_config(self.config)
+        target = self.folder / "signature"
+        target.write_bytes(self.signature)
+        for mode in ("missing", "symlink", "oversize", "refused"):
+
+            def fake(command, stdin, *, timeout, mode=mode):
+                output = Path(command[-1] + ".sig")
+                if mode == "symlink":
+                    output.symlink_to(target)
+                elif mode == "oversize":
+                    output.write_bytes(b"x" * (signer._LIMIT + 1))
+                elif mode == "refused":
+                    raise ValueError("refused")
+                return self.signature
+
+            with (
+                self.subTest(mode=mode),
+                mock.patch.object(signer, "_run", side_effect=fake) as run,
+            ):
+                with self.assertRaises(ValueError):
+                    device.sign(b"lease")
+                self.assertFalse(Path(run.call_args.args[0][-1]).parent.exists())
 
     def test_software_wrong_namespace_missing_touch_or_other_key(self):
         device = signer.signer_from_config(self.config)
@@ -87,7 +135,8 @@ class SignerTests(unittest.TestCase):
                 namespace=b"shit-lease-v1",
             ),
         ):
-            with mock.patch.object(signer, "_run", return_value=value) as run:
+            self.signature = value
+            with mock.patch.object(signer, "_run", side_effect=self.keygen_run) as run:
                 with self.assertRaises(ValueError):
                     device.sign(b"lease")
                 self.assertFalse(
@@ -132,7 +181,7 @@ class SignerTests(unittest.TestCase):
         adapter = signer_from_config(
             dict(self.config, ssh_keygen="/custom/ssh-keygen", signer_timeout_seconds=9)
         )
-        with mock.patch.object(signer, "_run", return_value=self.signature) as run:
+        with mock.patch.object(signer, "_run", side_effect=self.keygen_run) as run:
             adapter.sign(b"digest")
             signer._keygen.assert_called_once_with(Path("/custom/ssh-keygen"))
             self.assertEqual(run.call_args.kwargs, {"timeout": 9})
@@ -181,6 +230,38 @@ class SignerTests(unittest.TestCase):
 
 
 class BrokerBoundaryTests(unittest.TestCase):
+    def test_failure_stops_forked_descendant(self):
+        # A surviving descendant would retain this inherited lock. Checking
+        # the lock also works when the system has not reaped its zombie yet.
+        code = """
+import fcntl, os, sys, time
+with open(sys.argv[1], "wb") as marker:
+    fcntl.flock(marker, fcntl.LOCK_EX)
+    if os.fork() == 0:
+        os.close(1)
+        time.sleep(8)
+        os._exit(0)
+    os.write(marker.fileno(), b"forked")
+    if sys.argv[2] == "timed out":
+        time.sleep(8)
+    os._exit(1)
+"""
+        for reason in ("refused", "timed out"):
+            with self.subTest(reason=reason), tempfile.NamedTemporaryFile() as marker:
+                command = [sys.executable, "-I", "-c", code, marker.name, reason]
+                with self.assertRaisesRegex(ValueError, reason):
+                    signer._run(command, b"", timeout=1)
+                self.assertEqual(marker.read(), b"forked")
+                deadline = time.monotonic() + 2
+                while True:
+                    try:
+                        fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            self.fail("signer descendant still holds lock")
+                        time.sleep(0.01)
+
     def test_run_bounded_io_and_exit_status(self):
         def invoke(code):
             return signer._run([sys.executable, "-I", "-c", code], b"sample", timeout=5)

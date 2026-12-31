@@ -7,6 +7,7 @@ import socket
 import struct
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -270,6 +271,45 @@ class BrokerTests(unittest.TestCase):
         self.store.grant.side_effect = ValueError("private")
         self.invoke(OPERATOR, GRANT, expected=12)
         self.store.grant.assert_called_once()
+
+    def test_partial_client_does_not_block_valid_request(self):
+        slow, first = socket.socketpair()
+        client, second = socket.socketpair()
+        listener = mock.Mock()
+        listener.accept.side_effect = [(first, None), (second, None), OSError("stop")]
+        with (
+            first,
+            second,
+            mock.patch.object(broker, "_peer_uid", return_value=CALLER),
+            ThreadPoolExecutor(max_workers=1) as server,
+            slow,
+            client,
+        ):
+            slow.sendall(b"\x00")
+            serving = server.submit(
+                broker._serve_connections, listener, self.store, POLICY
+            )
+            client.settimeout(2)
+            broker._send(
+                client, {"action": "list", "fields": {"offset": 0, "limit": None}}
+            )
+            self.assertEqual(
+                broker._receive(client, 2), {"result": [{"lease_id": LEASE}]}
+            )
+            self.store.refuse.assert_not_called()
+            slow.shutdown(socket.SHUT_WR)
+            self.assertEqual(broker._receive(slow, 2), {"refused": True})
+            with self.assertRaisesRegex(OSError, "stop"):
+                serving.result(timeout=2)
+            self.assertEqual((first.fileno(), second.fileno()), (-1, -1))
+
+    def test_write_timeout_does_not_restart_reply(self):
+        conn = endpoint(CALLER)
+        conn.sendall.side_effect = TimeoutError
+        with mock.patch.object(broker, "_request", return_value=("list", {})):
+            broker._handle(conn, self.store, POLICY)
+        conn.settimeout.assert_called_once_with(broker.wire.DEFAULT_TIMEOUT_SECONDS)
+        conn.sendall.assert_called_once()
 
     def test_serve_reads_policy_and_binds_before_accepting(self):
         from shit_lease_broker import signer
