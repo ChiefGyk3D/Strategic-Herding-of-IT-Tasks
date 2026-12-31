@@ -1174,9 +1174,7 @@ def build_bundle(
             os.close(bundle_fd)
 
 
-def _check_readonly_stat(
-    info: os.stat_result, *, world_readable: bool, label: str
-) -> None:
+def _check_readonly_stat(info: Any, *, world_readable: bool, label: str) -> None:
     if not stat.S_ISREG(info.st_mode):
         raise BundleIntegrityError(f"{label} is not a regular file")
     if info.st_uid != os.geteuid():
