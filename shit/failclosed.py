@@ -22,6 +22,7 @@ from .gate_preflight import handoff
 
 FALLBACK_DENY_EXIT = 2
 DENY_PREFIX = "shit fail-closed: denied: "
+_ASK_HANDOFF = json.dumps(handoff("no-handler"))
 MAX_EVENT_BYTES = 4 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_CONFIG_BYTES = 64 * 1024
@@ -238,6 +239,9 @@ def deny_line(
     reason: str, config: WrapperConfig | None = None, guard: tuple[str, ...] = ()
 ) -> str:
     """Select only known categories and explicitly published configured names."""
+    # Clients parse the entire handoff as JSON, even when hook names are enabled.
+    if reason == _ASK_HANDOFF:
+        return DENY_PREFIX + _ASK_HANDOFF
     category = reason if reason in DIAGNOSTIC_CATEGORIES else "wrapper-invalid-settings"
     if config is not None:
         if category not in config.diagnostic_categories:
@@ -939,7 +943,7 @@ def judge(
     hook: dict[str, Any] = data.get("hookSpecificOutput", {})
     if hook.get("permissionDecision") == "ask" or data.get("decision") == "ask":
         # The wrapper has no prompt channel. Discard any guard-supplied reason.
-        raise Denied(json.dumps(handoff("no-handler")))
+        raise Denied(_ASK_HANDOFF)
     if hook.get("permissionDecision") == "deny" or data.get("decision") in (
         "block",
         "deny",
