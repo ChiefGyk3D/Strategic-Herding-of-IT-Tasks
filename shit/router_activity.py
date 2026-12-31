@@ -1,7 +1,10 @@
 """Shared, durable active reservations. Serialize admission and publication on a stable lock."""
 
+import hashlib
+import hmac
 import json
 import os
+import re
 import stat
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -86,6 +89,12 @@ def _identifier(value):
     return isinstance(value, str) and router._ID.fullmatch(value)
 
 
+def _reservation_digest(value):
+    if not _identifier(value) or str(UUID(value, version=4)) != value:
+        raise ValueError("invalid reservation")
+    return hashlib.sha256(value.encode("ascii")).hexdigest()
+
+
 def _validate(rows):
     ids, names = set(), set()
     for row in rows:
@@ -93,8 +102,8 @@ def _validate(rows):
             raise ValueError("invalid router record")
         uid, worker, group = row["id"], row["worker"], row["group"]
         if (
-            not _identifier(uid)
-            or str(UUID(uid, version=4)) != uid
+            not isinstance(uid, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", uid)
             or uid in ids
             or not _identifier(row["session"])
             or not _identifier(row["pool"])
@@ -175,7 +184,7 @@ def apply(
     pace=None,
     cyber_pool=None,
 ):
-    """Return affected rows only after the entire transaction is durable."""
+    """Trusted API. Only reserve returns raw IDs, after durable publication."""
     path = Path(config.get("activity_path", ".shit/router-activity.jsonl"))
     if (
         type(count) is not int
@@ -204,7 +213,7 @@ def apply(
                 }
                 for n in range(1, count + 1)
             ]
-            rows.extend(changed)
+            rows.extend(dict(r, id=_reservation_digest(r["id"])) for r in changed)
             _validate(rows)
         elif action == "switch":
             changed = _targets(owned, worker)
@@ -217,8 +226,11 @@ def apply(
                     raise ValueError("cannot switch across cyber pool boundary")
                 row["pool"] = pool
         elif action == "stop":
+            digest = _reservation_digest(reservation)
             changed = [
-                r for r in owned if r["id"] == reservation and r["worker"] == worker
+                r
+                for r in owned
+                if hmac.compare_digest(r["id"], digest) and r["worker"] == worker
             ]
             if len(changed) != 1:
                 raise ValueError("reservation binding mismatch")

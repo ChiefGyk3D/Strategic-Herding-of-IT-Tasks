@@ -1,5 +1,6 @@
 """Admission across host events, standalone reservations and the command boundary."""
 
+import hashlib
 import io
 import json
 import os
@@ -7,25 +8,19 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
 import _bootstrap  # noqa: F401
-import pytest
 
 from shit import cli, pool_guard, router, router_guard
 from shit.router_activity import apply, locked_file
 
 
-@pytest.fixture
-def cfg(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("SHIT_TASK_CLASS", raising=False)
-    (tmp_path / "shit.toml").write_text(
-        '[router]\n[pace_guard]\npace_file=".shit/pace.json"\n'
-    )
-    return router.validate_router({})
+def persisted(row):
+    return row | {"id": hashlib.sha256(row["id"].encode("ascii")).hexdigest()}
 
 
 def event(tool="Agent", **data):
@@ -33,158 +28,320 @@ def event(tool="Agent", **data):
 
 
 def admit(cfg, body, **kw):
+    kw.setdefault("on_reserve", [].append)
     return router_guard.admit(cfg, body, used_pct=10, pace=0.4, **kw)
 
 
-def test_shared_launch(cfg):
-    with (
-        pytest.raises(RuntimeError),
-        router_guard.launch(
-            cfg, session="s", worker="one", model="complex", used_pct=10, pace=0.4
-        ) as first,
-    ):
-        [second] = admit(cfg, event(model="complex"))
-        assert first["id"] != second["id"]
-        with pytest.raises(ValueError):
-            admit(cfg, event(model="complex"))
-        raise RuntimeError
-    admit(cfg, event(model="complex"))
+class AdmissionTests(unittest.TestCase):
+    def setUp(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(chdir(root))
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("SHIT_TASK_CLASS", None)
+        Path("shit.toml").write_text(
+            '[router]\n[pace_guard]\npace_file=".shit/pace.json"\n'
+        )
+        self.cfg = router.validate_router({})
+        self.path = Path(self.cfg["activity_path"])
 
+    def rows(self):
+        return [json.loads(line) for line in self.path.read_text().splitlines()]
 
-def test_binding(cfg):
-    slots = admit(
-        cfg, event("swarm", action="add", name="build", count=2, model="complex")
-    )
-    stop = {
-        "session_id": "test",
-        "hook_event_name": "Stop",
-        "reservation": slots[0]["id"],
-    }
-    for wrong in (
-        {"worker": "build-2"},
-        {"worker": "build-1", "session_id": "other"},
-        {},
-    ):
-        with pytest.raises(ValueError):
-            admit(cfg, stop | wrong)
-    assert admit(cfg, stop | {"worker": "build-1"}) == slots[:1]
-    with pytest.raises(ValueError):
-        admit(cfg, stop | {"worker": "build-1"})
-    assert (
-        admit(cfg, event("SwarmModel", target="build", model="small"))[0]["id"]
-        == slots[1]["id"]
-    )
-
-
-@pytest.mark.parametrize(
-    "script",
-    [
-        "while True: agent(model='complex')",
-        "for x in xs: agent(model='complex')",
-        "async for x in xs: agent(model='complex')",
-        "[agent(model='complex') for x in xs]",
-        "(agent(model='complex') for x in xs)",
-        "{agent(model='complex') for x in xs}",
-        "{x: agent(model='complex') for x in xs}",
-        "def go(): agent(model='complex')",
-        "async def go(): agent(model='complex')",
-        "lambda: agent(model='complex')",
-        "class X: agent(model='complex')",
-        "parallel(*jobs)",
-        "agent(**options)",
-        "getattr(x, 'agent')()",
-        "map(agent, jobs)",
-        "agent(model='complex', count=10)",
-        "agent(model=name)",
-        "call_tool('agent')",
-    ],
-)
-def test_dynamic(cfg, script):
-    with pytest.raises((ValueError, pool_guard.EventError)):
-        admit(cfg, event("run_workflow", Script=script))
-
-
-def test_workflow(cfg):
-    body = event(
-        "run_workflow",
-        Script="parallel(agent(model='complex'),invoke_subagent(model='complex'))",
-    )
-    slots = admit(cfg, body)
-    assert len(slots) == 2 and all(s["worker"] is None for s in slots)
-    with pytest.raises(ValueError):
+    def test_shared_launch(self):
+        cfg = self.cfg
+        with (
+            self.assertRaises(RuntimeError),
+            router_guard.launch(
+                cfg, session="s", worker="one", model="complex", used_pct=10, pace=0.4
+            ) as first,
+        ):
+            handles = []
+            slots = admit(cfg, event(model="complex"), on_reserve=handles.append)
+            self.assertEqual(slots, [{"pool": "scarce"}])
+            self.assertEqual(first, slots[0])
+            self.assertEqual(len({row["id"] for row in self.rows()}), 2)
+            with self.assertRaises(ValueError):
+                admit(cfg, event(model="complex"))
+            raise RuntimeError
         admit(cfg, event(model="complex"))
 
+    def test_binding(self):
+        handles = []
+        slots = admit(
+            self.cfg,
+            event("swarm", action="add", name="build", count=2, model="complex"),
+            on_reserve=handles.append,
+        )
+        self.assertEqual(slots, [{"pool": "scarce"}] * 2)
+        self.assertEqual(len(handles), 2)
+        self.assertEqual(len({UUID(handle) for handle in handles}), 2)
+        rows = self.rows()
+        self.assertEqual(
+            [r["id"] for r in rows], [persisted({"id": h})["id"] for h in handles]
+        )
+        stop = {"hook_event_name": "Stop"}
+        binding = {"session_id": "test", "worker": "build-1", "reservation": handles[0]}
+        for kind in ("Stop", "SubagentStop"):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                admit(self.cfg, {"hook_event_name": kind, **binding})
+        with self.assertRaises(ValueError):
+            admit(self.cfg, stop | {"tool_input": binding})
+        for wrong in (
+            binding | {"worker": "build-2"},
+            binding | {"session_id": "other"},
+            binding | {"reservation": rows[0]["id"]},
+            {"session_id": "test", "reservation": handles[0]},
+        ):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                admit(self.cfg, stop | binding, host_stop_event=wrong)
+        self.assertEqual(self.rows(), rows)
+        self.assertEqual(admit(self.cfg, stop, host_stop_event=binding), slots[:1])
+        with self.assertRaises(ValueError):
+            admit(self.cfg, stop, host_stop_event=binding)
+        self.assertEqual(
+            admit(self.cfg, event("SwarmModel", target="build", model="small")),
+            [{"pool": "general"}],
+        )
+        self.assertEqual(self.rows(), [rows[1] | {"pool": "general"}])
 
-def test_attestations(cfg, monkeypatch):
-    for data in (
-        {"agent_type": "unknown"},
-        {"brief": "class: fake"},
-        {"agent_type": "security-review"},
-        {"agent_type": "worker", "prompt": "class: security-review"},
-        {"target_paths": ["auth.py"]},
-    ):
-        with pytest.raises(ValueError):
-            admit(cfg, event(model="small", **data))
-    monkeypatch.setenv("SHIT_TASK_CLASS", "bad")
-    with pytest.raises(ValueError):
-        admit(cfg, event(model="small"))
-    monkeypatch.setenv("SHIT_TASK_CLASS", "security")
-    with pytest.raises(ValueError):
-        admit(cfg, event(model="cyber", agent_type="worker"))
-    admit(cfg, event(model="cyber", worker="audit"))
-    with pytest.raises(ValueError):
-        admit(cfg, event("SwarmModel", target="audit", model="small"))
+    def test_missing_binding_callback(self):
+        with self.assertRaises(ValueError):
+            admit(self.cfg, event(model="complex"), on_reserve=None)
+        self.assertFalse(self.path.exists())
 
+    def test_failed_binding_delivery_rolls_back_batch(self):
+        handles = []
 
-def test_approval(cfg):
-    for body in (
-        event("switch_model", approved_by_user=True),
-        event("SwarmModel", target="lead", model="small"),
-    ):
-        with pytest.raises(ValueError):
-            admit(cfg, body)
-        assert admit(cfg, body, approved_by_user=True) == []
+        def deliver(handle):
+            if handles:
+                raise ValueError("delivery failed")
+            handles.append(handle)
 
+        admit(self.cfg, event(model="small"))
+        before = self.rows()
+        with self.assertRaisesRegex(ValueError, "delivery failed"):
+            admit(self.cfg, event(model="complex", count=2), on_reserve=deliver)
+        self.assertEqual(len(handles), 1)
+        self.assertEqual(self.rows(), before)
 
-def test_cli(cfg, tmp_path, monkeypatch, capsys):
-    def run(*args, payload=None, expected=0):
-        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
-        assert cli.main(list(args)) == expected
-        output = capsys.readouterr().out
-        return json.loads(output) if output else None
+    def test_dynamic(self):
+        for script in (
+            "while True: agent(model='complex')",
+            "for x in xs: agent(model='complex')",
+            "async for x in xs: agent(model='complex')",
+            "[agent(model='complex') for x in xs]",
+            "(agent(model='complex') for x in xs)",
+            "{agent(model='complex') for x in xs}",
+            "{x: agent(model='complex') for x in xs}",
+            "def go(): agent(model='complex')",
+            "async def go(): agent(model='complex')",
+            "lambda: agent(model='complex')",
+            "class X: agent(model='complex')",
+            "parallel(*jobs)",
+            "agent(**options)",
+            "getattr(x, 'agent')()",
+            "map(agent, jobs)",
+            "agent(model='complex', count=10)",
+            "agent(model=name)",
+            "call_tool('agent')",
+        ):
+            with (
+                self.subTest(script=script),
+                self.assertRaises((ValueError, pool_guard.EventError)),
+            ):
+                admit(self.cfg, event("run_workflow", Script=script))
 
-    assert run("router", "--task-class", "mechanical")["model"] == "mechanical"
-    reserve = ("router", "--reserve", "--model", "complex", "--session", "test")
-    run(*reserve, expected=2)
-    (tmp_path / ".shit").mkdir(mode=0o700, exist_ok=True)
-    path = tmp_path / ".shit" / "pace.json"
+    def test_workflow(self):
+        cfg = self.cfg
+        body = event(
+            "run_workflow",
+            Script="parallel(agent(model='complex'),invoke_subagent(model='complex'))",
+        )
+        slots = admit(cfg, body)
+        self.assertEqual(slots, [{"pool": "scarce"}] * 2)
+        self.assertEqual([r["worker"] for r in self.rows()], [None, None])
+        with self.assertRaises(ValueError):
+            admit(cfg, event(model="complex"))
 
-    def publish(used):
-        path.write_text(
-            json.dumps(
-                {"used_percent": used, "elapsed_percent": 50, "updated_at": time.time()}
+    def test_attestations(self):
+        cfg = self.cfg
+        for data in (
+            {"agent_type": "unknown"},
+            {"brief": "class: fake"},
+            {"agent_type": "security-review"},
+            {"agent_type": "worker", "prompt": "class: security-review"},
+            {"target_paths": ["auth.py"]},
+        ):
+            with self.assertRaises(ValueError):
+                admit(cfg, event(model="small", **data))
+        os.environ["SHIT_TASK_CLASS"] = "bad"
+        with self.assertRaises(ValueError):
+            admit(cfg, event(model="small"))
+        os.environ["SHIT_TASK_CLASS"] = "security"
+        with self.assertRaises(ValueError):
+            admit(cfg, event(model="cyber", agent_type="worker"))
+        admit(cfg, event(model="cyber", worker="audit"))
+        with self.assertRaises(ValueError):
+            admit(cfg, event("SwarmModel", target="audit", model="small"))
+
+    def test_approval(self):
+        cfg = self.cfg
+        for body in (
+            event("switch_model", approved_by_user=True),
+            event("SwarmModel", target="lead", model="small"),
+        ):
+            with self.assertRaises(ValueError):
+                admit(cfg, body)
+            self.assertEqual(admit(cfg, body, approved_by_user=True), [])
+
+    def test_cli(self):
+        stream = self.enterContext(tempfile.TemporaryFile())
+        channel = ("--binding-fd", str(stream.fileno()))
+
+        def run(*args, payload=None, expected=0):
+            with (
+                patch("sys.stdin", io.StringIO(json.dumps(payload))),
+                redirect_stdout(io.StringIO()) as out,
+            ):
+                self.assertEqual(cli.main(list(args)), expected)
+            output = out.getvalue()
+            return json.loads(output) if output else None
+
+        self.assertEqual(
+            run("router", "--task-class", "mechanical")["model"], "mechanical"
+        )
+        reserve = ("router", "--reserve", "--model", "complex", "--session", "test")
+        run(*reserve, *channel, expected=2)
+        Path(".shit").mkdir(mode=0o700, exist_ok=True)
+        path = Path(".shit") / "pace.json"
+
+        def publish(used):
+            path.write_text(
+                json.dumps(
+                    {
+                        "used_percent": used,
+                        "elapsed_percent": 50,
+                        "updated_at": time.time(),
+                    }
+                )
             )
+
+        publish(25)
+        self.assertEqual(run("pace"), {"used_percent": 25, "pace": 0.5})
+        run(*reserve, expected=2)
+        if self.path.exists():
+            self.assertEqual(self.rows(), [])
+        self.assertEqual(run(*reserve, *channel), [{"pool": "scarce"}])
+        run("router", "--hook", *channel, payload=event(model="complex"), expected=2)
+        stream.seek(0)
+        raw = stream.read().decode("ascii")
+        handle = str(UUID(raw.strip()))
+        self.assertEqual(raw, handle + "\n")
+        before = self.rows()
+        run("router", "--stop", handle, "--session", "test", expected=2)
+        binding = {"session_id": "test", "worker": None, "reservation": handle}
+        run(
+            "router",
+            "--hook",
+            payload={"hook_event_name": "Stop", **binding},
+            expected=2,
+        )
+        self.assertEqual(self.rows(), before)
+        self.assertEqual(
+            run("router", "--host-stop", payload=binding), [{"pool": "scarce"}]
+        )
+        self.assertEqual(self.rows(), [])
+        publish(40)
+        run(*reserve, *channel, expected=2)
+        run("router", "--hook", payload=event(model="small"), expected=2)
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(
+            run("router", "--hook", *channel, payload=event(model="small", count=2)),
+            [{"pool": "general"}] * 2,
+        )
+        stream.seek(len(raw))
+        self.assertEqual(
+            len({UUID(line.decode("ascii").strip()) for line in stream}), 2
+        )
+        row = {
+            "deterministic_tier": "T1_SMALL",
+            "model": "small",
+            "effort": "low",
+            "escalated": False,
+            "rounds_to_clear": 1,
+            "quota_pct_delta": 0.1,
+        }
+        run("router", "--record-outcome", payload=row)
+        self.assertEqual(run("pace", "--report")["count"], 1)
+        run("router", "--record-outcome", payload=[], expected=3)
+
+    def test_hook_effort(self):
+        cfg = self.cfg
+        for data in (
+            {"model": "small", "effort": "high", "override": True},
+            {"model": "standard", "effort": "low", "target_paths": ["auth.py"]},
+            {"model": "cyber", "agent_type": "security", "effort": "low"},
+            {
+                "model": "small",
+                "effort": "high",
+                "round_number": 2,
+                "escalation_proof": {"failed_tests": ["a", "b"]},
+            },
+        ):
+            with self.assertRaises(ValueError):
+                admit(cfg, event(**data))
+        evidence = {"round_number": 2, "escalation_proof": {"failed_tests": ["a", "a"]}}
+        body = event(model="small", effort="high", **evidence)
+        with self.assertRaises(ValueError):
+            admit(cfg, body)
+        for key, value in evidence.items():
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                admit(cfg, body, trusted_evidence={key: value})
+        self.assertEqual(
+            admit(cfg, event(model="small", effort="high"), trusted_evidence=evidence),
+            [{"pool": "general"}],
         )
 
-    publish(25)
-    assert run("pace") == {"used_percent": 25, "pace": 0.5}
-    [slot] = run(*reserve)
-    run("router", "--hook", payload=event(model="complex"), expected=2)
-    run("router", "--stop", slot["id"], "--session", "test")
-    publish(40)
-    run(*reserve, expected=2)
-    run("router", "--hook", payload=event(model="small"))
-    row = {
-        "deterministic_tier": "T1_SMALL",
-        "model": "small",
-        "effort": "low",
-        "escalated": False,
-        "rounds_to_clear": 1,
-        "quota_pct_delta": 0.1,
-    }
-    run("router", "--record-outcome", payload=row)
-    assert run("pace", "--report")["count"] == 1
-    run("router", "--record-outcome", payload=[], expected=3)
+    def test_cyber_effort(self):
+        for effort in ("low", "medium"):
+            with self.subTest(config=effort), self.assertRaises(ValueError):
+                router.validate_router(
+                    {"tiers": {"CYBER_SECURITY": {"effort": effort}}}
+                )
+            with self.subTest(admission_config=effort), self.assertRaises(ValueError):
+                admit(
+                    {"tiers": {"CYBER_SECURITY": {"effort": effort}}},
+                    event(model="cyber", agent_type="security"),
+                )
+            with self.subTest(request=effort), self.assertRaises(ValueError):
+                admit(
+                    self.cfg, event(model="cyber", agent_type="security", effort=effort)
+                )
+        self.assertEqual(
+            admit(self.cfg, event(model="cyber", agent_type="security", effort="high")),
+            [{"pool": "cyber"}],
+        )
+
+    def test_hook_and_launcher_compete(self):
+        cfg = self.cfg
+
+        def attempt(index):
+            try:
+                if index % 2:
+                    return admit(cfg, event(model="complex"))
+                return apply(
+                    cfg,
+                    "reserve",
+                    session="other",
+                    pool="scarce",
+                    pace=0.25,
+                    used_pct=10,
+                )
+            except ValueError:
+                return []
+
+        with ThreadPoolExecutor(6) as workers:
+            self.assertEqual(sum(map(len, workers.map(attempt, range(12)))), 2)
 
 
 class ActivityTests(unittest.TestCase):
@@ -210,7 +367,7 @@ class ActivityTests(unittest.TestCase):
 
         with ThreadPoolExecutor(8) as executor:
             rows = [r for result in executor.map(launch, range(12)) for r in result]
-        self.assertCountEqual(rows, self.rows())
+        self.assertCountEqual([persisted(row) for row in rows], self.rows())
         self.assertEqual(len(rows), 2)
         self.assertEqual(len({UUID(row["id"]) for row in rows}), 2)
         self.assertEqual(self.path.stat().st_mode & 0o777, 0o600)
@@ -233,7 +390,7 @@ class ActivityTests(unittest.TestCase):
         self.assertEqual(len(self.rows()), 1)
 
     def test_switch_exact_groups_and_all(self):
-        pair = self.reserve("build", pool="basic", count=2)
+        pair = [persisted(r) for r in self.reserve("build", pool="basic", count=2)]
         self.assertEqual([r["worker"] for r in pair], ["build-1", "build-2"])
         self.assertEqual([r["group"] for r in pair], ["build", "build"])
         self.reserve("build-3", pool="basic")
@@ -288,14 +445,14 @@ class ActivityTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 apply(self.cfg, "stop", **(stop | override))
-        self.assertEqual(apply(self.cfg, "stop", **stop), [row])
+        self.assertEqual(apply(self.cfg, "stop", **stop), [persisted(row)])
         replacement = self.reserve("w")[0]
         with self.assertRaises(ValueError):
             apply(self.cfg, "stop", **stop)
-        self.assertEqual(self.rows(), [anonymous, replacement])
+        self.assertEqual(self.rows(), [persisted(anonymous), persisted(replacement)])
 
     def test_failed_publish_and_corrupt_state(self):
-        expected = self.reserve()
+        expected = [persisted(r) for r in self.reserve()]
         with patch("os.rename", side_effect=OSError), self.assertRaises(ValueError):
             self.reserve()
         self.assertEqual(self.rows(), expected)
@@ -344,7 +501,7 @@ class ActivityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.reserve()
         apply(self.cfg, "stop", session="s", reservation=rows[1]["id"])
-        self.assertEqual(self.rows(), [rows[0], rows[2]])
+        self.assertEqual(self.rows(), [persisted(rows[0]), persisted(rows[2])])
 
     def test_invalid_batch_and_parent_link(self):
         for count in (0, True, 1.5, 1025):
@@ -363,43 +520,3 @@ class ActivityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.reserve()
             self.assertEqual(self.path.read_bytes(), invalid)
-
-
-def test_hook_effort(cfg):
-    for data in (
-        {"model": "small", "effort": "high", "override": True},
-        {"model": "standard", "effort": "low", "target_paths": ["auth.py"]},
-        {"model": "cyber", "agent_type": "security", "effort": "low"},
-        {
-            "model": "small",
-            "effort": "high",
-            "round_number": 2,
-            "escalation_proof": {"failed_tests": ["a", "b"]},
-        },
-    ):
-        with pytest.raises(ValueError):
-            admit(cfg, event(**data))
-    assert admit(
-        cfg,
-        event(
-            model="small",
-            effort="high",
-            round_number=2,
-            escalation_proof={"failed_tests": ["a", "a"]},
-        ),
-    )
-
-
-def test_hook_and_launcher_compete(cfg):
-    def attempt(index):
-        try:
-            if index % 2:
-                return admit(cfg, event(model="complex"))
-            return apply(
-                cfg, "reserve", session="other", pool="scarce", pace=0.25, used_pct=10
-            )
-        except ValueError:
-            return []
-
-    with ThreadPoolExecutor(6) as workers:
-        assert sum(map(len, workers.map(attempt, range(12)))) == 2

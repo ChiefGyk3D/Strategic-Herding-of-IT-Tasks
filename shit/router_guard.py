@@ -2,7 +2,7 @@
 
 import ast
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from . import frameworks, pool_guard, router, router_activity
 
@@ -82,7 +82,24 @@ def _class(cfg, data, env_class):
     return router.attest(cfg, env_class, brief, agent)
 
 
-def _target(cfg, data, env_class, *, switching=False):
+def _check_cyber_effort(cfg, data):
+    cyber = cfg["tiers"]["CYBER_SECURITY"]
+    if cyber["effort"] != "high" or (
+        _field(data, "model", "Model") == cyber["model"]
+        and data.get("effort", "high") != "high"
+    ):
+        raise ValueError("below cyber effort floor")
+
+
+def _target(cfg, data, env_class, trusted_evidence=None, *, switching=False):
+    _check_cyber_effort(cfg, data)
+    if trusted_evidence is None:
+        trusted_evidence = {}
+    if not isinstance(trusted_evidence, dict) or trusted_evidence.keys() - {
+        "round_number",
+        "escalation_proof",
+    }:
+        raise ValueError("invalid host evidence")
     model = _field(data, "model", "Model")
     matches = {key for key, row in cfg["tiers"].items() if row["model"] == model}
     pools = {cfg["tiers"][key]["pool"] for key in matches}
@@ -100,8 +117,8 @@ def _target(cfg, data, env_class, *, switching=False):
         file_count=data.get("file_count", 0),
         diff_lines=data.get("diff_lines", 0),
         labels=data.get("labels", ()),
-        round_number=data.get("round_number", 1),
-        escalation_proof=data.get("escalation_proof"),
+        round_number=trusted_evidence.get("round_number", 1),
+        escalation_proof=trusted_evidence.get("escalation_proof"),
         config=cfg,
     )
     tier = recommendation["deterministic_tier"]
@@ -121,20 +138,50 @@ def _target(cfg, data, env_class, *, switching=False):
     return pool
 
 
-def admit(cfg, event, *, used_pct=None, pace=None, approved_by_user=False):
-    """Trust approval only from the host adapter, never from the tool arguments."""
+def _summaries(slots):
+    return [{"pool": slot["pool"]} for slot in slots]
+
+
+def _release(cfg, slot):
+    router_activity.apply(
+        cfg,
+        "stop",
+        session=slot["session"],
+        worker=slot["worker"],
+        reservation=slot["id"],
+    )
+
+
+def admit(
+    cfg,
+    event,
+    *,
+    used_pct=None,
+    pace=None,
+    approved_by_user=False,
+    on_reserve=None,
+    host_stop_event=None,
+    trusted_evidence=None,
+):
+    """Only the host supplies approval, escalation evidence and release bindings.
+
+    Deliver each new handle to the host callback in slot order. Return pool names only.
+    """
     cfg = router.validate_router(cfg)
     if not isinstance(event, dict):
         raise pool_guard.EventError("invalid event")
-    session = _field(event, "session_id", "session", "sessionId")
     if event.get("hook_event_name") in ("Stop", "SubagentStop"):
-        return router_activity.apply(
+        if not isinstance(host_stop_event, dict):
+            raise ValueError("missing host stop event")
+        slots = router_activity.apply(
             cfg,
             "stop",
-            session=session,
-            worker=event.get("worker"),
-            reservation=event["reservation"],
+            session=host_stop_event.get("session_id"),
+            worker=host_stop_event.get("worker"),
+            reservation=host_stop_event.get("reservation"),
         )
+        return _summaries(slots)
+    session = _field(event, "session_id", "session", "sessionId")
     tool = _field(event, "tool_name", "toolName", "tool")
     if not isinstance(tool, str) or not tool:
         raise ValueError("missing tool")
@@ -152,6 +199,7 @@ def admit(cfg, event, *, used_pct=None, pace=None, approved_by_user=False):
     ):
         if approved_by_user is not True:
             raise ValueError("lead switch needs approval")
+        _check_cyber_effort(cfg, data)
         return []
     if tool not in pool_guard.AGENT_TOOLS | pool_guard.ORCHESTRATION_TOOLS:
         return []
@@ -168,6 +216,7 @@ def admit(cfg, event, *, used_pct=None, pace=None, approved_by_user=False):
     ):
         if approved_by_user is not True:
             raise ValueError("lead switch needs approval")
+        _check_cyber_effort(cfg, data)
         return []
     env_class = os.environ.get("SHIT_TASK_CLASS")
     if tool == "run_workflow":
@@ -189,12 +238,12 @@ def admit(cfg, event, *, used_pct=None, pace=None, approved_by_user=False):
             for child in children
         ):
             raise ValueError("unsupported workflow options")
-        pools = {_target(cfg, child, env_class) for child in children}
+        pools = {_target(cfg, child, env_class, trusted_evidence) for child in children}
         if len(pools) != 1:
             raise ValueError("split mixed pools into separate workflows")
         pool, count = pools.pop(), len(children)
     else:
-        pool = _target(cfg, data, env_class, switching=switching)
+        pool = _target(cfg, data, env_class, trusted_evidence, switching=switching)
         count = _field(data, "count", "Count", "num_workers", "workers", default=1)
         if tool == "swarm" and set(data) - {
             "action",
@@ -226,7 +275,9 @@ def admit(cfg, event, *, used_pct=None, pace=None, approved_by_user=False):
             raise ValueError("unsupported swarm options")
         if tool == "swarm" and not switching and count != 1 and not worker:
             raise ValueError("multiworker swarm needs a group")
-    return router_activity.apply(
+    if not switching and not callable(on_reserve):
+        raise ValueError("host must retain reservation bindings")
+    slots = router_activity.apply(
         cfg,
         "switch" if switching else "reserve",
         session=session,
@@ -237,14 +288,24 @@ def admit(cfg, event, *, used_pct=None, pace=None, approved_by_user=False):
         pace=pace,
         cyber_pool=cfg["tiers"]["CYBER_SECURITY"]["pool"],
     )
+    if not switching:
+        with ExitStack() as rollback:
+            for slot in slots:
+                rollback.callback(_release, cfg, slot)
+            for slot in slots:
+                on_reserve(slot["id"])
+            rollback.pop_all()
+    return _summaries(slots)
 
 
 @contextmanager
-def launch(cfg, *, session, worker, model, used_pct, pace, **task):
+def launch(
+    cfg, *, session, worker, model, used_pct, pace, trusted_evidence=None, **task
+):
     """Hold one launcher slot through success or failure, including interrupted work."""
     cfg = router.validate_router(cfg)
     data = dict(task, model=model)
-    pool = _target(cfg, data, os.environ.get("SHIT_TASK_CLASS"))
+    pool = _target(cfg, data, os.environ.get("SHIT_TASK_CLASS"), trusted_evidence)
     [slot] = router_activity.apply(
         cfg,
         "reserve",
@@ -255,8 +316,6 @@ def launch(cfg, *, session, worker, model, used_pct, pace, **task):
         pace=pace,
     )
     try:
-        yield slot
+        yield {"pool": slot["pool"]}
     finally:
-        router_activity.apply(
-            cfg, "stop", session=session, worker=worker, reservation=slot["id"]
-        )
+        _release(cfg, slot)

@@ -136,8 +136,10 @@ def validate_router(raw, *, cyber_model=None):
         row = {"pool": pool, "model": model, "effort": effort} | row
         _check_id(row["pool"])
         _check_id(row["model"])
-        if row["effort"] not in _EFFORTS or (
-            name in TIERS[:3] and row["effort"] == "high"
+        if (
+            row["effort"] not in _EFFORTS
+            or (name in TIERS[:3] and row["effort"] == "high")
+            or (name == "CYBER_SECURITY" and row["effort"] != "high")
         ):
             raise ValueError("router: invalid tier effort")
         cfg["tiers"][name] = row
@@ -267,10 +269,10 @@ def route(
     tier = TIERS[rank]
     row = cfg["tiers"][tier]
     selected = effort or row["effort"]
-    if selected == "low" and (sensitive or rank == 4):
+    if tier == "CYBER_SECURITY":
+        selected = "high"
+    elif selected == "low" and sensitive:
         selected = "medium"
-    if rank == 4:
-        selected = max((selected, row["effort"]), key=_EFFORTS.index)
     escalated = rank < 3 and selected == "high"
     if escalated and not (override or (round_number >= 2 and proven)):
         raise ValueError("router: high effort requires override or later-round proof")

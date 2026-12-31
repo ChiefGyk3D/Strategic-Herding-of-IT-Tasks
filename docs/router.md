@@ -59,20 +59,20 @@ Class declarations can come from `SHIT_TASK_CLASS`, a line beginning with `class
 
 Publish a fresh JSON object in the configured pace file with numeric `used_percent`, `elapsed_percent` and `updated_at` (Unix seconds). Run `shit pace` to check the reading. The [pace guard](pace-guard.md) calculation floors elapsed time and applies the minimum usage setting. Missing, stale or invalid readings produce null values and prevent new scarce admissions. At either weekly limit the guard denies scarce work. Starting at 25 percent used, the default limit drops from two slots to one. Existing workers continue. Zero slots disables new scarce work.
 
-```sh
-shit router --reserve --session example --worker build --model complex
-shit router --stop UUID --session example --worker build
-```
+For a standalone worker, use the Python context manager `shit.router_guard.launch` with validated settings and trusted `used_pct` and `pace` readings. It releases the slot on exit. Choose one admission path per worker.
 
-Use the returned `id` in place of UUID. A standalone launcher can use the Python context manager `shit.router_guard.launch` with validated settings and trusted `used_pct` and `pace` readings to release its slot on exit. Choose one admission path per worker. The CLI reads quota from disk and ignores quota claims in tool events.
+For hooks, the host calls `router_guard.admit` with `on_reserve=handles.append` and keeps that list private. Each new worker gets a random UUID binding token. Store it with the session and worker identity from the host. Only pool summaries may go back to the caller. On a verified Stop or SubagentStop, pass the matching binding as the separate keyword `host_stop_event`, a dictionary containing `session_id`, `worker` and `reservation`. Never populate it from tool arguments or a returned summary.
 
-A host adapter sends one JSON object on standard input to `shit router --hook`. Exit 2 denies admission. On success, capture the returned reservation array and bind each child to its own session, worker and UUID. Example events follow, one per invocation.
+Only the host can supply `trusted_evidence` to admission or launch. Bind its `round_number` and `escalation_proof` to the current task using verified review or test records. Without that evidence admission uses round one and no proof. Recommendation flags do not authorize dispatch. Cyber reviews require high effort in both configuration and admission.
+
+For CLI integrations, the adapter provides a private writable descriptor numbered 3 or higher via `--binding-fd N` for `--reserve` or `--hook` launches. Read one UUID per line in child order and discard the bindings if admission fails. Keep this channel separate from worker output and logs. The CLI reads quota from disk. Exit 2 denies admission. Example `--hook` inputs follow, one per invocation.
 
 ```json
 {"session_id":"example","tool_name":"swarm","tool_input":{"action":"add","name":"batch","count":2,"model":"small"}}
 {"session_id":"example","tool_name":"SwarmModel","tool_input":{"target":"batch","model":"standard"}}
-{"session_id":"example","hook_event_name":"Stop","worker":"batch-1","reservation":"UUID"}
 ```
+
+For release, the adapter sends the private binding object to `shit router --host-stop` on standard input. Stop requests through `--hook` and the former `--stop UUID` interface are rejected. Drain existing reservations before upgrading because the new ledger expects hashed IDs.
 
 Each numbered worker belongs to the exact group. A standalone worker has a null group. Duplicate worker names in a session and ambiguous switches are refused. The target `all` affects only named workers in that session. Anonymous slots require their own UUID and a null worker on Stop. Reservations persist across process exits. Retain the binding for cleanup if a launch fails or a child crashes.
 
@@ -93,6 +93,6 @@ shit pace --report
 
 ## Operational safeguards
 
-- Confidentiality. Use a private state directory. Owner-only files store reservation identities, hashed advice keys and outcome metrics. Briefs and workflow source stay out of the ledgers.
+- Confidentiality. The activity file uses mode 0600 and O_NOFOLLOW. It stores SHA-256 hashes of reservation tokens alongside session and worker names. Briefs and workflow source stay out of the ledgers. Processes with the same UID share filesystem trust. Enforcing isolation against those processes requires a separate privileged broker outside hook admission.
 - Integrity. A shared 0600 advisory lock serializes admission and atomic replacement. Unsafe links and malformed state fail closed. Protect configuration, host bindings and quota input from workers.
 - Availability. Lock waits and file sizes are bounded. A stale reservation can delay work until the host sends the matching Stop. Advice failures stay silent. These checks apply only to integrations that invoke the guard.

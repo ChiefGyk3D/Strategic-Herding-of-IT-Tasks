@@ -61,8 +61,33 @@ def _score(args, cfg):
 
 
 def _handle(args):
+    if args.stop is not None:
+        raise ValueError("use host stop")
+
+    def binding_fd():
+        fd = args.binding_fd
+        if fd is None or fd < 3:
+            raise ValueError("missing adapter descriptor")
+        return fd
+
+    def send_binding(reservation):
+        fd = binding_fd()
+        line = (reservation + "\n").encode("ascii")
+        try:
+            if os.write(fd, line) != len(line):
+                raise ValueError("incomplete binding delivery")
+        except (OSError, OverflowError):
+            raise ValueError("binding delivery failed") from None
+
     settings = config.read_router(args.config)
     cfg = settings["router"]
+    if args.host_stop:
+        envelope = cli_pool_guard._read_event(sys.stdin)
+        return _json(
+            router_guard.admit(
+                cfg, {"hook_event_name": "Stop"}, host_stop_event=envelope
+            )
+        )
     if args.report:
         return _json(router_telemetry.report(cfg["telemetry_path"]))
     if args.record_outcome:
@@ -84,31 +109,37 @@ def _handle(args):
         return 0, [message] if message else []
     if args.hook:
         slots = router_guard.admit(
-            cfg, cli_pool_guard._read_event(sys.stdin), used_pct=used, pace=pace
+            cfg,
+            cli_pool_guard._read_event(sys.stdin),
+            used_pct=used,
+            pace=pace,
+            on_reserve=send_binding,
         )
         return _json(slots) if slots else (0, [])
-    if args.stop is not None:
-        event = {
-            "hook_event_name": "Stop",
-            "session_id": args.session,
-            "worker": args.worker,
-            "reservation": args.stop,
-        }
-        return _json(router_guard.admit(cfg, event))
     if args.command == "pace" and not args.reserve:
         return _json({"used_percent": used, "pace": pace})
     decision = _score(args, cfg)
     if args.reserve:
+        os.fstat(binding_fd())
         data = {
             "model": args.model if args.model is not None else decision["model"],
             "target_paths": args.target_path,
+            "labels": args.label,
+            "file_count": args.file_count,
+            "diff_lines": args.diff_lines,
         }
         if args.worker is not None:
             data["worker"] = args.worker
+        if args.effort is not None:
+            data["effort"] = args.effort
         if args.task_class is not None:
             data["task_class"] = args.task_class
         event = {"tool_name": "Agent", "session_id": args.session, "tool_input": data}
-        return _json(router_guard.admit(cfg, event, used_pct=used, pace=pace))
+        return _json(
+            router_guard.admit(
+                cfg, event, used_pct=used, pace=pace, on_reserve=send_binding
+            )
+        )
     if args.model is not None:
         raise ValueError("model only applies to reservations")
     return _json(decision)
@@ -120,7 +151,8 @@ def _run(args):
     except _cli.EXPECTED + (pool_guard.EventError, OverflowError, AttributeError):
         if args.advice:
             return 0, []
-        return (2 if args.hook or args.reserve or args.stop is not None else 3), []
+        admission = args.hook or args.reserve or args.host_stop or args.stop is not None
+        return (2 if admission else 3), []
 
 
 def _parser(command):
@@ -131,12 +163,18 @@ def _parser(command):
     for name, help_text in (
         ("record-outcome", "append one outcome object from stdin"),
         ("report", "summarize local outcomes"),
-        ("hook", "read a dispatch or Stop event from stdin"),
-        ("reserve", "admit a standalone worker and print its reservation"),
+        ("hook", "read a dispatch from stdin, reservations require --binding-fd"),
+        ("reserve", "admit a standalone worker using --binding-fd"),
+        ("host-stop", "read a trusted host stop envelope from stdin"),
         ("advice", "read a host event from stdin and advise on the lead model"),
     ):
         modes.add_argument("--" + name, action="store_true", help=help_text)
-    modes.add_argument("--stop", metavar="UUID")
+    modes.add_argument("--stop", metavar="UUID", help="disabled, use --host-stop")
+    parser.add_argument(
+        "--binding-fd",
+        type=int,
+        help="private adapter descriptor (>= 3) receiving one UUID per line",
+    )
     for name in (
         "session",
         "worker",
@@ -159,8 +197,8 @@ def _parser(command):
 def main(argv=None):
     command, *rest = sys.argv[1:] if argv is None else argv
     code = _cli.run(lambda: _parser(command), rest)
-    if ("--hook" in rest or "--reserve" in rest) and any(
-        flag in rest for flag in ("-h", "--help")
-    ):
+    if any(
+        flag in rest for flag in ("--hook", "--reserve", "--host-stop", "--stop")
+    ) and any(flag in rest for flag in ("-h", "--help")):
         return 2
     return code
