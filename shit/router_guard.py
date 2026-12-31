@@ -6,6 +6,8 @@ from contextlib import ExitStack, contextmanager
 
 from . import frameworks, pool_guard, router, router_activity
 
+_HOST_SIGNALS = frozenset({"labels", "file_count", "diff_lines", "target_paths"})
+
 
 def _field(data, *keys, default=None):
     present = [data[key] for key in keys if key in data]
@@ -96,6 +98,7 @@ def _target(cfg, data, env_class, trusted_evidence=None, *, switching=False):
     if trusted_evidence is None:
         trusted_evidence = {}
     if not isinstance(trusted_evidence, dict) or trusted_evidence.keys() - {
+        *_HOST_SIGNALS,
         "round_number",
         "escalation_proof",
     }:
@@ -109,14 +112,14 @@ def _target(cfg, data, env_class, trusted_evidence=None, *, switching=False):
     if _field(data, "pool", default=pool) != pool or "extra_models" in data:
         raise ValueError("ambiguous pool")
     task_class = _class(cfg, data, env_class)
-    paths = data.get("target_paths", ())
+    paths = trusted_evidence.get("target_paths", ())
     recommendation = router.route(
         task_class,
         effort=data.get("effort"),
         target_paths=paths,
-        file_count=data.get("file_count", 0),
-        diff_lines=data.get("diff_lines", 0),
-        labels=data.get("labels", ()),
+        file_count=trusted_evidence.get("file_count", 0),
+        diff_lines=trusted_evidence.get("diff_lines", 0),
+        labels=trusted_evidence.get("labels", ()),
         round_number=trusted_evidence.get("round_number", 1),
         escalation_proof=trusted_evidence.get("escalation_proof"),
         config=cfg,
@@ -163,8 +166,9 @@ def admit(
     host_stop_event=None,
     trusted_evidence=None,
 ):
-    """Only the host supplies approval, escalation evidence and release bindings.
+    """Only the host supplies approval, routing evidence and release bindings.
 
+    Read labels, change size and target paths only from trusted_evidence.
     Deliver each new handle to the host callback in slot order. Return pool names only.
     """
     cfg = router.validate_router(cfg)
@@ -220,7 +224,7 @@ def admit(
         return []
     env_class = os.environ.get("SHIT_TASK_CLASS")
     if tool == "run_workflow":
-        if set(data) != {"Script"}:
+        if data.keys() - _HOST_SIGNALS != {"Script"}:
             raise ValueError("ambiguous workflow")
         children = workflow_children(data)
         if any(
@@ -265,12 +269,9 @@ def admit(
             "brief",
             "prompt",
             "effort",
-            "target_paths",
+            *_HOST_SIGNALS,
             "round_number",
             "escalation_proof",
-            "file_count",
-            "diff_lines",
-            "labels",
         }:
             raise ValueError("unsupported swarm options")
         if tool == "swarm" and not switching and count != 1 and not worker:
@@ -302,7 +303,10 @@ def admit(
 def launch(
     cfg, *, session, worker, model, used_pct, pace, trusted_evidence=None, **task
 ):
-    """Hold one launcher slot through success or failure, including interrupted work."""
+    """Hold one launcher slot through success or failure, including interrupted work.
+
+    Only the host may supply trusted_evidence for labels, change size, paths and escalation.
+    """
     cfg = router.validate_router(cfg)
     data = dict(task, model=model)
     pool = _target(cfg, data, os.environ.get("SHIT_TASK_CLASS"), trusted_evidence)

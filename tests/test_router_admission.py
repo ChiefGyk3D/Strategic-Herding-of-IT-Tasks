@@ -170,7 +170,6 @@ class AdmissionTests(unittest.TestCase):
             {"brief": "class: fake"},
             {"agent_type": "security-review"},
             {"agent_type": "worker", "prompt": "class: security-review"},
-            {"target_paths": ["auth.py"]},
         ):
             with self.assertRaises(ValueError):
                 admit(cfg, event(model="small", **data))
@@ -183,6 +182,70 @@ class AdmissionTests(unittest.TestCase):
         admit(cfg, event(model="cyber", worker="audit"))
         with self.assertRaises(ValueError):
             admit(cfg, event("SwarmModel", target="audit", model="small"))
+
+    def test_routing_evidence_sources(self):
+        signals = {
+            "labels": ["security", "architecture"],
+            "file_count": 999,
+            "diff_lines": 99999,
+            "target_paths": ["auth/security.py"],
+        }
+        cases = [
+            ({key: value}, "T2_STANDARD" if key == "target_paths" else "T3_COMPLEX")
+            for key, value in signals.items()
+        ]
+        cases.append((signals, "T3_COMPLEX"))
+
+        # Admission returns only the pool. Observe the real recommendation too.
+        route = router.route
+        tiers = []
+
+        def observe(*args, **kwargs):
+            result = route(*args, **kwargs)
+            tiers.append(result["deterministic_tier"])
+            return result
+
+        with patch.object(router, "route", observe):
+            baseline = admit(self.cfg, event(model="small"))
+            self.assertEqual(baseline, [{"pool": "general"}])
+            self.assertEqual(tiers, ["T1_SMALL"])
+            script = "agent(model='small')"
+            with self.assertRaisesRegex(ValueError, "ambiguous workflow"):
+                admit(self.cfg, event("run_workflow", Script=script, unknown=True))
+            for evidence, expected in cases:
+                for body in (
+                    event(model="small", **evidence),
+                    event("swarm", action="add", model="small", **evidence),
+                    event("run_workflow", Script=script, **evidence),
+                ):
+                    with self.subTest(body=body):
+                        tiers.clear()
+                        self.assertEqual(admit(self.cfg, body), baseline)
+                        self.assertEqual(tiers, ["T1_SMALL"])
+                with (
+                    self.subTest(tool_input=evidence),
+                    self.assertRaisesRegex(ValueError, "high effort"),
+                ):
+                    admit(self.cfg, event(model="small", effort="high", **evidence))
+                with self.subTest(trusted_evidence=evidence):
+                    tiers.clear()
+                    if "target_paths" in evidence:
+                        with self.assertRaisesRegex(ValueError, "below path floor"):
+                            admit(
+                                self.cfg,
+                                event(model="small"),
+                                trusted_evidence=evidence,
+                            )
+                    else:
+                        self.assertEqual(
+                            admit(
+                                self.cfg,
+                                event(model="small", effort="high"),
+                                trusted_evidence=evidence,
+                            ),
+                            baseline,
+                        )
+                    self.assertEqual(tiers, [expected])
 
     def test_approval(self):
         cfg = self.cfg
@@ -279,7 +342,6 @@ class AdmissionTests(unittest.TestCase):
         cfg = self.cfg
         for data in (
             {"model": "small", "effort": "high", "override": True},
-            {"model": "standard", "effort": "low", "target_paths": ["auth.py"]},
             {"model": "cyber", "agent_type": "security", "effort": "low"},
             {
                 "model": "small",
@@ -290,6 +352,12 @@ class AdmissionTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 admit(cfg, event(**data))
+        with self.assertRaisesRegex(ValueError, "below path floor"):
+            admit(
+                cfg,
+                event(model="standard", effort="low"),
+                trusted_evidence={"target_paths": ["auth.py"]},
+            )
         evidence = {"round_number": 2, "escalation_proof": {"failed_tests": ["a", "a"]}}
         body = event(model="small", effort="high", **evidence)
         with self.assertRaises(ValueError):
