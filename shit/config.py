@@ -1228,6 +1228,13 @@ def _check_dlp(value, *, known_local_nodes=None):
     )
 
 
+def _check_budgets(value):
+    """Validate the optional [budgets] table (shit/budgets.py owns the rules) into a plain dict."""
+    from shit import budgets
+
+    return budgets.policy_to_dict(budgets.validate_config(value))
+
+
 def _check_secrets(value):
     if not isinstance(value, dict) or len(value) > 64:
         raise rejected("secrets: must be a table of at most 64 providers")
@@ -1354,6 +1361,7 @@ _CUSTOM_TABLES = {
     "pool_guard",
     "context_rot",
     "dlp",
+    "budgets",
 }
 
 
@@ -1504,6 +1512,8 @@ def parse(text, *, dispatch_defaults=True):
             frozenset(node["id"] for node in local["nodes"]) if local["nodes"] else None
         )
         out["dlp"] = _check_dlp(raw["dlp"], known_local_nodes=known_nodes)
+    if "budgets" in raw:
+        out["budgets"] = _check_budgets(raw["budgets"])
     return out
 
 
