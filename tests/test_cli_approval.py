@@ -4,10 +4,12 @@ import datetime as dt
 import io
 import json
 import os
+import subprocess
+import sys
 import time
 from unittest.mock import patch
 
-import _bootstrap  # noqa: F401
+from _bootstrap import ROOT
 from _helpers import RepoCase, run_main
 from test_config import GOOD
 
@@ -120,6 +122,31 @@ class ApprovalCLI(RepoCase):
     def test_missing_handler(self):
         with patch.object(cli_approval, "_read_phrase", None):
             self.assert_denied(self.invoke("acknowledge-no-key"), "no-handler")
+
+    def test_missing_termios_denies_interactive_approval(self):
+        # Start fresh so neither CLI module is already in the import cache.
+        code = """
+import sys
+sys.modules["termios"] = None
+import shit.cli
+import shit.cli_approval
+shit.cli_approval.terminals = lambda: True
+sys.exit(shit.cli.main(["approval", "acknowledge-no-key"]))
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            check=False,
+            cwd=self.repo,
+            env={**os.environ, "PYTHONPATH": str(ROOT)},
+            input=cli_approval.PHRASE + "\n",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assert_denied(
+            (result.returncode, result.stdout, result.stderr), "no-handler"
+        )
 
     def test_terminal_timeout_then_success(self):
         (self.repo / "config.toml").write_text(

@@ -5,13 +5,17 @@ import json
 import os
 import select
 import sys
-import termios
 import time
 
 from . import approval, config, gate_preflight
 from .errors import FAILED_CLOSED, USAGE, ContractError, ShitError
 from .privacy import repo_root_identity
 from .project import Project
+
+try:
+    import termios
+except ImportError:
+    termios = None
 
 
 def clock():
@@ -32,6 +36,8 @@ def _deny(handoff):
 
 def _read_phrase(timeout):
     """Bound the entire line, even on a terminal delivering one byte at a time."""
+    if termios is None:
+        return False
     print(approval.ACK_TEXT)
     print(f"Type {PHRASE}: ", end="", flush=True)
     deadline = time.monotonic() + timeout
@@ -83,10 +89,11 @@ def main(argv=None):
         print("hardware-key support is not available yet")
         return FAILED_CLOSED
     if command == "acknowledge-no-key":
+        handler = _read_phrase if termios is not None else None
         denial = gate_preflight.prompt_handoff(
             non_interactive=os.environ.get("SHIT_NON_INTERACTIVE") == "1",
             terminal=terminals(),
-            handler=_read_phrase,
+            handler=handler,
         )
         if denial:
             return _deny(denial)
@@ -100,12 +107,12 @@ def main(argv=None):
             denial = gate_preflight.prompt_handoff(
                 non_interactive=settings["non_interactive"],
                 terminal=terminals(),
-                handler=_read_phrase,
+                handler=handler,
             )
             if denial:
                 return _deny(denial)
             try:
-                accepted = _read_phrase(settings["prompt_timeout_seconds"])
+                accepted = handler(settings["prompt_timeout_seconds"])
             except TimeoutError:
                 return _deny(gate_preflight.handoff("timeout"))
             except (OSError, ValueError, termios.error, KeyboardInterrupt):
