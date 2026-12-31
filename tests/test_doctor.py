@@ -290,3 +290,35 @@ class DoctorTests(unittest.TestCase):
     def test_usage(self):
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(cli_doctor.main(["bad"]), 2)
+            self.assertEqual(cli_doctor.main(["--json"]), 2)
+            self.assertEqual(cli_doctor.main(["--client", "codex"]), 2)
+            self.assertEqual(cli_doctor.main(["--hooks-e2e", "--strict-data-class"]), 2)
+            self.assertEqual(
+                cli_doctor.main(["--hooks-e2e", "--config", "config.toml"]), 2
+            )
+            self.assertEqual(
+                cli_doctor.main(
+                    [
+                        "--hooks-e2e",
+                        "--failclosed-config",
+                        "/etc/shit/failclosed.toml",
+                        "--user-failclosed-config",
+                        "/tmp/failclosed.toml",
+                    ]
+                ),
+                2,
+            )
+            self.assertEqual(cli_doctor.main(["--hooks-e2e", "--client", "unknown"]), 2)
+
+    def test_hooks_e2e_cli_runs_and_prints_text_and_json(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            code = cli.main(["doctor", "--hooks-e2e"])
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertIn("hooks-e2e (in-process): PASS", out.getvalue())
+        self.assertIn("scripts/hooks_e2e_run.py", out.getvalue())
+
+        with contextlib.redirect_stdout(io.StringIO()) as out_json:
+            code_json = cli.main(["doctor", "--hooks-e2e", "--json"])
+        self.assertEqual(code_json, 0, out_json.getvalue())
+        self.assertTrue(out_json.getvalue().isascii())
+        self.assertIn('"ok":true', out_json.getvalue())

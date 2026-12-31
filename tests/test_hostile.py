@@ -1342,6 +1342,7 @@ class NetworkDenial(unittest.TestCase):
             "tools_run.py": "runs upstream cooldown checks and live CLI contract probes for tools check/verify",
             "revert_proof_run.py": "runs isolated revert-proof verification in a detached throwaway worktree",
             "merge_queue_run.py": "runs sequential head-pinned multi-PR merge-queue verification via gh",
+            "hooks_e2e_run.py": "runs live synthetic installed-hook end-to-end self-test in an isolated temporary directory",
         }
         for path in sorted((ROOT / "scripts").glob("*.py")):
             if process_launch_uses(path.read_text()):
