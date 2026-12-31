@@ -2309,8 +2309,8 @@ class Integration(Workdir):
         self.assertEqual(done.returncode, 0, (done.stdout, done.stderr))
         payload = json.loads(done.stdout)
         self.assertEqual(payload["decision"], "deny")
-        self.assertIn("worker-a", payload["reason"])
-        self.assertTrue(payload["reason"].startswith("shit fail-closed: denied: "))
+        self.assertEqual(payload["reason"], "shit fail-closed: denied: hook-denied")
+        self.assertNotIn("worker-a", done.stdout + done.stderr)
 
     def test_antigravity_allow_is_an_allow_object_with_exit_zero(self):
         done = self.run_wrapped(
@@ -2324,7 +2324,8 @@ class Integration(Workdir):
             "codex", {"tool_name": "Agent", "tool_input": {"model": "lead-model"}}
         )
         self.assertEqual(done.returncode, 2, (done.stdout, done.stderr))
-        self.assertIn("worker-a", done.stderr)
+        self.assertEqual(done.stderr, "shit fail-closed: denied: hook-denied\n")
+        self.assertNotIn("worker-a", done.stdout + done.stderr)
         warn = self.run_wrapped(
             "codex",
             {"tool_name": "Agent", "tool_input": {"model": "lead-model"}},

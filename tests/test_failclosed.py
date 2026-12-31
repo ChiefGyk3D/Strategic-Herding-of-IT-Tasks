@@ -692,6 +692,86 @@ class ConfigValidationTests(unittest.TestCase):
 
 
 class PureHelpersTests(unittest.TestCase):
+    def test_only_configured_hook_can_publish_its_name(self) -> None:
+        config = failclosed.parse_config_bytes(
+            b'guard = ["/private/check.sh", "secret"]\ndiagnostic_hooks = ["check.sh"]\n'
+            b'diagnostic_categories = ["hook-timeout"]',
+            "toml",
+        )
+        for guard, reason, expected in (
+            (config.guard, "hook-timeout", "hook-timeout hook=check.sh"),
+            (config.guard, "hook-failed", "hook-denied hook=check.sh"),
+            (("/other/check.sh", "secret"), "hook-timeout", "hook-timeout"),
+            (("/private/check.sh", "changed"), "hook-timeout", "hook-timeout"),
+        ):
+            self.assertEqual(
+                failclosed.deny_line(reason, config, guard),
+                failclosed.DENY_PREFIX + expected,
+            )
+
+    def test_diagnostic_allowlists_are_closed_and_bounded(self) -> None:
+        for key, bad in (
+            (
+                "diagnostic_hooks",
+                [
+                    "guard.sh",
+                    [None],
+                    ["../guard"],
+                    ["guard\n"],
+                    ["x" * 65],
+                    ["a", "a"],
+                    [str(n) for n in range(65)],
+                ],
+            ),
+            (
+                "diagnostic_categories",
+                ["hook-failed", [[]], ["unknown"], ["hook-failed"] * 2],
+            ),
+        ):
+            for value in bad:
+                with (
+                    self.subTest(key=key, value=value),
+                    self.assertRaises(failclosed.Denied),
+                ):
+                    failclosed.validate_config({key: value})
+
+    def test_only_exact_policy_tags_survive(self) -> None:
+        for tag in ("git-credential-helper-unallowlisted", "worktree-policy-denied"):
+            for candidate in (
+                tag,
+                tag + " secret",
+                "secret\n" + tag,
+                "hook-timeout",
+                ["secret"],
+            ):
+                expected = tag if candidate == tag else "hook-denied"
+                for code, out, err in (
+                    (2, b"", f"{candidate}\n".encode()),
+                    (
+                        0,
+                        json.dumps({"decision": "deny", "reason": candidate}).encode(),
+                        b"",
+                    ),
+                    (
+                        0,
+                        json.dumps(
+                            {
+                                "hookSpecificOutput": {
+                                    "permissionDecision": "deny",
+                                    "permissionDecisionReason": candidate,
+                                }
+                            }
+                        ).encode(),
+                        b"",
+                    ),
+                ):
+                    with (
+                        self.subTest(code=code, candidate=candidate),
+                        self.assertRaises(failclosed.Denied) as caught,
+                    ):
+                        failclosed.judge(code, out, err, False)
+                    self.assertEqual(caught.exception.reason, expected)
+
     def test_builtin_timeouts_and_per_client_defaults(self) -> None:
         self.assertEqual(failclosed.ANTIGRAVITY_PROFILE.default_timeout, 10.0)
         self.assertEqual(failclosed.ANTIGRAVITY_PROFILE.timeout_ceiling, 120.0)
@@ -821,7 +901,10 @@ class PureHelpersTests(unittest.TestCase):
         assert agy_payload is not None
         self.assertEqual(
             json.loads(agy_payload),
-            {"decision": "deny", "reason": "shit fail-closed: denied: bad reason here"},
+            {
+                "decision": "deny",
+                "reason": "shit fail-closed: denied: wrapper-invalid-settings",
+            },
         )
         claude_payload = failclosed.deny_stdout(
             failclosed.CLAUDE_JSON_FALLBACK_PROFILE, "blocked"
@@ -833,7 +916,7 @@ class PureHelpersTests(unittest.TestCase):
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": "shit fail-closed: denied: blocked",
+                    "permissionDecisionReason": "shit fail-closed: denied: wrapper-invalid-settings",
                 }
             },
         )
@@ -1192,6 +1275,78 @@ class SubprocessWrapperTests(unittest.TestCase):
             )
             self.assertEqual(done.stdout, "")
 
+    def test_wrapper_launch_and_json_categories(self) -> None:
+        unused = self.tmp / "path-secret" / "check.sh"
+        blocked = self.guard("pass", "blocked-secret")
+        for argv, category in (
+            ([str(unused)], "hook-missing"),
+            ([str(blocked)], "hook-not-executable"),
+            (["relative-secret"], "hook-unsafe-path"),
+            ([sys.executable, "-c", "print('bad-secret')"], "hook-invalid-json"),
+        ):
+            with self.subTest(category=category):
+                done = self.wrap(argv)
+                self.assert_denied(done)
+                self.assertEqual(done.stderr, failclosed.DENY_PREFIX + category + "\n")
+
+    def test_wrapper_configured_basename(self) -> None:
+        unused = self.tmp / "path-secret" / "check.sh"
+        config = self.tmp / "wrapper.json"
+        for categories, label in (
+            (["hook-missing"], "hook-missing"),
+            ([], "hook-denied"),
+        ):
+            config.write_text(
+                json.dumps(
+                    {
+                        "guard": [str(unused), "arg-secret"],
+                        "diagnostic_hooks": ["check.sh"],
+                        "diagnostic_categories": categories,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            config.chmod(0o600)
+            args = ["--user-config", str(config), "--client", "antigravity"]
+            done = self.wrap_raw(args)
+            self.assert_denied(done, "antigravity")
+            expected = failclosed.DENY_PREFIX + label + " hook=check.sh"
+            self.assertEqual(done.stderr, expected + "\n")
+            self.assertEqual(json.loads(done.stdout)["reason"], expected)
+            override = self.wrap_raw([*args, "--", str(self.tmp / "check.sh")])
+            self.assert_denied(override, "antigravity")
+            self.assertEqual(override.stderr, failclosed.DENY_PREFIX + label + "\n")
+            self.assertNotIn("check.sh", override.stdout)
+
+    def test_wrapper_suppresses_secrets_from_guard_and_event(self) -> None:
+        guard = self.guard("""
+            import os,json
+            secret = " ".join([os.environ["USER"],sys.argv[1],sys.stdin.read(),"credential-secret"])
+            print(secret,file=sys.stderr)
+            print(json.dumps({"decision":"deny","reason":secret}))
+            sys.exit(int(sys.argv[2]))
+        """)
+        for code in ("0", "2"):
+            done = self.wrap_raw(
+                [
+                    "--client",
+                    "antigravity",
+                    "--",
+                    sys.executable,
+                    str(guard),
+                    "argument-secret",
+                    code,
+                ],
+                stdin="event-secret",
+                env_extra={"USER": "env-secret"},
+            )
+            self.assert_denied(done, "antigravity")
+            expected = failclosed.DENY_PREFIX + "hook-denied"
+            self.assertEqual(done.stderr, expected + "\n")
+            self.assertEqual(
+                json.loads(done.stdout), {"decision": "deny", "reason": expected}
+            )
+
     def test_guard_failures_become_deny_for_both_clients(self) -> None:
         cases = [
             ("crash", "raise RuntimeError('boom')\n"),
@@ -1222,9 +1377,9 @@ class SubprocessWrapperTests(unittest.TestCase):
                     "import time\ntime.sleep(60)\n", client=client, timeout="1"
                 )
                 self.assert_denied(done, client)
-                self.assertIn("timed out", done.stderr)
+                self.assertIn("hook-timeout", done.stderr)
                 if client == "antigravity":
-                    self.assertIn("timed out", json.loads(done.stdout)["reason"])
+                    self.assertIn("hook-timeout", json.loads(done.stdout)["reason"])
             with self.subTest(client=client, case="missing_guard"):
                 self.assert_denied(
                     self.wrap([str(self.tmp / "no-such-guard")], client=client), client
@@ -1315,13 +1470,13 @@ class SubprocessWrapperTests(unittest.TestCase):
                     "sys.stderr.write('policy says no')\nsys.exit(2)\n", client=client
                 )
                 self.assert_denied(done, client)
-                self.assertIn("policy says no", done.stderr)
+                self.assertEqual(done.stderr, failclosed.DENY_PREFIX + "hook-denied\n")
                 if client == "antigravity":
                     self.assertEqual(
                         json.loads(done.stdout),
                         {
                             "decision": "deny",
-                            "reason": "shit fail-closed: denied: policy says no",
+                            "reason": "shit fail-closed: denied: hook-denied",
                         },
                     )
             with self.subTest(client=client, case="deny_json"):
@@ -1336,11 +1491,14 @@ class SubprocessWrapperTests(unittest.TestCase):
                     f"print({json.dumps(json.dumps(out))})\n", client=client
                 )
                 self.assert_denied(done, client)
-                self.assertIn("no", done.stderr)
+                self.assertEqual(done.stderr, failclosed.DENY_PREFIX + "hook-denied\n")
                 if client == "antigravity":
                     self.assertEqual(
                         json.loads(done.stdout),
-                        {"decision": "deny", "reason": "shit fail-closed: denied: no"},
+                        {
+                            "decision": "deny",
+                            "reason": "shit fail-closed: denied: hook-denied",
+                        },
                     )
             with self.subTest(client=client, case="exit_2_with_allow_json"):
                 done = self.run_guard(
@@ -1483,7 +1641,7 @@ class SubprocessWrapperTests(unittest.TestCase):
             ],
             "deny",
         )
-        self.assertIn("--deny-protocol", done_missing_proto.stderr)
+        self.assertIn("wrapper-invalid-settings", done_missing_proto.stderr)
 
         # Config-supplied guard + silent_allow without `--`, with matching --deny-protocol.
         done_allow = self.wrap_raw(
@@ -1662,7 +1820,7 @@ class SubprocessWrapperTests(unittest.TestCase):
                         proc.wait(timeout=5)
                 done = subprocess.CompletedProcess(argv, code, out, err)
                 self.assert_denied(done, client)
-                self.assertIn("in time", err)
+                self.assertIn("wrapper-event-timeout", err)
 
     def test_closed_stderr_and_closed_stdout_and_undrained_stdout(self) -> None:
         env = {"PATH": os.environ.get("PATH", "")}
@@ -2052,7 +2210,7 @@ class SubprocessWrapperTests(unittest.TestCase):
                 """
                 done = self.run_guard(body, client=client, timeout="0.5")
                 self.assert_denied(done, client)
-                self.assertIn("timed out", done.stderr)
+                self.assertIn("hook-timeout", done.stderr)
                 _wait_pid_dead(int(gc_pid_file.read_text().strip()), allow_zombie=True)
 
     def test_guard_closing_stdin_early_is_denied(self) -> None:
@@ -2068,7 +2226,7 @@ class SubprocessWrapperTests(unittest.TestCase):
             with self.subTest(client=client):
                 done = self.run_guard(early_close, client=client, stdin=large_event)
                 self.assert_denied(done, client)
-                self.assertIn("closed stdin", done.stderr)
+                self.assertIn("hook-closed-stdin", done.stderr)
 
     def test_guard_env_allowlist_and_pass_env(self) -> None:
         probe = self.guard(
@@ -2098,7 +2256,8 @@ class SubprocessWrapperTests(unittest.TestCase):
         )
         cfg_file = self.tmp / "env_cfg.toml"
         cfg_file.write_text(
-            'schema_version = 1\npass_env = ["CUSTOM_GUARD_OPT", "SHIT_TEST_VAR"]\n', encoding="utf-8"
+            'schema_version = 1\npass_env = ["CUSTOM_GUARD_OPT", "SHIT_TEST_VAR"]\n',
+            encoding="utf-8",
         )
         cfg_file.chmod(0o600)
         extra_env = {
@@ -2196,7 +2355,7 @@ class SubprocessWrapperTests(unittest.TestCase):
             check=False,
         )
         self.assert_denied(done_codex, "codex")
-        self.assertIn("failed to load", done_codex.stderr)
+        self.assertIn("wrapper-load-failed", done_codex.stderr)
 
         # Codex first + later --client antigravity stays Codex exit 2 even on broken import.
         done_conflict = subprocess.run(
@@ -2236,7 +2395,7 @@ class SubprocessWrapperTests(unittest.TestCase):
             check=False,
         )
         self.assert_denied(done_agy, "antigravity")
-        self.assertIn("failed to load", json.loads(done_agy.stdout)["reason"])
+        self.assertIn("wrapper-load-failed", json.loads(done_agy.stdout)["reason"])
 
         # Missing --client value before --deny-protocol claude_json still emits Claude deny JSON.
         done_claude = subprocess.run(
@@ -2260,7 +2419,8 @@ class SubprocessWrapperTests(unittest.TestCase):
         payload = json.loads(done_claude.stdout)
         self.assertEqual(payload["hookSpecificOutput"]["permissionDecision"], "deny")
         self.assertIn(
-            "failed to load", payload["hookSpecificOutput"]["permissionDecisionReason"]
+            "wrapper-load-failed",
+            payload["hookSpecificOutput"]["permissionDecisionReason"],
         )
 
         # Antigravity broken import with closed stdout exits 2 instead of silent 0.
@@ -2329,7 +2489,7 @@ class RunnerInternalHardeningTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(out, '{"dec')
         self.assertNotIn("deny", out)
-        self.assertIn("the answer could not be written", err)
+        self.assertIn("wrapper-write-failed", err)
 
     def test_late_sigterm_after_complete_allow_write_does_not_append_second_json(
         self,
@@ -2445,16 +2605,16 @@ class RunnerInternalHardeningTests(unittest.TestCase):
             json.loads(out_agy),
             {
                 "decision": "deny",
-                "reason": "shit fail-closed: denied: the wrapper failed",
+                "reason": "shit fail-closed: denied: wrapper-failed",
             },
         )
-        self.assertIn("the wrapper failed", err_agy)
+        self.assertIn("wrapper-failed", err_agy)
         self.assertNotIn("internal boom", out_agy)
         self.assertNotIn("internal boom", err_agy)
 
         self.assertEqual(code_cdx, 2)
         self.assertEqual(out_cdx, "")
-        self.assertIn("the wrapper failed", err_cdx)
+        self.assertIn("wrapper-failed", err_cdx)
         self.assertNotIn("internal boom", err_cdx)
 
 

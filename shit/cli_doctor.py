@@ -10,7 +10,16 @@ import tomllib
 import unicodedata
 from pathlib import Path
 
-from . import _cli, adapters, config, dlp_policy, hooks_e2e, store, store_migrate
+from . import (
+    _cli,
+    adapters,
+    config,
+    dlp_policy,
+    doctor_preflight,
+    hooks_e2e,
+    store,
+    store_migrate,
+)
 from . import project as project_module
 from ._text import check_text
 from .errors import FAILED_CLOSED, OK, USAGE, ContractError, ShitError
@@ -337,6 +346,8 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="OWNER/REPO=CLASS",
     )
     parser.add_argument("--config", default=None, metavar="FILE")
+    parser.add_argument("--hook-binary", action="append", default=[], metavar="PATH")
+    parser.add_argument("--clone-guard-config", metavar="FILE")
     parser.add_argument("--hooks-e2e", action="store_true")
     parser.add_argument("--json", dest="as_json", action="store_true")
     parser.add_argument(
@@ -352,7 +363,8 @@ def _build_parser() -> argparse.ArgumentParser:
 
 _USAGE_LINE = (
     "usage: shit doctor [--strict-data-class] [--expect-data-class OWNER/REPO=CLASS] "
-    "[--config FILE] | shit doctor --hooks-e2e [--json] [--client NAME ...] "
+    "[--config FILE] [--hook-binary PATH ...] [--clone-guard-config FILE] "
+    "[--failclosed-config FILE | --user-failclosed-config FILE] | shit doctor --hooks-e2e [--json] [--client NAME ...] "
     "[--failclosed-config FILE | --user-failclosed-config FILE]"
 )
 
@@ -374,6 +386,8 @@ def main(argv=None):
     if parsed_args.hooks_e2e:
         if (
             parsed_args.strict_data_class
+            or parsed_args.hook_binary
+            or parsed_args.clone_guard_config is not None
             or parsed_args.expect_data_class
             or parsed_args.config is not None
             or (
@@ -433,8 +447,10 @@ def main(argv=None):
     if (
         parsed_args.as_json
         or parsed_args.client
-        or parsed_args.failclosed_config is not None
-        or parsed_args.user_failclosed_config is not None
+        or (
+            parsed_args.failclosed_config is not None
+            and parsed_args.user_failclosed_config is not None
+        )
     ):
         print("shit: usage error", file=sys.stderr)
         return USAGE
@@ -449,6 +465,16 @@ def main(argv=None):
         f"python: {sys.version_info.major}.{sys.version_info.minor} "
         + ("supported" if ok else "unsupported")
     )
+    for passed, diagnostic in (
+        doctor_preflight.hooks(
+            parsed_args.hook_binary,
+            parsed_args.failclosed_config,
+            parsed_args.user_failclosed_config,
+        ),
+        doctor_preflight.git(parsed_args.clone_guard_config),
+    ):
+        print(diagnostic)
+        ok = ok and passed
     try:
         root, identity = repo_root_identity(None)
     except Exception:  # noqa: BLE001  # fixed diagnostic only

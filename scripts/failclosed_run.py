@@ -18,11 +18,13 @@ import os
 import sys
 
 _EMERGENCY_DENY_EXIT = 2
-_EMERGENCY_ERR_BYTES = b"shit fail-closed: denied: the wrapper failed to load\n"
-_EMERGENCY_AGY_BYTES = b'{"decision": "deny", "reason": "shit fail-closed: denied: the wrapper failed to load"}\n'
+_EMERGENCY_ERR_BYTES = b"shit fail-closed: denied: wrapper-load-failed\n"
+_EMERGENCY_AGY_BYTES = (
+    b'{"decision": "deny", "reason": "shit fail-closed: denied: wrapper-load-failed"}\n'
+)
 _EMERGENCY_CLAUDE_BYTES = (
     b'{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", '
-    b'"permissionDecisionReason": "shit fail-closed: denied: the wrapper failed to load"}}\n'
+    b'"permissionDecisionReason": "shit fail-closed: denied: wrapper-load-failed"}}\n'
 )
 _EMERGENCY_PROTOCOLS = ("stderr", "antigravity_json", "claude_json")
 
@@ -215,7 +217,7 @@ def run_guard(
     try:
         prepare_sigchld()
     except RuntimeError:
-        raise failclosed.Denied("the guard could not be started") from None
+        raise failclosed.Denied("hook-failed") from None
     try:
         proc = manage(
             subprocess.Popen(  # explicit argv vector, never a shell
@@ -227,13 +229,17 @@ def run_guard(
                 start_new_session=True,
             )
         )
+    except FileNotFoundError:
+        raise failclosed.Denied("hook-missing") from None
+    except PermissionError:
+        raise failclosed.Denied("hook-not-executable") from None
     except (OSError, ValueError):
-        raise failclosed.Denied("the guard could not be started") from None
+        raise failclosed.Denied("hook-failed") from None
     deadline = time.monotonic() + timeout
     selector: selectors.BaseSelector | None = None
     try:
         if proc.stdin is None or proc.stdout is None or proc.stderr is None:
-            raise failclosed.Denied("the guard pipes could not be opened")
+            raise failclosed.Denied("hook-failed")
         out = {proc.stdout: bytearray(), proc.stderr: bytearray()}
         selector = selectors.DefaultSelector()
         os.set_blocking(proc.stdin.fileno(), False)
@@ -248,7 +254,7 @@ def run_guard(
         while selector.get_map():
             left = deadline - time.monotonic()
             if left <= 0:
-                raise failclosed.Denied("the guard timed out")
+                raise failclosed.Denied("hook-timeout")
             for key, _ in selector.select(min(left, 0.5)):
                 stream = cast("IO[bytes]", key.fileobj)
                 if stream is proc.stdin:
@@ -258,9 +264,7 @@ def run_guard(
                     except BlockingIOError:
                         continue
                     except OSError:
-                        raise failclosed.Denied(
-                            "the guard closed stdin before reading the event"
-                        ) from None
+                        raise failclosed.Denied("hook-closed-stdin") from None
                     if not view:
                         selector.unregister(stream)
                         proc.stdin.close()
@@ -274,15 +278,15 @@ def run_guard(
                     continue
                 out[stream].extend(chunk)
                 if len(out[stream]) > failclosed.MAX_OUTPUT_BYTES:
-                    raise failclosed.Denied("the guard wrote too much output")
+                    raise failclosed.Denied("hook-output-limit")
         try:
             wait_unreaped(proc, max(deadline - time.monotonic(), 0.05))
             kill_group(proc)
         except (TimeoutError, subprocess.TimeoutExpired):
-            raise failclosed.Denied("the guard timed out") from None
+            raise failclosed.Denied("hook-timeout") from None
         code = proc.returncode
         if code is None:
-            raise failclosed.Denied("the guard status is unavailable")
+            raise failclosed.Denied("hook-failed")
     finally:
         try:
             if proc.returncode is None:
@@ -310,7 +314,7 @@ def read_event(fd: int, deadline: float) -> bytes:
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
-                raise failclosed.Denied("the event did not end in time")
+                raise failclosed.Denied("wrapper-event-timeout")
             if not selector.select(min(left, 0.5)):
                 continue
             try:
@@ -321,7 +325,7 @@ def read_event(fd: int, deadline: float) -> bytes:
                 return bytes(data)
             data += chunk
             if len(data) > failclosed.MAX_EVENT_BYTES:
-                raise failclosed.Denied("the event is larger than the wrapper accepts")
+                raise failclosed.Denied("wrapper-event-limit")
     finally:
         if selector is not None:
             selector.close()
@@ -351,7 +355,7 @@ def write_bounded(
                 err_cls = (
                     failclosed.PartialWriteError if wrote_any else failclosed.Denied
                 )
-                raise err_cls("the answer could not be written in time")
+                raise err_cls("wrapper-write-failed")
             try:
                 if not selector.select(min(left, 0.5)):
                     continue
@@ -362,12 +366,12 @@ def write_bounded(
                 err_cls = (
                     failclosed.PartialWriteError if wrote_any else failclosed.Denied
                 )
-                raise err_cls("the answer could not be written") from None
+                raise err_cls("wrapper-write-failed") from None
             if written == 0:
                 err_cls = (
                     failclosed.PartialWriteError if wrote_any else failclosed.Denied
                 )
-                raise err_cls("the answer could not be written")
+                raise err_cls("wrapper-write-failed")
             wrote_any = True
             if wrote_flag is not None:
                 wrote_flag[0] = True
@@ -395,11 +399,16 @@ def _write_stderr_best_effort(line: str) -> None:
 
 
 def write_denial(
-    profile: failclosed.ClientProfile, reason: str, *, write_stdout: bool = True
+    profile: failclosed.ClientProfile,
+    reason: str,
+    config: failclosed.WrapperConfig | None,
+    guard: tuple[str, ...],
+    *,
+    write_stdout: bool = True,
 ) -> bool:
     """Emit the denial for `profile`; return True iff the client's blocking channel received it."""
-    _write_stderr_best_effort(failclosed.deny_line(reason))
-    stdout_payload = failclosed.deny_stdout(profile, reason)
+    _write_stderr_best_effort(failclosed.deny_line(reason, config, guard))
+    stdout_payload = failclosed.deny_stdout(profile, reason, config, guard)
     if stdout_payload is None:
         return True
     if not write_stdout:
@@ -423,6 +432,8 @@ def _disarm_sigterm(installed: bool) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     profile = failclosed.CODEX_PROFILE
+    cfg: failclosed.WrapperConfig | None = None
+    guard: tuple[str, ...] = ()
     prev_sigterm: Any = None
     sigterm_installed = False
     allow_wrote = [False]
@@ -431,7 +442,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         with contextlib.suppress(ValueError, OSError):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        raise failclosed.Denied("the wrapper was terminated")
+        raise failclosed.Denied("wrapper-terminated")
 
     try:
         raw_argv = sys.argv[1:] if argv is None else argv
@@ -453,9 +464,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         event = read_event(0, deadline)
         left = deadline - time.monotonic()
         if left <= 0:
-            raise failclosed.Denied("the event did not end in time")
+            raise failclosed.Denied("wrapper-event-timeout")
         guard_env = failclosed.build_guard_env(os.environ, parsed.pass_env)
-        code, stdout, stderr = run_guard(parsed.guard, event, left, env=guard_env)
+        guard = parsed.guard
+        code, stdout, stderr = run_guard(guard, event, left, env=guard_env)
         text = failclosed.judge(
             code,
             stdout,
@@ -475,21 +487,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         _disarm_sigterm(sigterm_installed)
     except failclosed.PartialWriteError as denial:
         _disarm_sigterm(sigterm_installed)
-        write_denial(profile, denial.reason, write_stdout=False)
+        write_denial(profile, denial.reason, cfg, guard, write_stdout=False)
         return failclosed.deny_exit_code(profile, delivered=False)
     except failclosed.Denied as denial:
         _disarm_sigterm(sigterm_installed)
         if allow_delivered or allow_wrote[0]:
-            write_denial(profile, denial.reason, write_stdout=False)
+            write_denial(profile, denial.reason, cfg, guard, write_stdout=False)
             return failclosed.deny_exit_code(profile, delivered=False)
-        delivered = write_denial(profile, denial.reason)
+        delivered = write_denial(profile, denial.reason, cfg, guard)
         return failclosed.deny_exit_code(profile, delivered=delivered)
     except BaseException:  # noqa: BLE001
         _disarm_sigterm(sigterm_installed)
         if allow_delivered or allow_wrote[0]:
-            write_denial(profile, "the wrapper failed", write_stdout=False)
+            write_denial(profile, "wrapper-failed", cfg, guard, write_stdout=False)
             return failclosed.deny_exit_code(profile, delivered=False)
-        delivered = write_denial(profile, "the wrapper failed")
+        delivered = write_denial(profile, "wrapper-failed", cfg, guard)
         return failclosed.deny_exit_code(profile, delivered=delivered)
     finally:
         if sigterm_installed:

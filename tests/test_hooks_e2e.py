@@ -168,6 +168,28 @@ class IsolationAndSanitizationTests(unittest.TestCase):
 
 
 class VerdictEngineNegativeTests(unittest.TestCase):
+    def test_fixed_denial_must_match_exactly_on_both_channels(self):
+        profile = failclosed.ANTIGRAVITY_PROFILE
+        line = failclosed.DENY_PREFIX + "hook-denied"
+        for reason, stderr in (
+            (line + " extra", line + " extra\n"),
+            (line, line + "\nextra\n"),
+            (line + " extra", line + "\n"),
+        ):
+            with self.subTest(reason=reason, stderr=stderr):
+                result = hooks_e2e.judge_failclosed_result(
+                    name="fixed_reason",
+                    stage="PreToolUse",
+                    binary="synthetic",
+                    profile=profile,
+                    expected="deny",
+                    returncode=profile.deny_exit,
+                    stdout=json.dumps({"decision": "deny", "reason": reason}),
+                    stderr=stderr,
+                    expected_reason="hook-denied",
+                )
+                self.assertEqual(result.status, "FAIL")
+
     def test_judge_failclosed_result_bites_on_mismatches(self):
         codex = failclosed.CODEX_PROFILE
         agy = failclosed.ANTIGRAVITY_PROFILE
@@ -315,7 +337,7 @@ class VerdictEngineNegativeTests(unittest.TestCase):
                 returncode=2,
                 stdout="",
                 stderr=f"{failclosed.DENY_PREFIX}wrong reason\n",
-                reason_needles=("private repo",),
+                expected_reason="hook-denied",
             ).status,
             "FAIL",
         )
@@ -548,6 +570,7 @@ class InProcessHooksE2ETests(unittest.TestCase):
             cfg_file.write_text(
                 (
                     "schema_version = 1\n"
+                    'diagnostic_categories = ["hook-denied"]\n'
                     "[clients.enterprise_cli]\n"
                     "deny_exit = 0\n"
                     'deny_format = "claude_json"\n'
@@ -567,6 +590,12 @@ class InProcessHooksE2ETests(unittest.TestCase):
         names = {c.name for c in report.cases}
         self.assertIn("failclosed_public_allow_enterprise_cli", names)
         self.assertIn("failclosed_private_deny_enterprise_cli", names)
+        crash = next(
+            c
+            for c in report.cases
+            if c.name == "failclosed_hostile_crash_exit1_enterprise_cli"
+        )
+        self.assertIn("hook-denied", crash.detail)
 
     def test_cli_doctor_hooks_e2e_json_and_mismatch_exit_8(self):
         out = io.StringIO()
