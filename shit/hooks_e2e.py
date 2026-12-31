@@ -356,11 +356,18 @@ def safe_temp_base(env: Mapping[str, str], *, home_dir: Path | None = None) -> P
                 "resolved temporary base directory is not trusted",
                 code=CONFINEMENT,
             )
-        for parent in set(candidate.parents).union(resolved.parents):
-            pinfo = parent.stat()
-            if not _is_trusted_dir_stat(pinfo, euid):
+        for parent in candidate.parents:
+            pinfo = parent.lstat()
+            if stat.S_ISLNK(pinfo.st_mode) or not _is_trusted_dir_stat(pinfo, euid):
                 raise HooksE2EError(
-                    "temporary base directory has an untrusted parent",
+                    "temporary base directory has an untrusted or symlinked parent",
+                    code=CONFINEMENT,
+                )
+        for parent in resolved.parents:
+            pinfo = parent.lstat()
+            if stat.S_ISLNK(pinfo.st_mode) or not _is_trusted_dir_stat(pinfo, euid):
+                raise HooksE2EError(
+                    "resolved temporary base directory has an untrusted parent",
                     code=CONFINEMENT,
                 )
     except HooksE2EError:
@@ -464,13 +471,17 @@ def _mkdir_private(path: Path) -> Path:
 
 
 def write_private_file(path: Path, text: str) -> None:
-    """Write UTF-8 text to a private 0600 regular file without following symlinks."""
+    """Write UTF-8 text to a private 0600 single-link regular file without following symlinks."""
     _mkdir_private(path.parent)
+    euid = os.geteuid()
     fd = os.open(str(path), _WRITE_FILE_FLAGS, 0o600)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise OSError("not a regular file")
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != euid:
+            raise HooksE2EError(
+                "refused unsafe, multi-link, or foreign fixture target",
+                code=CONFINEMENT,
+            )
         os.fchmod(fd, 0o600)
         os.ftruncate(fd, 0)
         data = text.encode("utf-8")
@@ -872,6 +883,7 @@ def judge_failclosed_result(
     stdout: str,
     stderr: str,
     reason_needles: tuple[str, ...] = (),
+    expect_silent_allow: bool = False,
 ) -> CaseResult:
     """Verify a live or simulated fail-closed wrapper output matches the client's exact protocol."""
     if returncode is None:
@@ -921,6 +933,64 @@ def judge_failclosed_result(
                     binary=binary,
                     status="FAIL",
                     detail=f"expected antigravity allow object, got {sanitize_excerpt(stdout, 120)}",
+                    returncode=returncode,
+                    stdout_excerpt=sanitize_excerpt(stdout),
+                    stderr_excerpt=sanitize_excerpt(stderr),
+                    client=profile.name,
+                )
+        elif expect_silent_allow:
+            if stdout != "":
+                return CaseResult(
+                    name=name,
+                    stage=stage,
+                    binary=binary,
+                    status="FAIL",
+                    detail="expected empty stdout for silent allow",
+                    returncode=returncode,
+                    stdout_excerpt=sanitize_excerpt(stdout),
+                    stderr_excerpt=sanitize_excerpt(stderr),
+                    client=profile.name,
+                )
+        else:
+            if not stdout.strip():
+                return CaseResult(
+                    name=name,
+                    stage=stage,
+                    binary=binary,
+                    status="FAIL",
+                    detail="expected explicit JSON allow payload on stdout",
+                    returncode=returncode,
+                    stdout_excerpt=sanitize_excerpt(stdout),
+                    stderr_excerpt=sanitize_excerpt(stderr),
+                    client=profile.name,
+                )
+            try:
+                parsed = json.loads(stdout.strip())
+            except ValueError:
+                return CaseResult(
+                    name=name,
+                    stage=stage,
+                    binary=binary,
+                    status="FAIL",
+                    detail="allow stdout is not valid JSON",
+                    returncode=returncode,
+                    stdout_excerpt=sanitize_excerpt(stdout),
+                    stderr_excerpt=sanitize_excerpt(stderr),
+                    client=profile.name,
+                )
+            hso = parsed.get("hookSpecificOutput") if isinstance(parsed, dict) else None
+            if (
+                not isinstance(parsed, dict)
+                or parsed.get("decision") in ("deny", "block")
+                or not isinstance(hso, dict)
+                or hso.get("permissionDecision") != "allow"
+            ):
+                return CaseResult(
+                    name=name,
+                    stage=stage,
+                    binary=binary,
+                    status="FAIL",
+                    detail="passthrough allow stdout lacked explicit permissionDecision=allow",
                     returncode=returncode,
                     stdout_excerpt=sanitize_excerpt(stdout),
                     stderr_excerpt=sanitize_excerpt(stderr),
@@ -1058,6 +1128,17 @@ def judge_dispatch_check(
 ) -> CaseResult:
     """Verify `shit dispatch-check` exit code, JSON verdict, data_class, and non-echo hygiene."""
     stage = "PreToolUse:dispatch-check"
+    if forbidden_substring and (
+        forbidden_substring in stdout or forbidden_substring in stderr
+    ):
+        return CaseResult(
+            name=name,
+            stage=stage,
+            binary=binary,
+            status="FAIL",
+            detail="sensitive fixture token leaked in command output",
+            returncode=returncode,
+        )
     expected_code = 0 if expected_allowed else 2
     if returncode != expected_code:
         return CaseResult(
@@ -1069,17 +1150,6 @@ def judge_dispatch_check(
             returncode=returncode,
             stdout_excerpt=sanitize_excerpt(stdout),
             stderr_excerpt=sanitize_excerpt(stderr),
-        )
-    if forbidden_substring and (
-        forbidden_substring in stdout or forbidden_substring in stderr
-    ):
-        return CaseResult(
-            name=name,
-            stage=stage,
-            binary=binary,
-            status="FAIL",
-            detail="sensitive fixture token leaked in command output",
-            returncode=returncode,
         )
     if not expect_json:
         return CaseResult(

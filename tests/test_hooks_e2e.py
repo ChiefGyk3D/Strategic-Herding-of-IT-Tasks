@@ -102,6 +102,12 @@ class IsolationAndSanitizationTests(unittest.TestCase):
     def test_safe_temp_base_rejects_symlink_relative_control_and_world_writable(self):
         link = self.base / "tmp-link"
         link.symlink_to(self.safe_tmp)
+        real_parent = self.base / "real-parent"
+        real_parent.mkdir(mode=0o700)
+        nested = real_parent / "sub"
+        nested.mkdir(mode=0o700)
+        sym_parent = self.base / "sym-parent"
+        sym_parent.symlink_to(real_parent)
         world_dir = self.base / "world-tmp"
         world_dir.mkdir(mode=0o777)
         world_dir.chmod(0o777)
@@ -110,6 +116,7 @@ class IsolationAndSanitizationTests(unittest.TestCase):
             f"{self.safe_tmp}\x00evil",
             f"{self.safe_tmp}\nline",
             str(link),
+            str(sym_parent / "sub"),
             str(world_dir),
             str(self.base / "nonexistent"),
         ):
@@ -117,6 +124,18 @@ class IsolationAndSanitizationTests(unittest.TestCase):
                 with self.assertRaises(hooks_e2e.HooksE2EError) as cm:
                     hooks_e2e.safe_temp_base(self._env(bad), home_dir=self.fake_home)
                 self.assertEqual(cm.exception.code, CONFINEMENT)
+
+    def test_write_private_file_rejects_hardlink_without_mutating_target(self):
+        victim = self.base / "victim.txt"
+        victim.write_text("original-live-data\n", encoding="utf-8")
+        victim.chmod(0o644)
+        hardlink = self.base / "alias.txt"
+        os.link(victim, hardlink)
+        with self.assertRaises(hooks_e2e.HooksE2EError) as cm:
+            hooks_e2e.write_private_file(hardlink, "overwritten\n")
+        self.assertEqual(cm.exception.code, CONFINEMENT)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "original-live-data\n")
+        self.assertEqual(stat.S_IMODE(victim.lstat().st_mode), 0o644)
 
     def test_create_private_tempdir_enforces_0700_and_cleanup_removes_readonly_dirs(
         self,
@@ -209,6 +228,73 @@ class VerdictEngineNegativeTests(unittest.TestCase):
                 stage="s",
                 binary="b",
                 profile=codex,
+                expected="allow",
+                returncode=0,
+                stdout='{"decision":"deny","reason":"blocked"}',
+                stderr="",
+            ).status,
+            "FAIL",
+        )
+        self.assertEqual(
+            hooks_e2e.judge_failclosed_result(
+                name="t",
+                stage="s",
+                binary="b",
+                profile=codex,
+                expected="allow",
+                returncode=0,
+                stdout='{"hookSpecificOutput":{"permissionDecision":"deny"}}',
+                stderr="",
+            ).status,
+            "FAIL",
+        )
+        self.assertEqual(
+            hooks_e2e.judge_failclosed_result(
+                name="t",
+                stage="s",
+                binary="b",
+                profile=codex,
+                expected="allow",
+                returncode=0,
+                stdout="",
+                stderr="",
+                expect_silent_allow=False,
+            ).status,
+            "FAIL",
+        )
+        self.assertEqual(
+            hooks_e2e.judge_failclosed_result(
+                name="t",
+                stage="s",
+                binary="b",
+                profile=codex,
+                expected="allow",
+                returncode=0,
+                stdout="unexpected output",
+                stderr="",
+                expect_silent_allow=True,
+            ).status,
+            "FAIL",
+        )
+        self.assertEqual(
+            hooks_e2e.judge_failclosed_result(
+                name="t",
+                stage="s",
+                binary="b",
+                profile=codex,
+                expected="allow",
+                returncode=0,
+                stdout="{not-json",
+                stderr="",
+            ).status,
+            "FAIL",
+        )
+        self.assertEqual(
+            hooks_e2e.judge_failclosed_result(
+                name="t",
+                stage="s",
+                binary="b",
+                profile=codex,
                 expected="deny",
                 returncode=2,
                 stdout="",
@@ -231,6 +317,24 @@ class VerdictEngineNegativeTests(unittest.TestCase):
         )
         self.assertEqual(leaked.status, "FAIL")
         self.assertIn("leaked", leaked.detail)
+        self.assertNotIn(secret, leaked.stdout_excerpt + leaked.stderr_excerpt)
+
+        leaked_wrong_rc = hooks_e2e.judge_dispatch_check(
+            name="secret_leak_wrong_rc",
+            binary="shit dispatch-check",
+            returncode=0,
+            stdout=f"unexpected allow containing {secret}",
+            stderr="",
+            expected_allowed=False,
+            forbidden_substring=secret,
+        )
+        self.assertEqual(leaked_wrong_rc.status, "FAIL")
+        self.assertIn("leaked", leaked_wrong_rc.detail)
+        self.assertEqual(leaked_wrong_rc.stdout_excerpt, "")
+        self.assertEqual(leaked_wrong_rc.stderr_excerpt, "")
+        self.assertNotIn(
+            secret, leaked_wrong_rc.stdout_excerpt + leaked_wrong_rc.stderr_excerpt
+        )
 
         no_hash = hooks_e2e.judge_dispatch_check(
             name="no_hash",
@@ -483,11 +587,47 @@ class LiveSubprocessRunnerTests(unittest.TestCase):
             "GH_TOKEN": "should-never-leak-into-e2e",
         }
 
+    def _trusted_scripts_dir_args(self) -> list[str]:
+        """Use ROOT/scripts directly when its modes are trusted (umask 0022), else stage a 0700 copy."""
+        owners = {0, os.geteuid()}
+        fc = ROOT / "scripts" / "failclosed_run.py"
+        rg = ROOT / "scripts" / "review_gate_run.py"
+        if hooks_e2e_run._trusted_script_file(
+            fc, owners
+        ) and hooks_e2e_run._trusted_script_file(rg, owners):
+            return []
+        staged_root = self.base / "staged-repo"
+        staged_root.mkdir(mode=0o700, exist_ok=True)
+        staged_root.chmod(0o700)
+        staged_scripts = staged_root / "scripts"
+        staged_scripts.mkdir(mode=0o700, exist_ok=True)
+        staged_scripts.chmod(0o700)
+        for name in ("_process_group.py", "failclosed_run.py", "review_gate_run.py"):
+            dst = staged_scripts / name
+            dst.write_bytes((ROOT / "scripts" / name).read_bytes())
+            dst.chmod(0o700)
+        staged_shit = staged_root / "shit"
+        if not staged_shit.exists():
+            staged_shit.mkdir(mode=0o700)
+            for py_file in (ROOT / "shit").rglob("*.py"):
+                rel = py_file.relative_to(ROOT / "shit")
+                target = staged_shit / rel
+                target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                target.parent.chmod(0o700)
+                target.write_bytes(py_file.read_bytes())
+                target.chmod(0o600)
+        return ["--scripts-dir", str(staged_scripts)]
+
     def test_live_runner_passes_end_to_end_and_cleans_up(self):
         before = _tree_snapshot(self.fake_home)
         out = io.StringIO()
         err = io.StringIO()
-        rc = hooks_e2e_run.main(["--json"], env=self.env, stdout=out, stderr=err)
+        rc = hooks_e2e_run.main(
+            ["--json", *self._trusted_scripts_dir_args()],
+            env=self.env,
+            stdout=out,
+            stderr=err,
+        )
         self.assertEqual(rc, OK, out.getvalue() + err.getvalue())
         doc = json.loads(out.getvalue().strip())
         self.assertTrue(doc["ok"])
@@ -529,7 +669,13 @@ class LiveSubprocessRunnerTests(unittest.TestCase):
         empty_cmd.mkdir(mode=0o700)
         out, err = io.StringIO(), io.StringIO()
         rc = hooks_e2e_run.main(
-            ["--json", "--command-dir", str(empty_cmd), "--require-installed"],
+            [
+                "--json",
+                "--command-dir",
+                str(empty_cmd),
+                "--require-installed",
+                *self._trusted_scripts_dir_args(),
+            ],
             env=self.env,
             stdout=out,
             stderr=err,
@@ -552,6 +698,21 @@ class LiveSubprocessRunnerTests(unittest.TestCase):
         )
         self.assertEqual(rc, CONFINEMENT)
 
+        real_parent = self.base / "real-parent"
+        real_parent.mkdir(mode=0o700)
+        nested = real_parent / "bin"
+        nested.mkdir(mode=0o700)
+        sym_parent = self.base / "sym-parent"
+        sym_parent.symlink_to(real_parent)
+        out_sym, err_sym = io.StringIO(), io.StringIO()
+        rc_sym = hooks_e2e_run.main(
+            ["--command-dir", str(sym_parent / "bin")],
+            env=self.env,
+            stdout=out_sym,
+            stderr=err_sym,
+        )
+        self.assertEqual(rc_sym, CONFINEMENT)
+
         out2, err2 = io.StringIO(), io.StringIO()
         rc2 = hooks_e2e_run.main(
             ["--timeout", "0"],
@@ -560,6 +721,105 @@ class LiveSubprocessRunnerTests(unittest.TestCase):
             stderr=err2,
         )
         self.assertEqual(rc2, USAGE)
+
+    def test_live_runner_rejects_untrusted_or_missing_scripts_in_scripts_dir(self):
+        real_fc = ROOT / "scripts" / "failclosed_run.py"
+
+        # 1. Symlinked failclosed_run.py -> FAIL closed
+        sdir_sym = self.base / "scripts-sym"
+        sdir_sym.mkdir(mode=0o700)
+        (sdir_sym / "failclosed_run.py").symlink_to(real_fc)
+        out, err = io.StringIO(), io.StringIO()
+        rc = hooks_e2e_run.main(
+            ["--json", "--scripts-dir", str(sdir_sym)],
+            env=self.env,
+            stdout=out,
+            stderr=err,
+        )
+        self.assertEqual(rc, FAILED_CLOSED)
+        doc = json.loads(out.getvalue().strip())
+        self.assertFalse(doc["ok"])
+        self.assertEqual(doc["cases"][0]["name"], "discover_failclosed_runner")
+
+        # 2. World-writable failclosed_run.py -> FAIL closed
+        sdir_ww = self.base / "scripts-ww"
+        sdir_ww.mkdir(mode=0o700)
+        fc_copy = sdir_ww / "failclosed_run.py"
+        fc_copy.write_text("# stub\n", encoding="utf-8")
+        fc_copy.chmod(0o666)
+        out2, err2 = io.StringIO(), io.StringIO()
+        rc2 = hooks_e2e_run.main(
+            ["--json", "--scripts-dir", str(sdir_ww)],
+            env=self.env,
+            stdout=out2,
+            stderr=err2,
+        )
+        self.assertEqual(rc2, FAILED_CLOSED)
+        self.assertEqual(
+            json.loads(out2.getvalue().strip())["cases"][0]["name"],
+            "discover_failclosed_runner",
+        )
+
+        # 3. Hard-linked failclosed_run.py -> FAIL closed
+        sdir_hl = self.base / "scripts-hl"
+        sdir_hl.mkdir(mode=0o700)
+        hl_src = self.base / "hl_src.py"
+        hl_src.write_text("# stub\n", encoding="utf-8")
+        hl_src.chmod(0o600)
+        os.link(hl_src, sdir_hl / "failclosed_run.py")
+        out3, err3 = io.StringIO(), io.StringIO()
+        rc3 = hooks_e2e_run.main(
+            ["--json", "--scripts-dir", str(sdir_hl)],
+            env=self.env,
+            stdout=out3,
+            stderr=err3,
+        )
+        self.assertEqual(rc3, FAILED_CLOSED)
+        self.assertEqual(
+            json.loads(out3.getvalue().strip())["cases"][0]["name"],
+            "discover_failclosed_runner",
+        )
+
+        # 4. Trusted failclosed_run.py but missing review_gate_run.py under --scripts-dir -> FAIL (not SKIP)
+        sdir_missing_rg = self.base / "scripts-missing-rg"
+        sdir_missing_rg.mkdir(mode=0o700)
+        fc_trusted = sdir_missing_rg / "failclosed_run.py"
+        fc_trusted.write_text(real_fc.read_text(encoding="utf-8"), encoding="utf-8")
+        fc_trusted.chmod(0o700)
+        out4, err4 = io.StringIO(), io.StringIO()
+        rc4 = hooks_e2e_run.main(
+            ["--json", "--client", "codex", "--scripts-dir", str(sdir_missing_rg)],
+            env=self.env,
+            stdout=out4,
+            stderr=err4,
+        )
+        self.assertEqual(rc4, FAILED_CLOSED)
+        doc4 = json.loads(out4.getvalue().strip())
+        self.assertFalse(doc4["ok"])
+        rg_cases = [
+            c for c in doc4["cases"] if c["name"] == "discover_review_gate_runner"
+        ]
+        self.assertEqual(len(rg_cases), 1)
+        self.assertEqual(rg_cases[0]["status"], "FAIL")
+
+        # 5. Untrusted (world-writable) review_gate_run.py -> FAIL (not SKIP)
+        rg_bad = sdir_missing_rg / "review_gate_run.py"
+        rg_bad.write_text("#!/usr/bin/python3 -I\n", encoding="utf-8")
+        rg_bad.chmod(0o777)
+        out5, err5 = io.StringIO(), io.StringIO()
+        rc5 = hooks_e2e_run.main(
+            ["--json", "--client", "codex", "--scripts-dir", str(sdir_missing_rg)],
+            env=self.env,
+            stdout=out5,
+            stderr=err5,
+        )
+        self.assertEqual(rc5, FAILED_CLOSED)
+        doc5 = json.loads(out5.getvalue().strip())
+        rg_cases5 = [
+            c for c in doc5["cases"] if c["name"] == "discover_review_gate_runner"
+        ]
+        self.assertEqual(len(rg_cases5), 1)
+        self.assertEqual(rg_cases5[0]["status"], "FAIL")
 
 
 class PortabilityAndHygieneTests(unittest.TestCase):

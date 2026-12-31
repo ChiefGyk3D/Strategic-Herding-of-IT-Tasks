@@ -129,31 +129,61 @@ def _owner_ok(path: Path, uid: int, owners: set[int]) -> bool:
     return path == Path("/") and (path.lstat().st_mode & 0o222) == 0
 
 
-def _trusted_dir_with_ancestors(directory: Path, owners: set[int]) -> bool:
+def _trusted_ancestors(
+    paths: Iterable[Path], owners: set[int], *, allow_root_symlinks: bool = False
+) -> bool:
+    for anc in paths:
+        pinfo = anc.lstat()
+        if stat.S_ISLNK(pinfo.st_mode):
+            if not allow_root_symlinks or pinfo.st_uid != 0:
+                return False
+            continue
+        if not stat.S_ISDIR(pinfo.st_mode):
+            return False
+        sticky_root = bool(pinfo.st_mode & stat.S_ISVTX) and pinfo.st_uid == 0
+        if sticky_root:
+            continue
+        if not _owner_ok(anc, pinfo.st_uid, owners) or (pinfo.st_mode & 0o022):
+            return False
+    return True
+
+
+def _trusted_dir_with_ancestors(
+    directory: Path, owners: set[int], *, allow_root_symlinks: bool = False
+) -> bool:
     try:
+        dinfo = directory.lstat()
+        if stat.S_ISLNK(dinfo.st_mode):
+            if not allow_root_symlinks or dinfo.st_uid != 0:
+                return False
+        elif (
+            not stat.S_ISDIR(dinfo.st_mode)
+            or not _owner_ok(directory, dinfo.st_uid, owners)
+            or (dinfo.st_mode & 0o022)
+        ):
+            return False
         resolved = directory.resolve(strict=True)
-        for candidate in (directory, resolved):
-            info = candidate.lstat()
-            if not stat.S_ISDIR(info.st_mode):
-                return False
-            if not _owner_ok(candidate, info.st_uid, owners) or (info.st_mode & 0o022):
-                return False
-        for parent in set(directory.parents).union(resolved.parents):
-            pinfo = parent.stat()
-            if not stat.S_ISDIR(pinfo.st_mode):
-                return False
-            sticky_root = bool(pinfo.st_mode & stat.S_ISVTX) and pinfo.st_uid == 0
-            if sticky_root:
-                continue
-            if not _owner_ok(parent, pinfo.st_uid, owners) or (pinfo.st_mode & 0o022):
-                return False
-        return True
+        rinfo = resolved.lstat()
+        if (
+            not stat.S_ISDIR(rinfo.st_mode)
+            or not _owner_ok(resolved, rinfo.st_uid, owners)
+            or (rinfo.st_mode & 0o022)
+        ):
+            return False
+        if not _trusted_ancestors(
+            directory.parents, owners, allow_root_symlinks=allow_root_symlinks
+        ):
+            return False
+        return _trusted_ancestors(resolved.parents, owners, allow_root_symlinks=False)
     except (OSError, RuntimeError, ValueError):
         return False
 
 
 def _trusted_executable(path: Path, owners: set[int]) -> bool:
     try:
+        linfo = path.lstat()
+        if stat.S_ISLNK(linfo.st_mode) and linfo.st_uid != 0:
+            return False
         resolved = path.resolve(strict=True)
         info = resolved.lstat()
         if (
@@ -163,16 +193,29 @@ def _trusted_executable(path: Path, owners: set[int]) -> bool:
             or not os.access(resolved, os.X_OK)
         ):
             return False
-        for parent in set(path.parents).union(resolved.parents):
-            pinfo = parent.stat()
-            if not stat.S_ISDIR(pinfo.st_mode):
-                return False
-            sticky_root = bool(pinfo.st_mode & stat.S_ISVTX) and pinfo.st_uid == 0
-            if sticky_root:
-                continue
-            if not _owner_ok(parent, pinfo.st_uid, owners) or (pinfo.st_mode & 0o022):
-                return False
-        return True
+        if not _trusted_ancestors(path.parents, owners, allow_root_symlinks=True):
+            return False
+        return _trusted_ancestors(resolved.parents, owners, allow_root_symlinks=False)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _trusted_script_file(path: Path, owners: set[int]) -> bool:
+    """Verify a Python runner script via lstat: non-symlink, single-link regular file, trusted owner/mode/ancestors."""
+    try:
+        info = path.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or not _owner_ok(path, info.st_uid, owners)
+            or (info.st_mode & 0o022)
+        ):
+            return False
+        if not _trusted_ancestors(path.parents, owners, allow_root_symlinks=False):
+            return False
+        resolved = path.resolve(strict=True)
+        return resolved == path
     except (OSError, RuntimeError, ValueError):
         return False
 
@@ -222,7 +265,7 @@ def _trusted_path_env(
             and (raw_dir.is_relative_to(cwd) or resolved.is_relative_to(cwd))
         ):
             return
-        if not _trusted_dir_with_ancestors(raw_dir, owners):
+        if not _trusted_dir_with_ancestors(raw_dir, owners, allow_root_symlinks=True):
             return
         text = str(resolved)
         if text not in seen:
@@ -623,6 +666,7 @@ def run_live(
     )
     selected_clients = hooks_e2e.select_clients(clients, wrapper_cfg)
 
+    owners = {0, os.geteuid()}
     resolved_cmd_dir = (
         validate_explicit_dir(command_dir, "--command-dir")
         if command_dir is not None
@@ -631,11 +675,11 @@ def run_live(
     resolved_scripts_dir = (
         validate_explicit_dir(scripts_dir, "--scripts-dir")
         if scripts_dir is not None
-        else Path(_REPO_ROOT) / "scripts"
+        else (Path(_REPO_ROOT) / "scripts").resolve(strict=True)
     )
     failclosed_script = resolved_scripts_dir / "failclosed_run.py"
     review_gate_script = resolved_scripts_dir / "review_gate_run.py"
-    if not failclosed_script.is_file():
+    if not _trusted_script_file(failclosed_script, owners):
         return hooks_e2e.summarize_report(
             [
                 hooks_e2e.CaseResult(
@@ -643,7 +687,7 @@ def run_live(
                     stage="Preflight",
                     binary="scripts/failclosed_run.py",
                     status="FAIL",
-                    detail="failclosed_run.py not found in scripts directory",
+                    detail="failclosed_run.py is missing or failed trust verification",
                 )
             ],
             mode="live-subprocess",
@@ -1057,6 +1101,7 @@ def run_live(
                     returncode=out.returncode,
                     stdout=out.stdout,
                     stderr=out.stderr,
+                    expect_silent_allow=(profile.allow_format != "antigravity_json"),
                 )
             )
 
@@ -1165,11 +1210,37 @@ def run_live(
         # 5. Live `scripts/review_gate_run.py --hook` wrapped by `scripts/failclosed_run.py`
         git_bin = _verify_git_bin(isolated_env)
         sys_py = Path(SYSTEM_PYTHON_BIN)
-        if (
-            git_bin is not None
-            and review_gate_script.is_file()
-            and _trusted_executable(sys_py, {0, os.geteuid()})
-        ):
+        rg_exists = False
+        try:
+            review_gate_script.lstat()
+            rg_exists = True
+        except FileNotFoundError:
+            rg_exists = False
+        except OSError:
+            rg_exists = True
+
+        rg_trusted = rg_exists and _trusted_script_file(review_gate_script, owners)
+        if rg_exists and not rg_trusted:
+            cases.append(
+                hooks_e2e.CaseResult(
+                    name="discover_review_gate_runner",
+                    stage="PreToolUse:failclosed->review-gate",
+                    binary="scripts/review_gate_run.py",
+                    status="FAIL",
+                    detail="review_gate_run.py failed trust verification (symlink, hardlink, or unsafe permissions)",
+                )
+            )
+        elif not rg_exists and (require_installed or scripts_dir is not None):
+            cases.append(
+                hooks_e2e.CaseResult(
+                    name="discover_review_gate_runner",
+                    stage="PreToolUse:failclosed->review-gate",
+                    binary="scripts/review_gate_run.py",
+                    status="FAIL",
+                    detail="review_gate_run.py missing under --scripts-dir or --require-installed",
+                )
+            )
+        elif rg_trusted and git_bin is not None and _trusted_executable(sys_py, owners):
             _init_real_git_repo(
                 git_bin,
                 fixtures.public_repo,
