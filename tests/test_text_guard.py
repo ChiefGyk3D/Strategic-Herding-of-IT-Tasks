@@ -33,6 +33,8 @@ def human(text="please file it"):
 def subagent_starts():
     return (
         {"type": "session_start"},
+        {"type": "system", "subtype": "init"},
+        {"type": "system", "subtype": "session_start"},
         {"type": "system", "content": "Start task"},
         {"type": "system", "message": {"role": "system", "content": "Start task"}},
         human("Start task") | {"origin": {"kind": "parent"}},
@@ -207,6 +209,41 @@ class TextGuard(unittest.TestCase):
         tmp_path = self.tmp()
         events = (human(), run_event("ollama run m 'draft'"), result(), human("next"))
         self.assertEqual(judge(create(LONG), tmp_path, *events)["decision"], "deny")
+
+    def test_delegated_start_ends_the_human_turn(self):
+        tmp_path = self.tmp()
+        start = human("Start task") | {"origin": {"kind": "delegated"}}
+        events = (human(), run_event("ollama run m"), result(), start)
+        self.assertEqual(judge(create(LONG), tmp_path, *events)["decision"], "deny")
+
+    def test_flagged_session_start_cannot_carry_over_local_evidence(self):
+        tmp_path = self.tmp()
+        for flag in ("isMeta", "isSynthetic"):
+            with self.subTest(flag=flag):
+                start = {"type": "session_start"}
+                events = (
+                    start,
+                    run_event("ollama run m"),
+                    result(),
+                    start | {flag: True},
+                )
+                self.assertEqual(
+                    judge(create(LONG), tmp_path, *events)["decision"], "deny"
+                )
+
+    def test_only_a_run_after_the_latest_subagent_start_counts(self):
+        tmp_path = self.tmp()
+        for start in subagent_starts():
+            events = (start, run_event("ollama run m"), result(), start)
+            with self.subTest(start=start, fresh_run=False):
+                self.assertEqual(
+                    judge(create(LONG), tmp_path, *events)["decision"], "deny"
+                )
+            with self.subTest(start=start, fresh_run=True):
+                fresh = (run_event("ollama run m", "t2"), result("t2"))
+                verdict = judge(create(LONG), tmp_path, *events, *fresh)
+                self.assertEqual(verdict["decision"], "allow")
+                self.assertEqual(verdict["evidence"], "local-run")
 
     def test_subagent_needs_a_completed_local_run_after_its_start(self):
         tmp_path = self.tmp()

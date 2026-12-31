@@ -7,8 +7,9 @@ runs `gh issue|pr create|comment|edit` (or a `gh api` write) with a body over `m
    tool result earlier in the same turn of the transcript, or
 2. a `local-llm: n/a - REASON` line in the body whose reason starts with one of `allowed_reasons`.
 
-The turn runs back to the last human message or, for a subagent without one, the initial delegated prompt,
-system prompt or session start. Task notices, peer messages and meta events do not end the turn.
+The turn runs back to the most recent human message, delegated prompt, system prompt or session start.
+Task notices, peer messages and ordinary meta events do not end the turn. An explicit session start
+always ends the previous turn, even when flagged as meta or synthetic.
 A body built by the shell at run time, read from stdin, or too large to measure accepts a run earlier in
 the turn but never a marker, because the text that would carry the marker cannot be read.
 
@@ -647,16 +648,18 @@ def _has_prompt(content):
     )
 
 
-def _initial_prompt(ev):
-    """A subagent prompt counts only as the first record of the complete transcript."""
+def _is_session_start(ev):
+    return ev["type"] == "session_start" or (
+        ev["type"] == "system" and ev.get("subtype") in ("init", "session_start")
+    )
+
+
+def _is_subagent_prompt(ev):
+    """Recognize a subagent prompt anywhere in the transcript."""
     if ev.get("isMeta") or ev.get("isSynthetic"):
         return False
     kind = ev["type"]
-    if kind == "session_start":
-        return True
     if kind == "system":
-        if ev.get("subtype") in ("init", "session_start"):
-            return True
         message = ev.get("message", {})
         if isinstance(message, dict):
             if message.get("role", "system") != "system":
@@ -704,7 +707,6 @@ def local_run_this_turn(path, current, names):
     failed = set()  # tool_use ids whose result was an error; the scan runs newest first, so results come first
     answered = set()
     matched = False
-    oldest = None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
@@ -743,8 +745,17 @@ def local_run_this_turn(path, current, names):
                     or not ev["type"].strip()
                 ):
                     return None
-                oldest = ev
+                # Newest first, so the first boundary closes the current turn.
                 if ev["type"] not in ("assistant", "user"):
+                    if _is_session_start(ev):
+                        # A flagged start resets credit but cannot prove a new turn.
+                        return (
+                            matched
+                            and not ev.get("isMeta")
+                            and not ev.get("isSynthetic")
+                        )
+                    if _is_subagent_prompt(ev):
+                        return matched
                     continue
                 message = ev.get("message", {})
                 if (
@@ -765,6 +776,8 @@ def local_run_this_turn(path, current, names):
                     return (
                         matched and not ev.get("isSynthetic") and _has_prompt(content)
                     )
+                if ev["type"] == "user" and _is_subagent_prompt(ev):
+                    return matched
                 if matched or ev.get("isSynthetic") or ev.get("isMeta"):
                     continue
                 if ev.get("type") == "user" and isinstance(content, list):
@@ -791,7 +804,7 @@ def local_run_this_turn(path, current, names):
                             # Keep scanning until the boundary is proven.
                             matched = True
                             break
-        return matched and _initial_prompt(oldest)
+        return False  # No turn boundary was found.
     except (OSError, ValueError, RecursionError, GateError):
         return None
     finally:
@@ -1465,7 +1478,7 @@ def evaluate(event, cfg):
                 what = f"{kind} body could not be measured (from {best[1]})"
         problem = (
             f"{what} with no run of a local model command ({', '.join(cfg['local_commands'])}) earlier this turn "
-            "(the turn runs back to the last human message; task notices and meta messages do not end it) and no "
+            "(since the latest human message, delegated prompt, system prompt or session start) and no "
             f"`{cfg['marker']}: n/a - <reason>` line (allowlist: {allowlist})"
         )
     verdict["reason"] = "text guard: " + problem
