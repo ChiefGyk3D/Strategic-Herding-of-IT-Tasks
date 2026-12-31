@@ -542,7 +542,7 @@ class StdoutDlpRedactionTests(unittest.TestCase):
                 "SHIT_DENY_TERMS": "SecretCodename",
             }
         )
-        self.assertEqual(terms, ("SecretCodename", "AcmeInternalWord"))
+        self.assertEqual(terms, ("secretcodename", "acmeinternalword"))
 
         # Short term (<3 chars) fails closed without echoing term
         with self.assertRaises(ContractError) as err:
@@ -582,18 +582,30 @@ class StdoutDlpRedactionTests(unittest.TestCase):
         self.assertNotIn("AbCdEf1234567890XyZ", streamed)
         self.assertEqual(streamed.count("[REDACTED:assignment]"), 2)
 
-    def test_nfkd_diacritic_folding_matches_dlp_policy_custom_terms(self) -> None:
-        policy = dlp_policy.validate_policy({"custom_terms": ["Caf\u00e9Secret"]})
+    def test_nfkd_diacritic_and_casefold_parity_matches_dlp_policy_custom_terms(
+        self,
+    ) -> None:
+        policy = dlp_policy.validate_policy(
+            {"custom_terms": ["Caf\u00e9Secret", "Stra\u00dfe"]}
+        )
         for variant in (
             "visit Caf\u00e9Secret now",
             "visit Cafe\u0301Secret now",
             "visit CAFESECRET now",
+            "address on Stra\u00dfe 42",
+            "address on STRASSE 42",
+            "address on St\u200bra\u00dfe 42",
         ):
             with self.subTest(variant=variant):
                 out, summary = stdout_dlp.redact_text(variant, policy=policy)
                 self.assertTrue(summary.redacted)
                 self.assertIn("[REDACTED:private-term]", out)
                 self.assertNotIn("secret", out.lower())
+                self.assertNotIn("stra", out.lower())
+        stream_text = "meet at Stra\u00dfe tonight"
+        redactor = stdout_dlp.StreamRedactor(overlap_chars=64, policy=policy)
+        streamed = "".join(redactor.feed(ch) for ch in stream_text) + redactor.flush()
+        self.assertEqual(streamed, "meet at [REDACTED:private-term] tonight")
 
     def test_block_mode_is_sticky_across_subsequent_feed_and_flush(self) -> None:
         redactor = stdout_dlp.StreamRedactor(mode="block", overlap_chars=64)
@@ -802,15 +814,18 @@ class SharedContextIndexTests(unittest.TestCase):
         self.assertNotIn("has-term.txt", paths)
 
     def test_credential_filenames_and_issues_json_data_class_isolation(self) -> None:
-        # Credential-named files without secret regex body are excluded both in walk and include_paths
-        for cred_name in (
+        # Credential-named files (mixed/upper case too) without secret regex body are excluded
+        cred_names = (
             ".netrc",
             ".pgpass",
             ".htpasswd",
             "id_rsa",
+            "ID_RSA",
             "key.pem",
+            "BACKUP.PEM",
             ".ENV",
-        ):
+        )
+        for cred_name in cred_names:
             (self.repo / cred_name).write_text("plain text body\n", encoding="utf-8")
 
         issues = self.base / "classed-issues.json"
@@ -818,7 +833,7 @@ class SharedContextIndexTests(unittest.TestCase):
             json.dumps(
                 [
                     {"number": 1, "title": "Public issue", "data_class": "public"},
-                    {"number": 2, "title": "Unlabeled public issue"},
+                    {"number": 2, "title": "Unlabeled defaults private"},
                     {"number": 3, "title": "Private issue", "data_class": "private"},
                     {
                         "number": 4,
@@ -838,44 +853,48 @@ class SharedContextIndexTests(unittest.TestCase):
             data_class="public",
             issues_json=issues,
         )
-        self.assertEqual(report.issues_count, 2)
+        # Only explicitly public issue #1 enters a public bundle; unlabeled #2 defaults fail-closed to private
+        self.assertEqual(report.issues_count, 1)
         manifest = shared_index.load_verified_manifest(b_pub, max_data_class="public")
         indexed_paths = {f["path"] for f in manifest["files"]}
-        for cred_name in (
-            ".netrc",
-            ".pgpass",
-            ".htpasswd",
-            "id_rsa",
-            "key.pem",
-            ".ENV",
-        ):
+        for cred_name in cred_names:
             self.assertNotIn(cred_name, indexed_paths)
         raw_manifest = (b_pub / "manifest.json").read_text(encoding="utf-8")
+        self.assertNotIn("Unlabeled defaults private", raw_manifest)
         self.assertNotIn("Private issue", raw_manifest)
         self.assertNotIn("Sensitive issue", raw_manifest)
         self.assertNotIn("Invalid class", raw_manifest)
 
-        # Explicit include_paths on credential filename fails closed
-        with self.assertRaises(shared_index.ContextIndexError):
-            shared_index.build_bundle(
-                self.repo,
-                self.base / "bundle-cred-include",
-                swarm_id="s-cred",
-                include_paths=[".netrc"],
-            )
+        # Explicit include_paths on uppercase credential filenames fail closed
+        for cred_inc in (".netrc", "ID_RSA", "BACKUP.PEM"):
+            with (
+                self.subTest(cred=cred_inc),
+                self.assertRaises(shared_index.ContextIndexError),
+            ):
+                shared_index.build_bundle(
+                    self.repo,
+                    self.base / f"bundle-cred-{cred_inc.replace('.', '_')}",
+                    swarm_id="s-cred",
+                    include_paths=[cred_inc],
+                )
 
-        # Manifest tamper injecting stricter data_class into issues_cache fails verification
-        doc = json.loads(raw_manifest)
-        doc["issues_cache"].append(
-            {"number": 99, "title": "smuggled", "data_class": "sensitive"}
-        )
-        doc["manifest_sha256"] = shared_index._manifest_digest(doc)
-        m_path = b_pub / "manifest.json"
-        os.chmod(m_path, 0o600)
-        m_path.write_text(shared_index._canonical_json(doc) + "\n", encoding="utf-8")
-        os.chmod(m_path, 0o400)
-        with self.assertRaises(shared_index.BundleIsolationError):
-            shared_index.load_verified_manifest(b_pub)
+        # Manifest tamper injecting unlabeled (defaults private) or sensitive entry into public issues_cache fails
+        for smuggled in (
+            {"number": 98, "title": "unlabeled smuggled"},
+            {"number": 99, "title": "smuggled", "data_class": "sensitive"},
+        ):
+            with self.subTest(smuggled=smuggled):
+                doc = json.loads(raw_manifest)
+                doc["issues_cache"].append(smuggled)
+                doc["manifest_sha256"] = shared_index._manifest_digest(doc)
+                m_path = b_pub / "manifest.json"
+                os.chmod(m_path, 0o600)
+                m_path.write_text(
+                    shared_index._canonical_json(doc) + "\n", encoding="utf-8"
+                )
+                os.chmod(m_path, 0o400)
+                with self.assertRaises(shared_index.BundleIsolationError):
+                    shared_index.load_verified_manifest(b_pub)
 
     def test_tamper_writable_extra_blob_and_symlink_verification_fails_closed(
         self,

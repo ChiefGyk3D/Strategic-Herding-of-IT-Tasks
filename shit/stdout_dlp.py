@@ -422,10 +422,27 @@ def _normalize_with_map(text: str) -> tuple[str, list[int]]:
     return "".join(chars), idx_map
 
 
+def _normalize_casefold_with_map(text: str) -> tuple[str, list[int]]:
+    """Return (NFKD + invisible-stripped + casefolded text, map from folded index -> raw index)."""
+    chars: list[str] = []
+    idx_map: list[int] = []
+    for orig_idx, ch in enumerate(text):
+        if _is_invisible(ch):
+            continue
+        expanded = unicodedata.normalize("NFKD", ch).casefold()
+        for out_ch in expanded:
+            if _is_invisible(out_ch):
+                continue
+            chars.append(out_ch)
+            idx_map.append(orig_idx)
+    return "".join(chars), idx_map
+
+
 def _fold_deny_term(raw: str) -> str:
-    """Fold one deny term via NFKD + invisible/combining-mark stripping (consistent with DlpPolicy)."""
+    """Fold one deny term via NFKD + invisible/combining-mark stripping + casefold (parity with DlpPolicy)."""
     norm = unicodedata.normalize("NFKD", raw.strip())
-    return "".join(ch for ch in norm if not _is_invisible(ch)).strip()
+    cleaned = "".join(ch for ch in norm if not _is_invisible(ch))
+    return " ".join(cleaned.casefold().split())
 
 
 def _visible_cut_index(text: str, keep_visible: int) -> int:
@@ -508,11 +525,12 @@ def _compile_deny_patterns(deny_terms: Sequence[str]) -> tuple[re.Pattern[str], 
             raise rejected(
                 f"stdout_dlp: deny term length must be between {MIN_DENY_TERM_LEN} and {MAX_DENY_TERM_LEN}"
             )
-        key = term.casefold()
+        key = term
         if key in seen:
             continue
         seen.add(key)
-        patterns.append(re.compile(re.escape(term), re.IGNORECASE))
+        expr = r"[ \t]+".join(re.escape(part) for part in term.split(" "))
+        patterns.append(re.compile(expr))
     return tuple(patterns)
 
 
@@ -842,7 +860,7 @@ class StreamRedactor:
     def _detect_spans(self, text: str) -> list[_Span]:
         raw_spans = _find_spans_in_view(
             text,
-            deny_patterns=self._deny_patterns,
+            deny_patterns=(),
             redact_private=self.redact_private,
             allow_upper=self._allow_upper,
             allow_exact=self._allow_exact,
@@ -851,7 +869,7 @@ class StreamRedactor:
         if norm_text != text and idx_map:
             norm_spans = _find_spans_in_view(
                 norm_text,
-                deny_patterns=self._deny_patterns,
+                deny_patterns=(),
                 redact_private=self.redact_private,
                 allow_upper=self._allow_upper,
                 allow_exact=self._allow_exact,
@@ -868,6 +886,17 @@ class StreamRedactor:
                     raw_spans.append(
                         _Span(raw_start, raw_end, sp.cls, hold_start=raw_hold)
                     )
+        if self._deny_patterns:
+            folded_text, folded_map = _normalize_casefold_with_map(text)
+            if folded_text and folded_map:
+                for pattern in self._deny_patterns:
+                    for m in pattern.finditer(folded_text):
+                        if 0 <= m.start() < len(folded_map) and 0 < m.end() <= len(
+                            folded_map
+                        ):
+                            raw_start = folded_map[m.start()]
+                            raw_end = folded_map[m.end() - 1] + 1
+                            raw_spans.append(_Span(raw_start, raw_end, "private-term"))
         return _merge_spans(raw_spans)
 
     def _apply_spans(self, text: str, spans: Sequence[_Span]) -> str:

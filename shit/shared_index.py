@@ -312,6 +312,7 @@ def _is_sensitive_segment(seg: str) -> bool:
         low in _SKIP_DIR_NAMES
         or low.startswith((".env.", "credentials.", "secrets."))
         or privacy.name_is_credential(seg)
+        or privacy.name_is_credential(low)
     )
 
 
@@ -749,24 +750,23 @@ def _load_issues_cache(
     skipped_dlp: list[dict[str, Any]] = []
     skipped_other: list[dict[str, Any]] = []
     for idx, item in enumerate(doc):
-        if "data_class" in item:
-            raw_cls = item["data_class"]
-            if type(raw_cls) is not str or raw_cls not in CLASS_RANK:
-                skipped_other.append(
-                    {
-                        "path": f"issues_cache[{idx}]",
-                        "reason": "invalid-data-class",
-                    }
-                )
-                continue
-            if CLASS_RANK[raw_cls] > bundle_rank:
-                skipped_other.append(
-                    {
-                        "path": f"issues_cache[{idx}]",
-                        "reason": f"data-class-{raw_cls}",
-                    }
-                )
-                continue
+        raw_cls = item.get("data_class", "private")
+        if type(raw_cls) is not str or raw_cls not in CLASS_RANK:
+            skipped_other.append(
+                {
+                    "path": f"issues_cache[{idx}]",
+                    "reason": "invalid-data-class",
+                }
+            )
+            continue
+        if CLASS_RANK[raw_cls] > bundle_rank:
+            skipped_other.append(
+                {
+                    "path": f"issues_cache[{idx}]",
+                    "reason": f"data-class-{raw_cls}",
+                }
+            )
+            continue
         classes = _scan_json_item_dlp(
             item,
             deny_terms=deny_terms,
@@ -1376,16 +1376,15 @@ def _read_verified_manifest(bundle_fd: int) -> dict[str, Any]:
     for item in data["issues_cache"]:
         if not isinstance(item, dict):
             raise BundleIntegrityError("manifest issues_cache entry must be object")
-        if "data_class" in item:
-            item_cls = item["data_class"]
-            if (
-                type(item_cls) is not str
-                or item_cls not in CLASS_RANK
-                or CLASS_RANK[item_cls] > bundle_rank
-            ):
-                raise BundleIsolationError(
-                    "manifest issues_cache contains an entry exceeding bundle data_class"
-                )
+        item_cls = item.get("data_class", "private")
+        if (
+            type(item_cls) is not str
+            or item_cls not in CLASS_RANK
+            or CLASS_RANK[item_cls] > bundle_rank
+        ):
+            raise BundleIsolationError(
+                "manifest issues_cache contains an entry exceeding bundle data_class"
+            )
     if (
         not isinstance(data["memory_snapshot"], list)
         or len(data["memory_snapshot"]) > MAX_SNAPSHOT_ENTRIES
