@@ -1,5 +1,6 @@
 import io
 import json
+import unittest
 
 import _bootstrap  # noqa: F401
 from test_config import GOOD
@@ -46,8 +47,6 @@ def test_log_has_no_brief(tmp_path):
 def test_symlinked_state_directory_refused(tmp_path):
     import subprocess
 
-    import pytest
-
     from shit import project
     from shit.errors import ShitError
 
@@ -55,7 +54,7 @@ def test_symlinked_state_directory_refused(tmp_path):
     p = project.Project.init(str(tmp_path))
     (tmp_path / ".shit" / "link").symlink_to(tmp_path, target_is_directory=True)
     try:
-        with pytest.raises(ShitError):
+        with unittest.TestCase().assertRaises(ShitError):
             pace_guard.log_decision(p, ".shit/link/log", "lean", None, False)
         assert not (tmp_path / "log").exists()
     finally:
@@ -115,8 +114,6 @@ def test_file_inputs(tmp_path, monkeypatch):
 
 
 def test_config_rejects_huge_threshold_and_matching_paths():
-    import pytest
-
     from shit import config
     from shit.errors import ContractError
 
@@ -124,7 +121,7 @@ def test_config_rejects_huge_threshold_and_matching_paths():
         "shift_threshold = " + "9" * 400,
         'pace_file = ".shit/./pace-guard.jsonl"',
     ):
-        with pytest.raises(ContractError):
+        with unittest.TestCase().assertRaises(ContractError):
             config.parse(GOOD + "\n[pace_guard]\n" + settings)
 
 
@@ -202,16 +199,14 @@ def test_used_over_100_unknown(tmp_path, monkeypatch):
 
 
 def test_config_validates_damping_bounds():
-    import pytest
-
     from shit import config
     from shit.errors import ContractError
 
     for key in ("min_elapsed_percent", "min_used_percent"):
         for bad in ("-1", "100.5", "nan", "inf", '"x"', "true"):
-            with pytest.raises(ContractError):
+            with unittest.TestCase().assertRaises(ContractError):
                 config.parse(GOOD + f"\n[pace_guard]\n{key} = {bad}\n")
-        with pytest.raises(ContractError):
+        with unittest.TestCase().assertRaises(ContractError):
             config.parse(GOOD + f"\n[pace_guard]\n{key} = {10**400}\n")
         for ok in ("0", "0.0", "14.3", "100"):
             out = config.parse(GOOD + f"\n[pace_guard]\n{key} = {ok}\n")
