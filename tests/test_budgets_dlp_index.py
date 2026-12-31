@@ -724,6 +724,10 @@ class StdoutDlpRedactionTests(unittest.TestCase):
             "\x1b^data\x1b\\",
             "\x1b_data\x9c",
             "\x1bM",
+            "\x1b~",
+            "\x1b !0",
+            "\x1b[?25 $p",
+            "\x90data\x07more\x9c",
         ):
             with self.subTest(control=control):
                 sample = f"a{control}\ufb01\r\n"
@@ -758,6 +762,8 @@ class StdoutDlpRedactionTests(unittest.TestCase):
                 ),
             ),
             ("OSC", _fixture(FAKE_GH[:10], "\x1b]0;label\x07", FAKE_GH[10:])),
+            ("DECSC", _fixture(FAKE_GH[:2], "\x1b7", FAKE_GH[2:])),
+            ("SCS", _fixture(FAKE_GH[:2], "\x1b(B", FAKE_GH[2:])),
         ):
             with self.subTest(kind=kind):
                 sample = f"before {token} after" + "." * 96
@@ -774,6 +780,16 @@ class StdoutDlpRedactionTests(unittest.TestCase):
         self.assertEqual(redactor.feed("x" * stdout_dlp.MAX_WINDOW_STEP), "")
         self.assertEqual(redactor.flush(), styled)
         self.assertEqual(redactor.feed("next") + redactor.flush(), "next")
+
+    def test_ansi_intermediates_buffered_only_up_to_cap(self) -> None:
+        for length in (stdout_dlp._MAX_ANSI_RUN, stdout_dlp._MAX_ANSI_RUN + 1):
+            with self.subTest(length=length):
+                control = "\x1b" + "(" * (length - 2) + "B"
+                expected = control if length == stdout_dlp._MAX_ANSI_RUN else ""
+                redactor = stdout_dlp.StreamRedactor()
+                streamed = "".join(redactor.feed(ch) for ch in control)
+                self.assertEqual(streamed + redactor.flush(), expected)
+        self.assertEqual(stdout_dlp.redact_text("text\x1b(")[0], "text")
 
     def test_json_quoted_secret_assignments_redacted_including_1_byte_chunks(
         self,
@@ -952,8 +968,20 @@ class SharedContextIndexTests(unittest.TestCase):
         sh_syms = shared_index.search_bundle_symbols(bundle, "run_check")
         self.assertEqual(sh_syms[0]["path"], "ops.sh")
 
+    _ESC_FIELDS = (
+        ("note", _fixture(FAKE_GH[:2], "\x1b7", FAKE_GH[2:])),
+        ("note", _fixture(FAKE_GH[:2], "\x1b(B", FAKE_GH[2:])),
+    )
     _SENSITIVE_FIELDS = (
+        *_ESC_FIELDS,
         ("password", _fixture("short", "123")),
+        ("password", 1234),
+        ("auth", {"pin": 9876}),
+        ("passwords", [1234]),
+        ("tokens", ["abc"]),
+        ("token", 987654),
+        ("password", 12.34),
+        ("password", 0),
         ("api_key", _fixture("abc", "123")),
         ("Api.Key", "!"),
         ("auth-Header", [{"inner": ["x"]}]),
@@ -965,9 +993,23 @@ class SharedContextIndexTests(unittest.TestCase):
 
     @staticmethod
     def _cache_record(field: str, value: Any) -> dict[str, Any]:
-        if field == "password":
+        if field in ("password", "auth", "passwords", "tokens", "token"):
             return {"data_class": "public", field: value}
         return {"data_class": "public", "meta": [{field: value}]}
+
+    def test_json_item_dlp(self) -> None:
+        def scan(record: dict[str, Any]) -> list[str]:
+            return shared_index._scan_json_item_dlp(
+                record, deny_terms=(), allow_terms=(), redact_private=True
+            )
+
+        for field, value in self._SENSITIVE_FIELDS:
+            with self.subTest(field=field, value=value):
+                self.assertTrue(scan(self._cache_record(field, value)))
+        with mock.patch.object(stdout_dlp, "MAX_WINDOW_STEP", 1):
+            for pair in self._ESC_FIELDS:
+                self.assertTrue(scan(self._cache_record(*pair)))
+        self.assertFalse(scan({"title": 1234, "password": None, "has_password": False}))
 
     def test_public_bundle_excludes_nested_assignments_from_both_caches(self) -> None:
         clean = {
@@ -976,7 +1018,17 @@ class SharedContextIndexTests(unittest.TestCase):
             "password": "[REDACTED]",
             "cookie": "\x1b[0m \t",
         }
-        entries = [clean]
+        allowed = [
+            clean,
+            {
+                "data_class": "public",
+                "title": 1234,
+                "password": None,
+                "has_password": False,
+                "shipping": 42,
+            },
+        ]
+        entries = allowed.copy()
         for field, value in self._SENSITIVE_FIELDS:
             entries.append(self._cache_record(field, value))
         for field, value in _ASSIGNMENTS:
@@ -998,9 +1050,9 @@ class SharedContextIndexTests(unittest.TestCase):
         manifest = shared_index.load_verified_manifest(bundle)
         for cache in ("issues_cache", "memory_snapshot"):
             with self.subTest(cache=cache):
-                self.assertEqual(manifest[cache], [clean])
+                self.assertEqual(manifest[cache], allowed)
                 skipped = {item["path"] for item in manifest["skipped_dlp"]}
-                for index in range(1, len(entries)):
+                for index in range(len(allowed), len(entries)):
                     self.assertIn(f"{cache}[{index}]", skipped)
 
     def test_rehashed_public_blob_rejected_by_dlp_on_load_and_read(self) -> None:
@@ -1038,6 +1090,45 @@ class SharedContextIndexTests(unittest.TestCase):
         ):
             shared_index.read_bundle_file(bundle, "app.py")
 
+    def _assert_rehashed_manifest_rejected(
+        self, bundle: Path, doc: dict[str, Any]
+    ) -> None:
+        doc["manifest_sha256"] = shared_index._manifest_digest(doc)
+        path = bundle / "manifest.json"
+        path.chmod(0o600)
+        path.write_text(shared_index._canonical_json(doc) + "\n", encoding="utf-8")
+        path.chmod(0o400)
+        with self.assertRaisesRegex(
+            shared_index.BundleIntegrityError, "manifest failed DLP"
+        ):
+            shared_index.load_verified_manifest(bundle)
+        with self.assertRaises(shared_index.BundleIntegrityError):
+            shared_index.search_bundle_symbols(bundle, "Worker")
+
+    @mock.patch.object(stdout_dlp, "MAX_WINDOW_STEP", 1)
+    def test_split_escape_sequences_in_cache_records(self) -> None:
+        entries = [self._cache_record(*pair) for pair in self._ESC_FIELDS]
+        source = self.base / "split.json"
+        source.write_text(json.dumps(entries), encoding="utf-8")
+        bundle = self.base / "split"
+        shared_index.build_bundle(
+            self.repo,
+            bundle,
+            swarm_id="split",
+            data_class="public",
+            include_paths=["app.py"],
+            issues_json=source,
+            memory_snapshot_json=source,
+        )
+        manifest = shared_index.load_verified_manifest(bundle)
+        for cache in ("issues_cache", "memory_snapshot"):
+            self.assertEqual(manifest[cache], [])
+            for entry in entries:
+                with self.subTest(cache=cache, entry=entry):
+                    self._assert_rehashed_manifest_rejected(
+                        bundle, {**manifest, cache: [entry]}
+                    )
+
     def test_verified_readers_rescan_cached_records_and_symbol_names(self) -> None:
         bundle = self.base / "verified-records"
         shared_index.build_bundle(
@@ -1061,18 +1152,7 @@ class SharedContextIndexTests(unittest.TestCase):
                         doc["files"][0]["symbols"][0]["name"] = f"{field}={value}"
                     else:
                         doc[target].append(self._cache_record(field, value))
-                    doc["manifest_sha256"] = shared_index._manifest_digest(doc)
-                    path.chmod(0o600)
-                    path.write_text(
-                        shared_index._canonical_json(doc) + "\n", encoding="utf-8"
-                    )
-                    path.chmod(0o400)
-                    with self.assertRaisesRegex(
-                        shared_index.BundleIntegrityError, "manifest failed DLP"
-                    ):
-                        shared_index.load_verified_manifest(bundle)
-                    with self.assertRaises(shared_index.BundleIntegrityError):
-                        shared_index.search_bundle_symbols(bundle, "Worker")
+                    self._assert_rehashed_manifest_rejected(bundle, doc)
 
     def test_data_class_path_policy_and_world_readable_guards(self) -> None:
         (self.repo / "internal-only.py").write_text("x = 1\n", encoding="utf-8")

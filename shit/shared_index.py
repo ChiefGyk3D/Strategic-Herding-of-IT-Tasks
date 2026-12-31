@@ -610,7 +610,8 @@ def _write_readonly_file(
 def _is_secret_key(key: str) -> bool:
     normalized, _ = _normalize_with_map(key)
     compact = "".join(ch for ch in normalized.casefold() if ch.isalnum())
-    return _SECRET_KEY_RE.search(compact) is not None
+    # Match PIN as a field name to avoid unrelated keys such as "shipping".
+    return compact == "pin" or _SECRET_KEY_RE.search(compact) is not None
 
 
 def _walk_json_strings(
@@ -619,6 +620,9 @@ def _walk_json_strings(
     """Carry sensitive field context through nested objects and arrays."""
     if isinstance(node, str):
         yield node, secret_key_context
+    elif secret_key_context and type(node) in (int, float):
+        # JSON booleans are metadata even though bool subclasses int.
+        yield str(node), True
     elif isinstance(node, dict):
         for k, v in node.items():
             yield k, False

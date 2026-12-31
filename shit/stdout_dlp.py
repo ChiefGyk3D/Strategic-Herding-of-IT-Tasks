@@ -326,8 +326,13 @@ def _ansi_step(state: str, ch: str) -> str | None:
         return "osc"
     if ch in "\x90\x98\x9e\x9f" or (state == "esc" and ch in "PX^_"):
         return "string"
-    if state == "esc" and "@" <= ch <= "_":
-        return ""
+    # Only the first byte after ESC can introduce CSI or a control string.
+    # Other ESC sequences allow intermediates and a wider final range than CSI.
+    if state in ("esc", "esc-intermediate"):
+        if " " <= ch <= "/":
+            return "esc-intermediate"
+        if "0" <= ch <= "~":
+            return ""
     if state == "csi" and "0" <= ch <= "?":
         return state
     if state in ("csi", "intermediate"):
