@@ -2120,16 +2120,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.cmd == "review":
             queue_path = _resolve_safe_input_path(args.queue, "queue path")
-            # Only a run that can write takes the lock; a read-only verify never needs it.
-            mutating = bool(
-                args.item
-                or args.interactive
-                or (
-                    args.runs is not None
-                    and not queue_path.exists()
-                    and not queue_path.is_symlink()
-                )
-            )
+            # A run that can write (init from --runs, --item, --interactive) always takes the lock;
+            # init-versus-load is decided inside it. Only a runs-free read-only verify skips it.
+            mutating = bool(args.item or args.interactive or args.runs is not None)
             try:
                 with (
                     _locked_review(queue_path) if mutating else contextlib.nullcontext()

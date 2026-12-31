@@ -10,8 +10,10 @@ import hashlib
 import io
 import json
 import os
+import signal
 import stat
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -1630,6 +1632,17 @@ class ReviewThreadRegression462Tests(TempDirCase):
         ):
             rc_ro, _, _ = _run_cli(eval_loop.main, ["review", "--queue", str(queue)])
         self.assertEqual(rc_ro, 0)
+        # Any run that names --runs may initialize the queue, so it takes the lock too.
+        with (
+            mock.patch.object(eval_loop, "REVIEW_LOCK_TIMEOUT_S", 0.2),
+            eval_diff.advisory_lock(queue, timeout=1.0),
+        ):
+            rc_runs, _, err_runs = _run_cli(
+                eval_loop.main,
+                ["review", "--queue", str(queue), "--runs", str(runs)],
+            )
+        self.assertEqual(rc_runs, 2)
+        self.assertIn("timed out waiting for the store lock", err_runs)
         rc_free, _, _ = _run_cli(eval_loop.main, argv)
         self.assertEqual(rc_free, 0)
         self.assertEqual(
@@ -1702,6 +1715,51 @@ class ReviewThreadRegression462Tests(TempDirCase):
         # An oversized quoted word is skipped by the nested pass but never crashes or hangs.
         huge = "echo '" + "a b " * 4000 + "'"
         self.assertEqual(replay_gate.scan_shell_command(huge), ())
+
+    def test_rm_payload_padding_cannot_evade_and_oversize_fails_closed(self) -> None:
+        # Round 2 review F-3: no per-word skip; padding past any word length still hits.
+        for pad in (8_192, 100_000):
+            cmd = "bash -c 'rm --recursive --force /; : " + "x" * pad + "'"
+            with self.subTest(pad=pad):
+                self.assertIn(
+                    "recursive-rm-root-or-home", replay_gate.scan_shell_command(cmd)
+                )
+        benign = "echo '" + "a b " * 4000 + "'"
+        self.assertEqual(replay_gate.scan_shell_command(benign), ())
+        too_long = "x" * (replay_gate._SHELL_MAX_COMMAND_CHARS + 1)
+        self.assertEqual(
+            replay_gate.scan_shell_command(too_long), ("oversized-command",)
+        )
+
+    def test_shell_guard_regexes_are_not_exponential_on_repeated_options(self) -> None:
+        # Round 2 review F-2: ambiguous option groups made `rm -rf -rf ...` take exponential time.
+        def _timeout(_signum: int, _frame: Any) -> None:
+            raise AssertionError("shell guard scan exceeded the time budget")
+
+        shapes = (
+            "rm " + "-rf " * 2_000 + "safe",
+            "rm " + "-rf " * 2_000 + "/home/user",
+            "rm " + "-x " * 2_000 + "-r safe",
+            "rm " + "-R " * 2_000 + "-f ./build",
+        )
+        previous = signal.signal(signal.SIGALRM, _timeout)
+        try:
+            for cmd in shapes:
+                signal.setitimer(signal.ITIMER_REAL, 10.0)
+                started = time.monotonic()
+                replay_gate.scan_shell_command(cmd)
+                signal.setitimer(signal.ITIMER_REAL, 0)
+                self.assertLess(time.monotonic() - started, 5.0)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        self.assertIn(
+            "recursive-rm-root-or-home",
+            replay_gate.scan_shell_command("rm -x -rf -y /"),
+        )
+        self.assertIn(
+            "recursive-rm-wildcard", replay_gate.scan_shell_command("rm -v -rf *")
+        )
 
     def test_surface_provenance_names_production_and_standalone_evaluators(
         self,

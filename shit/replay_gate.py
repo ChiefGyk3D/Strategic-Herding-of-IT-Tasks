@@ -416,7 +416,7 @@ _SHELL_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "recursive-rm-wildcard",
         re.compile(
-            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]*[rR][A-Za-z]*\s+|-[A-Za-z]+\s+)*"
+            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]+\s+)*"
             r"(?:-[A-Za-z]*[rR][A-Za-z]*\s+)"
             r"(?:--no-preserve-root\s+)?[^\s;&|]*\*"
         ),
@@ -424,7 +424,7 @@ _SHELL_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "recursive-rm-root-or-home",
         re.compile(
-            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
+            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[a-qs-zA-QS-Z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
             r"(?:-[A-Za-z]+\s+)*(?:--no-preserve-root\s+)?"
             r"(?:/(?:\s|$|[;&|])|~(?:/|\s|$|[;&|])|\$\{?HOME\}?(?:/|\s|$|[;&|])|"
             r"/home/[A-Za-z0-9._-]+(?:/?)(?:\s|$|[;&|])|\.\.(?:/|\s|$|[;&|]))"
@@ -453,7 +453,8 @@ _SHELL_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 _SHELL_BREAK_CHARS = frozenset(";&|()<>")
 _SHELL_NEST_DEPTH = 3
-_SHELL_NEST_MAX_CHARS = 8_192
+# Hard cap on the whole command; longer input fails closed instead of being skipped or half-scanned.
+_SHELL_MAX_COMMAND_CHARS = 262_144
 _HOME_DIR_RE = re.compile(r"/home/[A-Za-z0-9._-]+/?")
 
 
@@ -539,7 +540,7 @@ def _scan_rm_words(command: str, norm_home: str, depth: int, hits: set[str]) -> 
     if depth >= _SHELL_NEST_DEPTH:
         return
     for word in words:
-        if _is_shell_break(word) or len(word) > _SHELL_NEST_MAX_CHARS:
+        if _is_shell_break(word):
             continue
         if any(ch.isspace() or ch in _SHELL_BREAK_CHARS for ch in word):
             _scan_rm_words(word, norm_home, depth + 1, hits)
@@ -552,14 +553,18 @@ def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, .
     and a `--` separator all classify the same way. Commands nested in a quoted word (for example
     `bash -c 'echo ok; rm -rf /'`) are tokenized again up to `_SHELL_NEST_DEPTH` levels, and the
     raw-string patterns still run on the whole command, so this is a superset of the plain regex scan.
+    A command over `_SHELL_MAX_COMMAND_CHARS` returns the single hit `oversized-command` (fail closed).
     """
     hits: set[str] = set()
+    if len(command) > _SHELL_MAX_COMMAND_CHARS:
+        # Fail closed: never skip or half-scan an oversized command (padding must not evade the guard).
+        return ("oversized-command",)
     for name, pattern in _SHELL_GUARD_PATTERNS:
         if pattern.search(command):
             hits.add(name)
     norm_home = home.rstrip("/")
     if norm_home and re.search(
-        rf"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
+        rf"(?i)(?:^|[;&|(\s])rm\s+(?:-[a-qs-zA-QS-Z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
         rf"(?:-[A-Za-z]+\s+)*{re.escape(norm_home)}(?:/?)(?:\s|$|[;&|])",
         command,
     ):
