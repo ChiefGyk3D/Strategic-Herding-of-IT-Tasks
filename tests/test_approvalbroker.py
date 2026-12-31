@@ -557,6 +557,144 @@ class ApprovalBrokerProtocolTests(unittest.TestCase):
             res_deep = invoke_raw(deep_json)
             self.assertEqual(res_deep["decision"], "deny")
 
+    def test_copilot_review_regressions_keepalive_floor_group_ancestor_and_ambiguous_cmd(
+        self,
+    ) -> None:
+        uid = os.geteuid()
+
+        # Thread 5104684195: line-oriented reply returns immediately without waiting for EOF.
+        class _KeepAliveSocket:
+            def __init__(self) -> None:
+                self.sent = bytearray()
+                self._delivered = False
+
+            def settimeout(self, _value: float | None) -> None:
+                pass
+
+            def send(self, data: memoryview) -> int:
+                self.sent.extend(data)
+                return len(data)
+
+            def recv(self, _size: int) -> bytes:
+                if not self._delivered:
+                    self._delivered = True
+                    return b'{"code":"ok","status":"approved"}\n'
+                raise TimeoutError("server kept connection open")
+
+        body = broker.build_request(
+            model="m1", route="r1", prompt="hello", client="c1", now=self.now
+        )
+        keepalive_res = broker.send_request_on_socket(_KeepAliveSocket(), body)
+        self.assertTrue(keepalive_res.approved)
+
+        # Thread 5104684107: expected_uid=None still rejects group-writable ancestor dirs.
+        grp_dir = self.root / "grp-writable"
+        grp_dir.mkdir(mode=0o700)
+        os.chmod(grp_dir, 0o770)
+        self.addCleanup(lambda: os.chmod(grp_dir, 0o700))
+        grp_sock = grp_dir / "b.sock"
+        with (
+            _MockUnixBroker(
+                grp_sock, lambda _body: b'{"code":"ok","status":"approved"}\n'
+            ),
+            self.assertRaises(PermissionError),
+        ):
+            broker.verify_socket_path(grp_sock, expected_uid=None)
+
+        # Thread 5104684126: min_floor enforces anti-downgrade at policy load time.
+        for downgraded in ("none", "key"):
+            with self.subTest(downgraded=downgraded):
+                with self.assertRaises(broker.Refusal) as exc:
+                    broker.parse_policy_bytes(
+                        f'schema_version = 1\nmethod_floor = "{downgraded}"\n'.encode(),
+                        "toml",
+                        min_floor="broker",
+                    )
+                self.assertEqual(exc.exception.code, "floor-downgrade")
+
+        policy_dir = self.root / "cop-policy"
+        policy_dir.mkdir(mode=0o700)
+        downgraded_file = policy_dir / "downgraded.json"
+        downgraded_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "method_floor": "none",
+                    "socket_path": str(self.root / "unused.sock"),
+                    "expected_uid": uid,
+                    "expected_peer_uid": uid,
+                    "gated_actions": ["deploy"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        downgraded_file.chmod(0o600)
+        proc_down = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(RUNNER_SCRIPT),
+                "--hook",
+                "--client",
+                "antigravity",
+                "--user-policy",
+                str(downgraded_file),
+            ],
+            input=json.dumps({"tool_name": "read_file", "tool_input": {"path": "a"}}),
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc_down.returncode, 0, proc_down.stderr)
+        self.assertEqual(json.loads(proc_down.stdout)["decision"], "deny")
+
+        # Thread 5104684182: ambiguous dual command keys fail closed before breaker checks.
+        valid_file = policy_dir / "valid.json"
+        valid_file.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "method_floor": "broker",
+                    "socket_path": str(self.root / "unused.sock"),
+                    "expected_uid": uid,
+                    "expected_peer_uid": uid,
+                    "gated_actions": ["deploy"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        valid_file.chmod(0o600)
+        proc_ambig = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                str(RUNNER_SCRIPT),
+                "--hook",
+                "--client",
+                "antigravity",
+                "--user-policy",
+                str(valid_file),
+            ],
+            input=json.dumps(
+                {
+                    "tool_name": "run_command",
+                    "tool_input": {
+                        "command": "echo safe",
+                        "CommandLine": "review_gate_run.py --breaker-reset --session s1",
+                    },
+                }
+            ),
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc_ambig.returncode, 0, proc_ambig.stderr)
+        ambig_out = json.loads(proc_ambig.stdout)
+        self.assertEqual(ambig_out["decision"], "deny")
+        self.assertIn("Ambiguous", ambig_out["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

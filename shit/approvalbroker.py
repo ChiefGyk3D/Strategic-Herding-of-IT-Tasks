@@ -639,6 +639,8 @@ def send_request_on_socket(
                 return BrokerDecision(
                     False, "unavailable", "bad-reply", "reply-oversize"
                 )
+            if b"\n" in chunk:
+                break
     except TimeoutError:
         return BrokerDecision(False, "unavailable", "timeout", "socket-timeout")
     except OSError:
@@ -672,8 +674,10 @@ def verify_socket_path(socket_path: str | Path, *, expected_uid: int | None = 0)
                 raise PermissionError("socket-untrusted")
             if (anc_info.st_mode & 0o022) and not sticky:
                 raise PermissionError("socket-untrusted")
-        elif anc_info.st_mode & stat.S_IWOTH and not (anc_info.st_mode & stat.S_ISVTX):
-            raise PermissionError("socket-untrusted")
+        else:
+            sticky = anc_info.st_uid == 0 and bool(anc_info.st_mode & stat.S_ISVTX)
+            if (anc_info.st_mode & 0o022) and not sticky:
+                raise PermissionError("socket-untrusted")
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -722,7 +726,9 @@ def _slug_set(value: Any) -> frozenset[str]:
     return frozenset(out)
 
 
-def parse_policy_bytes(raw: bytes, fmt: str = "toml") -> BrokerPolicy:
+def parse_policy_bytes(
+    raw: bytes, fmt: str = "toml", *, min_floor: str | None = None
+) -> BrokerPolicy:
     """Parse and strictly validate a TOML or JSON approval broker policy."""
     if not isinstance(raw, bytes) or len(raw) > MAX_POLICY_BYTES:
         raise Refusal("policy")
@@ -754,6 +760,8 @@ def parse_policy_bytes(raw: bytes, fmt: str = "toml") -> BrokerPolicy:
     floor = data.get("method_floor", "broker")
     if not isinstance(floor, str) or floor not in VALID_FLOORS:
         raise Refusal("policy")
+    if min_floor is not None:
+        validate_floor_transition(min_floor, floor)
     sock = data.get("socket_path", DEFAULT_SOCKET)
     if (
         not isinstance(sock, str)
@@ -802,7 +810,12 @@ def parse_policy_bytes(raw: bytes, fmt: str = "toml") -> BrokerPolicy:
     )
 
 
-def load_policy(path: str | Path, *, allow_user_owned: bool = False) -> BrokerPolicy:
+def load_policy(
+    path: str | Path,
+    *,
+    allow_user_owned: bool = False,
+    min_floor: str | None = None,
+) -> BrokerPolicy:
     """Open a broker policy file safely via O_NOFOLLOW walk and parse it fail-closed."""
     raw_path = os.fspath(path)
     if (
@@ -865,7 +878,7 @@ def load_policy(path: str | Path, *, allow_user_owned: bool = False) -> BrokerPo
         raise
     except OSError:
         raise Refusal("policy") from None
-    return parse_policy_bytes(raw, fmt)
+    return parse_policy_bytes(raw, fmt, min_floor=min_floor)
 
 
 def sanitize_client_name(client: str) -> str:

@@ -308,19 +308,23 @@ def ensure_dir(folder: Path) -> None:
                 os.fsync(dfd)
                 nxt = os.open(part, _DIR_FLAGS, dir_fd=dfd)
                 ninfo = os.fstat(nxt)
-                if not stat.S_ISDIR(ninfo.st_mode) or ninfo.st_uid != euid:
+                if (
+                    not stat.S_ISDIR(ninfo.st_mode)
+                    or ninfo.st_uid != euid
+                    or stat.S_IMODE(ninfo.st_mode) != 0o700
+                ):
                     os.close(nxt)
                     raise PermissionError("untrusted state folder") from None
-                if stat.S_IMODE(ninfo.st_mode) != 0o700:
-                    os.fchmod(nxt, 0o700)
             os.close(dfd)
             dfd = nxt
             if index == len(parts) - 1:
                 info = os.fstat(dfd)
-                if not stat.S_ISDIR(info.st_mode) or info.st_uid != euid:
+                if (
+                    not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != euid
+                    or (info.st_mode & 0o077)
+                ):
                     raise PermissionError("untrusted state folder")
-                if stat.S_IMODE(info.st_mode) & 0o077:
-                    os.fchmod(dfd, 0o700)
     finally:
         os.close(dfd)
     if not _trusted_dir(folder):

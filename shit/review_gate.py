@@ -1418,8 +1418,20 @@ def verify_review_receipt(
 ) -> ReceiptVerdict:
     try:
         receipt = strict_object(read_safe(receipt_path, MIB // 4, broker=broker))
+        effective_frameworks = required_frameworks
+        if effective_frameworks is None and "required_frameworks" in receipt:
+            raw_fw = receipt["required_frameworks"]
+            if (
+                not isinstance(raw_fw, list)
+                or not raw_fw
+                or any(not isinstance(item, str) for item in raw_fw)
+            ):
+                raise ValueError("invalid receipt required_frameworks")
+            # Validate canonical framework list (including mandatory CIA) and bind Stage-2 check.
+            frameworks._names(raw_fw)
+            effective_frameworks = tuple(raw_fw)
         expected_keys = _FIELDS | {"schema"}
-        if required_frameworks is not None:
+        if effective_frameworks is not None:
             expected_keys = expected_keys | {"required_frameworks"}
         if (
             type(receipt["schema"]) is not int
@@ -1427,8 +1439,8 @@ def verify_review_receipt(
             or set(receipt) != expected_keys
         ):
             raise ValueError("invalid receipt schema")
-        if required_frameworks is not None and receipt["required_frameworks"] != list(
-            required_frameworks
+        if effective_frameworks is not None and receipt["required_frameworks"] != list(
+            effective_frameworks
         ):
             raise ValueError("receipt required_frameworks mismatch")
         _check(
@@ -1452,7 +1464,7 @@ def verify_review_receipt(
             max_age_s=max_age_s,
             review_class=review_class,
             broker=broker,
-            required_frameworks=required_frameworks,
+            required_frameworks=effective_frameworks,
             approved_waivers=approved_waivers,
         )
         if receipt != expected:

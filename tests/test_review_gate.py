@@ -1953,3 +1953,136 @@ class ReviewGateTests(unittest.TestCase):
             check=True,
         )
         self.assertTrue(json.loads(probe_stage2.stdout)["ok"])
+
+    def test_issue_432_copilot_regressions_broker_binding_docs_override_and_merge_queue_compat(
+        self,
+    ):
+        import socket
+        import struct
+        import threading
+
+        # Thread 5104684074: explicit --require-framework / --extra-framework-rule disables docs-only bypass.
+        docs_repo = self.temporary_root()
+        git(docs_repo, "init", "-q", "-b", "main")
+        git(docs_repo, "commit", "-qm", "base", "--allow-empty")
+        git(docs_repo, "checkout", "-qb", "docs-only")
+        (docs_repo / "README.md").write_text("docs update\n", encoding="utf-8")
+        git(docs_repo, "add", "README.md")
+        git(docs_repo, "commit", "-qm", "docs update")
+        evidence(
+            docs_repo,
+            git(docs_repo, "rev-parse", "HEAD"),
+            git(docs_repo, "rev-parse", "HEAD^{tree}"),
+            git(docs_repo, "rev-parse", "main"),
+        )
+        prompt_req = json.loads(
+            invoke(docs_repo, "--prompt", "--require-framework", "OWASP_AGENTIC")
+        )
+        self.assertFalse(prompt_req["docs_only"])
+        self.assertIn("OWASP_AGENTIC", prompt_req["required_frameworks"])
+        invoke(
+            docs_repo, "--verify", "--require-framework", "OWASP_AGENTIC", expected=2
+        )
+
+        prompt_extra = json.loads(
+            invoke(
+                docs_repo,
+                "--prompt",
+                "--extra-framework-rule",
+                "OWASP_AGENTIC=README.md",
+            )
+        )
+        self.assertFalse(prompt_extra["docs_only"])
+        self.assertIn("OWASP_AGENTIC", prompt_extra["required_frameworks"])
+
+        # Thread 5104684155: callers omitting required_frameworks (like merge_queue_run.py)
+        # still accept and Stage-2 validate receipts carrying required_frameworks.
+        repo = make_repo(self.temporary_root())
+        self.record_and_verify(repo)
+        (rcpt_path,) = (repo / "receipts").iterdir()
+        commit = git(repo, "rev-parse", "HEAD")
+        tree = git(repo, "rev-parse", "HEAD^{tree}")
+        base_sha = git(repo, "rev-parse", "main")
+        self.assertTrue(
+            gate.verify_review_receipt(
+                rcpt_path, repo / "ledger", commit, tree, "main", base_sha
+            ).ok
+        )
+        # Tampered required_frameworks (missing CIA) fails closed when required_frameworks=None.
+        bad_rcpt = json.loads(rcpt_path.read_text(encoding="utf-8"))
+        bad_rcpt["required_frameworks"] = ["STRIDE"]
+        rcpt_path.write_text(json.dumps(bad_rcpt), encoding="utf-8")
+        self.assertFalse(
+            gate.verify_review_receipt(
+                rcpt_path, repo / "ledger", commit, tree, "main", base_sha
+            ).ok
+        )
+
+        # Thread 5104684054: review-gate broker payload binds exact tool_name and tool_input.
+        self.record_and_verify(repo)
+        sock_path = self.temporary_root() / "bind-broker.sock"
+        uid = os.geteuid()
+        received_bodies: list[bytes] = []
+        stop = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        srv.listen(2)
+        srv.settimeout(0.2)
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    hdr = conn.recv(4)
+                    if len(hdr) == 4:
+                        n = struct.unpack(">I", hdr)[0]
+                        got = b""
+                        while len(got) < n:
+                            chunk = conn.recv(n - len(got))
+                            if not chunk:
+                                break
+                            got += chunk
+                        received_bodies.append(got)
+                        conn.sendall(b'{"code":"ok","status":"approved"}\n')
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            pr_cmd = "gh pr create --base main --title 'Exact PR title'"
+            payload = json.dumps(
+                {
+                    "tool_name": "run_command",
+                    "tool_input": {"CommandLine": pr_cmd},
+                }
+            )
+            res = json.loads(
+                invoke(
+                    repo,
+                    "--hook",
+                    "--client",
+                    "antigravity",
+                    "--approval-broker-socket",
+                    sock_path,
+                    "--approval-broker-uid",
+                    str(uid),
+                    "--approval-broker-peer-uid",
+                    str(uid),
+                    payload=payload,
+                )
+            )
+            self.assertEqual(res["decision"], "allow")
+            self.assertEqual(len(received_bodies), 1)
+            broker_req = json.loads(received_bodies[0].decode("utf-8"))
+            action_obj = json.loads(broker_req["messages"][0]["content"])
+            self.assertEqual(action_obj["tool_name"], "run_command")
+            self.assertEqual(action_obj["tool_input"], {"CommandLine": pr_cmd})
+        finally:
+            stop.set()
+            thread.join(timeout=2.0)
+            srv.close()

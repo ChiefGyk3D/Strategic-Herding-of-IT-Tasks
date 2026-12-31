@@ -335,7 +335,9 @@ def _run_hook(args: argparse.Namespace) -> tuple[bool, str]:
     if policy_path is None:
         return False, "Approval broker hook requires --policy or --user-policy."
     policy = broker.load_policy(
-        policy_path, allow_user_owned=args.user_policy is not None
+        policy_path,
+        allow_user_owned=args.user_policy is not None,
+        min_floor=args.min_floor,
     )
     breaker_active = (
         args.denial_breaker_dir is not None
@@ -359,11 +361,14 @@ def _run_hook(args: argparse.Namespace) -> tuple[bool, str]:
     if not isinstance(tool, str) or not tool.strip() or not isinstance(fields, dict):
         return False, "Malformed hook payload."
 
-    command = None
-    for key in ("command", "CommandLine", "command_line"):
-        if key in fields and isinstance(fields[key], str):
-            command = fields[key]
-            break
+    command_vals = [
+        fields[key]
+        for key in ("command", "CommandLine", "command_line")
+        if key in fields
+    ]
+    if any(not isinstance(val, str) for val in command_vals) or len(command_vals) > 1:
+        return False, "Ambiguous or invalid command field in hook payload."
+    command = command_vals[0] if command_vals else None
 
     if breaker_active and db_cfg is not None:
         if command is not None:
@@ -503,6 +508,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--issue", default="")
     parser.add_argument("--task", default="dispatch-approval")
     parser.add_argument("--require-always", action="store_true")
+    parser.add_argument(
+        "--min-floor",
+        choices=("none", "key", "broker"),
+        default="broker",
+    )
     parser.add_argument("--denial-breaker-dir", type=Path, default=None)
     parser.add_argument(
         "--denial-breaker-mode", choices=denialbreaker.MODES, default=None

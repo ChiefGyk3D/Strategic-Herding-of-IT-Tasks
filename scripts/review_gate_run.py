@@ -267,27 +267,38 @@ def _resolve_required_frameworks(entries, args):
     return tuple(fw for fw in frameworks.FRAMEWORKS if fw in req)
 
 
-def _check_approval_broker(args, *, commit, tree, base, resolved_base_sha):
+def _check_approval_broker(
+    args, *, commit, tree, base, resolved_base_sha, payload=None
+):
     policy_path = args.approval_broker_policy or args.approval_broker_user_policy
     if policy_path is None and args.approval_broker_socket is None:
         return gate.ReceiptVerdict(True, "")
+    action_body = {
+        "action": "pr-create",
+        "base_ref": base,
+        "base_sha": resolved_base_sha,
+        "commit_sha": commit,
+        "tree_sha": tree,
+    }
+    if isinstance(payload, dict):
+        action_body["tool_name"] = payload.get("tool_name")
+        action_body["tool_input"] = payload.get("tool_input")
     action_payload = json.dumps(
-        {
-            "action": "pr-create",
-            "base_ref": base,
-            "base_sha": resolved_base_sha,
-            "commit_sha": commit,
-            "tree_sha": tree,
-        },
+        action_body,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
     )
+    if len(action_payload.encode("utf-8")) > broker_mod.MAX_TEXT_BYTES:
+        return gate.ReceiptVerdict(
+            False, "Approval broker denied PR creation (request-too-large)."
+        )
     client = args.client or "review-gate"
     if policy_path is not None:
         policy = broker_mod.load_policy(
             policy_path,
             allow_user_owned=args.approval_broker_user_policy is not None,
+            min_floor="broker",
         )
         decision = broker_mod.evaluate_broker_gate(
             policy,
@@ -404,7 +415,15 @@ def _run_core(args, payload=None):
     ):
         raise ValueError("HEAD changed")
     diff_entries = gate.parse_diff(diff) if diff else []
-    docs_only_allowed = not args.record and (args.base_sha is not None or not broker)
+    req_frameworks = _resolve_required_frameworks(diff_entries, args)
+    explicit_stage2_override = bool(args.require_framework) or (
+        bool(args.extra_framework_rule) and req_frameworks != ("CIA",)
+    )
+    docs_only_allowed = (
+        not args.record
+        and not explicit_stage2_override
+        and (args.base_sha is not None or not broker)
+    )
     if (
         docs_only_allowed
         and diff
@@ -423,6 +442,7 @@ def _run_core(args, payload=None):
                 tree=tree,
                 base=base,
                 resolved_base_sha=resolved_base_sha,
+                payload=payload,
             )
             if not broker_verdict.ok:
                 return broker_verdict
@@ -440,7 +460,6 @@ def _run_core(args, payload=None):
         changed_paths = list(
             dict.fromkeys(entry.path for entry in diff_entries if entry.path)
         )
-        req_fw = _resolve_required_frameworks(diff_entries, args)
         prompt_text = frameworks.format_framework_prompt(
             changed_paths,
             enabled=enabled,
@@ -451,11 +470,9 @@ def _run_core(args, payload=None):
         )
         return {
             "docs_only": False,
-            "required_frameworks": list(req_fw),
+            "required_frameworks": list(req_frameworks),
             "prompt": prompt_text,
         }
-
-    req_frameworks = _resolve_required_frameworks(diff_entries, args)
 
     key = hashlib.sha256(base.encode()).hexdigest()
     path = args.receipts_dir / f"{commit}-{tree}-{resolved_base_sha}-{key}.json"
@@ -482,6 +499,7 @@ def _run_core(args, payload=None):
             tree=tree,
             base=base,
             resolved_base_sha=resolved_base_sha,
+            payload=payload,
         )
         if not broker_verdict.ok:
             return broker_verdict

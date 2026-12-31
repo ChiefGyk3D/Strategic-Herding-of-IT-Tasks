@@ -106,7 +106,7 @@ Wire the configurable denial circuit breaker into `PreToolUse` hooks to stop rep
 
 For hard privilege separation, wire a separate-UID Unix-domain approval broker into `scripts/review_gate_run.py` (`--approval-broker-socket` or `--approval-broker-policy` / `--approval-broker-user-policy`) or run `scripts/approval_broker_run.py` directly (`--check-socket`, `--request`, or `--hook --client ... --policy ...`).
 
-- `shit/approvalbroker.py` implements pure RFC 8785 JCS integer-profile canonical JSON, bounded length-prefixed framing, policy validation (including anti-downgrade floor checks where `broker > key > none`), and fail-closed reply parsing without importing `socket` or `subprocess` (preserving H-29d and H-29f).
+- `shit/approvalbroker.py` implements pure RFC 8785 JCS integer-profile canonical JSON, bounded length-prefixed framing, policy validation (including anti-downgrade floor checks where `broker > key > none`, enforced at load time via `min_floor` and `--min-floor`, defaulting to `broker`), and fail-closed reply parsing without importing `socket` or `subprocess` (preserving H-29d and H-29f).
 - `scripts/approval_broker_run.py` handles `AF_UNIX` connections, verifies socket path ownership and permissions (`expected_uid`, default root `0`), and verifies `SO_PEERCRED` peer UID independently (`expected_peer_user`, default `shit-approval-broker`, or explicit `expected_peer_uid`) so root-owned systemd socket units served by an unprivileged daemon validate cleanly.
 - Pass `denial_breaker_dir`, `denial_breaker_mode`, `approval_broker_socket`, or `approval_broker_policy` to `render_hook_config` to emit PreToolUse hook chains with these controls wired.
 
