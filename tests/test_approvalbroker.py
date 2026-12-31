@@ -427,6 +427,7 @@ class ApprovalBrokerProtocolTests(unittest.TestCase):
                     "timeout_seconds": 3.0,
                     "ttl_seconds": 60,
                     "gated_routes": ["pr-create"],
+                    "gated_models": ["frontier-x"],
                     "gated_actions": ["deploy"],
                 }
             ),
@@ -496,7 +497,8 @@ class ApprovalBrokerProtocolTests(unittest.TestCase):
         self.assertEqual(res_over["decision"], "deny")
         self.assertIn("request-too-large", res_over["reason"])
 
-        # Finding 2b: 5000-byte command (> 4096, <= MAX_TEXT_BYTES) is delivered in full to broker.
+        # Finding 2b & Round 2 Finding 2: full canonical invocation (5000-byte command + sibling params)
+        # is delivered intact to the broker without truncation or dropping sibling parameters.
         full_cmd = "echo " + ("a" * 5000)
         with _MockUnixBroker(
             sock_path, lambda _body: b'{"code":"ok","status":"approved"}\n'
@@ -505,14 +507,49 @@ class ApprovalBrokerProtocolTests(unittest.TestCase):
                 json.dumps(
                     {
                         "tool_name": "deploy",
-                        "tool_input": {"command": full_cmd},
+                        "tool_input": {
+                            "command": full_cmd,
+                            "target": "production",
+                            "cwd": "/srv/prod",
+                        },
                     }
                 )
             )
             self.assertEqual(res_full["decision"], "allow")
             self.assertEqual(len(srv.received), 1)
             sent_req = broker.parse_request(srv.received[0])
-            self.assertEqual(sent_req["messages"][0]["content"], full_cmd)
+            sent_payload = json.loads(sent_req["messages"][0]["content"])
+            self.assertEqual(
+                sent_payload,
+                {
+                    "tool_name": "deploy",
+                    "tool_input": {
+                        "command": full_cmd,
+                        "target": "production",
+                        "cwd": "/srv/prod",
+                    },
+                },
+            )
+
+            # Round 2 Finding 1: ungated CLI --route/--model never masks gated tool_input route/model.
+            res_gated_field = invoke_raw(
+                json.dumps(
+                    {
+                        "tool_name": "run_command",
+                        "tool_input": {
+                            "route": "pr-create",
+                            "model": "frontier-x",
+                            "command": "echo deploy",
+                        },
+                    }
+                ),
+                extra=("--route", "safe", "--model", "safe-model"),
+            )
+            self.assertEqual(res_gated_field["decision"], "allow")
+            self.assertEqual(len(srv.received), 2)
+            gated_req = broker.parse_request(srv.received[1])
+            self.assertEqual(gated_req["route"], "pr-create")
+            self.assertEqual(gated_req["model"], "frontier-x")
 
         # Finding 6: deeply nested JSON never crashes with uncaught RecursionError.
         for depth in (30, 1500):

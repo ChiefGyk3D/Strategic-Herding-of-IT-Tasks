@@ -403,24 +403,31 @@ def _run_hook(args: argparse.Namespace) -> tuple[bool, str]:
             policy.requires_broker(action=field_action),
         )
     )
-    effective_route = cli_route or field_route or "hook-action"
-    effective_model = cli_model or field_model or "hook-tool"
+    effective_route = (
+        cli_route
+        if policy.requires_broker(route=cli_route)
+        else field_route
+        if policy.requires_broker(route=field_route)
+        else (cli_route or field_route or "hook-action")
+    )
+    effective_model = (
+        cli_model
+        if policy.requires_broker(model=cli_model)
+        else field_model
+        if policy.requires_broker(model=field_model)
+        else (cli_model or field_model or "hook-tool")
+    )
     effective_action = (
         tool_action
         if policy.requires_broker(action=tool_action)
         else (field_action or tool_action)
     )
 
-    if command is not None:
-        prompt = command
-    elif isinstance(fields.get("prompt"), str):
-        prompt = fields["prompt"]
-    else:
-        prompt = json.dumps(
-            {"tool_name": tool, "tool_input": fields},
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+    prompt = json.dumps(
+        {"tool_name": tool, "tool_input": fields},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
     if len(prompt.encode("utf-8")) > broker.MAX_TEXT_BYTES:
         return False, "Approval broker refused (request-too-large)."
 
