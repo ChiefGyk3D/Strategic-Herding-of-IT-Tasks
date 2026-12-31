@@ -24,6 +24,7 @@ from .highwater import _locked_parent
 from .lease_signer import LeaseSigner
 
 MAX_LIST_LIMIT = 100
+MAX_SCAN_ENTRIES = 4096
 ALLOWED_LEASE_SCOPES = frozenset({"api-overflow", "branch-push"})
 FORBIDDEN_LEASE_SCOPES = frozenset(
     {"merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*"}
@@ -83,6 +84,19 @@ def _digest(row):
 
 def _public(row):
     return {k: v for k, v in row.items() if k not in {"signature", "note"}}
+
+
+def _scan_ids(root, *, reserve_grant=False):
+    """Count every root entry under the store lock, including audit and debris."""
+    ids = set()
+    capacity = MAX_SCAN_ENTRIES - int(reserve_grant)
+    with os.scandir(root) as entries:
+        for count, entry in enumerate(entries, 1):
+            if count > capacity:
+                raise ValueError("lease store scan limit exceeded")
+            if _ID.fullmatch(entry.name):
+                ids.add(entry.name)
+    return ids
 
 
 def _write(directory, raw):
@@ -251,17 +265,23 @@ class LeaseStore:
         ):
             raise ValueError("invalid lease signature")
 
-    def _latest(self, lease_id=None):
+    def _latest(self, lease_ids):
         # Only use the accumulated state after the entire chain and tip verify.
         # Detecting whole-store rollback requires an independently retained anchor.
+        if len(lease_ids) > MAX_SCAN_ENTRIES:
+            raise ValueError("lease store scan limit exceeded")
         latest = {}
 
         def collect(event):
             if event["event"] in {"lease.grant", "lease.consume", "lease.revoke"}:
                 detail = event["detail"]
                 key = detail.get("lease_id")
-                if type(key) is str and (lease_id is None or key == lease_id):
-                    latest[key] = detail.get("state_hash")
+                if type(key) is str and key in lease_ids:
+                    digest = detail.get("state_hash")
+                    # A malformed checkpoint must supersede any older valid one.
+                    latest[key] = (
+                        digest if type(digest) is str and len(digest) == 64 else None
+                    )
 
         audit_chain.verify(self.ledger, visit=collect)
         return latest
@@ -298,7 +318,7 @@ class LeaseStore:
             self._verify(row)
             self._validate(row)
             if snapshot is None:
-                snapshot = self._latest(lease_id)
+                snapshot = self._latest({lease_id})
             if snapshot.get(lease_id) != hashlib.sha256(raw).hexdigest():
                 raise ValueError("lease state disagrees with audit chain")
             yield directory, row
@@ -359,6 +379,7 @@ class LeaseStore:
             with _locked_parent(
                 self.path / "lease.json", create=False, timeout=10
             ) as root:
+                _scan_ids(root, reserve_grant=True)
                 os.mkdir(lease_id, 0o700, dir_fd=root)
                 os.fsync(root)
                 with _locked_parent(
@@ -374,12 +395,14 @@ class LeaseStore:
                 if limit is None
                 else min(_number(limit, 1), MAX_LIST_LIMIT)
             )
-            snapshot = self._latest()
+            with _locked_parent(
+                self.path / "lease.json", create=False, timeout=10
+            ) as root:
+                lease_ids = _scan_ids(root)
+            snapshot = self._latest(lease_ids)
             result = []
             remaining = MAX_FRAME_BYTES - len(_bytes({"result": []}))
-            for name in sorted(os.listdir(self.path)):
-                if not _ID.fullmatch(name):
-                    continue
+            for name in sorted(lease_ids):
                 try:
                     with self._locked(name, snapshot=snapshot) as (_, row):
                         if caller_uid not in (row["issuer_uid"], row["target_uid"]):

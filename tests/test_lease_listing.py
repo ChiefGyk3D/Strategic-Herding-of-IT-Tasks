@@ -1,7 +1,10 @@
 """Bounded lease listing over one verified ledger snapshot."""
 
+import os
 import tempfile
+import tracemalloc
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -45,6 +48,136 @@ class LeaseListingTests(unittest.TestCase):
                 self.assertEqual(verify.call_count, page)
                 self.assertEqual(locked.call_count, min(offset + 7, len(rows)))
                 locked.reset_mock()
+
+    def test_scan_counts_every_entry_and_stops_at_first_excess(self):
+        row = self.grant()
+        (self.store.path / ".ignored").touch()
+        root = self.store.path.stat()
+        scandir = os.scandir
+        seen = []
+
+        def count_entries(entries):
+            for entry in entries:
+                seen.append(entry.name)
+                yield entry
+
+        @contextmanager
+        def tracked(directory):
+            with scandir(directory) as entries:
+                if os.path.samestat(root, os.fstat(directory)):
+                    yield count_entries(entries)
+                else:
+                    yield entries
+
+        with patch.object(leases, "MAX_SCAN_ENTRIES", 3):
+            self.assertEqual(self.store.list_leases(caller_uid=CLIENT), [row])
+            for i in range(4):
+                (self.store.path / f"unrelated-{i}").mkdir()
+            with (
+                patch.object(os, "scandir", tracked),
+                patch.object(self.store, "_locked", side_effect=AssertionError),
+                self.assertRaisesRegex(ValueError, "scan limit"),
+            ):
+                self.store.list_leases(caller_uid=CLIENT, limit=1)
+            self.assertEqual(len(seen), 4)
+
+    def test_grant_cannot_make_store_unlistable(self):
+        with patch.object(leases, "MAX_SCAN_ENTRIES", 3):
+            first = self.grant()
+            (self.store.path / "unrelated").touch()
+            with self.assertRaisesRegex(ValueError, "scan limit"):
+                self.grant()
+            self.assertEqual(self.store.list_leases(caller_uid=CLIENT), [first])
+            events = audit_chain.export_since(self.store.ledger)
+            self.assertEqual(
+                [e["event"] for e in events], ["lease.grant", "lease.refuse"]
+            )
+
+    def test_replay_retains_only_scanned_ids_across_long_history(self):
+        with patch.object(leases.time, "time", return_value=1000):
+            expired = self.grant()
+        revoked = self.grant()
+        for i in range(64):
+            audit_chain.append(
+                self.store.ledger,
+                "lease.grant",
+                str(OWNER),
+                {"lease_id": f"{i:032x}", "state_hash": "a" * 64},
+            )
+        revoked = self.store.revoke(caller_uid=OWNER, lease_id=revoked["lease_id"])
+        active = self.grant()
+        for row in (expired, revoked):
+            with self.assertRaisesRegex(ValueError, "inactive"):
+                self.store.authorize_lease(
+                    caller_uid=CLIENT,
+                    lease_id=row["lease_id"],
+                    scope="branch-push",
+                    issue=ISSUE,
+                    cost_microusd=0,
+                )
+        rows = sorted([expired, revoked, active], key=lambda row: row["lease_id"])
+        with (
+            patch.object(leases, "MAX_SCAN_ENTRIES", 4),
+            patch.object(self.store, "_locked", wraps=self.store._locked) as locked,
+        ):
+            self.assertEqual(self.store.list_leases(caller_uid=CLIENT), rows)
+            self.assertEqual(
+                set(locked.call_args.kwargs["snapshot"]),
+                {row["lease_id"] for row in rows},
+            )
+
+    def test_replay_filters_during_collection(self):
+        retained = []
+
+        def stream(ledger, *, visit):
+            before = tracemalloc.get_traced_memory()[0]
+            for i in range(8192):
+                visit(
+                    {
+                        "event": "lease.grant",
+                        "detail": {"lease_id": f"{i:032x}", "state_hash": "a" * 64},
+                    }
+                )
+            # Sample before the collector has a chance to discard unrelated IDs.
+            retained.append(tracemalloc.get_traced_memory()[0] - before)
+
+        target = f"{8191:032x}"
+        with patch.object(audit_chain, "verify", stream):
+            tracing = tracemalloc.is_tracing()
+            if not tracing:
+                tracemalloc.start()
+            try:
+                latest = self.store._latest({target})
+            finally:
+                if not tracing:
+                    tracemalloc.stop()
+        self.assertEqual(latest, {target: "a" * 64})
+        # Even the raw ID characters alone would occupy 256 KiB if retained.
+        self.assertLess(retained[0], 128 * 1024)
+
+    def test_replay_rejects_oversized_id_set(self):
+        self.grant()
+        with (
+            patch.object(leases, "MAX_SCAN_ENTRIES", 2),
+            self.assertRaisesRegex(ValueError, "scan limit"),
+        ):
+            self.store._latest({f"{i:032x}" for i in range(3)})
+
+    def test_malformed_latest_hash_invalidates_previous_checkpoint(self):
+        lease_id = self.grant()["lease_id"]
+        for digest in ("a" * 4096, ["a"] * 64):
+            with self.subTest(kind=type(digest)):
+                audit_chain.append(
+                    self.store.ledger,
+                    "lease.consume",
+                    str(CLIENT),
+                    {"lease_id": lease_id, "state_hash": digest},
+                )
+                self.assertEqual(self.store._latest({lease_id}), {lease_id: None})
+                self.assertEqual(
+                    self.store.list_leases(caller_uid=CLIENT),
+                    [{"lease_id": lease_id, "status": "unverified"}],
+                )
 
     def test_offset_counts_visible_rows_including_unverified(self):
         with patch.object(leases, "secrets") as tokens:

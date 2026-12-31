@@ -1,6 +1,7 @@
 """Local append-only JSON lines with a sibling SHA-256 checkpoint and optional external anchor verification."""
 
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -14,6 +15,7 @@ from typing import NamedTuple
 from .highwater import _locked_parent
 
 _LIMIT = 16 * 1024
+_SEGMENT_BATCH = 256
 MAX_LEDGER_BYTES = 64 * 1024 * 1024
 MAX_EXPORT_BYTES = 2 * 1024 * 1024
 _MAX_DEPTH = 32
@@ -172,6 +174,24 @@ def _seal_name(name, seq, digest):
     return f"{name}.sealed.{seq:020d}.{digest}"
 
 
+def _sealed_names(directory, name):
+    """Rescan the locked directory per batch to bound memory across rotations."""
+    prefix = name + ".sealed."
+    after = ""
+    while True:
+        with os.scandir(directory) as entries:
+            names = (
+                entry.name
+                for entry in entries
+                if entry.name.startswith(prefix) and entry.name > after
+            )
+            batch = heapq.nsmallest(_SEGMENT_BATCH, names)
+        yield from batch
+        if len(batch) < _SEGMENT_BATCH:
+            return
+        after = batch[-1]
+
+
 def _scan(
     directory,
     name,
@@ -233,8 +253,7 @@ def _scan(
 
     # Every segment continues the global sequence and hash chain. The name
     # records the exact verified tip at which the broker sealed that segment.
-    prefix = name + ".sealed."
-    for sealed in sorted(n for n in os.listdir(directory) if n.startswith(prefix)):
+    for sealed in _sealed_names(directory, name):
         with os.fdopen(_open(directory, sealed, os.O_RDONLY), "rb") as archive:
             size, _ = scan_segment(archive)
         if not size or sealed != _seal_name(name, seq, previous):
