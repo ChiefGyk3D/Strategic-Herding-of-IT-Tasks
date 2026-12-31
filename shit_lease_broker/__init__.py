@@ -8,12 +8,15 @@ import struct
 import threading
 import time
 import tomllib
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from shit import approvalbroker as wire
 
 _MAX_CONNECTIONS = 16
+_MAX_PER_PID = 4
+_MAX_PER_UID = 8
+_MAX_UNKNOWN = 4
 _CLIENT = {"broker_uid", "socket_path"}
 _SERVER = {
     "operator_uid",
@@ -112,13 +115,25 @@ def read_config(path, *, server):
     return cfg
 
 
-def _peer_uid(conn):
+def _peer_credentials(conn):
     if not hasattr(socket, "SO_PEERCRED"):
         raise PermissionError
-    return struct.unpack(
-        "iII",
-        conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")),
-    )[1]
+    try:
+        pid, uid, _ = struct.unpack(
+            "iII",
+            conn.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII")
+            ),
+        )
+    except struct.error as exc:
+        raise PermissionError from exc
+    if pid <= 0 or uid == 2**32 - 1:
+        raise PermissionError
+    return pid, uid
+
+
+def _peer_uid(conn):
+    return _peer_credentials(conn)[1]
 
 
 def _send(conn, value):
@@ -259,13 +274,13 @@ class _RefusalLimiter:
         return "marker" if count == self.BURST else "record"
 
 
-def _handle(conn, store, cfg):
+def _handle(conn, store, cfg, uid=None):
     if store.refusal_limiter is None:
         store.refusal_limiter = _RefusalLimiter(cfg)
-    uid = None
     try:
         try:
-            uid = _peer_uid(conn)
+            if uid is None:
+                uid = _peer_uid(conn)
             action, fields = _request(conn, cfg, uid)
         except (ValueError, OSError):
             store.refuse(caller_uid=uid)
@@ -285,28 +300,49 @@ def _handle(conn, store, cfg):
             pass
 
 
-def _connection(conn, store, cfg):
+def _connection(conn, store, cfg, uid):
     with conn:
-        _handle(conn, store, cfg)
+        _handle(conn, store, cfg, uid)
+
+
+def _has_capacity(peers, cfg, pid, uid):
+    # Unknown peers share four workers for audited refusals. Even with one
+    # configured UID at its limit, four workers remain for the other role.
+    known = (cfg["operator_uid"], cfg["caller_uid"])
+    return (
+        len(peers) < _MAX_CONNECTIONS
+        and sum(p == pid for p, _ in peers) < _MAX_PER_PID
+        and sum(u == uid for _, u in peers) < _MAX_PER_UID
+        and (uid in known or sum(u not in known for _, u in peers) < _MAX_UNKNOWN)
+    )
 
 
 def _serve_connections(listener, store, cfg):
     store.refusal_limiter = _RefusalLimiter(cfg)
     with ThreadPoolExecutor(max_workers=_MAX_CONNECTIONS) as pool:
-        pending = set()
+        # Only the accept loop owns this bounded map. Reap without waiting
+        # so a full pool never stops admission of the next eligible peer.
+        pending = {}
         while True:
-            # Bound accepted sockets as well as running threads.
-            if len(pending) == _MAX_CONNECTIONS:
-                done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for task in done:
-                    task.result()
             conn, _ = listener.accept()
             try:
-                task = pool.submit(_connection, conn, store, cfg)
+                try:
+                    pid, uid = _peer_credentials(conn)
+                except OSError:
+                    conn.close()
+                    continue
+                for task in tuple(pending):
+                    if task.done():
+                        del pending[task]
+                        task.result()
+                if not _has_capacity(pending.values(), cfg, pid, uid):
+                    conn.close()
+                    continue
+                task = pool.submit(_connection, conn, store, cfg, uid)
             except Exception:
                 conn.close()
                 raise
-            pending.add(task)
+            pending[task] = (pid, uid)
 
 
 def serve(cfg):
