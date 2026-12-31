@@ -69,7 +69,7 @@ Settings for every command live in [config.md](config.md).
 
 ## Lease
 
-See [task-scoped leases](approval.md#task-scoped-leases) for examples and [broker configuration](config.md#lease-broker) for account separation. Use `shit lease list --json` for a JSON array. Each reply must fit in one 256 KiB frame. For large lists, request a page with `shit lease list --json --offset 0 --limit 5` and advance the offset by the number of rows returned. Each page is a fresh snapshot.
+See [task-scoped leases](approval.md#task-scoped-leases) for examples and [broker configuration](config.md#lease-broker) for account separation. Use `shit lease list --json` for a JSON array. Each page returns at most 100 rows and fits in one 256 KiB frame. Use `shit lease list --json --offset 0 --limit 5` for a smaller page. Advance the offset by the number of rows returned until you receive an empty array, even if a page is shorter than requested. Each page is a fresh snapshot.
 
 ```text
 shit lease serve --config /absolute/path/shit.toml

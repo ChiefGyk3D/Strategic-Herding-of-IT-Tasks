@@ -13,7 +13,7 @@ from unittest import mock
 import _bootstrap  # noqa: F401
 
 import shit_lease_broker as broker
-from shit import cli_lease
+from shit import audit_chain, cli_lease
 from shit.approval_leases import LeaseStore
 
 OPERATOR = 41
@@ -154,9 +154,11 @@ class BrokerTests(unittest.TestCase):
             self.assertEqual(self.invoke(OPERATOR, ["list"]), [revoked])
 
     def test_page_and_malformed_result(self):
-        self.store.list_leases.return_value *= 5
         self.assertEqual(
             len(self.invoke(CALLER, ["list", "--offset", "4", "--limit", "2"])), 1
+        )
+        self.store.list_leases.assert_called_once_with(
+            caller_uid=CALLER, offset=4, limit=2
         )
         self.store.authorize_lease.return_value = {"lease_id": LEASE}
         self.invoke(
@@ -173,6 +175,54 @@ class BrokerTests(unittest.TestCase):
             ],
             expected=12,
         )
+
+    def test_refusal_burst_still_allows_valid_authorization(self):
+        from test_approval_leases import TestSignerStub, trusted_ancestors
+
+        self.enterContext(trusted_ancestors())
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.store = LeaseStore(
+            root / "leases", TestSignerStub(), allowed_scopes=["review"]
+        )
+        lease_id = self.invoke(OPERATOR, GRANT)["lease_id"]
+        charge = [
+            "authorize",
+            lease_id,
+            "--scope",
+            "review",
+            "--issue",
+            "org/repo#10",
+            "--cost-microusd",
+            "1",
+        ]
+        for _ in range(12):
+            conn = endpoint(CALLER)
+            conn.recv.side_effect = io.BytesIO(b"\x00\x00\x00\x02{}").read
+            broker._handle(conn, self.store, POLICY)
+            self.assertEqual(conn.sendall.call_args.args[0][4:], b'{"refused":true}')
+            self.invoke(CALLER, [*charge[:-1], "2000000"], expected=12)
+        self.invoke(99, ["list"], expected=12)
+        self.assertEqual(self.invoke(CALLER, charge)["calls_used"], 1)
+        events = audit_chain.export_since(self.store.ledger)
+        refusals = [event for event in events if event["event"] == "lease.refuse"]
+        self.assertEqual(
+            [event["detail"]["operation"] for event in refusals],
+            ["dispatch", "consume"] * 4 + ["rate_limit", "dispatch"],
+        )
+        self.assertEqual(refusals[-1]["actor"], "99")
+        self.assertEqual(events[-1]["event"], "lease.consume")
+
+    def test_refusal_window_bounds_peer_state_and_resets(self):
+        with mock.patch.object(broker.time, "monotonic", return_value=0) as clock:
+            limiter = broker._RefusalLimiter(POLICY)
+            decisions = [limiter(uid) for uid in range(100, 300)]
+            self.assertEqual(decisions.count("record"), 64 + 8)
+            self.assertEqual(decisions.count("marker"), 1)
+            self.assertEqual(limiter(None), "suppress")
+            self.assertEqual(limiter(CALLER), "record")
+            self.assertEqual(limiter(OPERATOR), "record")
+            clock.return_value = 60
+            self.assertEqual(limiter(None), "record")
 
     def test_bad_money_and_untrusted_peers_never_reach_store(self):
         for amount in ("1.0000001", "1e-5", "NaN", "-0.5"):
@@ -309,7 +359,9 @@ helper = "/example"
             self.assertEqual(
                 broker._receive(client, 2), {"result": [{"lease_id": LEASE}]}
             )
-            self.store.list_leases.assert_called_once_with(caller_uid=uid)
+            self.store.list_leases.assert_called_once_with(
+                caller_uid=uid, offset=0, limit=None
+            )
 
     @unittest.skipUnless(hasattr(socket, "SO_PEERCRED"), "requires SO_PEERCRED")
     def test_filesystem_socket(self):

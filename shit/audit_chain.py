@@ -168,7 +168,21 @@ def _open(directory, name, flags):
         raise
 
 
-def _scan(stream, after_seq, limit, anchor_seq, anchor_hash):
+def _seal_name(name, seq, digest):
+    return f"{name}.sealed.{seq:020d}.{digest}"
+
+
+def _scan(
+    directory,
+    name,
+    stream,
+    after_seq,
+    limit,
+    anchor_seq,
+    anchor_hash,
+    visit,
+    counted_event,
+):
     if (anchor_seq is not None or anchor_hash is not None) and (
         type(anchor_seq) is not int
         or anchor_seq < 1
@@ -178,40 +192,59 @@ def _scan(stream, after_seq, limit, anchor_seq, anchor_hash):
         raise AuditChainError("invalid audit anchor")
     seq, previous = 0, _ZERO
     records = []
-    scanned = exported = 0
-    while line := stream.readline(min(_LIMIT, MAX_LEDGER_BYTES - scanned) + 1):
-        scanned += len(line)
-        if scanned > MAX_LEDGER_BYTES:
-            raise AuditChainError("audit ledger byte limit exceeded")
-        if len(line) > _LIMIT or not line.endswith(b"\n"):
-            raise AuditChainError("oversized or truncated audit line")
-        row = json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
-        seq += 1
-        if (
-            type(row) is not dict
-            or row.keys() != _KEYS
-            or type(row["seq"]) is not int
-            or row["seq"] != seq
-            or type(row["ts"]) is not int
-            or row["prev_hash"] != previous
-            or line != _encode(row) + b"\n"
-            or row["entry_hash"] != _digest(row)
-        ):
-            raise AuditChainError("invalid audit chain")
-        _validate_fields(row)
-        previous = row["entry_hash"]
-        if seq == anchor_seq and previous != anchor_hash:
-            raise AuditChainError("audit anchor mismatch")
-        if after_seq is not None and seq > after_seq and len(records) < limit:
-            exported += len(line)
-            if exported > MAX_EXPORT_BYTES:
-                raise AuditChainError("audit export byte limit exceeded")
-            records.append(row)
+    exported = 0
+
+    def scan_segment(stream):
+        nonlocal seq, previous, exported
+        scanned = counted = 0
+        while line := stream.readline(min(_LIMIT, MAX_LEDGER_BYTES - scanned) + 1):
+            scanned += len(line)
+            if scanned > MAX_LEDGER_BYTES:
+                raise AuditChainError("audit ledger byte limit exceeded")
+            if len(line) > _LIMIT or not line.endswith(b"\n"):
+                raise AuditChainError("oversized or truncated audit line")
+            row = json.loads(line.decode("utf-8"), object_pairs_hook=_unique)
+            seq += 1
+            if (
+                type(row) is not dict
+                or row.keys() != _KEYS
+                or type(row["seq"]) is not int
+                or row["seq"] != seq
+                or type(row["ts"]) is not int
+                or row["prev_hash"] != previous
+                or line != _encode(row) + b"\n"
+                or row["entry_hash"] != _digest(row)
+            ):
+                raise AuditChainError("invalid audit chain")
+            _validate_fields(row)
+            previous = row["entry_hash"]
+            if seq == anchor_seq and previous != anchor_hash:
+                raise AuditChainError("audit anchor mismatch")
+            if after_seq is not None and seq > after_seq and len(records) < limit:
+                exported += len(line)
+                if exported > MAX_EXPORT_BYTES:
+                    raise AuditChainError("audit export byte limit exceeded")
+                records.append(row)
+            if row["event"] == counted_event:
+                counted += len(line)
+            if visit is not None:
+                visit(row)
+        return scanned, counted
+
+    # Every segment continues the global sequence and hash chain. The name
+    # records the exact verified tip at which the broker sealed that segment.
+    prefix = name + ".sealed."
+    for sealed in sorted(n for n in os.listdir(directory) if n.startswith(prefix)):
+        with os.fdopen(_open(directory, sealed, os.O_RDONLY), "rb") as archive:
+            size, _ = scan_segment(archive)
+        if not size or sealed != _seal_name(name, seq, previous):
+            raise AuditChainError("invalid sealed audit segment")
+    scanned, counted = scan_segment(stream)
     if anchor_seq is not None and anchor_seq > seq:
         raise AuditChainError("audit anchor ahead of ledger tip")
     if after_seq is not None and after_seq > seq:
         raise AuditChainError("export cursor ahead of ledger tip")
-    return {"seq": seq, "entry_hash": previous}, records, scanned
+    return {"seq": seq, "entry_hash": previous}, records, scanned, counted
 
 
 class _Ledger(NamedTuple):
@@ -221,6 +254,7 @@ class _Ledger(NamedTuple):
     tip: dict
     records: list
     scanned: int
+    counted: int
 
 
 @contextmanager
@@ -232,6 +266,8 @@ def _verified(
     limit=0,
     anchor_seq=None,
     anchor_hash=None,
+    visit=None,
+    counted_event=None,
 ):
     """Hold the parent lock through verification, append and tip publication."""
     with _errors():
@@ -243,13 +279,21 @@ def _verified(
                 directory, name, os.O_RDWR | os.O_APPEND if writing else os.O_RDONLY
             )
             with os.fdopen(fd, "rb") as stream:
-                tip, records, scanned = _scan(
-                    stream, after_seq, limit, anchor_seq, anchor_hash
+                tip, records, scanned, counted = _scan(
+                    directory,
+                    name,
+                    stream,
+                    after_seq,
+                    limit,
+                    anchor_seq,
+                    anchor_hash,
+                    visit,
+                    counted_event,
                 )
                 with os.fdopen(_open(directory, anchor, os.O_RDONLY), "rb") as check:
                     if check.read(_LIMIT + 1) != _encode(tip) + b"\n":
                         raise AuditChainError("audit checkpoint mismatch")
-                yield _Ledger(directory, name, fd, tip, records, scanned)
+                yield _Ledger(directory, name, fd, tip, records, scanned, counted)
 
 
 def _sync_write(fd, data):
@@ -318,8 +362,40 @@ def init_ledger(ledger_path):
             return tip
 
 
-def append(ledger_path, event, actor, detail=None):
-    """Append one record and advance the required sibling checkpoint."""
+def _rotate(ledger, line):
+    # Prepare and sync the new active segment before switching names. Link
+    # exclusively so even an unexpected existing archive cannot be replaced.
+    directory = ledger.directory
+    sealed = _seal_name(ledger.name, ledger.tip["seq"], ledger.tip["entry_hash"])
+    temp = ".audit-" + secrets.token_hex(16)
+    fd = os.open(temp, _CREATE | os.O_WRONLY, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            os.fchmod(out.fileno(), 0o600)
+            _sync_write(out.fileno(), line)
+        os.link(
+            ledger.name,
+            sealed,
+            src_dir_fd=directory,
+            dst_dir_fd=directory,
+            follow_symlinks=False,
+        )
+        try:
+            os.fsync(directory)
+            os.rename(temp, ledger.name, src_dir_fd=directory, dst_dir_fd=directory)
+        except BaseException:
+            os.unlink(sealed, dir_fd=directory)
+            raise
+    except BaseException:
+        os.unlink(temp, dir_fd=directory)
+        raise
+    os.fsync(directory)
+
+
+def append(
+    ledger_path, event, actor, detail=None, *, rotate=False, event_byte_cap=None
+):
+    """Append and checkpoint. Capped events return None before forcing rotation."""
     with _errors():
         row = {
             "event": event,
@@ -327,7 +403,11 @@ def append(ledger_path, event, actor, detail=None):
             "detail": _snapshot({} if detail is None else detail),
         }
         _validate_fields(row)
-    with _verified(ledger_path, writing=True) as ledger:
+    with _verified(
+        ledger_path,
+        writing=True,
+        counted_event=event if event_byte_cap is not None else None,
+    ) as ledger:
         row.update(
             seq=ledger.tip["seq"] + 1,
             ts=int(time.time()),
@@ -337,9 +417,17 @@ def append(ledger_path, event, actor, detail=None):
         line = _encode(row) + b"\n"
         if len(line) > _LIMIT:
             raise AuditChainError("oversized audit line")
-        if ledger.scanned + len(line) > MAX_LEDGER_BYTES:
+        size = ledger.scanned + len(line)
+        if event_byte_cap is not None and (
+            ledger.counted + len(line) > event_byte_cap or size >= MAX_LEDGER_BYTES
+        ):
+            return None
+        if len(line) > MAX_LEDGER_BYTES or (not rotate and size > MAX_LEDGER_BYTES):
             raise AuditChainError("audit ledger byte limit exceeded")
-        _sync_write(ledger.fd, line)
+        if rotate and ledger.scanned and size >= MAX_LEDGER_BYTES:
+            _rotate(ledger, line)
+        else:
+            _sync_write(ledger.fd, line)
         _publish(
             ledger.directory,
             ledger.name,
@@ -348,10 +436,10 @@ def append(ledger_path, event, actor, detail=None):
         return row
 
 
-def verify(ledger_path, *, anchor_seq=None, anchor_hash=None):
-    """Return the verified sequence and entry hash."""
+def verify(ledger_path, *, anchor_seq=None, anchor_hash=None, visit=None):
+    """Return the verified tip. Discard all visitor results if verification fails."""
     with _verified(
-        ledger_path, anchor_seq=anchor_seq, anchor_hash=anchor_hash
+        ledger_path, anchor_seq=anchor_seq, anchor_hash=anchor_hash, visit=visit
     ) as ledger:
         return ledger.tip
 

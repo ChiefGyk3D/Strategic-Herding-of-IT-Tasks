@@ -14,6 +14,7 @@ from pathlib import Path
 from . import audit_chain
 from .approval_ux import KeyUxError, _open_directory
 from .approvalbroker import (
+    MAX_FRAME_BYTES,
     MAX_INTEGER,
     MAX_REQUEST_BYTES,
     _parse_canonical_value,
@@ -22,6 +23,7 @@ from .approvalbroker import (
 from .highwater import _locked_parent
 from .lease_signer import LeaseSigner
 
+MAX_LIST_LIMIT = 100
 ALLOWED_LEASE_SCOPES = frozenset({"api-overflow", "branch-push"})
 FORBIDDEN_LEASE_SCOPES = frozenset(
     {"merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*"}
@@ -130,6 +132,7 @@ class LeaseStore:
             warnings.warn(
                 "TEST ONLY: same-UID lease access enabled", RuntimeWarning, stacklevel=2
             )
+        self.refusal_limiter = None
         self.ledger = self.path / "audit" / "events.jsonl"
 
     def _peer(self, uid):
@@ -160,24 +163,39 @@ class LeaseStore:
                 detail = {"operation": operation}
                 if type(lease_id) is str and _ID.fullmatch(lease_id):
                     detail["lease_id"] = lease_id
-                actor = (
-                    str(caller_uid)
-                    if type(caller_uid) is int and 0 <= caller_uid < 2**32
-                    else "unknown"
-                )
-                audit_chain.append(self.ledger, "lease.refuse", actor, detail)
+                self._refusal(caller_uid, detail)
                 raise
         except (KeyUxError, audit_chain.AuditChainError):
             raise ValueError(
                 "unsafe or unavailable lease store or audit chain"
             ) from None
 
+    def _refusal(self, caller_uid, detail):
+        if self.refusal_limiter is not None:
+            action = self.refusal_limiter(caller_uid)
+            if action == "suppress":
+                return
+            if action == "marker":
+                detail = {"operation": "rate_limit"}
+        actor = (
+            str(caller_uid)
+            if type(caller_uid) is int and 0 <= caller_uid < 2**32
+            else "unknown"
+        )
+        # Refusals may use at most one quarter of an active segment. Only
+        # state changes can rotate, even across restarts and multiple brokers.
+        audit_chain.append(
+            self.ledger,
+            "lease.refuse",
+            actor,
+            detail,
+            event_byte_cap=audit_chain.MAX_LEDGER_BYTES // 4,
+        )
+
     def refuse(self, *, caller_uid):
         """Record a broker refusal before lease dispatch, omitting request data."""
         with self._operation(caller_uid, "dispatch"):
-            audit_chain.append(
-                self.ledger, "lease.refuse", str(caller_uid), {"operation": "dispatch"}
-            )
+            self._refusal(caller_uid, {"operation": "dispatch"})
 
     def _scope(self, scope):
         if (
@@ -233,27 +251,23 @@ class LeaseStore:
         ):
             raise ValueError("invalid lease signature")
 
-    def _latest(self, lease_id):
-        # A prior valid state file cannot be replayed against the current ledger.
+    def _latest(self, lease_id=None):
+        # Only use the accumulated state after the entire chain and tip verify.
         # Detecting whole-store rollback requires an independently retained anchor.
-        cursor = 0
-        latest = None
-        tip = audit_chain.verify(self.ledger)["seq"]
-        while cursor < tip:
-            page = audit_chain.export_since(self.ledger, cursor, limit=1000)
-            if not page:
-                raise ValueError("lease audit rollback")
-            for event in page:
-                if (
-                    event["event"] in {"lease.grant", "lease.consume", "lease.revoke"}
-                    and event["detail"].get("lease_id") == lease_id
-                ):
-                    latest = event["detail"].get("state_hash")
-            cursor = page[-1]["seq"]
+        latest = {}
+
+        def collect(event):
+            if event["event"] in {"lease.grant", "lease.consume", "lease.revoke"}:
+                detail = event["detail"]
+                key = detail.get("lease_id")
+                if type(key) is str and (lease_id is None or key == lease_id):
+                    latest[key] = detail.get("state_hash")
+
+        audit_chain.verify(self.ledger, visit=collect)
         return latest
 
     @contextmanager
-    def _locked(self, lease_id):
+    def _locked(self, lease_id, *, snapshot=None):
         with _locked_parent(
             self.path / lease_id / "lease.json", create=False, timeout=10
         ) as directory:
@@ -283,7 +297,9 @@ class LeaseStore:
                 raise ValueError("invalid lease record")
             self._verify(row)
             self._validate(row)
-            if self._latest(lease_id) != hashlib.sha256(raw).hexdigest():
+            if snapshot is None:
+                snapshot = self._latest(lease_id)
+            if snapshot.get(lease_id) != hashlib.sha256(raw).hexdigest():
                 raise ValueError("lease state disagrees with audit chain")
             yield directory, row
 
@@ -296,7 +312,9 @@ class LeaseStore:
             for k in ("lease_id", "digest", "calls_used", "budget_microusd_spent")
         }
         detail["state_hash"] = hashlib.sha256(raw).hexdigest()
-        audit_chain.append(self.ledger, "lease." + operation, str(caller_uid), detail)
+        audit_chain.append(
+            self.ledger, "lease." + operation, str(caller_uid), detail, rotate=True
+        )
         _write(directory, raw)
         return _public(row)
 
@@ -348,19 +366,39 @@ class LeaseStore:
                 ) as directory:
                     return self._save(directory, row, "grant", caller_uid)
 
-    def list_leases(self, *, caller_uid):
+    def list_leases(self, *, caller_uid, offset=0, limit=None):
         with self._operation(caller_uid, "list"):
+            _number(offset)
+            limit = (
+                MAX_LIST_LIMIT
+                if limit is None
+                else min(_number(limit, 1), MAX_LIST_LIMIT)
+            )
+            snapshot = self._latest()
             result = []
-            audit_chain.verify(self.ledger)
+            remaining = MAX_FRAME_BYTES - len(_bytes({"result": []}))
             for name in sorted(os.listdir(self.path)):
-                if _ID.fullmatch(name):
-                    try:
-                        with self._locked(name) as (_, row):
-                            if caller_uid in (row["issuer_uid"], row["target_uid"]):
-                                result.append(_public(row))
-                    except (ValueError, OSError):
-                        # A retired signer or policy cannot hide unrelated valid leases.
-                        result.append({"lease_id": name, "status": "unverified"})
+                if not _ID.fullmatch(name):
+                    continue
+                try:
+                    with self._locked(name, snapshot=snapshot) as (_, row):
+                        if caller_uid not in (row["issuer_uid"], row["target_uid"]):
+                            continue
+                        item = _public(row)
+                except (ValueError, OSError):
+                    # A retired signer or policy cannot hide unrelated valid leases.
+                    item = {"lease_id": name, "status": "unverified"}
+                if offset:
+                    offset -= 1
+                    continue
+                remaining -= len(_bytes(item)) + int(bool(result))
+                if remaining < 0:
+                    if not result:
+                        raise ValueError("lease exceeds reply size")
+                    break
+                result.append(item)
+                if len(result) == limit:
+                    break
             return result
 
     def revoke(self, *, caller_uid, lease_id):

@@ -310,3 +310,69 @@ class LeaseTests(unittest.TestCase):
             )
         row = self.store.list_leases(caller_uid=OWNER)[0]
         self.assertEqual(row["budget_microusd_spent"], 9)
+
+    @patch.object(audit_chain, "MAX_LEDGER_BYTES", 850)
+    def test_rotation_preserves_chain_and_state_across_restarts(self):
+        self.grant()
+        first = self.lease_id
+        ledger = self.store.ledger
+        tip = audit_chain.verify(ledger)
+        self.grant()
+        self.store = leases.LeaseStore(self.path, self.signer)
+        self.assertEqual(self.use(lease_id=first)["calls_used"], 1)
+        self.store.revoke(caller_uid=OWNER, lease_id=self.lease_id)
+        events = audit_chain.export_since(
+            ledger, anchor_seq=tip["seq"], anchor_hash=tip["entry_hash"]
+        )
+        self.assertEqual([row["seq"] for row in events], [1, 2, 3, 4])
+        self.assertEqual(audit_chain.export_since(ledger, 2, limit=1), events[2:3])
+        segments = sorted(ledger.parent.glob("events.jsonl.sealed.*"))
+        self.assertEqual(len(segments), 3)
+        for i, path in enumerate([*segments, ledger]):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertLess(path.stat().st_size, audit_chain.MAX_LEDGER_BYTES)
+            self.assertEqual(json.loads(path.read_bytes()), events[i])
+            if i:
+                self.assertEqual(events[i]["prev_hash"], events[i - 1]["entry_hash"])
+        self.assertEqual(self.use(lease_id=first)["calls_used"], 2)
+        with self.assertRaisesRegex(ValueError, "inactive"):
+            self.use()
+        segments[0].chmod(0o644)
+        with self.assertRaisesRegex(ValueError, "audit chain"):
+            self.use(lease_id=first)
+        segments[0].chmod(0o600)
+        segments[0].write_bytes(segments[0].read_bytes().replace(b"grant", b"Grant"))
+        with self.assertRaisesRegex(ValueError, "audit chain"):
+            self.use(lease_id=first)
+        segments[0].unlink()
+        with self.assertRaises(audit_chain.AuditChainError):
+            audit_chain.verify(ledger)
+
+    @patch.object(audit_chain, "MAX_LEDGER_BYTES", 1800)
+    def test_refusal_cap_survives_restart_and_reserves_state_writes(self):
+        for _ in range(10):
+            self.store = leases.LeaseStore(self.path, self.signer)
+            self.store.refuse(caller_uid=CLIENT)
+        ledger = self.store.ledger
+        self.assertEqual(audit_chain.verify(ledger)["seq"], 1)
+        self.assertLessEqual(ledger.stat().st_size, 450)
+        self.grant()
+        for _ in range(10):
+            with self.assertRaisesRegex(ValueError, "binding"):
+                self.use(caller_uid=OWNER)
+        self.assertEqual(audit_chain.verify(ledger)["seq"], 2)
+        self.use()
+        self.store.revoke(caller_uid=OWNER, lease_id=self.lease_id)
+        self.assertEqual(audit_chain.verify(ledger)["seq"], 4)
+
+    @patch.object(audit_chain, "MAX_LEDGER_BYTES", 850)
+    def test_rotation_rename_failure_preserves_old_checkpoint(self):
+        self.grant()
+        before = audit_chain.verify(self.store.ledger)
+        with (
+            patch.object(os, "rename", side_effect=OSError),
+            self.assertRaisesRegex(ValueError, "audit chain"),
+        ):
+            self.use()
+        self.assertEqual(audit_chain.verify(self.store.ledger), before)
+        self.assertEqual(self.use()["calls_used"], 1)

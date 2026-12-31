@@ -212,10 +212,7 @@ def _dispatch(store, cfg, uid, action, fields):
     if action == "authorize":
         return store.authorize_lease(caller_uid=uid, **fields)
     if action == "list":
-        offset, limit = fields["offset"], fields["limit"]
-        return store.list_leases(caller_uid=uid)[
-            offset : None if limit is None else offset + limit
-        ]
+        return store.list_leases(caller_uid=uid, **fields)
     if action == "grant":
         return store.grant(caller_uid=uid, target_uid=cfg["caller_uid"], **fields)
     if action == "revoke":
@@ -223,7 +220,40 @@ def _dispatch(store, cfg, uid, action, fields):
     raise PermissionError
 
 
+class _RefusalLimiter:
+    """Bound refusal audit writes for one serial broker, without blocking requests."""
+
+    WINDOW_SECONDS = 60
+    BURST = 8
+    OTHER_PEERS = 64
+
+    def __init__(self, cfg):
+        # Keep the two configured peers independent even during UID churn.
+        self.reserved = (cfg["operator_uid"], cfg["caller_uid"], None)
+        self.deadline = None
+
+    def __call__(self, uid):
+        now = time.monotonic()
+        if self.deadline is None or now >= self.deadline:
+            self.deadline = now + self.WINDOW_SECONDS
+            self.counts = dict.fromkeys(self.reserved, 0)
+        if type(uid) is not int or not 0 <= uid < 2**32 - 1:
+            uid = None
+        if (
+            uid not in self.counts
+            and len(self.counts) >= len(self.reserved) + self.OTHER_PEERS
+        ):
+            uid = None
+        count = self.counts.get(uid, 0)
+        if count > self.BURST:
+            return "suppress"
+        self.counts[uid] = count + 1
+        return "marker" if count == self.BURST else "record"
+
+
 def _handle(conn, store, cfg):
+    if store.refusal_limiter is None:
+        store.refusal_limiter = _RefusalLimiter(cfg)
     uid = None
     try:
         try:
