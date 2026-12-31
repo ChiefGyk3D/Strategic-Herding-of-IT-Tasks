@@ -22,33 +22,133 @@ from shit import (
 from shit.errors import CONFINEMENT, ShitError
 
 
-class TrustTests(unittest.TestCase):
+class PrivateGroupTests(unittest.TestCase):
+    def setUp(self):
+        self.info = SimpleNamespace(st_uid=1042, st_gid=1017, st_mode=0o775)
+        user = SimpleNamespace(pw_name="worker", pw_uid=1042, pw_gid=1017)
+        self.group = SimpleNamespace(gr_name="worker", gr_gid=1017, gr_mem=[])
+        self.files = {
+            "/etc/nsswitch.conf": b"passwd: files\ngroup: files\n",
+            "/etc/passwd": b"worker:x:1042:1017::/home/worker:/bin/sh\n",
+            "/etc/group": b"worker:x:1017:\n",
+        }
+
+        def read_local(path):
+            try:
+                return self.files[os.fspath(path)]
+            except KeyError:
+                raise FileNotFoundError(path) from None
+
+        self.enterContext(patch.object(trust.sys, "platform", "linux"))
+        self.enterContext(patch.object(trust.os, "geteuid", return_value=1042))
+        self.enterContext(patch("pwd.getpwuid", return_value=user))
+        self.enterContext(patch("grp.getgrgid", return_value=self.group))
+        self.users = self.enterContext(patch("pwd.getpwall", return_value=[user]))
+        self.read = self.enterContext(
+            patch.object(trust, "_read_local", side_effect=read_local)
+        )
+
+    def test_local_private_group(self):
+        for source in ("files", "files systemd"):
+            with self.subTest(source=source):
+                self.files["/etc/nsswitch.conf"] = (
+                    f"passwd: {source}\ngroup: {source}\n".encode()
+                )
+                self.assertFalse(trust.unsafe_write(self.info))
+
+    def test_owner_only_enumeration_requires_known_local_sources(self):
+        for database, other in (("passwd", "group"), ("group", "passwd")):
+            for source in (
+                "files sss",
+                "files ldap",
+                "winbind",
+                "compat",
+                "unknown",
+                "",
+            ):
+                with self.subTest(database=database, source=source):
+                    config = f"{other}: files\n"
+                    if source:
+                        config += f"{database}: {source}\n"
+                    self.files["/etc/nsswitch.conf"] = config.encode()
+                    self.assertTrue(trust.unsafe_write(self.info))
+
+    def test_unavailable_nsswitch(self):
+        del self.files["/etc/nsswitch.conf"]
+        self.assertTrue(trust.unsafe_write(self.info))
+        self.read.side_effect = PermissionError
+        self.assertTrue(trust.unsafe_write(self.info))
+
+    def test_nonlocal_supplementary_membership(self):
+        self.files["/etc/nsswitch.conf"] += b"initgroups: files sss\n"
+        self.assertTrue(trust.unsafe_write(self.info))
+
+    def test_shared_primary(self):
+        self.files["/etc/passwd"] += b"other:x:1043:1017::/home/other:/bin/sh\n"
+        self.assertTrue(trust.unsafe_write(self.info))
+        self.users.return_value.append(
+            SimpleNamespace(pw_name="other", pw_uid=1043, pw_gid=1017)
+        )
+        self.assertTrue(trust.unsafe_write(self.info))
+
+    def test_missing_unrelated_account(self):
+        self.files["/etc/passwd"] += b"other:x:1043:1018::/home/other:/bin/sh\n"
+        self.assertTrue(trust.unsafe_write(self.info))
+        self.users.return_value.insert(
+            0, SimpleNamespace(pw_name="other", pw_uid=1043, pw_gid=1018)
+        )
+        self.assertFalse(trust.unsafe_write(self.info))
+
+    def test_extra_local_group_member(self):
+        self.files["/etc/group"] = b"worker:x:1017:other\n"
+        self.assertTrue(trust.unsafe_write(self.info))
+
     def test_private_group_requires_exclusive_membership(self):
-        user = SimpleNamespace(pw_uid=42, pw_gid=17, pw_name="worker")
-        group = SimpleNamespace(gr_name="worker", gr_mem=["worker"])
-        with (
-            patch.object(trust.sys, "platform", "linux"),
-            patch("pwd.getpwuid", return_value=user),
-            patch("grp.getgrgid", return_value=group),
-            patch("pwd.getpwall", return_value=[user]) as users,
-        ):
-            self.assertTrue(trust.private_group(17))
-            self.assertFalse(trust.private_group(18))
-            group.gr_name = "shared"
-            self.assertFalse(trust.private_group(17))
-            group.gr_name = "worker"
-            group.gr_mem.append("other")
-            self.assertFalse(trust.private_group(17))
-            group.gr_mem.clear()
-            users.return_value.append(SimpleNamespace(pw_uid=43, pw_gid=17))
-            self.assertFalse(trust.private_group(17))
-            users.return_value = []
-            self.assertFalse(trust.private_group(17))
-            for exc in (OSError, KeyError):
-                users.side_effect = exc
-                self.assertFalse(trust.private_group(17))
+        self.group.gr_mem.append("worker")
+        self.files["/etc/group"] = b"worker:x:1017:worker\n"
+        self.assertTrue(trust.private_group(1017))
+        self.assertFalse(trust.private_group(1018))
+        self.group.gr_gid = 1018
+        self.assertTrue(trust.unsafe_write(self.info))
+        self.group.gr_gid = 1017
+        self.group.gr_name = "shared"
+        self.assertTrue(trust.unsafe_write(self.info))
+        self.group.gr_name = "worker"
+        self.group.gr_mem.append("other")
+        self.assertTrue(trust.unsafe_write(self.info))
+        self.files["/etc/group"] = b"worker:x:1017:worker,other\n"
+        self.assertTrue(trust.unsafe_write(self.info))
+
+    def test_incomplete_or_shared_enumeration(self):
+        self.users.return_value.append(
+            SimpleNamespace(pw_name="other", pw_uid=1043, pw_gid=1017)
+        )
+        self.assertTrue(trust.unsafe_write(self.info))
+        self.users.return_value = []
+        self.assertTrue(trust.unsafe_write(self.info))
+        for exc in (OSError, KeyError):
+            self.users.side_effect = exc
+            self.assertTrue(trust.unsafe_write(self.info))
+
+    def test_non_linux(self):
         with patch.object(trust.sys, "platform", "darwin"):
-            self.assertFalse(trust.private_group(17))
+            self.assertFalse(trust.private_group(1017))
+
+
+class TrustTests(unittest.TestCase):
+    def test_local_file_constraints(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        regular = root / "passwd"
+        regular.write_bytes(b"record\n")
+        self.assertEqual(trust._read_local(str(regular)), b"record\n")
+        link = root / "link"
+        link.symlink_to(regular)
+        with self.assertRaises(OSError):
+            trust._read_local(str(link))
+        with self.assertRaises(ValueError):
+            trust._read_local(str(root))
+        with patch.object(trust, "_LOCAL_LIMIT", 6), self.assertRaises(ValueError):
+            trust._read_local(str(regular))
 
     def test_missing_account_modules_fail_closed(self):
         with patch.object(trust.sys, "platform", "linux"):
