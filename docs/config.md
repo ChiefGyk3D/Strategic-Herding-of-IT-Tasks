@@ -6,6 +6,31 @@ The whole file is checked on every command that reads settings, by `shit/config.
 
 "Used by" says which part of this edition reads the value today. Where it says "validated only", the key is checked and kept for future use and no command changes behavior because of it yet.
 
+## Lease broker
+
+`shit lease` uses a separate `[leases]` table in `shit.toml`. Use a trusted absolute path with `--config`. Clients default to `./shit.toml`. Keep the broker copy private to its service account. Clients need only `socket_path` and `broker_uid` under `[leases]`. The optional client `timeout_seconds` defaults to 120 (1 through 600). Use different UIDs for the broker, granting operator and caller.
+
+Example broker configuration (replace the example UIDs and paths with local values)
+
+```toml
+[leases]
+socket_path = "/run/lease-broker/approval.sock"
+broker_uid = 2101
+operator_uid = 2102
+caller_uid = 2103
+store_path = "/var/lib/lease-broker/leases"
+allowed_scopes = ["api-overflow", "branch-push"]
+max_ttl_seconds = 43200
+signer = "external"
+helper = "/opt/lease-broker/bin/keychain-signer"
+```
+
+The [signer guide](key-approval-ux.md) describes the helper contract and the `fido2` alternative with `key`, `allowed_signers`, `principal` and optional `firmware`. Use absolute paths. Protect configuration files and their parent directories from other writers. Keep the socket directory separate from the private store. Give the operator and caller group access to the socket (0660) and traversal permission on its directory. Neither needs write permission on that directory.
+
+The example shows the defaults for `allowed_scopes` and `max_ttl_seconds`. The optional `signer_timeout_seconds` limits each signer invocation (default 20, range 1 through 600). For OpenSSH, `ssh_keygen` selects an absolute executable path.
+
+Run `shit lease serve --config /etc/lease-broker/shit.toml` as the configured broker UID on Linux with Unix socket peer credentials (`SO_PEERCRED`). The broker needs an existing parent directory for the store and creates its private store directory on first use. Restart the broker to load policy changes. See [task-scoped leases](approval.md#task-scoped-leases) for the grant and debit workflow.
+
 ## Top level
 
 | Key | Default | Effect |
@@ -170,6 +195,10 @@ Weights for `shit yardstick --config config.toml` ([yardstick.md](yardstick.md))
 | `evidence_recorded` | evidence recorded |
 | `review_recorded` | reviews recorded |
 | `command_failed` | commands that failed |
+
+## `[router]`
+
+The [task router](router.md) reads `shit.toml` by default. Use `--config config.toml` to share project settings. Its tier tables map task sizes to pool, model and effort. The same file controls concurrency, weekly thresholds, local state paths and the advisory lead target. The optional `[pace_guard]` table supplies the weekly input and damping settings.
 
 ## `[routing]`
 

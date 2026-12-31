@@ -1353,12 +1353,17 @@ _CUSTOM_TABLES = {
     "queue_providers",
     "pool_guard",
     "context_rot",
+    "router",
     "dlp",
 }
 
 
 def parse(text, *, dispatch_defaults=True):
     """Validate configuration text and return a dict of tables. Raises ContractError."""
+    return _validate_config(_parse_toml(text), dispatch_defaults=dispatch_defaults)
+
+
+def _parse_toml(text):
     if not isinstance(text, str):
         raise rejected("input must be text")
     check_size(text, MAX_BYTES)
@@ -1368,6 +1373,10 @@ def parse(text, *, dispatch_defaults=True):
     except tomllib.TOMLDecodeError:
         raise rejected("configuration is not valid TOML") from None
 
+    return raw
+
+
+def _validate_config(raw, *, dispatch_defaults, standalone=False):
     for name, value in raw.items():
         if name in SCHEMA:
             if not isinstance(value, dict):
@@ -1384,6 +1393,8 @@ def parse(text, *, dispatch_defaults=True):
 
     out = {}
     for table, keys in SCHEMA.items():
+        if standalone and table not in ("", "pace_guard"):
+            continue
         section = raw if table == "" else raw.get(table, {})
         clean = {}
         for key, kind in keys.items():
@@ -1411,6 +1422,17 @@ def parse(text, *, dispatch_defaults=True):
             out.update(clean)
         else:
             out[table] = clean
+    pace = out["pace_guard"]
+    if pace.get("pace_file") and os.path.realpath(
+        pace["pace_file"]
+    ) == os.path.realpath(pace["log_path"]):
+        raise rejected("pace_guard: pace_file and log_path must differ")
+    thresholds = [pace[k + "_threshold"] for k in ("shift", "lean", "hard", "lockdown")]
+    if thresholds != sorted(thresholds) or len(set(thresholds)) != 4:
+        raise rejected("pace_guard: thresholds must increase")
+    if standalone:
+        out["router"] = _check_router(raw["router"])
+        return out
     for table, defaults in DEFAULTS.items():
         if table not in out:
             out[table] = dict(defaults)
@@ -1465,14 +1487,6 @@ def parse(text, *, dispatch_defaults=True):
         raise rejected("idle: ready_file is required when source is file")
     if out["idle"]["source"] == "file" and out["idle"]["dispatch"]:
         raise rejected("idle: dispatch requires source queue")
-    pace = out["pace_guard"]
-    if pace.get("pace_file") and os.path.realpath(
-        pace["pace_file"]
-    ) == os.path.realpath(pace["log_path"]):
-        raise rejected("pace_guard: pace_file and log_path must differ")
-    thresholds = [pace[k + "_threshold"] for k in ("shift", "lean", "hard", "lockdown")]
-    if thresholds != sorted(thresholds) or len(set(thresholds)) != 4:
-        raise rejected("pace_guard: thresholds must increase")
     dc = out["dispatch_check"]
     if dc["issue_lookup"] == "file" and "issue_file" not in dc:
         raise rejected(
@@ -1492,6 +1506,8 @@ def parse(text, *, dispatch_defaults=True):
     out["secrets"] = _check_secrets(raw.get("secrets", {}))
     out["routing"] = _check_routing(raw.get("routing", {}))
     from .context_rot import validate_config
+
+    out["router"] = _check_router(raw.get("router", {}), out["routing"]["cyber_model"])
 
     try:
         out["context_rot"] = validate_config(raw.get("context_rot", {}))
@@ -1528,3 +1544,26 @@ def read(path, base=None):
     """Read at most MAX_BYTES + 1 bytes from a regular file (no symlink, no FIFO) and validate it."""
     data = read_bounded(path, MAX_BYTES, base)
     return parse(decode(data))
+
+
+def _check_router(raw, cyber_model=None):
+    from .router import validate_router
+
+    try:
+        return validate_router(raw, cyber_model=cyber_model)
+    except ValueError:
+        raise rejected("router: invalid settings") from None
+
+
+def read_router(path, base=None):
+    """Read one bounded snapshot of a standalone [router] or a full project file."""
+    raw = _parse_toml(decode(read_bounded(path, MAX_BYTES, base)))
+    standalone = "router" in raw and raw.keys() <= {
+        "router",
+        "pace_guard",
+        "schema_version",
+    }
+    if standalone:
+        raw.setdefault("schema_version", 1)
+    settings = _validate_config(raw, dispatch_defaults=True, standalone=standalone)
+    return {key: settings[key] for key in ("router", "pace_guard")}

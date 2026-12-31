@@ -17,6 +17,7 @@
 | `shit queue hold` | place a task on owner hold | [queue.md](queue.md) |
 | `shit queue retry` | retry a failed task | [queue.md](queue.md) |
 | `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
+| `shit lease` | grant, list, revoke or use a bounded approval lease | [approval.md](approval.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |
 | `shit mem` | manage local memory by zone | [memory.md](memory.md) |
 | `shit init` | create the .shit store or manage the privacy hook | [init.md](init.md) |
@@ -33,6 +34,8 @@
 | `shit audit-chain` | initialize, append, verify, checkpoint or export a local audit chain | [audit-chain.md](audit-chain.md) |
 | `shit ready` | print the ready task ids | [idle-policy.md](idle-policy.md) |
 | `shit pace-guard` | advise on dispatch pace | [pace-guard.md](pace-guard.md) |
+| `shit router` | recommend a model, admit workers or measure outcomes | [router.md](router.md) |
+| `shit pace` | read weekly pace or report router outcomes | [router.md](router.md) |
 | `shit pool-guard` | deny work aimed at a quota pool far hotter than the coolest worker pool | [pool-guard.md](pool-guard.md) |
 | `shit quota` | read weekly quota pace | [quota.md](quota.md) |
 | `shit context-rot` | advise on context pressure and session handoff | [context-rot.md](context-rot.md) |
@@ -65,6 +68,20 @@ Settings for every command live in [config.md](config.md).
 6. `shit privacy-scan` before you publish anything.
 
 `tests/test_docs.py` also checks that no document names a `shit` command that is not routed.
+
+## Lease
+
+See [task-scoped leases](approval.md#task-scoped-leases) for examples and [broker configuration](config.md#lease-broker) for account separation. Use `shit lease list --json` for a JSON array. Each page returns at most 100 rows and fits in one 256 KiB frame. Use `shit lease list --json --offset 0 --limit 5` for a smaller page. Advance the offset by the number of rows returned until you receive an empty array, even if a page is shorter than requested. Each page is a fresh snapshot.
+
+```text
+shit lease serve --config /absolute/path/shit.toml
+shit lease grant --scope SCOPE --issues OWNER/REPO#N[,OWNER/REPO#N] --ttl DURATION --budget-usd USD --max-calls N [--note TEXT]
+shit lease list [--offset N] [--limit N]
+shit lease authorize ID --scope SCOPE --issue OWNER/REPO#N --cost-microusd N
+shit lease revoke ID
+```
+
+Every client command accepts `--config` and `--json`. Durations use whole seconds or the suffix `s`, `m`, `h` or `d`. Budgets accept up to six decimal places. Authorizations take integer millionths of a dollar.
 
 ## Doctor
 
