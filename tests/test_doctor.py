@@ -21,6 +21,11 @@ class DoctorTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir=os.environ.get("DOCTOR_PROOF_DIR"))
         self.addCleanup(self.tmp.cleanup)
+        # Default doctor checks must be independent of the caller's Git settings.
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": self.tmp.name}))
+        for key in tuple(os.environ):
+            if key.startswith("GIT_CONFIG") or key == "XDG_CONFIG_HOME":
+                del os.environ[key]
         self.repo = Path(self.tmp.name) / "repo"
         self.repo.mkdir()
         make_git_dir(self.repo / ".git")

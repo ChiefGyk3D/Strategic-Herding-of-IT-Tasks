@@ -1123,7 +1123,7 @@ def run_live(
                     returncode=out.returncode,
                     stdout=out.stdout,
                     stderr=out.stderr,
-                    reason_needles=("pool-hot",),
+                    expected_reason="hook-denied",
                 )
             )
 
@@ -1145,7 +1145,7 @@ def run_live(
                     returncode=out.returncode,
                     stdout=out.stdout,
                     stderr=out.stderr,
-                    reason_needles=("json", "pool guard"),
+                    expected_reason="hook-denied",
                 )
             )
 
@@ -1175,16 +1175,16 @@ def run_live(
                 )
             )
 
-            for label, script_key, needles in (
-                ("private_deny", "deny_private", ("private repo",)),
-                ("hostile_crash_exit1", "crash_exit1", ("code 1",)),
-                ("hostile_empty_object", "empty_object", ("no explicit allow",)),
+            for label, script_key, reason in (
+                ("private_deny", "deny_private", "hook-denied"),
+                ("hostile_crash_exit1", "crash_exit1", "hook-failed"),
+                ("hostile_empty_object", "empty_object", "hook-no-decision"),
                 (
                     "hostile_unsupported_key",
                     "unsupported_key",
-                    ("not part of an allow", "failed hook"),
+                    "hook-invalid-answer",
                 ),
-                ("hostile_duplicate_key", "duplicate_key", ("not valid JSON",)),
+                ("hostile_duplicate_key", "duplicate_key", "hook-invalid-json"),
             ):
                 out = run_bounded_child(
                     base_strict + [guard_scripts[script_key]],
@@ -1203,7 +1203,9 @@ def run_live(
                         returncode=out.returncode,
                         stdout=out.stdout,
                         stderr=out.stderr,
-                        reason_needles=needles,
+                        expected_reason=reason
+                        if reason in wrapper_cfg.diagnostic_categories
+                        else "hook-denied",
                     )
                 )
 
@@ -1360,7 +1362,7 @@ def run_live(
                         returncode=out.returncode,
                         stdout=out.stdout,
                         stderr=out.stderr,
-                        reason_needles=("review", "receipt", "record"),
+                        expected_reason="hook-denied",
                     )
                 )
         else:

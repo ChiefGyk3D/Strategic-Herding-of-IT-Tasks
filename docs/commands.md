@@ -86,7 +86,7 @@ Every client command accepts `--config` and `--json`. Durations use whole second
 
 ## Doctor
 
-Run `shit doctor` for read-only readiness checks; see [doctor](doctor.md).
+Run `shit doctor` for read-only readiness checks, including Git credential helpers and environment overrides. Repeat `--hook-binary PATH` for each hook executable or select a wrapper policy. See [hook and Git preflight](doctor.md#hook-and-git-preflight).
 
 ## Dispatch
 

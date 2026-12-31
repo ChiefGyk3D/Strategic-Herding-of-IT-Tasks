@@ -101,6 +101,7 @@ directory outside all worker-writable workspaces.
 schema_version = 1
 silent_allow = false
 guard = ["/usr/local/bin/my-guard", "--strict"]
+diagnostic_hooks = ["my-guard"]
 
 [clients.internal_cli]
 deny_exit = 0
@@ -117,6 +118,8 @@ Top-level keys (all optional):
 - `default_timeout`: positive finite number up to `3600` seconds. When unset, the selected client profile's `default_timeout` applies (or `25` if the profile omits it). Must also fit within the selected client's `timeout_ceiling` unless `--timeout` overrides it.
 - `silent_allow`: boolean (default `false`).
 - `guard`: non-empty list of up to 128 UTF-8 argument strings with no NUL bytes and an absolute executable path in element 0.
+- `diagnostic_hooks` lists up to 64 unique executable basenames approved for disclosure. The default is an empty list. Each name must match `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`. List only public names.
+- `diagnostic_categories` selects a subset of the [denial categories](#denial-categories). The default includes every category. Unknown or duplicate entries invalidate the configuration.
 - `pass_env`: optional list of up to 64 unique environment variable names (matching `[A-Za-z_][A-Za-z0-9_]{0,63}`) to forward to the guard subprocess in addition to the [guard environment](#guard-environment). Names starting with `LD_`, `DYLD_`, or `PYTHON` (case-insensitive) are rejected.
 - `clients`: table of up to 64 client profiles merged onto the built-in defaults. Client names match `[a-z0-9][a-z0-9_-]{0,63}`.
 
@@ -128,6 +131,39 @@ Per-client keys under `[clients.<name>]`:
 - `timeout_ceiling` (required): positive finite number up to `3600` seconds.
 - `default_timeout` (optional): positive finite number up to `timeout_ceiling`.
 - `silent_allow` (optional): boolean override for this client (`--silent-allow` on the CLI always enables silent allow).
+
+## Denial categories
+
+With the example policy, a failed launch can produce this diagnostic.
+
+```text
+shit fail-closed: denied: hook-missing hook=my-guard
+```
+
+The hook name appears
+only when the invoked command matches the configured `guard` exactly and
+the executable basename is in `diagnostic_hooks`. If the command starts an
+interpreter, the executable is the interpreter. Arguments stay private.
+
+| Category | Meaning |
+| --- | --- |
+| `hook-missing`, `hook-not-executable` | The OS reported a missing executable or interpreter, or refused execution. |
+| `hook-unsafe-path` | The guard command failed absolute path validation. |
+| `hook-timeout`, `hook-closed-stdin`, `hook-output-limit` | The guard timed out, closed input early, or exceeded an output limit. |
+| `hook-invalid-json`, `hook-invalid-answer`, `hook-no-answer`, `hook-no-decision` | Output failed JSON validation, violated the verdict schema, was empty, or lacked an explicit decision. |
+| `hook-failed` | A launch or execution error occurred, including signal death or an unexpected exit code. |
+| `git-credential-helper-unallowlisted`, `worktree-policy-denied` | The guard reported this exact policy code. |
+| `hook-denied` | A guard denied the call or the selected category was suppressed. |
+| `wrapper-invalid-settings`, `wrapper-event-timeout`, `wrapper-event-limit` | The wrapper refused its configuration, arguments or input. |
+| `wrapper-write-failed`, `wrapper-terminated`, `wrapper-failed` | The wrapper encountered an output error, termination signal or internal failure. |
+
+Guards can report either policy code as the entire stderr on exit 2
+(one final newline is optional), or as the exact `permissionDecisionReason`
+or `reason` in an explicit JSON denial on exit 0. These labels describe
+what the guard reports. The wrapper does not inspect Git or worktree state.
+Other text is discarded. Use `diagnostic_categories = []` to collapse
+diagnostics to `hook-denied` once a valid policy has loaded. Import failures
+use `wrapper-load-failed` before any configuration is available.
 
 ## Guard environment
 
@@ -150,7 +186,7 @@ The wrapper has no prompt handler. When a guard exits 0 with `decision: ask` or 
 
 - **Allow**: guard exited 0 after reading the event on stdin, with an explicit protocol-valid allow decision in valid UTF-8 JSON: either `hookSpecificOutput.permissionDecision == "allow"` (using only `hookSpecificOutput` and `systemMessage`, and only supported `hookSpecificOutput` keys, with `systemMessage`, `hookEventName`, `permissionDecisionReason`, and `additionalContext` as strings and `updatedInput` as an object), or exact `{"decision": "allow"}` when `allow_format` is `"antigravity_json"`. Empty objects `{}`, `{"hookSpecificOutput": {}}`, and `{"systemMessage": "..."}` without an explicit allow decision are denied. Truly empty stdout (`""`) is allowed only when `silent_allow` is active. Duplicate keys, `NaN`/`Infinity`, lone surrogates, deep nesting, malformed optional field types, and unsupported keys (`continue`, `stopReason`, `suppressOutput`) are denied.
 - **Deny**: everything else (guard exit 2 or deny JSON, any other non-zero exit, signal death, timeout, guard closing stdin before reading the full event, unreadable or oversize stdin/stdout/stderr, invalid JSON, bad arguments, broken config, `SIGTERM`, or an unexpected wrapper exception).
-- **Stderr hygiene**: the guard's stderr is forwarded only on the guard's own exit 2, stripped of non-printable characters and capped at 500 characters. Crash tracebacks and arbitrary guard text never leak into denial reasons.
+- **Stderr hygiene**: the wrapper emits the same bounded denial line on stderr and in protocol-specific JSON. It never forwards guard stderr or arbitrary JSON reasons.
 - **Stdout delivery guarantee**: for `antigravity_json` and `claude_json` clients with `deny_exit = 0`, the wrapper verifies the complete deny JSON was written to stdout before returning `0`. If stdout is closed, full, already received a partial allow write, or already delivered an allow before a late `SIGTERM`, the wrapper writes the diagnostic line to stderr, never appends a second JSON object to stdout, and exits `2`.
 - **First-flag fallback binding**: on CLI parse, config-load, or pre-import errors, the fallback denial protocol binds to the first `--client` or `--deny-protocol` before `--`. A later injected `--client antigravity` or `--deny-protocol antigravity_json` cannot flip a Codex installation into exiting 0.
 - **Process-group cleanup**: the guard runs in its own session (`start_new_session=True`). On normal completion, the wrapper waits for the leader to exit without reaping (`os.waitid(..., WEXITED | WNOWAIT | WNOHANG)`), kills the process group with `SIGKILL` before PID reuse is possible, and then reaps the leader. On timeout, `SIGTERM`, or error, the process group is killed and reaped while the leader is still unreaped.
@@ -159,7 +195,7 @@ The wrapper has no prompt handler. When a guard exits 0 with `decision: ask` or 
 
 Following the [design principles](design-principles.md):
 
-- **Confidentiality**: guard crash text and internal wrapper exceptions are suppressed from client-visible denial reasons; only bounded, printable exit-2 or structured deny reasons pass through.
+- **Confidentiality**: fixed categories and explicitly published hook basenames limit disclosure at the cost of detailed troubleshooting text.
 - **Integrity**: every parse error, timeout, crash, signal, partial write, ambiguous empty object, or unsupported field collapses to a client-valid deny rather than allowing an unguarded tool call.
 - **Availability**: stdin reading, guard execution, stdout/stderr capture (4 MiB event cap, 1 MiB guard stream cap), and denial writes are strictly bounded so a stalled client or guard cannot hang the hook.
 - **Hardening level**: strict fail-closed wrapper with bounded non-blocking I/O, component-by-component `O_NOFOLLOW` config reads, strict schema validation, and process-group teardown; no container or cgroup sandboxing of the guard itself.
