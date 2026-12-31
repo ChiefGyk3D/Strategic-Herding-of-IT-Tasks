@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Single-attempt bearer POST with a pinned destination and bounded response."""
 
+import contextlib
 import http.client
 import ipaddress
 import re
@@ -79,49 +80,161 @@ def _remaining(deadline):
     return seconds
 
 
-def _public_address(host, port):
+# A system resolver call cannot be canceled. Only the resolver thread and
+# its own slot stay occupied if the call outlives the exchange.
+_resolver_slots = threading.BoundedSemaphore(8)
+
+
+def _public_address(host, port, deadline):
     if overflow.is_public_ip(host):
         return host
-    answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    answers = []
+
+    def resolve():
+        try:
+            _remaining(deadline)
+            answers.extend(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except Exception:  # noqa: BLE001 - keep resolver errors out of thread logs
+            answers.clear()
+            return
+        finally:
+            _resolver_slots.release()
+
+    if not _resolver_slots.acquire(blocking=False):
+        raise OverflowError("resolver busy")
+    try:
+        resolver = threading.Thread(target=resolve, daemon=True)
+        resolver.start()
+    except RuntimeError:
+        _resolver_slots.release()
+        raise
+    resolver.join(_remaining(deadline))
+    if resolver.is_alive():
+        raise TimeoutError
     if not answers or not all(overflow.is_public_ip(a[4][0]) for a in answers):
         raise OverflowError("endpoint address refused")
     return answers[0][4][0]
 
 
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    def __init__(self, *args, deadline, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.deadline = deadline
+class _ExchangeSocket:
+    """Retain the socket even when urllib hands ownership to a response file."""
 
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.sock = None
+
+    def refresh(self):
+        try:
+            self.sock.settimeout(_remaining(self.deadline))
+        except TimeoutError:
+            self.abort()
+            raise
+
+    def abort(self):
+        sock = self.sock
+        if sock is not None:
+            # close alone leaves the descriptor open while makefile() owns it.
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+
+    def dial(self, ip, port):
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        raw = socket.socket(family, socket.SOCK_STREAM)
+        # Publish before checking time so a concurrent expiry cannot miss us.
+        self.sock = raw
+        try:
+            raw.settimeout(_remaining(self.deadline))
+            raw.connect((ip, port))
+            return raw
+        except Exception:
+            raw.close()
+            raise
+
+
+class _DeadlineMixin:
+    def __init__(self, *args, deadline, exchange=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.exchange = exchange or _ExchangeSocket(deadline)
+
+    def send(self, data):
+        if self.sock is None:
+            self.connect()
+        self.exchange.sock = self.sock
+        self.exchange.refresh()
+        super().send(data)
+
+    def getresponse(self):
+        self.exchange.refresh()
+        return super().getresponse()
+
+
+class _LoopbackConnection(_DeadlineMixin, http.client.HTTPConnection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # HTTPConnection.connect calls this hook with a validated numeric IP.
+        dial = self.exchange.dial
+        self._create_connection = lambda address, *_: dial(*address)
+
+
+class _PinnedHTTPSConnection(_DeadlineMixin, http.client.HTTPSConnection):
     def connect(self):
         if self._tunnel_host:
             raise OverflowError("proxy refused")
-        _remaining(self.deadline)
-        ip = _public_address(self.host, self.port)
-        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
-        # Connect a numeric socket directly so there is no second resolver call.
-        with socket.socket(family, socket.SOCK_STREAM) as raw:
-            raw.settimeout(_remaining(self.deadline))
-            raw.connect((ip, self.port))
-            raw.settimeout(_remaining(self.deadline))
-            self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
-            self.sock.settimeout(_remaining(self.deadline))
+        ip = _public_address(self.host, self.port, self.exchange.deadline)
+        raw = self.exchange.dial(ip, self.port)
+        try:
+            raw.settimeout(_remaining(self.exchange.deadline))
+            self.sock = self._context.wrap_socket(
+                raw, server_hostname=self.host, do_handshake_on_connect=False
+            )
+        except Exception:
+            raw.close()
+            raise
+        # TLS owns the descriptor now. Register it before the blocking handshake.
+        self.exchange.sock = self.sock
+        try:
+            self.exchange.refresh()
+            self.sock.do_handshake()
+            self.exchange.refresh()
+        except Exception:
+            self.close()
+            raise
 
 
-class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, deadline):
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_default_certs()
-        super().__init__(context=context)
-        self.deadline = deadline
+class _LoopbackHandler(urllib.request.HTTPHandler):
+    def __init__(self, exchange):
+        super().__init__()
+        self.exchange = exchange
 
-    def https_open(self, req):
+    def http_open(self, req):
         return self.do_open(
-            _PinnedHTTPSConnection, req, context=self._context, deadline=self.deadline
+            _LoopbackConnection,
+            req,
+            deadline=self.exchange.deadline,
+            exchange=self.exchange,
         )
 
 
-def _read(response, limit, deadline):
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, exchange):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_default_certs()
+        super().__init__(context=context)
+        self.exchange = exchange
+
+    def https_open(self, req):
+        return self.do_open(
+            _PinnedHTTPSConnection,
+            req,
+            context=self._context,
+            deadline=self.exchange.deadline,
+            exchange=self.exchange,
+        )
+
+
+def _read(response, limit, exchange):
     if not 200 <= response.status < 300:
         raise OverflowError("request refused")
     length = response.length
@@ -135,8 +248,8 @@ def _read(response, limit, deadline):
     ):
         raise OverflowError("response refused")
     data = bytearray()
-    while len(data) <= limit:
-        _remaining(deadline)
+    while len(data) <= limit and not response.isclosed():
+        exchange.refresh()
         chunk = response.read1(min(65536, limit + 1 - len(data)))
         if not chunk:
             break
@@ -146,24 +259,27 @@ def _read(response, limit, deadline):
     return bytes(data)
 
 
-def _exchange(url, body, key, limit, deadline):
+def _exchange(url, body, key, limit, exchange):
     request = urllib.request.Request(
         url, data=body, headers={"Content-Type": "application/json"}, method="POST"
     )
     request.add_unredirected_header("Authorization", "Bearer " + key)
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), NoRedirect(), _PinnedHTTPSHandler(deadline)
+        urllib.request.ProxyHandler({}),
+        NoRedirect(),
+        _PinnedHTTPSHandler(exchange),
+        _LoopbackHandler(exchange),
     )
     try:
-        response = opener.open(request, timeout=_remaining(deadline))
+        response = opener.open(request, timeout=_remaining(exchange.deadline))
     except urllib.error.HTTPError as error:
         error.close()
         raise
     with response:
-        return _read(response, limit, deadline)
+        return _read(response, limit, exchange)
 
 
-# Bound both caller latency and the number of stuck resolver or socket calls.
+# Bound exchange workers independently of the resolver cap.
 _slots = threading.BoundedSemaphore(8)
 
 
@@ -190,11 +306,12 @@ def post(
     ):
         raise OverflowError("invalid transport input")
     deadline = time.monotonic() + timeout_seconds
+    exchange = _ExchangeSocket(deadline)
     result = []
 
     def run():
         try:
-            result.append(_exchange(url, body, key, max_response_bytes, deadline))
+            result.append(_exchange(url, body, key, max_response_bytes, exchange))
         except Exception:  # noqa: BLE001 - sanitize every network failure
             # No tracebacks, URLs, credentials or provider error bodies escape.
             return
@@ -211,6 +328,7 @@ def post(
         raise OverflowError("transport unavailable") from None
     worker.join(max(0, deadline - time.monotonic()))
     if worker.is_alive() or time.monotonic() >= deadline:
+        exchange.abort()
         raise OverflowError("deadline exceeded")
     if not result:
         raise OverflowError("exchange failed")

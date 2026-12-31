@@ -98,10 +98,15 @@ reading the provider credential or sending an HTTP request.
   before overflow can run. Requests have a deadline and bounded reads. A missing
   credential, timeout, rejected reply or other failure after debit still
   consumes the reservation. There is no automatic retry or refund.
-  The broker handles one request at a time, so a slow provider can delay
-  other lease operations. Set the client's `[leases] timeout_seconds` above
-  the provider timeout with room for signing and queueing. A client timeout
-  does not cancel a request the broker has accepted.
+  The broker uses a 16-worker thread pool with limits of four connections
+  per PID and eight per UID. Unknown peers share a limit of four, leaving
+  at least four slots for the operator. Only the configured caller UID can
+  request overflow, so up to eight provider calls can be in flight at once
+  across multiple processes. Slow calls occupy slots that other requests
+  from the same caller need. The broker closes connections that exceed a
+  limit. Set the client's `[leases] timeout_seconds` above the provider
+  timeout with room for signing and contention. A client timeout does not
+  cancel a request the broker has accepted.
 
 The example reserves 8,192 × 1 + 1,024 × 2 = 10,240 microdollars per call.
 The broker rounds the sum up to a whole microdollar. It requires the serialized
