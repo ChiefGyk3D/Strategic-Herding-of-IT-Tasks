@@ -1623,6 +1623,13 @@ class ReviewThreadRegression462Tests(TempDirCase):
         self.assertEqual(rc_locked, 2)
         self.assertIn("timed out waiting for the store lock", err)
         self.assertEqual(eval_loop.load_review_queue(queue)["items"][0]["verdict"], "")
+        # A read-only verify never takes the lock, so it still works while a writer holds it.
+        with (
+            mock.patch.object(eval_loop, "REVIEW_LOCK_TIMEOUT_S", 0.2),
+            eval_diff.advisory_lock(queue, timeout=1.0),
+        ):
+            rc_ro, _, _ = _run_cli(eval_loop.main, ["review", "--queue", str(queue)])
+        self.assertEqual(rc_ro, 0)
         rc_free, _, _ = _run_cli(eval_loop.main, argv)
         self.assertEqual(rc_free, 0)
         self.assertEqual(
@@ -1671,6 +1678,30 @@ class ReviewThreadRegression462Tests(TempDirCase):
                 self.assertEqual(replay_gate.scan_shell_command(cmd), ())
         # Unbalanced quotes are still scanned, never skipped.
         self.assertTrue(replay_gate.scan_shell_command("rm -rf -- '/ "))
+
+    def test_rm_inside_quoted_payloads_is_still_detected(self) -> None:
+        # Round 1 review F-1: a quoted `bash -c '...'` payload is one shlex word; it must be
+        # re-tokenized and the legacy raw-string patterns must still run (strict superset of base).
+        cases = {
+            "bash -c 'echo ok; rm -rf /; echo done'": "recursive-rm-root-or-home",
+            'ssh h "cd x; rm -rf *"': "recursive-rm-wildcard",
+            'sh -c "true && rm -rf ~"': "recursive-rm-root-or-home",
+            "bash -c \"sh -c 'rm --recursive --force /'\"": "recursive-rm-root-or-home",
+            "sudo -u root sh -c 'rm -r -f ./build/*'": "recursive-rm-wildcard",
+        }
+        for cmd, rule in cases.items():
+            with self.subTest(cmd=cmd):
+                self.assertIn(rule, replay_gate.scan_shell_command(cmd))
+        for cmd in (
+            "bash -c 'echo hello; rm file.txt'",
+            'ssh h "cd x; ls -la"',
+            "bash -c 'rm -rf build/'",
+        ):
+            with self.subTest(benign=cmd):
+                self.assertEqual(replay_gate.scan_shell_command(cmd), ())
+        # An oversized quoted word is skipped by the nested pass but never crashes or hangs.
+        huge = "echo '" + "a b " * 4000 + "'"
+        self.assertEqual(replay_gate.scan_shell_command(huge), ())
 
     def test_surface_provenance_names_production_and_standalone_evaluators(
         self,

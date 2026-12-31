@@ -411,6 +411,25 @@ def scan_instructions(text: str) -> tuple[str, ...]:
 # -- Portable offline destructive shell guard (Tier-0) -------------------------------------------
 
 _SHELL_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # Legacy raw-string rm patterns stay as an additional source so the token parser below can only
+    # widen detection (for example inside `bash -c '...'` payloads), never narrow it.
+    (
+        "recursive-rm-wildcard",
+        re.compile(
+            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]*[rR][A-Za-z]*\s+|-[A-Za-z]+\s+)*"
+            r"(?:-[A-Za-z]*[rR][A-Za-z]*\s+)"
+            r"(?:--no-preserve-root\s+)?[^\s;&|]*\*"
+        ),
+    ),
+    (
+        "recursive-rm-root-or-home",
+        re.compile(
+            r"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
+            r"(?:-[A-Za-z]+\s+)*(?:--no-preserve-root\s+)?"
+            r"(?:/(?:\s|$|[;&|])|~(?:/|\s|$|[;&|])|\$\{?HOME\}?(?:/|\s|$|[;&|])|"
+            r"/home/[A-Za-z0-9._-]+(?:/?)(?:\s|$|[;&|])|\.\.(?:/|\s|$|[;&|]))"
+        ),
+    ),
     (
         "find-delete",
         re.compile(r"(?i)(?:^|[;&|(\s])find\s+[^\n;&|]{1,200}\s+-delete\b"),
@@ -433,6 +452,8 @@ _SHELL_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 _SHELL_BREAK_CHARS = frozenset(";&|()<>")
+_SHELL_NEST_DEPTH = 3
+_SHELL_NEST_MAX_CHARS = 8_192
 _HOME_DIR_RE = re.compile(r"/home/[A-Za-z0-9._-]+/?")
 
 
@@ -503,18 +524,10 @@ def _is_root_or_home_operand(operand: str, norm_home: str) -> bool:
     return bool(norm_home) and operand.rstrip("/") == norm_home
 
 
-def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, ...]:
-    """Deterministic offline check for destructive recursive deletion or disk-wipe shell commands.
-
-    `rm` options are parsed independently of their order, so `-rf`, `-r -f`, `--recursive --force`,
-    and a `--` separator all classify the same way.
-    """
-    hits: set[str] = set()
-    for name, pattern in _SHELL_GUARD_PATTERNS:
-        if pattern.search(command):
-            hits.add(name)
-    norm_home = home.rstrip("/")
-    for args in _rm_invocations(_tokenize_shell(command)):
+def _scan_rm_words(command: str, norm_home: str, depth: int, hits: set[str]) -> None:
+    """Token-based rm scan; payloads quoted into one word (`bash -c '...'`) are re-scanned."""
+    words = _tokenize_shell(command)
+    for args in _rm_invocations(words):
         recursive, operands = _rm_recursive_targets(args)
         if not recursive:
             continue
@@ -523,6 +536,35 @@ def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, .
                 hits.add("recursive-rm-wildcard")
             if _is_root_or_home_operand(operand, norm_home):
                 hits.add("recursive-rm-root-or-home")
+    if depth >= _SHELL_NEST_DEPTH:
+        return
+    for word in words:
+        if _is_shell_break(word) or len(word) > _SHELL_NEST_MAX_CHARS:
+            continue
+        if any(ch.isspace() or ch in _SHELL_BREAK_CHARS for ch in word):
+            _scan_rm_words(word, norm_home, depth + 1, hits)
+
+
+def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, ...]:
+    """Deterministic offline check for destructive recursive deletion or disk-wipe shell commands.
+
+    `rm` options are parsed independently of their order, so `-rf`, `-r -f`, `--recursive --force`,
+    and a `--` separator all classify the same way. Commands nested in a quoted word (for example
+    `bash -c 'echo ok; rm -rf /'`) are tokenized again up to `_SHELL_NEST_DEPTH` levels, and the
+    raw-string patterns still run on the whole command, so this is a superset of the plain regex scan.
+    """
+    hits: set[str] = set()
+    for name, pattern in _SHELL_GUARD_PATTERNS:
+        if pattern.search(command):
+            hits.add(name)
+    norm_home = home.rstrip("/")
+    if norm_home and re.search(
+        rf"(?i)(?:^|[;&|(\s])rm\s+(?:-[A-Za-z]+\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+"
+        rf"(?:-[A-Za-z]+\s+)*{re.escape(norm_home)}(?:/?)(?:\s|$|[;&|])",
+        command,
+    ):
+        hits.add("recursive-rm-root-or-home")
+    _scan_rm_words(command, norm_home, 0, hits)
     return tuple(sorted(hits))
 
 

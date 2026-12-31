@@ -46,7 +46,8 @@ whether a custom or the built-in deterministic evaluator ran (`capability.evalua
 
 ## Concurrency and bounds
 
-- `diff_pack dedup --store` and `eval_loop review --queue` hold a per-file advisory `flock` on a
+- `diff_pack dedup --store` and every writing `eval_loop review --queue` run (init, `--item`,
+  `--interactive`) hold a per-file advisory `flock` on a
   private `.<name>.lock` sidecar across load, update, and save, so concurrent rounds or verdicts
   serialize instead of overwriting each other; a stuck holder fails closed after a bounded wait.
 - Trajectory arrays and JSONL, and `review --runs` rows, enforce their record caps while parsing
