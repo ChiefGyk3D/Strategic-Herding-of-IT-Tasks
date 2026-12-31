@@ -1,4 +1,6 @@
-# Configuration
+# Configuration reference
+
+Start with [Configure a project](configuration.md) to choose the right file for a project, launcher or broker.
 
 Settings live in `config.toml` at the project root. The file is optional for the task and record commands: without it every default below applies. The template is `templates/config.toml` (`shit assets export templates .`).
 
@@ -107,22 +109,11 @@ The proposed reviewer-provider registry is separate pending a design decision on
 | `root` | none, helper disabled | Absolute directory outside the repository. Use a single leading slash and no empty, `.` or `..` components. |
 | `mode` | `"0700"` | Use `"0700"` for owner-only access or `"0750"` for group read and traversal. Both values must be quoted. |
 
-From the main checkout with `.shit/` initialized, set these values in `config.toml` and run
-`shit-worktree add AGENT BRANCH` (or `python3 -m shit_worktree add AGENT BRANCH`).
-The standalone helper creates a new branch from `HEAD` in a new `ROOT/AGENT` directory
-and prints its path. Use a single name for the agent. Branches can contain slashes,
-as in `shit-worktree add worker-1 feature/example`.
+See the [worktree guide](worktree.md) for a configuration example, the
+`shit-worktree add AGENT BRANCH` command and the Linux user private group
+checks for a `0775` ancestor. The helper applies `mode` to the checkout.
+Missing parent directories get `0700`. Existing parent permissions stay unchanged.
 
-```toml
-[worktree]
-root = "/srv/agent-trees"
-mode = "0700"
-```
-
-Use a root that neither contains the repository nor sits inside it. The helper applies
-`mode` only to the destination. It creates missing parent directories, including the
-root, with mode `0700`. It checks that an existing root belongs to you and leaves
-existing directory permissions unchanged.
 Git runs with a `0077` umask by default or `0027` for `"0750"`. Choose `"0750"` only
 if the owning group may read the checkout and can traverse the existing parent directories.
 It refuses to reuse a destination, ignores Git environment overrides and disables Git hooks.
@@ -130,12 +121,6 @@ It rejects repositories with local Git filters, includes, `credential.helper`,
 `core.fsmonitor`, `core.hooksPath`, `core.sharedRepository`, `core.sshCommand` or
 `core.worktree`. After a failed checkout, check for a remaining branch or partial
 checkout before retrying. The helper leaves nonempty directories intact.
-
-On Linux, a `0775` ancestor you own qualifies only when its group is your primary user
-private group, named after you, with no other primary or explicit members. This supports
-private groups without granting shared groups write access. If membership cannot be
-verified, use a directory without group or other write permissions. These checks protect
-against other users on the machine. Agents running under the same user ID still share access.
 
 ## `[log]`
 
@@ -244,6 +229,16 @@ Weights for `shit yardstick --config config.toml` ([yardstick.md](yardstick.md))
 
 The [task router](router.md) reads `shit.toml` by default. Use `--config config.toml` to share project settings. Its tier tables map task sizes to pool, model and effort. The same file controls concurrency, weekly thresholds, local state paths and the advisory lead target. The optional `[pace_guard]` table supplies the weekly input and damping settings.
 
+| Keys | Defaults | Purpose |
+|---|---|---|
+| `default_class`, `agent_types` | `implementer`, empty map | Class for undeclared work and mappings from dispatch roles to known classes. |
+| `small_files`, `small_lines`, `standard_files`, `standard_lines` | 3, 100, 10, 500 | Exceeding either file or line threshold raises the minimum tier. |
+| `tiers` | [Five built-in tiers](router.md#configure) | Set each tier's `pool`, `model` and `effort`. Keep the cyber tier exclusive to security work. |
+| `scarce_pool`, `max_concurrent_scarce`, `reduce_at_pct` | `scarce`, 2, 25 | Limit concurrent reservations and reduce capacity as weekly use rises. |
+| `weekly_cap_pct`, `pace_cap` | 40, 1 | Stop new scarce admissions at either limit. |
+| `lead_model` | `complex` | Model suggested by `shit router --advice`. |
+| `activity_path`, `telemetry_path` | `.shit/router-activity.jsonl`, `.shit/router-telemetry.jsonl` | Shared reservations and outcome records, respectively. |
+
 ## `[routing]`
 
 Optional task-to-model routing; routing is off when the table is absent. Names are identifiers you define, not built-in providers. The resolver is a library used by adapters and is described in [routing.md](routing.md).
@@ -275,6 +270,10 @@ Trust-granting settings and operator overrides live in the user's environment, o
 
 | Variable | Effect |
 |---|---|
+| `SHIT_TASK_CLASS` | Task class supplied by the trusted launcher for [router admission](router.md#admit-and-release-workers). |
+| `SHIT_DENIAL_BREAKER` | Select `report` or `enforce` for the [review gate](review-gate.md). Set thresholds with `SHIT_DENIAL_BREAKER_STREAK`, `SHIT_DENIAL_BREAKER_WINDOW` and `SHIT_DENIAL_BREAKER_WINDOW_DENIALS`. |
+| `SHIT_STATE_DIR` | Base directory for denial breaker state when no explicit breaker directory is set. |
+| `SHIT_APPROVED_TOOLS`, `SHIT_TOOLS_CACHE` | Local manifest and advisory cache for [tool verification](tools-verify.md). |
 | `SHIT_DENY_FILE` | Path of the private deny list for `shit privacy-scan`, `[local_model]`, and `[overflow]`, used when `--deny-file` is not given. See [privacy-scan.md](privacy-scan.md). |
 | `SHIT_LOCAL_MODEL_ENABLED` | Exactly `1` turns the local model tier on (see `[local_model]`). Any other value, or unset, leaves it off. |
 | `SHIT_LOCAL_MODEL_ENDPOINT` | The base URL for a single server when there are no nodes. |
@@ -346,7 +345,7 @@ Optional `[context_rot.schema]` configures JSONL transcript extraction for alter
 
 ## `[overflow]`
 
-Optional prepaid chat-completion overflow policy; see [Optional overflow provider](overflow.md). Off by default. Operator grants (`SHIT_OVERFLOW_*` environment variables) are required alongside this table and can only narrow limits.
+For `shit overflow`, use the [lease broker](#lease-broker). The following project settings apply to the optional prepaid library flow described in [Optional overflow provider](overflow.md). Off by default. Operator grants (`SHIT_OVERFLOW_*` environment variables) are required alongside this table and can only narrow limits.
 
 | Key | Default | Effect |
 |---|---|---|
@@ -569,6 +568,8 @@ Optional policy for `shit pool-guard` (see [pool-guard.md](pool-guard.md)). The 
 | `spillover_pools` | `[]` | Ordered list of distinct configured worker pool names used when `primary_pool` exceeds `primary_pace_limit`. |
 | `primary_pace_limit` | `1.0` | Positive finite number: pace ratio above which work shifts from `primary_pool` to `spillover_pools`. |
 | `window_seconds` | `604800.0` | Positive finite pace window duration in seconds (default 7 days). |
+| `min_elapsed_percent` | `14.2857` | Floor for elapsed percentage in the weekly pace calculation. Set to 0 for the raw ratio. |
+| `min_used_percent` | `0.0` | Minimum usage before weekly pace triggers spillover. Short-window and lockdown checks still apply. |
 | `exempt_subagents` | `[]` | Subagent types allowed unless the target pool is at lockdown. |
 | `security_exempt_flags` | `["--class security", "--class=security", "--class security-review"]` | Flags that make a shell command immune from balance blocks when they appear, once and unquoted, among that command's own arguments; also names the structured task classes that count as security. See [pool-guard.md](pool-guard.md). |
 
@@ -579,6 +580,8 @@ Several security controls run outside `config.toml` so a repository cannot weake
 | Control | Entry point / storage | Reference |
 |---|---|---|
 | Tier-2 rootless Podman worker isolation | `scripts/podman_run.py` CLI flags (`--image`, `--require-digest`, `--worktree`, `--timeout`, `--network`, resource caps) | [podman-isolation.md](podman-isolation.md), [podman-stage2-architecture.md](podman-stage2-architecture.md) |
+| Approved tools and artifact registry | `shit tools` and `shit registry` use a separate manifest. The default update cooldown is seven days. | [tools-verify.md](tools-verify.md) |
+| Guard replay, D6 checks, trajectory evaluation and diff packing | Separate Python module entry points take input files and thresholds. | [eval-loop.md](eval-loop.md) |
 | Pre-PR adversarial review gate | `scripts/review_gate_run.py` flags (`--base`, `--ledger`, `--receipts-dir`, `--broker`, `--require`) and `SHIT_REVIEW_GATE_BROKER` | [review-gate.md](review-gate.md) |
 | Pre-clone guard | `scripts/clone_guard_run.py` standalone policy file (trusted hosts, owners, optional pinned scanner) | [clone-guard.md](clone-guard.md) |
 | Fail-closed hook wrapper | `scripts/failclosed_run.py` built-in `antigravity` / `codex` profiles or standalone client TOML | [failclosed.md](failclosed.md) |
@@ -598,10 +601,8 @@ The core 3-axis `[dlp]` policy (`#425`) is live and enforced above. Follow-on is
 
 | Planned area | Tracking issues | Summary |
 |---|---|---|
-| Early-window pace damping | `#417` (`PR #418`) | Configurable early-window damping knobs for `[pace_guard]` and `[pool_guard]` immediately after quota reset. |
 | Multi-node local LLM queue and affinity | `#393`, `#392`, `#382` | Priority queue, model affinity, busy-skip for public helper text, workstation GPU pause/yield toggle, and local-first routing policy. |
 | Adapter telemetry and project budgets | `#420`, `#421` | Configurable adapter token/cache/reasoning telemetry and per-project budget scorecards. |
 | Per-task / swarm `[budgets]` circuit breakers | `#434` | Configurable turn, tool-call, wall-clock, and credit caps with soft warning and hard pause thresholds. |
-| Approved tool manifest and 7-day cooldown | `#435` | Configurable approved-tool version allowlists, SHA-256 pins, and post-cooldown update advisory settings. |
 | Declarative policy-as-code engine | `#438`, `#431` | Unified policy schema with optional Cedar/OPA PDP sidecar and typed worker capability manifests. |
 | Config file size limit or template split | `#319` | Revisit the 8192-byte `config.toml` ceiling or move commented examples out of `templates/config.toml`. |

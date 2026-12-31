@@ -165,6 +165,8 @@ Other text is discarded. Use `diagnostic_categories = []` to collapse
 diagnostics to `hook-denied` once a valid policy has loaded. Import failures
 use `wrapper-load-failed` before any configuration is available.
 
+For `hook-missing` or `hook-not-executable`, run [doctor's hook and Git preflight](doctor.md#hook-and-git-preflight) against the same policy. If the executable passes, check the interpreter named in the script and whether the filesystem allows execution. For `git-credential-helper-unallowlisted`, check the helper against the same [clone guard policy](clone-guard.md) with `shit doctor --clone-guard-config FILE`. For `worktree-policy-denied`, check the reporting guard's policy. The [worktree helper](worktree.md) has its own path and permission checks.
+
 ## Guard environment
 
 The wrapper pins `PATH=/usr/bin:/bin` for helpers started by the guard.

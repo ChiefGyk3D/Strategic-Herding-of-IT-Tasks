@@ -4,6 +4,8 @@
 
 It is pure Python. It starts no process and opens no network connection. By default it writes nothing. Every pool name, model, command and hint comes from your configuration; nothing about any vendor is built in.
 
+Use the [task router](router.md) for model recommendations and reservations. This gate checks the proposed pool against your snapshot. An allow consumes no router slot.
+
 ## Usage
 
 ```sh
@@ -16,7 +18,7 @@ shit pool-guard --config FILE [--snapshot PATH] [--highwater PATH] --status [--j
 - `--target-pool NAME` is the direct check for a launcher: may this pool receive new work now? `--task-class CLASS` names the class of work; a security class is never blocked.
 - `--status` prints each configured pool's trusted usage and exits 0. Unknown or untrusted values print as `unknown`, never as `0%`.
 - `--json` writes a structured verdict (or status) to standard output. It is not accepted with `--hook`.
-- `--config FILE` is a `.toml` or `.json` file holding a `pool_guard` table (and optionally `schema_version = 1`). Without it, the gate reads the `[pool_guard]` table of `.shit/config.toml` in the working directory; if there is none, it exits 2.
+- `--config FILE` is a `.toml` or `.json` file holding a `pool_guard` table (and optionally `schema_version = 1`). Without it, the gate reads the `[pool_guard]` table of `.shit/config.toml` in the working directory. A missing policy exits 2. The gate does not search the repository root for `config.toml` or use the router's `shit.toml`.
 - `--snapshot PATH` overrides `snapshot_path` from the policy. A relative path is resolved from the working directory.
 - `--highwater PATH` enables peak tracking or overrides the policy's `highwater_path` for this invocation.
 

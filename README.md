@@ -1,27 +1,36 @@
 # Strategic Herding of IT Tasks (SHIT)
 
-SHIT is a portable, provider-neutral set of roles, packs and habits for people who are new to working with AI assistants. It is meant to work with whichever assistant you use, and it is staged so you can stop at any step: first habits (how to ask, check and record work), then a thin wrapper that applies those habits to every task, then delegation to several assistants with a human approving the result.
+SHIT is a portable, provider-neutral CLI that tracks a change from the original brief through the test results, review and human decision. You can run the [sample task](docs/sample-task.md) offline with no AI, use the same brief in any AI CLI or IDE, or delegate parts of the work to several assistants.
 
 ## Status
 
-Public and pre-release. Interfaces may still change; published text and examples must remain provider-neutral and contain no private environment details.
+**Public Beta ready on `main`.** The P0 checklist is 100% complete. Interfaces may still change during the beta.
 
 ## Install
 
-Requires Python 3.13 or later; there are no other dependencies.
+The CLI runs on Python 3.13 or later with zero third-party runtime dependencies. It uses the Python standard library, including SQLite.
 
 ```text
 pipx install git+https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
 shit --help
 ```
 
-`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `doctor`, `dispatch`, `dispatch-check`, `queue`, `approval`, `lease`, `overflow`, `store`, `mem`, `system-policy`, `init`, `attach`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `audit-chain`, `ready`, `idle`, `router`, `pace`, `pace-guard`, `pool-guard`, `quota`, `context-rot`, `digest`, `trace`, `hooks`, `query`, `eval`, `text-guard`, `privacy-scan`, `prune`, `run`, `threads`, `tools`, `registry`, `revert-proof`, `merge-queue`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
+`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing.
 
-For unattended work, [task-scoped approval leases](docs/approval.md#task-scoped-leases) let an operator sign one batch with exact issues, a deadline, a dollar cap and a call limit. A separate broker debits each authorized call. Integrations must request authorization before acting. A lease cannot approve a merge or change a guard. The optional [overflow command](docs/overflow.md) uses an `api-overflow` lease to send one public or internal prompt to an approved provider. The broker reserves the maximum configured charge before reading the API key.
+The commands are `doctor`, `dispatch`, `dispatch-check`, `queue`, `approval`, `lease`, `overflow`, `store`, `mem`, `system-policy`, `init`, `attach`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `audit-chain`, `ready`, `idle`, `router`, `pace`, `pace-guard`, `pool-guard`, `quota`, `context-rot`, `digest`, `trace`, `hooks`, `query`, `eval`, `text-guard`, `privacy-scan`, `prune`, `run`, `threads`, `tools`, `registry`, `revert-proof`, `merge-queue`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
+
+## What's on main
+
+- **Set up a project.** Follow the [configuration guide](docs/configuration.md). The standalone [worktree helper](docs/worktree.md), `shit-worktree`, creates a branch and checkout per worker. The default mode is `0700`. Choose `0750` for group read and traversal. On Linux, an owner-controlled `0775` ancestor requires a verified local user private group (UPG).
+- **Check hooks before dispatch.** [Doctor](docs/doctor.md) checks configured hook binaries and Git settings. Run `shit doctor --hooks-e2e` for a synthetic exercise. The [fail-closed wrapper](docs/failclosed.md) reports safe diagnostic categories when a hook fails.
+- **Choose a model if you use one.** The [deterministic router](docs/router.md) recommends a model, advises the lead and checks weekly pool limits at admission. For long issue and pull request text, the [text guard](docs/text-guard.md) resets local-model evidence at session and delegated prompt boundaries so a subagent starts with its own turn.
+- **Limit unattended work.** [Non-interactive mode](docs/approval.md) immediately refuses the no-key acknowledgement. For overnight work, a signed [task-scoped lease](docs/approval.md#task-scoped-leases) sets the issues, scope, deadline, dollar cap and call limit. Leases cannot authorize merges or guard edits. For [API overflow](docs/overflow.md), the broker reserves the maximum charge before reading the key and accepts only authorized public or internal prompts.
+- **Review a change.** The [Stage 2 review gate](docs/review-gate.md) checks OWASP Agentic Top 10 coverage for applicable diffs. A configurable denial circuit breaker can stop repeated retries, and an approval broker can run under a separate user.
+- **Check what improved.** [Offline evaluations](docs/eval-loop.md) score runs, replay guard decisions, run the D6 red-team cases, pack diffs and validate handoffs for review. [Local traces and benchmark diffs](docs/observability.md) let you compare runs.
 
 Use [attach](docs/attach.md) to record an explicit work attachment.
 
-See the [roadmap](docs/roadmap.md) for the MVP definition, measured targets, and live shipped, in-progress, and planned feature status.
+See the [roadmap](docs/roadmap.md) for the MVP targets, shipped features and planned work.
 
 The [design principles](docs/design-principles.md) guide every change.
 
@@ -29,7 +38,7 @@ For a coworker pilot, see the [team testing guide](docs/team-testing.md).
 
 ## Starter set (stage 1)
 
-Four roles (implementer, reviewer, researcher, planner) and six packs (review-protocol, implementer-self-check, threat-model, python-untrusted-input, gha-security-dast, org-operating-model), generated by the installer of [department-of-internal-arguments](https://github.com/ChiefGyk3D/department-of-internal-arguments) at the commit pinned in `manifest.json`. Files for Antigravity and Codex (`.codex/`, `.agents/`), Copilot (`.github/agents/`), and best-effort Claude Code (`.claude/`) sit at the repository root; `prompts/` holds one paste-in prompt per role for a local model. Primary provider-neutral support targets Antigravity, Codex, Copilot, and local models; Claude Code support is secondary and best-effort. Do not edit generated starter files by hand: change `scripts/refresh.py`, run `make refresh` and review the diff. `make check-refresh` reports drift without writing. The install steps and first-use guide are in [docs/getting-started.md](docs/getting-started.md).
+Four roles (implementer, reviewer, researcher, planner) and six packs (review-protocol, implementer-self-check, threat-model, python-untrusted-input, gha-security-dast, org-operating-model), generated by the installer of [department-of-internal-arguments](https://github.com/ChiefGyk3D/department-of-internal-arguments) at the commit pinned in `manifest.json`. Files for Antigravity and Codex (`.codex/`, `.agents/`), Copilot (`.github/agents/`), and best-effort Claude Code (`.claude/`) sit at the repository root; `prompts/` holds one paste-in prompt per role for a local model. Do not edit generated starter files by hand: change `scripts/refresh.py`, run `make refresh` and review the diff. `make check-refresh` reports drift without writing. The install steps and first-use guide are in [docs/getting-started.md](docs/getting-started.md).
 
 Local models are optional helpers for private or repetitive text-in, text-out work (while complex specifications, architecture, and security judgment can route to configured frontier tiers). See [docs/local-models.md](docs/local-models.md) for Ollama, `llama.cpp`, `llama-swap`, and LM Studio setup, multi-node ordered fallback, measured hardware guidance, and current integration status.
 
@@ -64,13 +73,31 @@ The proposed provider-neutral reviewer policy, required cyber-program tier for s
 
 ## Worker pools
 
-See [multi-pool load balancing](docs/pool-balance.md) for how to configure weekly usage thresholds and five-hour headroom.
+See the [weekly pool guard](docs/pool-guard.md) and [multi-pool load balancing](docs/pool-balance.md) for how to configure weekly usage thresholds and five-hour headroom.
+
+The optional [pace guard](docs/pace-guard.md) advises on dispatch pace.
+
+## Repository checks and merge verification
+
+The [pre-clone guard](docs/clone-guard.md) checks Git commands against configured trust rules for hosts and repository owners.
+
+The optional [merge watcher](docs/merge-watch.md) runs outside the package through a configured forge adapter, including the bundled [GitHub adapter](docs/merge-watch-github.md). For sequential multi-PR rebase/verification queues and isolated revert-proof test verification, see [merge-queue](docs/merge-queue.md) and [revert-proof](docs/revert-proof.md).
+
+See the [gate workflow grammar design](docs/design/gate-workflow-grammar.md) and [setup-line attestation](docs/design/gate-workflow-grammar.md#setup-line-attestation-and-refusal).
+
+Install the optional [repository privacy hook](docs/hooks.md) with `shit init --hooks`, and wrap guard hooks under fail-open AI clients with the [fail-closed hook wrapper](docs/failclosed.md).
+
+## P2 / v1.1+ roadmap
+
+Planned work includes an Agent Client Protocol (ACP) adapter [#438](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/438), an optional Pi harness adapter or extension [#473](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/473) and Tier-3 microVM isolation [#441](https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks/issues/441).
 
 ## Wiki
 
 The GitHub wiki is generated from `docs/` by `scripts/gen_wiki.py` and is never edited by hand. The sidebar comes from `docs/_sidebar.md`; every page must be listed in it. Generate it locally with `python3 scripts/gen_wiki.py --out wiki-out --repo-url URL`. The `Wiki` workflow calls the shared publish workflow from git-your-ship-together: pushes to `main` publish the generated pages to the wiki, and pull requests only generate and upload the tree.
 
 ## Related projects
+
+[SAFO (Scrum Around and Find Out)](https://github.com/ChiefGyk3D/scrum-around-and-find-out) is the maintainer's personal reference setup. Both projects share the same base design for tracking issues, reviewing changes, approving merges and measuring what saves time and tokens. SHIT keeps those features at parity in a portable, fully configurable enterprise edition with no hardcoded hosts or accounts and no vendor lock-in.
 
 [FAFO (Framework Activity & Flow Observability)](https://github.com/ChiefGyk3D/FAFO) is a read-only observer of AI coding sessions and CI runners. It shows what each is doing in a snapshot as a table, terminal UI, or one-line status. FAFO is a separate project, and SHIT does not require it.
 
@@ -81,18 +108,3 @@ Open an issue describing the change before sending a pull request, and link that
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
-
-The [task router](docs/router.md) recommends a worker model, reserves capacity across launches and summarizes local outcomes.
-
-The optional [pace guard](docs/pace-guard.md) advises on dispatch pace, and the optional [text guard](docs/text-guard.md) asks for local-model evidence before long issue or pull request text.
-
-The [pre-clone guard](docs/clone-guard.md) checks Git commands against configured trust rules for hosts and repository owners.
-
-The optional [merge watcher](docs/merge-watch.md) runs outside the package through a configured forge adapter, including the bundled [GitHub adapter](docs/merge-watch-github.md). For sequential multi-PR rebase/verification queues and isolated revert-proof test verification, see [merge-queue](docs/merge-queue.md) and [revert-proof](docs/revert-proof.md).
-
-See the [gate workflow grammar design](docs/design/gate-workflow-grammar.md) and [setup-line attestation](docs/design/gate-workflow-grammar.md#setup-line-attestation-and-refusal).
-
-Install the optional [repository privacy hook](docs/hooks.md) with `shit init --hooks`, and wrap guard hooks under fail-open AI clients with the [fail-closed hook wrapper](docs/failclosed.md).
-Use the [pre-PR review gate](docs/review-gate.md) to check adversarial review evidence before opening a pull request.
-Check local readiness with [doctor](docs/doctor.md).
-Inspect local execution traces, windowed hook telemetry, anomaly digests, read-only SQL ledger queries, and SHA-256-sealed benchmark diffs with [observability and eval diffs](docs/observability.md).
