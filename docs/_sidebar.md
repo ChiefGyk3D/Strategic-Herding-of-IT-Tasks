@@ -21,6 +21,7 @@
 - [Attach](attach.md)
 - [run](run.md)
 - [Dispatch check](dispatch-check.md)
+- [Task router](router.md)
 - [Pool guard](pool-guard.md)
 - [Pace guard](pace-guard.md)
 - [Text guard](text-guard.md)

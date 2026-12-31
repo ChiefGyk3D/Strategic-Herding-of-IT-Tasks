@@ -1,0 +1,262 @@
+"""Admission for bounded dispatch events and standalone launchers."""
+
+import ast
+import os
+from contextlib import contextmanager
+
+from . import frameworks, pool_guard, router, router_activity
+
+
+def _field(data, *keys, default=None):
+    present = [data[key] for key in keys if key in data]
+    if len(present) > 1 or (present and present[0] is None):
+        raise ValueError("ambiguous dispatch field")
+    return present[0] if present else default
+
+
+def workflow_children(data):
+    """Count only literal, single-launch calls. No aliases, expansion or control flow."""
+    tree = pool_guard.workflow_tree(data)
+    callees = {node.func for node in ast.walk(tree) if isinstance(node, ast.Call)}
+    children = []
+    for index, node in enumerate(ast.walk(tree)):
+        if index >= pool_guard.MAX_SCRIPT_NODES:
+            raise ValueError("workflow too large")
+        if isinstance(node, ast.Name) and node not in callees:
+            raise ValueError("unbound workflow name")
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name):
+                raise pool_guard.EventError("dynamic call")
+            if node.func.id in ("parallel", "pipeline", "phase"):
+                if node.keywords:
+                    raise ValueError("dynamic orchestration")
+                continue
+            if node.func.id not in ("agent", "invoke_subagent", "swarm") or node.args:
+                raise ValueError("unsupported launch")
+            child = {}
+            for item in node.keywords:
+                if (
+                    not item.arg
+                    or item.arg in child
+                    or not isinstance(item.value, ast.Constant)
+                ):
+                    raise ValueError("dynamic child argument")
+                child[item.arg] = item.value.value
+            if node.func.id == "swarm" and child.pop("action", None) != "add":
+                raise ValueError("unsupported swarm action")
+            children.append(child)
+        elif not isinstance(
+            node,
+            (
+                ast.Module,
+                ast.Expr,
+                ast.Name,
+                ast.Load,
+                ast.keyword,
+                ast.Constant,
+                ast.List,
+                ast.Tuple,
+                ast.Await,
+            ),
+        ):
+            raise pool_guard.EventError("unbounded workflow")
+    if not children:
+        raise ValueError("no bounded launches")
+    return children
+
+
+def _class(cfg, data, env_class):
+    brief = _field(data, "brief", "prompt", "Prompt", default="")
+    agent = _field(
+        data, "subagent_type", "subagentType", "agent", "agent_type", "agentType"
+    )
+    declared = _field(data, "task_class", "class")
+    if declared is not None:
+        if (
+            not isinstance(declared, str)
+            or not isinstance(brief, str)
+            or len(declared.splitlines()) != 1
+        ):
+            raise ValueError("invalid class")
+        brief = f"class: {declared}\n{brief}"
+    return router.attest(cfg, env_class, brief, agent)
+
+
+def _target(cfg, data, env_class, *, switching=False):
+    model = _field(data, "model", "Model")
+    matches = {key for key, row in cfg["tiers"].items() if row["model"] == model}
+    pools = {cfg["tiers"][key]["pool"] for key in matches}
+    if len(pools) != 1 or ("CYBER_SECURITY" in matches and len(matches) > 1):
+        raise ValueError("unknown or ambiguous model")
+    pool = pools.pop()
+    if _field(data, "pool", default=pool) != pool or "extra_models" in data:
+        raise ValueError("ambiguous pool")
+    task_class = _class(cfg, data, env_class)
+    paths = data.get("target_paths", ())
+    recommendation = router.route(
+        task_class,
+        effort=data.get("effort"),
+        target_paths=paths,
+        file_count=data.get("file_count", 0),
+        diff_lines=data.get("diff_lines", 0),
+        labels=data.get("labels", ()),
+        round_number=data.get("round_number", 1),
+        escalation_proof=data.get("escalation_proof"),
+        config=cfg,
+    )
+    tier = recommendation["deterministic_tier"]
+    if not switching and (tier == "CYBER_SECURITY") != ("CYBER_SECURITY" in matches):
+        raise ValueError("wrong security tier")
+    if (
+        paths
+        and frameworks.required_frameworks(paths) != ("CIA",)
+        and (matches <= {"T0_MECHANICAL", "T1_SMALL"} or data.get("effort") == "low")
+    ):
+        raise ValueError("below path floor")
+    if (
+        tier == "CYBER_SECURITY"
+        and data.get("effort", recommendation["effort"]) != recommendation["effort"]
+    ):
+        raise ValueError("below cyber effort floor")
+    return pool
+
+
+def admit(cfg, event, *, used_pct=None, pace=None, approved_by_user=False):
+    """Trust approval only from the host adapter, never from the tool arguments."""
+    cfg = router.validate_router(cfg)
+    if not isinstance(event, dict):
+        raise pool_guard.EventError("invalid event")
+    session = _field(event, "session_id", "session", "sessionId")
+    if event.get("hook_event_name") in ("Stop", "SubagentStop"):
+        return router_activity.apply(
+            cfg,
+            "stop",
+            session=session,
+            worker=event.get("worker"),
+            reservation=event["reservation"],
+        )
+    tool = _field(event, "tool_name", "toolName", "tool")
+    if not isinstance(tool, str) or not tool:
+        raise ValueError("missing tool")
+    data = _field(
+        event, "tool_input", "toolInput", "input", "arguments", "args", default={}
+    )
+    if not isinstance(data, dict):
+        raise pool_guard.EventError("invalid tool input")
+    if tool in (
+        "switch_model",
+        "set_model",
+        "SwitchModel",
+        "SetModel",
+        "switch_lead_model",
+    ):
+        if approved_by_user is not True:
+            raise ValueError("lead switch needs approval")
+        return []
+    if tool not in pool_guard.AGENT_TOOLS | pool_guard.ORCHESTRATION_TOOLS:
+        return []
+    action = data.get("action") if tool == "swarm" else None
+    if tool == "swarm" and action in ("status", "models", "title", "kill"):
+        return []
+    if tool == "swarm" and action not in ("model", "add"):
+        raise ValueError("unknown swarm operation")
+    switching = tool == "SwarmModel" or action == "model"
+    worker = _field(data, "worker", "name", "target", "Name", "Worker")
+    if switching and (
+        worker is None
+        or (isinstance(worker, str) and worker.casefold() in ("lead", "coordinator"))
+    ):
+        if approved_by_user is not True:
+            raise ValueError("lead switch needs approval")
+        return []
+    env_class = os.environ.get("SHIT_TASK_CLASS")
+    if tool == "run_workflow":
+        if set(data) != {"Script"}:
+            raise ValueError("ambiguous workflow")
+        children = workflow_children(data)
+        if any(
+            set(child)
+            - {
+                "model",
+                "Model",
+                "prompt",
+                "brief",
+                "agent_type",
+                "subagent_type",
+                "task_class",
+                "effort",
+            }
+            for child in children
+        ):
+            raise ValueError("unsupported workflow options")
+        pools = {_target(cfg, child, env_class) for child in children}
+        if len(pools) != 1:
+            raise ValueError("split mixed pools into separate workflows")
+        pool, count = pools.pop(), len(children)
+    else:
+        pool = _target(cfg, data, env_class, switching=switching)
+        count = _field(data, "count", "Count", "num_workers", "workers", default=1)
+        if tool == "swarm" and set(data) - {
+            "action",
+            "name",
+            "Name",
+            "worker",
+            "Worker",
+            "target",
+            "count",
+            "Count",
+            "num_workers",
+            "workers",
+            "model",
+            "Model",
+            "pool",
+            "agent_type",
+            "subagent_type",
+            "task_class",
+            "brief",
+            "prompt",
+            "effort",
+            "target_paths",
+            "round_number",
+            "escalation_proof",
+            "file_count",
+            "diff_lines",
+            "labels",
+        }:
+            raise ValueError("unsupported swarm options")
+        if tool == "swarm" and not switching and count != 1 and not worker:
+            raise ValueError("multiworker swarm needs a group")
+    return router_activity.apply(
+        cfg,
+        "switch" if switching else "reserve",
+        session=session,
+        pool=pool,
+        worker=worker,
+        count=count,
+        used_pct=used_pct,
+        pace=pace,
+        cyber_pool=cfg["tiers"]["CYBER_SECURITY"]["pool"],
+    )
+
+
+@contextmanager
+def launch(cfg, *, session, worker, model, used_pct, pace, **task):
+    """Hold one launcher slot through success or failure, including interrupted work."""
+    cfg = router.validate_router(cfg)
+    data = dict(task, model=model)
+    pool = _target(cfg, data, os.environ.get("SHIT_TASK_CLASS"))
+    [slot] = router_activity.apply(
+        cfg,
+        "reserve",
+        session=session,
+        worker=worker,
+        pool=pool,
+        used_pct=used_pct,
+        pace=pace,
+    )
+    try:
+        yield slot
+    finally:
+        router_activity.apply(
+            cfg, "stop", session=session, worker=worker, reservation=slot["id"]
+        )
