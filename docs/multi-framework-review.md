@@ -6,6 +6,7 @@
 - **STRIDE**: trust boundaries, auth, RBAC/ACL, guards, hooks, containers, web/API surfaces.
 - **MITRE ATT&CK**: subprocess/shell execution, hooks, credentials, CI/CD, supply chain.
 - **MITRE ATLAS & OWASP LLM**: AI runners, prompts, hooks, memory stores, MCP servers, pool balancers.
+- **OWASP Agentic (`OWASP_AGENTIC`, `ASI01`-`ASI10`)**: agentic orchestration, subagents, swarms, hooks, MCP servers and wrappers, tool dispatch and registries, review gates, denial circuit breakers, approval brokers, fail-closed wrappers, memory stores, skills, and prompt/brief harnesses.
 - **OWASP Web/API**: web templates, routes, GraphQL, HTTP handlers.
 - **OWASP CI/CD**: GitHub Actions, GitLab CI, CircleCI, Azure Pipelines, Jenkinsfile, Dockerfiles/Containerfiles, lockfiles, Dependabot.
 
@@ -21,11 +22,41 @@ default. The rules match `.tf`, `.tfvars`, and `.hcl` files, paths under
 or `pulumi/`, and paths containing `docker-compose`, `compose.yml`, or
 `compose.yaml`. Other matching rules still apply.
 
-## Stage 1 and gate integration
+## Stage 2 gate integration
 
-PR #375 delivers the configurable pure-library classifier and receipt validator.
-It does not enforce coverage in the review runner. Integration into
-`scripts/review_gate_run.py` (#369 / PR #377) follows once both merge.
+Stage 2 multi-framework enforcement is live in `shit/review_gate.py` and
+`scripts/review_gate_run.py` (#432). Non-documentation diffs compute required
+frameworks deterministically from the merge-base diff (`--prompt` prints the
+JSON framework list and review prompt block without leaking repository paths).
+Both `--record` and `--verify` (and `--hook`) validate the artifact's
+`FRAMEWORKS_COVERED:` line and finding rows against the required frameworks
+(including `OWASP_AGENTIC` with canonical `ASI01`-`ASI10` IDs whenever agent,
+hook, MCP, or orchestration paths change) and bind `required_frameworks` inside
+the recorded receipt.
+
+Teams can customize Stage 2 enforcement with repeatable flags on
+`scripts/review_gate_run.py`:
+
+- `--enable-framework NAME`: select an enabled subset of frameworks (`CIA` is always mandatory).
+- `--extra-framework-rule FRAMEWORK=substring`: add literal path substring triggers without regex injection risk.
+- `--require-framework NAME`: add explicit required frameworks (useful in read-only broker mode without `--base-sha`).
+- `--approve-waiver NAME`: authorize explicit caller-approved exclusions (`CIA` can never be waived).
+
+## OWASP Agentic Top 10 (`ASI01`-`ASI10`)
+
+When `OWASP_AGENTIC` is required, findings must cite a canonical ID matching
+`ASI(?:0[1-9]|10)` alongside two or more distinct descriptive words:
+
+- `ASI01`: Agent Goal Hijack
+- `ASI02`: Tool Misuse and Exploitation
+- `ASI03`: Identity and Privilege Abuse
+- `ASI04`: Agentic Supply Chain Vulnerabilities
+- `ASI05`: Unexpected Code Execution
+- `ASI06`: Memory and Context Poisoning
+- `ASI07`: Insecure Inter-Agent Communication
+- `ASI08`: Cascading Failures
+- `ASI09`: Human-Agent Trust Exploitation
+- `ASI10`: Rogue and Unbounded Agency
 
 ## Receipt format
 

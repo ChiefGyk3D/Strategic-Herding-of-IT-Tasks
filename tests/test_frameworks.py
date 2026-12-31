@@ -8,6 +8,7 @@ from pathlib import Path
 
 from shit.frameworks import (
     FRAMEWORKS,
+    OWASP_AGENTIC_RISKS,
     FrameworkError,
     format_framework_prompt,
     required_frameworks,
@@ -46,6 +47,23 @@ class FrameworkTests(unittest.TestCase):
         self.assertLessEqual(
             {"CIA", "STRIDE", "OWASP_WEB_API"},
             set(required_frameworks(["web/routes.py"])),
+        )
+        for agentic_path in (
+            "shit/agent_runner.py",
+            "shit/review_gate.py",
+            "shit/denialbreaker.py",
+            "shit/approvalbroker.py",
+            "hooks/pre_tool.py",
+            "mcp/server.py",
+            "orchestrator/swarm.py",
+            "scripts/failclosed_run.py",
+        ):
+            with self.subTest(agentic_path=agentic_path):
+                self.assertIn("OWASP_AGENTIC", required_frameworks([agentic_path]))
+        self.assertNotIn("OWASP_AGENTIC", required_frameworks(["README.md"]))
+        self.assertEqual(
+            set(OWASP_AGENTIC_RISKS),
+            {f"ASI{i:02d}" for i in range(1, 11)},
         )
 
     def test_configurable_extra_rules_and_enabled_allowlist(self) -> None:
@@ -498,6 +516,10 @@ class FrameworkTests(unittest.TestCase):
                 ("AML.T123", "AML.T1234.12", "AML.T12345"),
             ),
             "OWASP_LLM": (("LLM01", "LLM10"), ("LLM1", "LLM00", "LLM11")),
+            "OWASP_AGENTIC": (
+                ("ASI01", "ASI05", "ASI10"),
+                ("ASI1", "ASI00", "ASI11", "ASI99"),
+            ),
             "OWASP_WEB_API": (
                 ("A01:2021", "A10:2021", "API1:2023", "API10:2023"),
                 (
@@ -539,7 +561,7 @@ class FrameworkTests(unittest.TestCase):
         prefix = (
             "FRAMEWORKS_COVERED: "
             + ", ".join(FRAMEWORKS)
-            + "\nHigh | Integrity | Tampering | T1195.002 | AML.T0010 | LLM01 | A01:2021 | CICD-SEC-4"
+            + "\nHigh | Integrity | Tampering | T1195.002 | AML.T0010 | LLM01 | ASI02 | A01:2021 | CICD-SEC-4"
         )
         self.assertFalse(validate_framework_coverage(prefix, FRAMEWORKS))
         good = prefix + " | Unsigned package accepted"
@@ -551,18 +573,37 @@ class FrameworkTests(unittest.TestCase):
                 )
             )
 
-    def test_stage_one_boundary(self):
+    def test_stage_two_gate_integration_documented(self):
         guide = (
             Path(__file__).resolve().parents[1] / "docs" / "multi-framework-review.md"
         ).read_text(encoding="utf-8")
         for term in (
-            "Stage 1",
+            "Stage 2",
+            "OWASP_AGENTIC",
+            "ASI01",
+            "ASI10",
             "scripts/review_gate_run.py",
-            "#369",
-            "#377",
-            "once both merge",
+            "#432",
         ):
             self.assertIn(term, guide)
+
+    def test_owasp_agentic_waiver_and_prompt(self) -> None:
+        reason = "scope: documentation edits because no agentic tool execution changed"
+        report = "FRAMEWORKS_COVERED: CIA, OWASP_AGENTIC N/A: " + reason
+        self.assertFalse(
+            validate_framework_coverage(report, ["CIA", "OWASP_AGENTIC"]).ok
+        )
+        self.assertTrue(
+            validate_framework_coverage(
+                report,
+                ["CIA", "OWASP_AGENTIC"],
+                approved_waivers=("OWASP_AGENTIC",),
+            ).ok
+        )
+        prompt = format_framework_prompt(["mcp/internal_secret_server.py"])
+        self.assertNotIn("internal_secret", prompt)
+        self.assertIn("OWASP_AGENTIC", prompt)
+        self.assertIn("ASI(?:0[1-9]|10)", prompt)
 
     def test_format_framework_prompt_never_leaks_paths(self) -> None:
         prompt = format_framework_prompt(["secret/internal_auth.py"])
