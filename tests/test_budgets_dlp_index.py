@@ -274,9 +274,20 @@ class BudgetCircuitBreakerTests(unittest.TestCase):
                 self.state_dir, scope="task", budget_id="t1", now=201.0
             )
 
-        # 2. Duplicate JSON key rejected
-        dup_json = original.replace(b'"v":1,', b'"v":1,"v":1,')
+        # 2. Duplicate JSON key rejected (prove replacement actually mutated payload)
+        dup_json = original.replace(b'"v":1}', b'"v":1,"v":1}')
+        self.assertNotEqual(dup_json, original)
         state_file.write_bytes(dup_json)
+        os.chmod(state_file, 0o600)
+        with self.assertRaises(budgets.BudgetTamperError):
+            budgets.check_budget(
+                self.state_dir, scope="task", budget_id="t1", now=201.0
+            )
+
+        # 2b. Non-finite JSON constant (NaN) rejected
+        nan_json = original.replace(b'"created_at":200.0', b'"created_at":NaN')
+        self.assertNotEqual(nan_json, original)
+        state_file.write_bytes(nan_json)
         os.chmod(state_file, 0o600)
         with self.assertRaises(budgets.BudgetTamperError):
             budgets.check_budget(
@@ -712,6 +723,20 @@ class SharedContextIndexTests(unittest.TestCase):
         raw_manifest = (b2 / "manifest.json").read_text(encoding="utf-8")
         self.assertNotIn(FAKE_GH, raw_manifest)
         self.assertIn("<redacted-path:", raw_manifest)
+
+        # 6. Duplicate keys in issues_json rejected fail-closed and partial bundle cleaned up
+        bad_issues = self.base / "dup-issues.json"
+        bad_issues.write_text('[{"id": 1, "id": 2}]', encoding="utf-8")
+        partial_bundle = self.base / "bundle-partial-cleanup"
+        with self.assertRaises(shared_index.ContextIndexError):
+            shared_index.build_bundle(
+                self.repo,
+                partial_bundle,
+                swarm_id="s-cleanup",
+                include_paths=["app.py"],
+                issues_json=bad_issues,
+            )
+        self.assertFalse(partial_bundle.exists())
 
     def test_portability_pure_ascii_and_no_em_dash(self) -> None:
         targets = (
