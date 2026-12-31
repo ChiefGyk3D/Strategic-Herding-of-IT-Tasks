@@ -1344,9 +1344,16 @@ class NetworkDenial(unittest.TestCase):
             "merge_queue_run.py": "runs sequential head-pinned multi-PR merge-queue verification via gh",
             "hooks_e2e_run.py": "runs live synthetic installed-hook end-to-end self-test in an isolated temporary directory",
         }
-        for path in sorted((ROOT / "scripts").glob("*.py")):
-            if process_launch_uses(path.read_text()):
-                self.assertIn(path.name, launchers, path.name)
+        allowed = {
+            ROOT / "scripts" / name: reason for name, reason in launchers.items()
+        }
+        allowed[ROOT / "shit_worktree" / "__init__.py"] = (
+            "creates private agent worktrees with Git"
+        )
+        for directory in ("scripts", "shit_worktree"):
+            for path in sorted((ROOT / directory).rglob("*.py")):
+                if process_launch_uses(path.read_text()):
+                    self.assertIn(path, allowed, path.name)
 
     def test_process_launch_scan_bites(self):
         """H-29g the process-launch scan reports every spelling: os calls, aliases, dynamic imports, eval."""

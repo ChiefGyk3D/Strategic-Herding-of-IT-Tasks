@@ -225,6 +225,7 @@ SCHEMA = {
     "roles": {"names": "slugs"},
     "review": {"destination": "text"},
     "storage": {"root": "root"},
+    "worktree": {"root": "worktree_root", "mode": "worktree_mode"},
     "log": {"file": "log"},
     "privacy": {"scan": "bool"},
     "local_model": {
@@ -349,6 +350,7 @@ REQUIRED = {
 }
 # Defaults applied when an optional key is absent. Privacy scanning fails closed: absent means on.
 DEFAULTS = {
+    "worktree": {"mode": "0700"},
     "overflow": OVERFLOW_DEFAULTS,
     "approval": {
         "no_key_ack_days": 90,
@@ -1049,6 +1051,14 @@ def _check_value(kind, value):
         raise rejected("tracker: host must be a host name")
     if kind == "root" and value != ".shit":
         raise rejected("storage: root must be .shit")
+    if kind == "worktree_root" and (
+        not value.startswith("/")
+        or "\n" in value
+        or any(part in ("", ".", "..") for part in value.split("/")[1:])
+    ):
+        raise rejected("worktree: root must be an absolute path without traversal")
+    if kind == "worktree_mode" and value not in ("0700", "0750"):
+        raise rejected("worktree: mode must be 0700 or 0750")
     if kind == "ready" and (not _LOG.fullmatch(value) or ".." in value.split("/")):
         raise rejected("idle: ready_file must stay under .shit")
     if kind == "log" and (not _LOG.fullmatch(value) or ".." in value.split("/")):

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import project, store
+from .trust import unsafe_write
 
 
 @dataclass(frozen=True)
@@ -304,7 +305,7 @@ def _state_fd(path, project_path=None):
                 )
             except FileNotFoundError:
                 parent = os.fstat(fd)
-                if parent.st_uid != os.getuid() or parent.st_mode & 0o022:
+                if parent.st_uid != os.getuid() or unsafe_write(parent):
                     raise ValueError("unsafe state home parent") from None
                 check_creation(fd, part)
                 os.mkdir(part, mode=0o700, dir_fd=fd)

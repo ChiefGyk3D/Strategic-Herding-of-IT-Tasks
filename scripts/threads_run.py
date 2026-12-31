@@ -84,7 +84,7 @@ from scripts._process_group import (
     prepare_sigchld,
     wait_unreaped,
 )
-from shit import _cli, config, threads
+from shit import _cli, config, threads, trust
 from shit._text import read_bounded
 from shit.errors import (
     CONFINEMENT,
@@ -459,8 +459,7 @@ def configured_policy(policy_arg, base):
 
 
 def _safe_dir_chain(directory):
-    """Every directory from / to `directory` (links resolved) is owned by root or you and is not writable by group or
-    others, unless it is a root-owned sticky directory (such as /tmp). Raises the confinement error otherwise."""
+    """Require trusted owners and write access, allowing root-owned sticky directories."""
     path = os.path.realpath(directory)
     parts = [p for p in path.split(os.sep) if p]
     current = os.sep
@@ -469,7 +468,7 @@ def _safe_dir_chain(directory):
         st = os.lstat(current)
         if not stat.S_ISDIR(st.st_mode):
             raise ShitError(CONFINEMENT)
-        if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not (
+        if trust.unsafe_write(st) and not (
             st.st_uid == 0 and st.st_mode & stat.S_ISVTX
         ):
             raise ShitError(CONFINEMENT)

@@ -22,6 +22,7 @@ from .errors import (
     PRECONDITION,
     ShitError,
 )
+from .trust import unsafe_write
 
 STORE_NAME = ".shit"
 SUBDIRS = ("tasks",)
@@ -168,19 +169,38 @@ def refuse_prune_marker(directory, root, *, allow=False):
             raise prune_marker_refusal(status, root)
 
 
-def _is_main_git_dir(path):
-    """True when `path` is a real, user-owned git directory: not a symlink, with HEAD, objects and refs."""
+def _trusted_git_entry(info):
+    return info.st_uid == os.getuid() and not unsafe_write(info)
+
+
+def _open_git_path(path, dirfd=None, *, require_owner=True):
+    """Walk a Git directory path from the filesystem root or a pinned admin directory."""
+    flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC
+    path = Path(path)
+    fd = os.open(path.anchor or ".", flags, dir_fd=dirfd)
     try:
-        st = os.lstat(path)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-            return False
-        head = os.lstat(os.path.join(path, "HEAD"))
-        return stat.S_ISREG(head.st_mode) and all(
-            stat.S_ISDIR(os.lstat(os.path.join(path, name)).st_mode)
-            for name in ("objects", "refs")
-        )
-    except (OSError, ValueError):
-        return False
+        root_uid = os.stat("/").st_uid
+        for part in path.parts[int(path.is_absolute()) :]:
+            parent = os.fstat(fd)
+            sticky = parent.st_uid in (0, root_uid) and parent.st_mode & stat.S_ISVTX
+            if parent.st_uid not in (0, root_uid, os.getuid()) or (
+                not sticky and unsafe_write(parent)
+            ):
+                raise ShitError(CONFINEMENT)
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        if require_owner and not _trusted_git_entry(os.fstat(fd)):
+            raise ShitError(CONFINEMENT)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _trusted_head(fd):
+    head = os.stat("HEAD", dir_fd=fd, follow_symlinks=False)
+    return stat.S_ISREG(head.st_mode) and _trusted_git_entry(head)
 
 
 def _read_admin_file(name, dirfd):
@@ -198,7 +218,7 @@ def _read_admin_file(name, dirfd):
             st = os.fstat(fd)
             if (
                 not stat.S_ISREG(st.st_mode)
-                or st.st_uid != os.getuid()
+                or not _trusted_git_entry(st)
                 or st.st_size > 4096
             ):
                 raise ShitError(CONFINEMENT)
@@ -212,20 +232,20 @@ def _read_admin_file(name, dirfd):
         raise ShitError(CONFINEMENT) from None
 
 
-def _is_worktree_git_dir(path, dotgit):
-    """True for a linked worktree's git directory: user-owned, with HEAD, a `commondir` naming a real repository,
+def _is_repo_dir(path, dotgit):
+    """True for a real repository or a linked worktree's git directory with HEAD, a `commondir` naming a real repository,
     and a `gitdir` back-pointer naming `dotgit`, the `.git` file that led here.
 
     The admin directory is opened once; HEAD, `gitdir` and `commondir` are all read through that one descriptor,
     so every check is about the same directory."""
     try:
-        afd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
+        afd = _open_git_path(path)
     except (OSError, ValueError):
         return False
     try:
-        if os.fstat(afd).st_uid != os.getuid():
-            return False
-        if not stat.S_ISREG(os.stat("HEAD", dir_fd=afd, follow_symlinks=False).st_mode):
+        if _is_git_dir_fd(afd):
+            return True
+        if not _trusted_head(afd):
             return False
         back = _read_admin_file("gitdir", afd)
         if (
@@ -239,9 +259,7 @@ def _is_worktree_git_dir(path, dotgit):
         if not text.endswith("\n") or text.count("\n") != 1 or chr(0) in text:
             return False
         # A relative commondir is looked up from the admin descriptor, not from a pathname that may have been swapped.
-        cfd = os.open(
-            text[:-1], os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=afd
-        )
+        cfd = _open_git_path(text[:-1], afd)
         try:
             return _is_git_dir_fd(cfd)
         finally:
@@ -250,11 +268,6 @@ def _is_worktree_git_dir(path, dotgit):
         return False
     finally:
         os.close(afd)
-
-
-def _is_repo_dir(path, dotgit):
-    """True for a real git directory, or a linked worktree's git directory that points at one and back at `dotgit`."""
-    return _is_main_git_dir(path) or _is_worktree_git_dir(path, dotgit)
 
 
 def _gitdir_pointer(candidate, dirfd):
@@ -269,7 +282,7 @@ def _gitdir_pointer(candidate, dirfd):
             st = os.fstat(fd)
             if (
                 not stat.S_ISREG(st.st_mode)
-                or st.st_uid != os.getuid()
+                or not _trusted_git_entry(st)
                 or st.st_size > 4096
             ):
                 raise ShitError(CONFINEMENT)
@@ -295,10 +308,9 @@ def _gitdir_pointer(candidate, dirfd):
 def _is_git_dir_fd(gfd):
     """True when the directory descriptor `gfd` is a user-owned git directory (HEAD, objects, refs)."""
     try:
-        if os.fstat(gfd).st_uid != os.getuid():
+        if not _trusted_git_entry(os.fstat(gfd)):
             return False
-        head = os.stat("HEAD", dir_fd=gfd, follow_symlinks=False)
-        return stat.S_ISREG(head.st_mode) and all(
+        return _trusted_head(gfd) and all(
             stat.S_ISDIR(os.stat(name, dir_fd=gfd, follow_symlinks=False).st_mode)
             for name in ("objects", "refs")
         )
@@ -338,7 +350,9 @@ def _repo_marker(candidate, dirfd=None):
             return False
         except OSError:
             raise ShitError(CONFINEMENT) from None
-        if stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid():
+        if not _trusted_git_entry(os.fstat(dirfd)):
+            raise ShitError(CONFINEMENT)
+        if stat.S_ISLNK(st.st_mode) or not _trusted_git_entry(st):
             raise ShitError(CONFINEMENT)
         if stat.S_ISDIR(st.st_mode):
             ok = _is_main_git_dir_at(dirfd)
@@ -362,10 +376,7 @@ def _open_path(path):
 
     O_PATH needs no read permission, so a search-only ancestor still works."""
     try:
-        return os.open(
-            path,
-            getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC,
-        )
+        return _open_git_path(path, require_owner=False)
     except OSError:
         raise ShitError(CONFINEMENT) from None
 
@@ -374,7 +385,13 @@ def open_root(root, identity):
     """Open `root` without following a link and return the descriptor, or ShitError(5) when it is no longer
     the directory discovery validated (a swap between check and use)."""
     try:
-        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC)
+        checked = _open_git_path(root, require_owner=False)
+        try:
+            fd = os.open(
+                ".", os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW | _CLOEXEC, dir_fd=checked
+            )
+        finally:
+            os.close(checked)
     except FileNotFoundError:
         raise ShitError(PRECONDITION) from None
     except OSError:

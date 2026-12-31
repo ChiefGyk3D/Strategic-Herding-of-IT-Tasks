@@ -17,6 +17,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import _bootstrap
 from _helpers import run_main
@@ -1289,13 +1290,25 @@ class PrivateEnvTests(Case):
         cfg = shared / "optcfg"
         cfg.mkdir(mode=0o700)
         (cfg / "config.yml").write_text("git_protocol: https\n", encoding="utf-8")
-        for mode in (0o777, 0o775, 0o757, 0o1777):
-            with self.subTest(mode=oct(mode)):
+        for mode, private in (
+            (0o777, True),
+            (0o775, False),
+            (0o757, True),
+            (0o1777, True),
+        ):
+            with (
+                self.subTest(mode=oct(mode)),
+                patch("shit.trust.private_group", return_value=private),
+            ):
                 shared.chmod(mode)
                 self.assertEqual(self.go("--gh-config-dir", str(cfg))[0], 5)
+        self.assertEqual(self.calls(), [])
+        shared.chmod(0o775)
+        with patch("shit.trust.private_group", return_value=True):
+            self.assertEqual(self.go("--gh-config-dir", str(cfg))[0], 0)
         shared.chmod(0o755)
         self.assertEqual(self.go("--gh-config-dir", str(cfg))[0], 0)
-        self.assertEqual(len(self.calls()), 1)
+        self.assertEqual(len(self.calls()), 2)
 
     def test_swapping_the_config_dir_after_the_check_does_not_change_what_gh_reads(
         self,
@@ -1589,8 +1602,11 @@ class GhPathTests(Case):
 
     def test_a_writable_parent_directory_is_refused(self):
         self.fake()
-        for mode in (0o775, 0o757, 0o777):
-            with self.subTest(mode=oct(mode)):
+        for mode, private in ((0o775, False), (0o757, True), (0o777, True)):
+            with (
+                self.subTest(mode=oct(mode)),
+                patch("shit.trust.private_group", return_value=private),
+            ):
                 self.bin.chmod(mode)
                 self.assertEqual(
                     self.run_plan(self.plan_file(kind="list"), "--gh", self.gh())[0], 5
@@ -1610,12 +1626,24 @@ class GhPathTests(Case):
         )
         self.assertEqual(self.calls(), [])
 
+        self.bin.chmod(0o775)
+        with patch("shit.trust.private_group", return_value=True):
+            self.assertEqual(
+                self.run_plan(self.plan_file(kind="list"), "--gh", self.gh())[0], 0
+            )
+
     def test_a_writable_grandparent_is_refused_but_a_root_sticky_tmp_is_not(self):
         self.fake()
-        self.dir.chmod(0o770)
-        self.assertEqual(
-            self.run_plan(self.plan_file(kind="list"), "--gh", self.gh())[0], 5
-        )
+        self.dir.chmod(0o775)
+        for private, expected in ((False, 5), (True, 0)):
+            with (
+                self.subTest(private=private),
+                patch("shit.trust.private_group", return_value=private),
+            ):
+                self.assertEqual(
+                    self.run_plan(self.plan_file(kind="list"), "--gh", self.gh())[0],
+                    expected,
+                )
         self.dir.chmod(0o700)
         self.assertEqual(
             self.run_plan(self.plan_file(kind="list"), "--gh", self.gh())[0], 0
@@ -1690,7 +1718,8 @@ class GhPathTests(Case):
         os.close(fd)
         self.assertEqual(path, candidate)
 
-    def test_bad_explicit_gh_is_refused_with_no_call(self):
+    @patch("shit.trust.private_group", return_value=True)
+    def test_bad_explicit_gh_is_refused_with_no_call(self, _private_group):
         self.fake()
         real = self.bin / "gh"
         (self.dir / "ln").symlink_to(real)

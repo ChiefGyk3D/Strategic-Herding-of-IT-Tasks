@@ -585,9 +585,9 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertTrue(
             failclosed.load_config(path, allow_user_owned=True).silent_allow
         )
-        for target in (path, directory, parent):
+        for target in (path, directory):
             original = target.stat().st_mode & 0o777
-            for bit in (0o020, 0o002, 0o004) if target != parent else (0o020, 0o002):
+            for bit in (0o020, 0o002, 0o004):
                 with self.subTest(target=target.name, bit=bit):
                     target.chmod(original | bit)
                     try:
@@ -595,6 +595,21 @@ class ConfigValidationTests(unittest.TestCase):
                             failclosed.load_config(path, allow_user_owned=True)
                     finally:
                         target.chmod(original)
+        parent.chmod(0o775)
+        with (
+            mock.patch("shit.trust.private_group", return_value=False),
+            self.assertRaises(failclosed.Denied),
+        ):
+            failclosed.load_config(path, allow_user_owned=True)
+        with mock.patch("shit.trust.private_group", return_value=True):
+            self.assertTrue(
+                failclosed.load_config(path, allow_user_owned=True).silent_allow
+            )
+            for mode in (0o702, 0o777):
+                parent.chmod(mode)
+                with self.subTest(mode=oct(mode)), self.assertRaises(failclosed.Denied):
+                    failclosed.load_config(path, allow_user_owned=True)
+        parent.chmod(0o700)
         real_fstat = os.fstat
 
         def foreign_owner(fd: int) -> os.stat_result:

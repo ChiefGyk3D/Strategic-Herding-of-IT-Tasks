@@ -685,10 +685,19 @@ class PolicyTests(unittest.TestCase):
 
     def test_private_group_membership(self):
         user = SimpleNamespace(pw_gid=20, pw_uid=42, pw_name="worker")
-        group = SimpleNamespace(gr_name="worker", gr_mem=[])
+        group = SimpleNamespace(gr_name="worker", gr_gid=20, gr_mem=[])
+        files = {
+            "/etc/nsswitch.conf": b"passwd: files\ngroup: files\n",
+            "/etc/passwd": b"worker:x:42:20::/home/worker:/bin/sh\n",
+            "/etc/group": b"worker:x:20:\n",
+        }
+        self.enterContext(
+            patch("shit.trust._read_local", side_effect=lambda p: files[os.fspath(p)])
+        )
+        self.enterContext(patch("os.geteuid", return_value=42))
         self.enterContext(patch("shit.podman.sys.platform", "linux"))
         self.enterContext(patch("shit.podman.pwd.getpwuid", return_value=user))
-        self.enterContext(patch("shit.podman.grp.getgrgid", return_value=group))
+        self.enterContext(patch("grp.getgrgid", return_value=group))
         users = self.enterContext(
             patch("shit.podman.pwd.getpwall", return_value=[user])
         )
@@ -700,7 +709,9 @@ class PolicyTests(unittest.TestCase):
         group.gr_mem.append("other")
         self.assertFalse(podman._private_group(20))
         group.gr_mem.clear()
-        users.return_value.append(SimpleNamespace(pw_gid=20, pw_uid=43))
+        users.return_value.append(
+            SimpleNamespace(pw_gid=20, pw_uid=43, pw_name="other")
+        )
         self.assertFalse(podman._private_group(20))
         users.side_effect = OSError()
         self.assertFalse(podman._private_group(20))

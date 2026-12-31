@@ -656,15 +656,21 @@ class RunnerEndToEndTests(unittest.TestCase):
             ):
                 runner_mod.open_python_executable(None)
 
-        # Explicit --python enforces strict 0o022 (rejects group-writable ancestor).
+        # Only a verified private group can write an ancestor of explicit --python.
         grp_dir = self.base / "grp-dir"
-        os.mkdir(grp_dir, 0o770)
-        os.chmod(grp_dir, 0o770)
+        os.mkdir(grp_dir, 0o775)
+        os.chmod(grp_dir, 0o775)
         grp_py = grp_dir / "python3"
         grp_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(grp_py, 0o750)
-        with self.assertRaises(rp.RevertProofError):
+        with (
+            mock.patch("shit.trust.private_group", return_value=False),
+            self.assertRaises(rp.RevertProofError),
+        ):
             runner_mod.open_python_executable(str(grp_py))
+        with mock.patch("shit.trust.private_group", return_value=True):
+            _, _, fd = runner_mod.open_python_executable(str(grp_py))
+            os.close(fd)
 
         # Explicit --python rejects group-writable 0o775 binary even in a 0o700 dir.
         strict_dir = self.base / "strict-dir"
@@ -672,13 +678,19 @@ class RunnerEndToEndTests(unittest.TestCase):
         grp_write_py = strict_dir / "python3-grp"
         grp_write_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(grp_write_py, 0o775)
-        with self.assertRaises(rp.RevertProofError):
+        with (
+            mock.patch("shit.trust.private_group", return_value=True),
+            self.assertRaises(rp.RevertProofError),
+        ):
             runner_mod.open_python_executable(str(grp_write_py))
 
         # Explicit --python rejects symlink pointing to a group-writable 0o775 target.
         grp_link = strict_dir / "python3-grp-link"
         os.symlink(grp_write_py, grp_link)
-        with self.assertRaises(rp.RevertProofError):
+        with (
+            mock.patch("shit.trust.private_group", return_value=True),
+            self.assertRaises(rp.RevertProofError),
+        ):
             runner_mod.open_python_executable(str(grp_link))
 
         # Explicit --python rejects foreign-owned binary even with 0o755 permissions.
@@ -744,7 +756,10 @@ class RunnerEndToEndTests(unittest.TestCase):
         bad_py = writable_dir / "python3"
         bad_py.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(bad_py, 0o777)
-        with self.assertRaises(rp.RevertProofError):
+        with (
+            mock.patch("shit.trust.private_group", return_value=True),
+            self.assertRaises(rp.RevertProofError),
+        ):
             runner_mod.open_python_executable(str(bad_py))
 
         # Binary inside a world-writable ancestor directory refused.
@@ -754,7 +769,10 @@ class RunnerEndToEndTests(unittest.TestCase):
         py_in_bad = bad_parent / "python3"
         py_in_bad.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         os.chmod(py_in_bad, 0o700)
-        with self.assertRaises(rp.RevertProofError):
+        with (
+            mock.patch("shit.trust.private_group", return_value=True),
+            self.assertRaises(rp.RevertProofError),
+        ):
             runner_mod.open_python_executable(str(py_in_bad))
 
         # Missing /proc/self/fd fails closed.

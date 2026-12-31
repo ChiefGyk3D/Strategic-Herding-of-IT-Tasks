@@ -94,7 +94,7 @@ from scripts._process_group import (
     prepare_sigchld,
     wait_unreaped,
 )
-from shit import failclosed, hooks_e2e
+from shit import failclosed, hooks_e2e, trust
 from shit.errors import CONFINEMENT, FAILED_CLOSED, OK, USAGE
 
 GIT_TIMEOUT_SECONDS = 15.0
@@ -143,7 +143,7 @@ def _trusted_ancestors(
         sticky_root = bool(pinfo.st_mode & stat.S_ISVTX) and pinfo.st_uid == 0
         if sticky_root:
             continue
-        if not _owner_ok(anc, pinfo.st_uid, owners) or (pinfo.st_mode & 0o022):
+        if not _owner_ok(anc, pinfo.st_uid, owners) or trust.unsafe_write(pinfo):
             return False
     return True
 
@@ -159,7 +159,7 @@ def _trusted_dir_with_ancestors(
         elif (
             not stat.S_ISDIR(dinfo.st_mode)
             or not _owner_ok(directory, dinfo.st_uid, owners)
-            or (dinfo.st_mode & 0o022)
+            or trust.unsafe_write(dinfo)
         ):
             return False
         resolved = directory.resolve(strict=True)
@@ -167,7 +167,7 @@ def _trusted_dir_with_ancestors(
         if (
             not stat.S_ISDIR(rinfo.st_mode)
             or not _owner_ok(resolved, rinfo.st_uid, owners)
-            or (rinfo.st_mode & 0o022)
+            or trust.unsafe_write(rinfo)
         ):
             return False
         if not _trusted_ancestors(

@@ -11,6 +11,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import _bootstrap  # noqa: F401
 import _netguard
@@ -356,7 +357,10 @@ class TraceTests(unittest.TestCase):
         grp_dir.mkdir(mode=0o700)
         _write_jsonl(grp_dir / "worker-runs.jsonl", [{"ts": "2026-12-30T10:00:00Z"}])
         os.chmod(grp_dir, 0o770)
-        with self.assertRaises(observability.UnsafeLedgerError):
+        with (
+            patch("shit.trust.private_group", return_value=False),
+            self.assertRaises(observability.UnsafeLedgerError),
+        ):
             observability.load_ledgers(grp_dir)
 
         # Parent traversal in --state-dir

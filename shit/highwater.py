@@ -3,39 +3,22 @@
 from __future__ import annotations
 
 import fcntl
-import grp
 import json
 import math
 import os
-import pwd
 import re
 import secrets
 import stat
-import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from .trust import private_group as _private_group
 
 _MAX_BYTES = 16 * 1024
 _KEY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}:(weekly|short)")
 _FIELDS = {"used_pct", "resets_at", "updated_at"}
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-
-
-def _private_group(gid):
-    if not sys.platform.startswith("linux"):
-        return False
-    try:
-        user = pwd.getpwuid(os.geteuid())
-        group = grp.getgrgid(gid)
-    except KeyError:
-        return False
-    return (
-        user.pw_gid == gid
-        and group.gr_name == user.pw_name
-        and not set(group.gr_mem) - {user.pw_name}
-        and all(p.pw_uid == user.pw_uid or p.pw_gid != gid for p in pwd.getpwall())
-    )
 
 
 @contextmanager

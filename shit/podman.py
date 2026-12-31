@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import grp
 import json
 import math
 import os
@@ -16,6 +15,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple, Self
+
+from .trust import private_group as _private_group
 
 
 class PodmanError(Exception):
@@ -88,23 +89,6 @@ _SENSITIVE_HOME_DIRS = (
     ".claude",
     ".codex",
 )
-
-
-def _private_group(gid: int) -> bool:
-    """Check both supplementary members and accounts with this primary group."""
-    if sys.platform != "linux":
-        return False
-    try:
-        user = pwd.getpwuid(os.getuid())
-        group = grp.getgrgid(gid)
-        return (
-            gid == user.pw_gid
-            and group.gr_name == user.pw_name
-            and all(name == user.pw_name for name in group.gr_mem)
-            and all(p.pw_gid != gid or p.pw_uid == user.pw_uid for p in pwd.getpwall())
-        )
-    except (KeyError, OSError):
-        return False
 
 
 def _mount_path(path: str) -> bool:
@@ -237,7 +221,11 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
             root_info = os.fstat(fd)
             root_uid = root_info.st_uid
             if root_info.st_mode & 0o002 or (
-                root_info.st_mode & 0o020 and not _private_group(root_info.st_gid)
+                root_info.st_mode & 0o020
+                and (
+                    root_info.st_uid != os.geteuid()
+                    or not _private_group(root_info.st_gid)
+                )
             ):
                 raise PodmanError("unsafe worktree")
             for index, part in enumerate(path.parts[1:], 1):
@@ -259,8 +247,8 @@ def _check_worktree(path: Path, *, scan: bool = True) -> tuple[int, int]:
                     continue
                 elif mode & 0o002:
                     raise PodmanError("unsafe worktree")
-                if mode & (0o070 if leaf else 0o020) and not _private_group(
-                    info.st_gid
+                if mode & (0o070 if leaf else 0o020) and (
+                    info.st_uid != os.geteuid() or not _private_group(info.st_gid)
                 ):
                     raise PodmanError("unsafe worktree")
                 if (info.st_dev, info.st_ino) in sensitive_ids:

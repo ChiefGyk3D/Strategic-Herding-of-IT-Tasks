@@ -27,6 +27,7 @@ from . import config, project
 from ._text import open_regular
 from .highwater import _publish, _unique
 from .text_guard import is_human_turn_start
+from .trust import unsafe_write
 
 _STDIN_TIMEOUT = 0.5
 _STDIN_LIMIT = 1024 * 1024
@@ -589,7 +590,7 @@ def _locked(path):
         for part in path.parts[1:]:
             parent = os.fstat(fd)
             if parent.st_uid not in (root_uid, os.geteuid()) or (
-                parent.st_mode & 0o022 and not parent.st_mode & stat.S_ISVTX
+                unsafe_write(parent) and not parent.st_mode & stat.S_ISVTX
             ):
                 raise ValueError
             try:

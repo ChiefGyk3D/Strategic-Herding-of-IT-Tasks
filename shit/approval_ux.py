@@ -13,6 +13,8 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 
+from .trust import unsafe_write
+
 _PREVIEW = "ctap23_preview"
 _SSH = "fido2_ssh_keygen"
 _SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
@@ -245,7 +247,7 @@ def _trusted_parent(path):
             info = os.fstat(fd)
             sticky = info.st_uid == 0 and info.st_mode & stat.S_ISVTX
             if info.st_uid not in (0, os.geteuid()) or (
-                info.st_mode & 0o022 and not sticky
+                unsafe_write(info) and not sticky
             ):
                 raise KeyUxError("unsafe policy directory")
         yield fd
