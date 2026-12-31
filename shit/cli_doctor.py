@@ -10,10 +10,10 @@ import tomllib
 import unicodedata
 from pathlib import Path
 
-from . import _cli, adapters, config, dlp_policy, store, store_migrate
+from . import _cli, adapters, config, dlp_policy, hooks_e2e, store, store_migrate
 from . import project as project_module
 from ._text import check_text
-from .errors import FAILED_CLOSED, USAGE, ContractError, ShitError
+from .errors import FAILED_CLOSED, OK, USAGE, ContractError, ShitError
 from .privacy import repo_root_identity
 from .project import Project
 
@@ -337,15 +337,30 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="OWNER/REPO=CLASS",
     )
     parser.add_argument("--config", default=None, metavar="FILE")
+    parser.add_argument("--hooks-e2e", action="store_true")
+    parser.add_argument("--json", dest="as_json", action="store_true")
+    parser.add_argument(
+        "--client",
+        action="append",
+        default=[],
+        metavar="NAME",
+    )
+    parser.add_argument("--failclosed-config", default=None, metavar="FILE")
+    parser.add_argument("--user-failclosed-config", default=None, metavar="FILE")
     return parser
+
+
+_USAGE_LINE = (
+    "usage: shit doctor [--strict-data-class] [--expect-data-class OWNER/REPO=CLASS] "
+    "[--config FILE] | shit doctor --hooks-e2e [--json] [--client NAME ...] "
+    "[--failclosed-config FILE | --user-failclosed-config FILE]"
+)
 
 
 def main(argv=None):
     raw_args = list(sys.argv[1:] if argv is None else argv)
     if raw_args in (["--help"], ["-h"]):
-        print(
-            "usage: shit doctor [--strict-data-class] [--expect-data-class OWNER/REPO=CLASS] [--config FILE]"
-        )
+        print(_USAGE_LINE)
         return 0
     parser = _build_parser()
     try:
@@ -354,10 +369,75 @@ def main(argv=None):
         print("shit: usage error", file=sys.stderr)
         return USAGE
     if parsed_args.help:
-        print(
-            "usage: shit doctor [--strict-data-class] [--expect-data-class OWNER/REPO=CLASS] [--config FILE]"
-        )
+        print(_USAGE_LINE)
         return 0
+    if parsed_args.hooks_e2e:
+        if (
+            parsed_args.strict_data_class
+            or parsed_args.expect_data_class
+            or parsed_args.config is not None
+            or (
+                parsed_args.failclosed_config is not None
+                and parsed_args.user_failclosed_config is not None
+            )
+        ):
+            print("shit: usage error", file=sys.stderr)
+            return USAGE
+
+        def _emit_hooks_e2e_failure(detail: str) -> int:
+            safe_detail = hooks_e2e.sanitize_excerpt(detail)
+            if parsed_args.as_json:
+                failed = hooks_e2e.summarize_report(
+                    [
+                        hooks_e2e.CaseResult(
+                            name="hooks_e2e_setup",
+                            stage="Preflight",
+                            binary="shit doctor --hooks-e2e",
+                            status="FAIL",
+                            detail=safe_detail,
+                        )
+                    ],
+                    mode="in-process",
+                    clients=tuple(parsed_args.client or hooks_e2e.DEFAULT_CLIENTS),
+                    cleaned_up=True,
+                )
+                print(hooks_e2e.format_json(failed))
+            else:
+                print(
+                    f"FAIL [Preflight] hooks_e2e_setup (shit doctor --hooks-e2e) -- "
+                    f"{safe_detail}"
+                )
+            return FAILED_CLOSED
+
+        try:
+            report = hooks_e2e.run_in_process(
+                clients=parsed_args.client or None,
+                failclosed_config=parsed_args.failclosed_config,
+                user_failclosed_config=parsed_args.user_failclosed_config,
+            )
+        except hooks_e2e.HooksE2EError as exc:
+            if exc.code == USAGE:
+                print("shit: usage error", file=sys.stderr)
+                return USAGE
+            return _emit_hooks_e2e_failure(str(exc))
+        except Exception as exc:  # noqa: BLE001 - fail closed with uniform report
+            return _emit_hooks_e2e_failure(
+                f"unexpected hooks-e2e failure ({type(exc).__name__})"
+            )
+        if parsed_args.as_json:
+            print(hooks_e2e.format_json(report))
+        else:
+            for line in hooks_e2e.format_text(report):
+                print(line)
+        return OK if report.ok else FAILED_CLOSED
+    if (
+        parsed_args.as_json
+        or parsed_args.client
+        or parsed_args.failclosed_config is not None
+        or parsed_args.user_failclosed_config is not None
+    ):
+        print("shit: usage error", file=sys.stderr)
+        return USAGE
     expected_classes, expected_invalid = _parse_expected_classes(
         list(parsed_args.expect_data_class)
     )
