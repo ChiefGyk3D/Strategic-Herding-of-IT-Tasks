@@ -44,6 +44,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .trust import unsafe_write
+
 MODES = ("report", "enforce")
 DEFAULT_MODE = "report"
 SOAK_LOG = "soak.jsonl"
@@ -252,7 +254,7 @@ def _trusted_dir(folder: Path) -> bool:
             return False
         sticky = ainfo.st_uid == 0 and bool(ainfo.st_mode & stat.S_ISVTX)
         if ainfo.st_uid not in (0, os.geteuid()) or (
-            ainfo.st_mode & 0o022 and not sticky
+            unsafe_write(ainfo) and not sticky
         ):
             return False
     return True
@@ -298,7 +300,7 @@ def ensure_dir(folder: Path) -> None:
             if (
                 not stat.S_ISDIR(dinfo.st_mode)
                 or dinfo.st_uid not in (0, euid)
-                or (dinfo.st_mode & 0o022 and not sticky)
+                or (unsafe_write(dinfo) and not sticky)
             ):
                 raise PermissionError("untrusted state folder ancestor")
             try:

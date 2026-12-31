@@ -68,6 +68,39 @@ The proposed reviewer-provider registry is separate pending a design decision on
 |---|---|---|
 | `root` | none, required | Must be exactly `.shit`, so state can never be redirected outside the project. |
 
+## `[worktree]`
+
+| Key | Default | Effect |
+|---|---|---|
+| `root` | none, helper disabled | Absolute directory outside the repository. Use a single leading slash and no empty, `.` or `..` components. |
+| `mode` | `"0700"` | Only this quoted string is accepted. |
+
+From the main checkout with `.shit/` initialized, set these values in `config.toml` and run
+`shit-worktree add AGENT BRANCH` (or `python3 -m shit_worktree add AGENT BRANCH`).
+The standalone helper creates a new branch from `HEAD` in a new `ROOT/AGENT` directory
+and prints its path. Use a single name for the agent. Branches can contain slashes,
+as in `shit-worktree add worker-1 feature/example`.
+
+```toml
+[worktree]
+root = "/srv/agent-trees"
+mode = "0700"
+```
+
+Use a root that neither contains the repository nor sits inside it. The helper creates the
+root with mode `0700` or checks that an existing root belongs to you.
+It protects checkout contents with a `0700` destination and a `0077` umask in the Git child.
+It refuses to reuse a destination, ignores Git environment overrides and disables Git hooks.
+It also rejects repositories with local Git filters, includes, `core.sharedRepository` or
+`core.worktree`. After a failed checkout, check for a remaining branch or partial checkout
+before retrying. The helper leaves nonempty directories intact.
+
+On Linux, a `0775` ancestor you own qualifies only when its group is your primary user
+private group, named after you, with no other primary or explicit members. This supports
+private groups without granting shared groups write access. If membership cannot be
+verified, use a directory without group or other write permissions. These checks protect
+against other users on the machine. Agents running under the same user ID still share access.
+
 ## `[log]`
 
 | Key | Default | Effect |

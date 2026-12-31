@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .trust import unsafe_write
+
 FALLBACK_DENY_EXIT = 2
 DENY_PREFIX = "shit fail-closed: denied: "
 MAX_EVENT_BYTES = 4 * 1024 * 1024
@@ -539,7 +541,8 @@ def _check_config_directory(
         and parent.st_uid == 0
         and parent.st_mode & stat.S_ISVTX
     )
-    if parent.st_uid not in (0, uid) or (parent.st_mode & 0o022 and not sticky):
+    writable = unsafe_write(parent) if cwd is not None else parent.st_mode & 0o022
+    if parent.st_uid not in (0, uid) or (writable and not sticky):
         raise Denied("the wrapper config directory is not trusted")
 
 

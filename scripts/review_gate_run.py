@@ -20,7 +20,7 @@ if not sys.flags.isolated:
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from scripts import approval_broker_run
 from shit import approvalbroker as broker_mod
-from shit import denialbreaker, frameworks
+from shit import denialbreaker, frameworks, trust
 from shit import review_gate as gate
 
 
@@ -168,7 +168,7 @@ def write_receipt(path, receipt):
     if (
         not stat.S_ISDIR(info.st_mode)
         or info.st_uid != os.geteuid()
-        or info.st_mode & 0o022
+        or trust.unsafe_write(info)
     ):
         raise ValueError("unsafe receipts directory")
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:

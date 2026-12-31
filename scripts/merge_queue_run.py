@@ -113,7 +113,7 @@ from scripts._process_group import (
     wait_unreaped,
 )
 from shit import merge_queue as mq
-from shit import review_gate
+from shit import review_gate, trust
 from shit._text import read_bounded
 from shit.errors import CONFINEMENT, PRECONDITION, REJECTED, ShitError
 
@@ -199,7 +199,7 @@ def _safe_ancestors(path: Path) -> bool:
         sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
         if info.st_uid not in (0, uid):
             return False
-        if (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not sticky_root:
+        if trust.unsafe_write(info) and not sticky_root:
             return False
     return True
 
@@ -262,7 +262,7 @@ def _verify_path_ancestors(path: Path, uid: int) -> bool:
         sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
         if not _owner_ok(anc, info.st_uid, owners):
             return False
-        if (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not sticky_root:
+        if trust.unsafe_write(info) and not sticky_root:
             return False
     return True
 
@@ -333,7 +333,7 @@ def _open_trusted_gh(
             dinfo = os.fstat(cur)
             sticky_root = bool(dinfo.st_mode & stat.S_ISVTX) and dinfo.st_uid == 0
             if not _owner_ok(cur_path, dinfo.st_uid, owners) or (
-                (dinfo.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not sticky_root
+                trust.unsafe_write(dinfo) and not sticky_root
             ):
                 raise mq.MergeQueueError(
                     "--gh has an unsafe ancestor directory", code=CONFINEMENT
@@ -410,7 +410,7 @@ def _open_gh_config_dir(dir_arg: str | None) -> tuple[str | None, int | None]:
                     )
             else:
                 if info.st_uid not in (0, uid) or (
-                    (info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) and not sticky_root
+                    trust.unsafe_write(info) and not sticky_root
                 ):
                     raise mq.MergeQueueError(
                         "--gh-config-dir has an unsafe ancestor directory",

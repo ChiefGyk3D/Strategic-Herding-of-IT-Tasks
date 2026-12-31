@@ -43,6 +43,7 @@ from pathlib import Path
 
 from . import config, modelout, privacy
 from .errors import ShitError
+from .trust import unsafe_write
 
 REASONS = (
     "disabled",
@@ -523,7 +524,7 @@ def _node_lock(parts):
         for part in path.parts[1:]:
             info = os.fstat(directory)
             if info.st_uid not in (root_uid, os.geteuid()) or (
-                info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+                unsafe_write(info) and not info.st_mode & stat.S_ISVTX
             ):
                 raise LocalModelError("lock-unavailable")
             try:

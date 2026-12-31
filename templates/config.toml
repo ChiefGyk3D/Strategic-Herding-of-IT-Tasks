@@ -1,16 +1,15 @@
 # Project configuration. Copy as config.toml and replace every <placeholder>. No secrets or personal data.
 
-# Version of this configuration format. Must be the integer 1. Any other value is refused.
+# Required format version, integer 1.
 schema_version = 1
 
 [project]
-# Lowercase slug naming the project. Default: none, required.
+# Required lowercase project slug.
 # Example: "example-project"
 name = "<project name>"
 
 [tracker]
-# Issue tracker reference as owner/repo. Used to build issue lines in briefs and reports.
-# Default: none, required.
+# Required tracker reference for briefs and reports.
 repository = "<owner/repo>"
 # Optional. Host name of the code host that `shit threads` plans requests for, for a self-hosted server (no scheme,
 # no port, no path). Default when absent: the GitHub CLI's own default host.
@@ -27,9 +26,13 @@ names = ["implementer", "reviewer", "researcher", "planner"]
 destination = "<who reviews, and where the report goes>"
 
 [storage]
-# Storage root for local state. Must be exactly ".shit", a path relative to the project root.
-# A different value is refused, so state can never be redirected outside the project.
+# Required local state directory, exactly ".shit" under the project.
 root = ".shit"
+
+# Optional private worktrees outside the repository (docs/config.md).
+# [worktree]
+# root = "/srv/agent-trees"
+# mode = "0700"
 
 [log]
 # Confined diagnostic log file. Must start with ".shit/" and must not contain "..".

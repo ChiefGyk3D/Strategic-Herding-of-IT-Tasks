@@ -688,7 +688,7 @@ class PolicyTests(unittest.TestCase):
         group = SimpleNamespace(gr_name="worker", gr_mem=[])
         self.enterContext(patch("shit.podman.sys.platform", "linux"))
         self.enterContext(patch("shit.podman.pwd.getpwuid", return_value=user))
-        self.enterContext(patch("shit.podman.grp.getgrgid", return_value=group))
+        self.enterContext(patch("grp.getgrgid", return_value=group))
         users = self.enterContext(
             patch("shit.podman.pwd.getpwall", return_value=[user])
         )

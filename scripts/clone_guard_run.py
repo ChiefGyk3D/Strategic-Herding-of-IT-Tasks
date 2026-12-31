@@ -26,6 +26,7 @@ from shit.clone_guard import (
     CloneGuardConfig,
     CloneGuardError,
 )
+from shit.trust import unsafe_write
 
 
 def _owner_ok(path: Path, uid: int, owners: set[int]) -> bool:
@@ -271,7 +272,7 @@ def _load_config(
             raise CloneGuardError("invalid config directory")
         if not allow_user_owned_config:
             _check_policy_access(parent, info)
-        elif info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+        elif unsafe_write(info) and not info.st_mode & stat.S_ISVTX:
             raise CloneGuardError("unsafe config directory")
 
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)

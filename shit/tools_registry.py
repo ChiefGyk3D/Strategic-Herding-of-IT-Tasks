@@ -54,6 +54,7 @@ from .errors import (
     ContractError,
     ShitError,
 )
+from .trust import unsafe_write
 
 # ---------------------------------------------------------------------------
 # Constants and closed vocabularies
@@ -1159,7 +1160,7 @@ def _check_ancestor_dir(
             CONFINEMENT,
             f"{label}: ancestor directory is not owned by current user or root",
         )
-    if info.st_mode & _GROUP_OR_OTHER_WRITE and not sticky_root:
+    if unsafe_write(info) and not sticky_root:
         raise ToolsRegistryError(
             CONFINEMENT,
             f"{label}: ancestor directory is writable by group or others",

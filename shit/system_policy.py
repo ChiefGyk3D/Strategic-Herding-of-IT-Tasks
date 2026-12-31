@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .errors import ShitError
-from .highwater import _private_group
 from .records import parse_value
+from .trust import private_group as _private_group
 
 DEFAULT_SYSTEM_DIR = Path("/etc/shit")
 _DEFAULT_LIMIT = 65536

@@ -38,6 +38,7 @@ from . import (
     review_gate,
 )
 from .errors import CONFINEMENT, FAILED_CLOSED, OK, USAGE, ContractError, ShitError
+from .trust import unsafe_write
 
 CaseStatus = Literal["PASS", "FAIL", "SKIP"]
 
@@ -280,7 +281,7 @@ def _is_trusted_dir_stat(info: Any, euid: int) -> bool:
     sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
     if sticky_root:
         return True
-    return info.st_uid in (0, euid) and (info.st_mode & 0o022) == 0
+    return info.st_uid in (0, euid) and not unsafe_write(info)
 
 
 def forbidden_live_roots(

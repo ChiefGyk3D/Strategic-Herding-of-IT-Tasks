@@ -210,7 +210,8 @@ class ReplayTests(unittest.TestCase):
                 ["accepted"] + ["receipt already used"] * 3,
             )
 
-    def test_writable_ancestor(self):
+    @patch("shit.trust.private_group", return_value=False)
+    def test_writable_ancestor(self, _shared):
         for mode in (0o770, 0o707):
             with self.subTest(mode=mode):
                 self.root.chmod(mode)
@@ -326,7 +327,10 @@ class TrustTests(unittest.TestCase):
         for path in (allowed, parent):
             for mode in (0o770, 0o707):
                 path.chmod(mode)
-                with self.assertRaises(ux.KeyUxError):
+                with (
+                    patch("shit.trust.private_group", return_value=False),
+                    self.assertRaises(ux.KeyUxError),
+                ):
                     ux.read_signers(allowed)
             path.chmod(0o700)
         (tmp_path / "hardlink").hardlink_to(allowed)

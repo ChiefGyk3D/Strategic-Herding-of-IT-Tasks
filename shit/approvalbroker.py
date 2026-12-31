@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from .trust import unsafe_write
+
 DEFAULT_SOCKET = "/run/shit-approval-broker.sock"
 DEFAULT_PEER_USER = "shit-approval-broker"
 DEFAULT_TIMEOUT_SECONDS = 5.0
@@ -648,6 +650,10 @@ def send_request_on_socket(
     return parse_reply(b"".join(chunks))
 
 
+def _unsafe_policy_directory(info, allow_user_owned):
+    return unsafe_write(info) if allow_user_owned else bool(info.st_mode & 0o022)
+
+
 def verify_socket_path(socket_path: str | Path, *, expected_uid: int | None = 0) -> str:
     """Verify socket path confinement, all ancestor directories via lstat, and S_ISSOCK."""
     raw = os.fspath(socket_path)
@@ -672,7 +678,7 @@ def verify_socket_path(socket_path: str | Path, *, expected_uid: int | None = 0)
             sticky = anc_info.st_uid == 0 and bool(anc_info.st_mode & stat.S_ISVTX)
             if anc_info.st_uid not in (0, expected_uid):
                 raise PermissionError("socket-untrusted")
-            if (anc_info.st_mode & 0o022) and not sticky:
+            if unsafe_write(anc_info) and not sticky:
                 raise PermissionError("socket-untrusted")
         else:
             sticky = anc_info.st_uid == 0 and bool(anc_info.st_mode & stat.S_ISVTX)
@@ -848,14 +854,16 @@ def load_policy(
                     and bool(dinfo.st_mode & stat.S_ISVTX)
                 )
                 if dinfo.st_uid not in (0, uid) or (
-                    dinfo.st_mode & 0o022 and not sticky
+                    _unsafe_policy_directory(dinfo, allow_user_owned) and not sticky
                 ):
                     raise Refusal("policy")
                 nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=dfd)
                 os.close(dfd)
                 dfd = nxt
             dinfo = os.fstat(dfd)
-            if dinfo.st_uid not in (0, uid) or (dinfo.st_mode & 0o022):
+            if dinfo.st_uid not in (0, uid) or _unsafe_policy_directory(
+                dinfo, allow_user_owned
+            ):
                 raise Refusal("policy")
             fd = os.open(parts[-1], _FILE_OPEN_FLAGS, dir_fd=dfd)
         finally:

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .errors import CONFINEMENT, INPUT_LIMIT, REJECTED, USAGE, ShitError
+from .trust import unsafe_write
 
 SCHEMA_VERSION = 1
 
@@ -389,7 +390,7 @@ def format_json_payload(
 
 
 def check_ancestor_dir(dir_fd: int) -> None:
-    """Verify an open directory descriptor is owned by user/root and not group/world writable."""
+    """Verify an open directory descriptor is owned by user/root and safe from other writers."""
     info = os.fstat(dir_fd)
     if not stat.S_ISDIR(info.st_mode):
         raise UnsafeLedgerError("ledger ancestor is not a directory")
@@ -399,7 +400,7 @@ def check_ancestor_dir(dir_fd: int) -> None:
             "ledger ancestor directory is not owned by this user or root"
         )
     sticky_root = bool(info.st_mode & stat.S_ISVTX) and info.st_uid == 0
-    if info.st_mode & _GROUP_OR_OTHER_WRITE and not sticky_root:
+    if unsafe_write(info) and not sticky_root:
         raise UnsafeLedgerError(
             "ledger ancestor directory is writable by group or others"
         )

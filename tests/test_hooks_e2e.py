@@ -49,6 +49,19 @@ def _tree_snapshot(root: Path) -> dict[str, tuple[int, int, str | None]]:
 
 
 class IsolationAndSanitizationTests(unittest.TestCase):
+    def test_private_group_allowed_on_directory_only(self):
+        self.safe_tmp.chmod(0o775)
+        script = self.safe_tmp / "runner.py"
+        script.touch()
+        script.chmod(0o644)
+        owners = {0, os.geteuid()}
+        with mock.patch("shit.trust.private_group", return_value=False):
+            self.assertFalse(hooks_e2e_run._trusted_script_file(script, owners))
+        with mock.patch("shit.trust.private_group", return_value=True):
+            self.assertTrue(hooks_e2e_run._trusted_script_file(script, owners))
+            script.chmod(0o664)
+            self.assertFalse(hooks_e2e_run._trusted_script_file(script, owners))
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
