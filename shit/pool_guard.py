@@ -2024,7 +2024,7 @@ def _swarm_call_is_non_dispatch(call: ast.Call) -> bool:
     return False
 
 
-def _workflow_models(data: dict) -> list[str | None]:
+def workflow_tree(data: dict) -> ast.Module:
     """Inspect a bounded subset of inline Python. Never load paths or evaluate expressions."""
     script = data.get("Script")
     if (
@@ -2050,6 +2050,11 @@ def _workflow_models(data: dict) -> list[str | None]:
     ):
         raise EventError("invalid workflow syntax") from None
 
+    return tree
+
+
+def _workflow_models(data: dict) -> list[str | None]:
+    tree = workflow_tree(data)
     models = []
 
     def record(value):

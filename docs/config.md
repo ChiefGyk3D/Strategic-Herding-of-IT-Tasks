@@ -196,6 +196,10 @@ Weights for `shit yardstick --config config.toml` ([yardstick.md](yardstick.md))
 | `review_recorded` | reviews recorded |
 | `command_failed` | commands that failed |
 
+## `[router]`
+
+The [task router](router.md) reads `shit.toml` by default. Use `--config config.toml` to share project settings. Its tier tables map task sizes to pool, model and effort. The same file controls concurrency, weekly thresholds, local state paths and the advisory lead target. The optional `[pace_guard]` table supplies the weekly input and damping settings.
+
 ## `[routing]`
 
 Optional task-to-model routing; routing is off when the table is absent. Names are identifiers you define, not built-in providers. The resolver is a library used by adapters and is described in [routing.md](routing.md).
