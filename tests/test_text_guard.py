@@ -216,6 +216,16 @@ class TextGuard(unittest.TestCase):
         events = (human(), run_event("ollama run m"), result(), start)
         self.assertEqual(judge(create(LONG), tmp_path, *events)["decision"], "deny")
 
+    def test_flagged_delegated_prompt_ends_the_human_turn(self):
+        tmp_path = self.tmp()
+        prior = (human(), run_event("ollama run m"), result())
+        for kind in ("parent", "delegated"):
+            for flag in ("isMeta", "isSynthetic"):
+                with self.subTest(kind=kind, flag=flag):
+                    start = human("Start task") | {"origin": {"kind": kind}, flag: True}
+                    verdict = judge(create(LONG), tmp_path, *prior, start)
+                    self.assertEqual(verdict["decision"], "deny")
+
     def test_flagged_session_start_cannot_carry_over_local_evidence(self):
         tmp_path = self.tmp()
         for flag in ("isMeta", "isSynthetic"):

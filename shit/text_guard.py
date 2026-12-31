@@ -8,8 +8,8 @@ runs `gh issue|pr create|comment|edit` (or a `gh api` write) with a body over `m
 2. a `local-llm: n/a - REASON` line in the body whose reason starts with one of `allowed_reasons`.
 
 The turn runs back to the most recent human message, delegated prompt, system prompt or session start.
-Task notices, peer messages and ordinary meta events do not end the turn. An explicit session start
-always ends the previous turn, even when flagged as meta or synthetic.
+Task notices, peer messages and ordinary meta events do not end the turn. Explicit session starts
+and delegated prompts always end the previous turn, even when flagged as meta or synthetic.
 A body built by the shell at run time, read from stdin, or too large to measure accepts a run earlier in
 the turn but never a marker, because the text that would carry the marker cannot be read.
 
@@ -656,10 +656,10 @@ def _is_session_start(ev):
 
 def _is_subagent_prompt(ev):
     """Recognize a subagent prompt anywhere in the transcript."""
-    if ev.get("isMeta") or ev.get("isSynthetic"):
-        return False
     kind = ev["type"]
     if kind == "system":
+        if ev.get("isMeta") or ev.get("isSynthetic"):
+            return False
         message = ev.get("message", {})
         if isinstance(message, dict):
             if message.get("role", "system") != "system":
@@ -777,7 +777,9 @@ def local_run_this_turn(path, current, names):
                         matched and not ev.get("isSynthetic") and _has_prompt(content)
                     )
                 if ev["type"] == "user" and _is_subagent_prompt(ev):
-                    return matched
+                    return (
+                        matched and not ev.get("isMeta") and not ev.get("isSynthetic")
+                    )
                 if matched or ev.get("isSynthetic") or ev.get("isMeta"):
                     continue
                 if ev.get("type") == "user" and isinstance(content, list):
