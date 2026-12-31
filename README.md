@@ -15,7 +15,7 @@ pipx install git+https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks
 shit --help
 ```
 
-`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `doctor`, `dispatch`, `dispatch-check`, `queue`, `approval`, `lease`, `overflow`, `store`, `mem`, `system-policy`, `init`, `attach`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `audit-chain`, `ready`, `idle`, `pace-guard`, `pool-guard`, `quota`, `context-rot`, `digest`, `trace`, `hooks`, `query`, `eval`, `text-guard`, `privacy-scan`, `prune`, `run`, `threads`, `tools`, `registry`, `revert-proof`, `merge-queue`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
+`pip install` in a virtual environment and installing from a checkout (`pipx install .`) also work; see [docs/getting-started.md](docs/getting-started.md). `python3 -m shit` runs the same command without installing. The commands are `doctor`, `dispatch`, `dispatch-check`, `queue`, `approval`, `lease`, `overflow`, `store`, `mem`, `system-policy`, `init`, `attach`, `task`, `evidence`, `report`, `review`, `decision`, `close`, `check`, `audit`, `audit-chain`, `ready`, `idle`, `router`, `pace`, `pace-guard`, `pool-guard`, `quota`, `context-rot`, `digest`, `trace`, `hooks`, `query`, `eval`, `text-guard`, `privacy-scan`, `prune`, `run`, `threads`, `tools`, `registry`, `revert-proof`, `merge-queue`, `yardstick` and `assets` (list or copy the packaged role, pack, prompt and template files); the older `python3 -m shit.<module>` entry points still work. The [how-it-works guide](docs/how-it-works.md) explains the task flow and its limits. Every command has a page in the [command reference](docs/commands.md), every setting is in [docs/config.md](docs/config.md), and common questions are in the [FAQ](docs/faq.md).
 
 For unattended work, [task-scoped approval leases](docs/approval.md#task-scoped-leases) let an operator sign one batch with exact issues, a deadline, a dollar cap and a call limit. A separate broker debits each authorized call. Integrations must request authorization before acting. A lease cannot approve a merge or change a guard. The optional [overflow command](docs/overflow.md) uses an `api-overflow` lease to send one public or internal prompt to an approved provider. The broker reserves the maximum configured charge before reading the API key.
 
@@ -81,6 +81,8 @@ Open an issue describing the change before sending a pull request, and link that
 ## License
 
 Apache License 2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+The [task router](docs/router.md) recommends a worker model, reserves capacity across launches and summarizes local outcomes.
 
 The optional [pace guard](docs/pace-guard.md) advises on dispatch pace, and the optional [text guard](docs/text-guard.md) asks for local-model evidence before long issue or pull request text.
 
