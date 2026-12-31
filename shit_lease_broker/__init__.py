@@ -39,6 +39,7 @@ _FIELDS = {
     "list": {"offset", "limit"},
     "revoke": {"lease_id"},
     "authorize": {"lease_id", "scope", "issue", "cost_microusd"},
+    "overflow": {"lease_id", "issue", "provider", "data_class", "prompt"},
 }
 
 
@@ -72,7 +73,8 @@ def read_config(path, *, server):
         body = stream.read(8193)
     if len(body) > 8192:
         raise ValueError("oversize policy")
-    cfg = tomllib.loads(body.decode()).get("leases")
+    policy = tomllib.loads(body.decode())
+    cfg = policy.get("leases")
     required = _CLIENT | (_SERVER if server else set())
     if (
         not isinstance(cfg, dict)
@@ -106,6 +108,15 @@ def read_config(path, *, server):
         _trusted_parent(Path(cfg["socket_path"]))
         if not isinstance(cfg.get("allowed_scopes", []), list):
             raise ValueError("invalid scopes")
+        overflow = policy.get("overflow", {})
+        if not isinstance(overflow, dict):
+            raise ValueError("invalid overflow policy")
+        if "providers" in overflow or "enabled" in overflow:
+            from shit import overflow_runner
+
+            budgets = policy.get("budgets", {})
+            overflow_runner.validate_config(overflow, budgets)
+            cfg.update(overflow=overflow, budgets=budgets)
     return cfg
 
 
@@ -157,6 +168,10 @@ def call(cfg, action, fields):
     ):
         raise PermissionError
     result = reply["result"]
+    if action == "overflow":
+        if result.keys() != {"content"} or type(result["content"]) is not str:
+            raise PermissionError
+        return result
     for row in result if action == "list" else [result]:
         if (
             not isinstance(row, dict)
@@ -195,7 +210,7 @@ def _request(conn, cfg, uid):
         raise ValueError("invalid fields")
     if action in ("grant", "revoke") and uid != cfg["operator_uid"]:
         raise PermissionError
-    if action == "authorize" and uid != cfg["caller_uid"]:
+    if action in ("authorize", "overflow") and uid != cfg["caller_uid"]:
         raise PermissionError
     if action == "list":
         offset, limit = fields["offset"], fields["limit"]
@@ -209,6 +224,10 @@ def _request(conn, cfg, uid):
 
 
 def _dispatch(store, cfg, uid, action, fields):
+    if action == "overflow":
+        from shit import overflow_runner
+
+        return overflow_runner.run(store, cfg, uid, **fields)
     if action == "authorize":
         return store.authorize_lease(caller_uid=uid, **fields)
     if action == "list":

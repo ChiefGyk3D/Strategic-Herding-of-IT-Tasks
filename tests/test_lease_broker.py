@@ -87,6 +87,30 @@ class BrokerTests(unittest.TestCase):
         self.assertEqual(err.getvalue(), "")
         return json.loads(out.getvalue())
 
+    def test_overflow_requires_caller_and_exact_fields(self):
+        fields = {
+            "lease_id": LEASE,
+            "issue": "org/repo#10",
+            "provider": "example",
+            "data_class": "public",
+            "prompt": "Hello",
+        }
+        with mock.patch(
+            "shit.overflow_runner.run", return_value={"content": "ok"}
+        ) as run:
+            for uid, sent, expected in (
+                (OPERATOR, fields, {"refused": True}),
+                (CALLER, fields | {"cost_microusd": 1}, {"refused": True}),
+                (CALLER, fields, {"result": {"content": "ok"}}),
+            ):
+                conn = endpoint(uid)
+                broker._send(conn, {"action": "overflow", "fields": sent})
+                conn.recv.side_effect = io.BytesIO(conn.sendall.call_args.args[0]).read
+                broker._handle(conn, self.store, POLICY)
+                conn.recv.side_effect = io.BytesIO(conn.sendall.call_args.args[0]).read
+                self.assertEqual(broker._receive(conn, 1), expected)
+            run.assert_called_once_with(self.store, POLICY, CALLER, **fields)
+
     def test_cli_frames_and_exact_charge(self):
         self.assertEqual(self.invoke(OPERATOR, GRANT), {"lease_id": LEASE})
         self.store.grant.assert_called_once_with(
@@ -338,6 +362,8 @@ helper = "/example"
                 config.replace(f"caller_uid = {uid + 2}", f"caller_uid = {uid + 1}"),
                 config + "allow_same_uid_for_tests = true\n",
                 config + "timeout_seconds = true\n",
+                config + "[overflow]\nenabled = true\n",
+                config + "[overflow]\nenabled = true\nproviders = []\n",
             ):
                 path.write_text(invalid)
                 with self.assertRaises(ValueError):
