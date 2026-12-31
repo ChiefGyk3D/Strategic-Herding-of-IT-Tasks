@@ -23,12 +23,26 @@ TREE = "a" * 40
 BASE_SHA = "b" * 40
 
 
-def evidence(root, commit=COMMIT, tree=TREE, base_sha=BASE_SHA, classes=("security",)):
+def evidence(
+    root,
+    commit=COMMIT,
+    tree=TREE,
+    base_sha=BASE_SHA,
+    classes=("security",),
+    frameworks_covered=("CIA",),
+    required_frameworks=None,
+):
     output = root / "output"
     covered = ", ".join(classes)
+    fw_line = (
+        f"FRAMEWORKS_COVERED: {', '.join(frameworks_covered)}\n"
+        if frameworks_covered
+        else ""
+    )
     output.write_text(
         f"Reviewed-Commit: {commit}\n"
         f"Reviewed-Tree: {tree}\n"
+        f"{fw_line}"
         "No findings.\n"
         f"COVERED: {covered}\n"
         "NOT COVERED:\n"
@@ -51,6 +65,8 @@ def evidence(root, commit=COMMIT, tree=TREE, base_sha=BASE_SHA, classes=("securi
         "artifact_sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
         "timestamp": time.time(),
     }
+    if required_frameworks is not None:
+        receipt["required_frameworks"] = list(required_frameworks)
     (root / "receipt").write_text(json.dumps(receipt))
     (root / "ledger").write_text(
         json.dumps(dict(receipt, event="finished", exit=0)) + "\n"
@@ -1524,3 +1540,201 @@ class ReviewGateTests(unittest.TestCase):
             ),
         ]
         self.check_rejected_artifacts(root, hostile_cases)
+
+    def test_issue_432_stage2_owasp_agentic_enforcement_and_prompt(self):
+        repo = self.temporary_root()
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "commit", "-qm", "base", "--allow-empty")
+        git(repo, "checkout", "-qb", "topic")
+        (repo / "mcp").mkdir()
+        (repo / "mcp" / "agent_hook.py").write_text("pass\n", encoding="utf-8")
+        git(repo, "add", "mcp/agent_hook.py")
+        git(repo, "commit", "-qm", "add agent hook")
+
+        # --prompt emits required frameworks including OWASP_AGENTIC without leaking paths.
+        prompt_out = json.loads(invoke(repo, "--prompt"))
+        self.assertFalse(prompt_out["docs_only"])
+        self.assertIn("OWASP_AGENTIC", prompt_out["required_frameworks"])
+        self.assertIn("STRIDE", prompt_out["required_frameworks"])
+        self.assertIn("MITRE_ATTACK", prompt_out["required_frameworks"])
+        self.assertIn("OWASP_LLM", prompt_out["required_frameworks"])
+        self.assertNotIn("agent_hook", prompt_out["prompt"])
+
+        commit = git(repo, "rev-parse", "HEAD")
+        tree = git(repo, "rev-parse", "HEAD^{tree}")
+        base_sha = git(repo, "rev-parse", "main")
+
+        # Missing OWASP_AGENTIC in FRAMEWORKS_COVERED fails closed on --record.
+        evidence(
+            repo,
+            commit,
+            tree,
+            base_sha,
+            frameworks_covered=(
+                "CIA",
+                "STRIDE",
+                "MITRE_ATTACK",
+                "MITRE_ATLAS",
+                "OWASP_LLM",
+            ),
+        )
+        invoke(repo, "--record", "--run-id", "one", expected=2)
+
+        # Complete coverage including OWASP_AGENTIC succeeds and binds required_frameworks in receipt.
+        evidence(
+            repo,
+            commit,
+            tree,
+            base_sha,
+            frameworks_covered=tuple(prompt_out["required_frameworks"]),
+        )
+        self.record_and_verify(repo)
+        (receipt_path,) = (repo / "receipts").iterdir()
+        stored = json.loads(receipt_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            stored["required_frameworks"], prompt_out["required_frameworks"]
+        )
+
+    def test_issue_432_denialbreaker_and_approvalbroker_hook_wiring(self):
+        import socket
+        import struct
+        import threading
+
+        repo = make_repo(self.temporary_root())
+        breaker_dir = self.temporary_root() / "breaker"
+        breaker_dir.mkdir(mode=0o700)
+
+        def call_hook(command, *, session_id="s-432", mode="enforce", extra=()):
+            payload = json.dumps(
+                {
+                    "session_id": session_id,
+                    "tool_name": "run_command",
+                    "tool_input": {"CommandLine": command},
+                }
+            )
+            return json.loads(
+                invoke(
+                    repo,
+                    "--hook",
+                    "--client",
+                    "antigravity",
+                    "--denial-breaker-dir",
+                    breaker_dir,
+                    "--denial-breaker-mode",
+                    mode,
+                    *extra,
+                    payload=payload,
+                )
+            )
+
+        # 3 consecutive denied PR attempts trip the circuit breaker in enforce mode.
+        for _ in range(3):
+            res = call_hook("gh pr create")
+            self.assertEqual(res["decision"], "deny")
+
+        # Subsequent benign command is refused until human reset.
+        tripped = call_hook("gh pr view")
+        self.assertEqual(tripped["decision"], "deny")
+        self.assertIn("Denial circuit breaker", tripped["reason"])
+
+        # Non-TTY --breaker-reset fails closed.
+        invoke(
+            repo,
+            "--breaker-reset",
+            "--denial-breaker-dir",
+            breaker_dir,
+            "--session",
+            "s-432",
+            expected=2,
+        )
+
+        # Agent shell self-tamper reset command is refused even on a fresh session.
+        tamper = call_hook(
+            "python3 scripts/review_gate_run.py --breaker-reset --session s-432",
+            session_id="s-tamper",
+        )
+        self.assertEqual(tamper["decision"], "deny")
+        self.assertIn("cannot reset", tamper["reason"])
+
+        # Approval broker wiring on PR creation: missing socket fails closed, approving socket allows.
+        self.record_and_verify(repo)
+        sock_path = self.temporary_root() / "pr-broker.sock"
+        uid = os.geteuid()
+        denied_broker = call_hook(
+            "gh pr create",
+            session_id="s-broker-1",
+            extra=(
+                "--approval-broker-socket",
+                sock_path,
+                "--approval-broker-uid",
+                str(uid),
+                "--approval-broker-peer-uid",
+                str(uid),
+            ),
+        )
+        self.assertEqual(denied_broker["decision"], "deny")
+        self.assertIn("Approval broker denied", denied_broker["reason"])
+
+        stop = threading.Event()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        os.chmod(sock_path, 0o600)
+        srv.listen(2)
+        srv.settimeout(0.2)
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    hdr = conn.recv(4)
+                    if len(hdr) == 4:
+                        n = struct.unpack(">I", hdr)[0]
+                        got = b""
+                        while len(got) < n:
+                            chunk = conn.recv(n - len(got))
+                            if not chunk:
+                                break
+                            got += chunk
+                        conn.sendall(b'{"code":"ok","status":"approved"}\n')
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            allowed_broker = call_hook(
+                "gh pr create",
+                session_id="s-broker-2",
+                extra=(
+                    "--approval-broker-socket",
+                    sock_path,
+                    "--approval-broker-uid",
+                    str(uid),
+                    "--approval-broker-peer-uid",
+                    str(uid),
+                ),
+            )
+            self.assertEqual(allowed_broker["decision"], "allow")
+        finally:
+            stop.set()
+            thread.join(timeout=2.0)
+            srv.close()
+
+        # render_hook_config wires denial breaker and approval broker flags cleanly.
+        rendered = gate.render_hook_config(
+            "antigravity",
+            scripts_dir=SCRIPTS,
+            ledger=repo / "ledger",
+            receipts_dir=repo / "receipts",
+            broker=False,
+            denial_breaker_dir=breaker_dir,
+            denial_breaker_mode="enforce",
+            approval_broker_socket=sock_path,
+        )
+        cmd = rendered["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("--denial-breaker-dir", cmd)
+        self.assertIn("--denial-breaker-mode enforce", cmd)
+        self.assertIn("--approval-broker-socket", cmd)

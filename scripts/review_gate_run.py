@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: Apache-2.0
-"""Isolated process boundary for the local pre-PR review gate."""
+"""Isolated process boundary for the local pre-PR review gate, Stage-2 frameworks, denial breaker, and approval broker."""
 
 import argparse
 import hashlib
@@ -18,6 +18,9 @@ if not sys.flags.isolated:
     sys.exit("Use /usr/bin/python3 -I to run the review gate.")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts import approval_broker_run
+from shit import approvalbroker as broker_mod
+from shit import denialbreaker, frameworks
 from shit import review_gate as gate
 
 
@@ -179,15 +182,20 @@ def write_receipt(path, receipt):
             Path(tmp.name).unlink(missing_ok=True)
 
 
-def hook_target(args):
-    payload = gate.strict_object(
-        bounded(sys.stdin.fileno(), time.monotonic() + 2, 256 * 1024)
-    )
+def _extract_session_id(payload):
+    for key in ("session_id", "sessionId", "conversation_id"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
+
+
+def _extract_shell_command(payload):
     tool = payload["tool_name"]
     if not isinstance(tool, str) or not tool.strip():
         raise ValueError("missing tool")
     if tool not in ("Bash", "run_command"):
-        return False, None, None, None
+        return None, None
     fields = payload["tool_input"]
     if not isinstance(fields, dict):
         raise TypeError("invalid tool input")
@@ -196,13 +204,20 @@ def hook_target(args):
     ]
     if len(commands) != 1 or not isinstance(commands[0], str):
         raise ValueError("missing or ambiguous command")
+    return commands[0], fields
+
+
+def _classify_hook_payload(payload, args):
+    command, fields = _extract_shell_command(payload)
+    if command is None:
+        return False, None, None, None
     expected_head = expected_repo = None
-    if "gh" in commands[0] and any(
-        flag in commands[0] for flag in ("--head", "--repo", "-H", "-R")
+    if "gh" in command and any(
+        flag in command for flag in ("--head", "--repo", "-H", "-R")
     ):
         expected_head, expected_repo = worktree_identity()
     creation, target = gate.classify_pr_command(
-        commands[0],
+        command,
         args.pattern,
         expected_head=expected_head,
         expected_repo=expected_repo,
@@ -226,13 +241,103 @@ def hook_target(args):
     return creation, target, expected_head, expected_repo
 
 
-def run(args):
+def _resolve_required_frameworks(entries, args):
+    enabled = tuple(args.enable_framework) if args.enable_framework else None
+    extra_rules = (
+        gate.parse_extra_framework_rules(args.extra_framework_rule)
+        if args.extra_framework_rule
+        else None
+    )
+    req = set(
+        gate.required_frameworks_for_diff(
+            entries, enabled=enabled, extra_rules=extra_rules
+        )
+    )
+    if args.require_framework:
+        for fw in args.require_framework:
+            if fw not in frameworks.FRAMEWORKS:
+                raise ValueError(f"unknown framework: {fw}")
+            req.add(fw)
+    return tuple(fw for fw in frameworks.FRAMEWORKS if fw in req)
+
+
+def _check_approval_broker(args, *, commit, tree, base, resolved_base_sha):
+    policy_path = args.approval_broker_policy or args.approval_broker_user_policy
+    if policy_path is None and args.approval_broker_socket is None:
+        return gate.ReceiptVerdict(True, "")
+    action_payload = json.dumps(
+        {
+            "action": "pr-create",
+            "base_ref": base,
+            "base_sha": resolved_base_sha,
+            "commit_sha": commit,
+            "tree_sha": tree,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    client = args.client or "review-gate"
+    if policy_path is not None:
+        policy = broker_mod.load_policy(
+            policy_path,
+            allow_user_owned=args.approval_broker_user_policy is not None,
+        )
+        decision = broker_mod.evaluate_broker_gate(
+            policy,
+            route=args.approval_broker_route,
+            model=args.approval_broker_model,
+            action="pr-create",
+            prompt=action_payload,
+            client=client,
+            task="pr-create",
+            require_always=True,
+            transport_fn=approval_broker_run.send_body_with_policy,
+        )
+    else:
+        expected_uid = (
+            None if args.approval_broker_no_uid_check else args.approval_broker_uid
+        )
+        decision = approval_broker_run.request_action_approval(
+            action_payload=action_payload,
+            route=args.approval_broker_route,
+            model=args.approval_broker_model,
+            client=client,
+            task="pr-create",
+            socket_path=args.approval_broker_socket,
+            timeout=args.approval_broker_timeout,
+            expected_uid=expected_uid,
+            expected_peer_uid=args.approval_broker_peer_uid,
+            expected_peer_user=args.approval_broker_peer_user,
+        )
+    if decision.approved:
+        return gate.ReceiptVerdict(True, "")
+    return gate.ReceiptVerdict(
+        False, f"Approval broker denied PR creation ({decision.code})."
+    )
+
+
+def _breaker_active(args):
+    return (
+        args.denial_breaker_dir is not None
+        or args.denial_breaker_mode is not None
+        or bool(os.environ.get(denialbreaker.ENV_PREFIX, "").strip())
+    )
+
+
+def _run_core(args, payload=None):
     broker = bool(args.broker) or gate.broker_mode()
     if args.record and broker:
         raise ValueError("broker mode is read-only")
     target = verified_head = verified_repo = None
     if args.hook:
-        creation, target, verified_head, verified_repo = hook_target(args)
+        if payload is None:
+            payload = gate.strict_object(
+                bounded(sys.stdin.fileno(), time.monotonic() + 2, 256 * 1024)
+            )
+        creation, target, verified_head, verified_repo = _classify_hook_payload(
+            payload, args
+        )
         if not creation:
             return gate.ReceiptVerdict(True, "No PR creation.")
     strict = broker or args.strict_base or args.base_sha is not None
@@ -273,7 +378,9 @@ def run(args):
         current_head, current_repo = worktree_identity()
         if (current_head, current_repo) != (verified_head, verified_repo):
             raise ValueError("worktree identity changed")
-    if not args.record and (args.base_sha or not broker):
+
+    diff_entries = None
+    if args.base_sha or not broker:
         diff = git(
             "diff",
             "--raw",
@@ -292,10 +399,48 @@ def run(args):
             or git("rev-parse", "--verify", "HEAD^{tree}").decode().strip() != tree
         ):
             raise ValueError("HEAD changed")
-        if diff and not gate.requires_review(
-            gate.parse_diff(diff), args.docs or gate.DOCS
+        diff_entries = gate.parse_diff(diff) if diff else []
+        if (
+            not args.record
+            and diff
+            and not gate.requires_review(diff_entries, args.docs or gate.DOCS)
         ):
+            if args.prompt:
+                return {
+                    "docs_only": True,
+                    "required_frameworks": [],
+                    "prompt": "",
+                }
             return gate.ReceiptVerdict(True, "Documentation only.")
+
+    if args.prompt:
+        if not diff_entries:
+            raise ValueError("no changed paths for framework prompt")
+        enabled = tuple(args.enable_framework) if args.enable_framework else None
+        extra_rules = (
+            gate.parse_extra_framework_rules(args.extra_framework_rule)
+            if args.extra_framework_rule
+            else None
+        )
+        changed_paths = list(
+            dict.fromkeys(entry.path for entry in diff_entries if entry.path)
+        )
+        req_fw = _resolve_required_frameworks(diff_entries, args)
+        prompt_text = frameworks.format_framework_prompt(
+            changed_paths, enabled=enabled, extra_rules=extra_rules
+        )
+        return {
+            "docs_only": False,
+            "required_frameworks": list(req_fw),
+            "prompt": prompt_text,
+        }
+
+    req_frameworks = None
+    if diff_entries is not None:
+        req_frameworks = _resolve_required_frameworks(diff_entries, args)
+    elif args.require_framework:
+        req_frameworks = _resolve_required_frameworks([], args)
+
     key = hashlib.sha256(base.encode()).hexdigest()
     path = args.receipts_dir / f"{commit}-{tree}-{resolved_base_sha}-{key}.json"
     policy = {
@@ -303,25 +448,121 @@ def run(args):
         "required_classes": args.require or [args.review_class],
         "max_age_s": args.max_age,
         "broker": broker,
+        "required_frameworks": req_frameworks,
+        "approved_waivers": tuple(args.approve_waiver) if args.approve_waiver else None,
     }
     if args.record:
         receipt = gate.receipt_for_run(
             args.ledger, args.run_id, commit, tree, base, resolved_base_sha, **policy
         )
         write_receipt(path, receipt)
-    return gate.verify_review_receipt(
+    verdict = gate.verify_review_receipt(
         path, args.ledger, commit, tree, base, resolved_base_sha, **policy
     )
+    if verdict.ok and args.hook:
+        broker_verdict = _check_approval_broker(
+            args,
+            commit=commit,
+            tree=tree,
+            base=base,
+            resolved_base_sha=resolved_base_sha,
+        )
+        if not broker_verdict.ok:
+            return broker_verdict
+    return verdict
+
+
+def run(args):
+    if args.breaker_reset:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return gate.ReceiptVerdict(
+                False,
+                "Denial circuit breaker reset requires an interactive human TTY.",
+            )
+        folder = denialbreaker.state_folder(
+            os.environ, override=args.denial_breaker_dir
+        )
+        if folder is None:
+            return gate.ReceiptVerdict(
+                False, "Denial circuit breaker state folder is unavailable."
+            )
+        diag = denialbreaker.reset(folder, args.session)
+        if diag:
+            return gate.ReceiptVerdict(
+                False, f"Denial circuit breaker reset failed ({diag})."
+            )
+        return gate.ReceiptVerdict(True, "Denial circuit breaker reset.")
+
+    if not args.hook or not _breaker_active(args):
+        return _run_core(args)
+
+    db_cfg = denialbreaker.parse_config(
+        os.environ, mode_override=args.denial_breaker_mode
+    )
+    db_folder = denialbreaker.state_folder(os.environ, override=args.denial_breaker_dir)
+    payload = gate.strict_object(
+        bounded(sys.stdin.fileno(), time.monotonic() + 2, 256 * 1024)
+    )
+    session_id = _extract_session_id(payload)
+
+    # Check breaker self-tamper / reset evasion on shell commands before checking trip state.
+    try:
+        shell_cmd, _ = _extract_shell_command(payload)
+    except (KeyError, TypeError, ValueError):
+        shell_cmd = None
+    if shell_cmd is not None:
+        refusal = denialbreaker.refuse_breaker_reset(shell_cmd)
+        if refusal is not None:
+            _, diag = denialbreaker.post_tool_record(
+                db_folder, session_id, "deny", db_cfg
+            )
+            suffix = f" ({diag})" if diag else ""
+            return gate.ReceiptVerdict(False, refusal + suffix)
+
+    pre = denialbreaker.pre_tool_check(db_folder, session_id, db_cfg)
+    if pre.refuse:
+        # Own breaker refusal is never fed back into record() (own=True).
+        return gate.ReceiptVerdict(False, pre.message)
+
+    try:
+        verdict = _run_core(args, payload=payload)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        OverflowError,
+        RecursionError,
+        subprocess.TimeoutExpired,
+        broker_mod.Refusal,
+    ):
+        verdict = gate.ReceiptVerdict(
+            False,
+            "Check hook input, Git base and evidence. Record a passing review with --record --run-id ID.",
+        )
+
+    decision_str = "allow" if verdict.ok else "deny"
+    force_deny, diag = denialbreaker.post_tool_record(
+        db_folder, session_id, decision_str, db_cfg
+    )
+    if force_deny:
+        return gate.ReceiptVerdict(
+            False,
+            f"Denial circuit breaker: state persistence failed in enforce mode ({diag}); call refused.",
+        )
+    if not verdict.ok and diag:
+        return gate.ReceiptVerdict(False, f"{verdict.reason} ({diag})")
+    return verdict
 
 
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("hook", "record", "verify"):
+    for mode in ("hook", "record", "verify", "prompt", "breaker-reset"):
         modes.add_argument("--" + mode, action="store_true")
     parser.add_argument("--client", choices=("antigravity", "claude", "codex"))
-    parser.add_argument("--ledger", type=Path, required=True)
-    parser.add_argument("--receipts-dir", type=Path, required=True)
+    parser.add_argument("--ledger", type=Path)
+    parser.add_argument("--receipts-dir", type=Path)
     parser.add_argument(
         "--base",
         default=None,
@@ -340,13 +581,62 @@ def main():
     parser.add_argument("--pattern", action="append", default=[])
     parser.add_argument("--max-age", type=int, default=86400)
     parser.add_argument("--broker", action="store_true")
+
+    # Stage-2 multi-framework options (SHIT #432).
+    parser.add_argument("--enable-framework", action="append")
+    parser.add_argument("--extra-framework-rule", action="append")
+    parser.add_argument("--require-framework", action="append")
+    parser.add_argument("--approve-waiver", action="append")
+
+    # Denial circuit breaker options (SHIT #320 / #432).
+    parser.add_argument("--denial-breaker-dir", type=Path, default=None)
+    parser.add_argument(
+        "--denial-breaker-mode", choices=denialbreaker.MODES, default=None
+    )
+    parser.add_argument("--session", default="")
+
+    # Approval broker options (SHIT #294 / #334 / #432).
+    parser.add_argument("--approval-broker-socket", type=Path, default=None)
+    parser.add_argument("--approval-broker-policy", type=Path, default=None)
+    parser.add_argument("--approval-broker-user-policy", type=Path, default=None)
+    parser.add_argument("--approval-broker-uid", type=int, default=0)
+    parser.add_argument("--approval-broker-no-uid-check", action="store_true")
+    parser.add_argument("--approval-broker-peer-uid", type=int, default=None)
+    parser.add_argument(
+        "--approval-broker-peer-user", default=broker_mod.DEFAULT_PEER_USER
+    )
+    parser.add_argument("--approval-broker-route", default="pr-create")
+    parser.add_argument("--approval-broker-model", default="review-gate")
+    parser.add_argument(
+        "--approval-broker-timeout",
+        type=float,
+        default=broker_mod.DEFAULT_TIMEOUT_SECONDS,
+    )
+
     args = parser.parse_args()
     if args.hook and not args.client:
         parser.error("--hook requires --client")
     if args.record and not args.run_id:
         parser.error("--record requires --run-id")
+    if args.breaker_reset and not args.session:
+        parser.error("--breaker-reset requires --session")
+    if (args.hook or args.record or args.verify) and (
+        args.ledger is None or args.receipts_dir is None
+    ):
+        parser.error("--ledger and --receipts-dir are required")
+    if args.approval_broker_policy and args.approval_broker_user_policy:
+        parser.error(
+            "use either --approval-broker-policy or --approval-broker-user-policy"
+        )
+    if args.approval_broker_socket and (
+        args.approval_broker_policy or args.approval_broker_user_policy
+    ):
+        parser.error(
+            "use either --approval-broker-socket or an approval broker policy file"
+        )
+
     try:
-        verdict = run(args)
+        result = run(args)
     except (
         OSError,
         ValueError,
@@ -355,29 +645,49 @@ def main():
         OverflowError,
         RecursionError,
         subprocess.TimeoutExpired,
+        broker_mod.Refusal,
     ):
-        verdict = gate.ReceiptVerdict(
+        if args.prompt:
+            print(
+                json.dumps(
+                    {
+                        "cleared": False,
+                        "reason": "Unable to compute framework prompt from current diff.",
+                    }
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        result = gate.ReceiptVerdict(
             False,
             "Check hook input, Git base and evidence. Record a passing review with --record --run-id ID.",
         )
+
+    if args.prompt:
+        if isinstance(result, dict):
+            print(json.dumps(result, sort_keys=True), flush=True)
+            return 0
+        print(result.reason, file=sys.stderr)
+        return 2
+
     if args.hook:
-        decision = "allow" if verdict.ok else "deny"
+        decision = "allow" if result.ok else "deny"
         if args.client in ("claude", "codex"):
             output = {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": decision,
-                    "permissionDecisionReason": verdict.reason,
+                    "permissionDecisionReason": result.reason,
                 }
             }
         else:
             output = {"decision": decision}
-            if not verdict.ok:
-                output["reason"] = verdict.reason
+            if not result.ok:
+                output["reason"] = result.reason
         print(json.dumps(output), flush=True)
         return 0
-    print(verdict.reason, file=sys.stdout if verdict.ok else sys.stderr)
-    return 0 if verdict.ok else 2
+    print(result.reason, file=sys.stdout if result.ok else sys.stderr)
+    return 0 if result.ok else 2
 
 
 if __name__ == "__main__":
