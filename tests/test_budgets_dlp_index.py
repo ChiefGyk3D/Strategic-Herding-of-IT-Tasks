@@ -69,6 +69,35 @@ class BudgetCircuitBreakerTests(unittest.TestCase):
         self.base = Path(self._tmp.name).resolve()
         self.state_dir = self.base / "budgets-state"
 
+    def test_json_depth_limits_ignore_escaped_string_contents(self) -> None:
+        for module in (budgets, shared_index):
+            depth = module.MAX_JSON_DEPTH
+            value = '\\"' + "[{" * depth + "\\"
+            raw = b"[" * depth + json.dumps(value).encode() + b"]" * depth
+            with self.subTest(module=module.__name__):
+                self.assertEqual(module._loads_strict(raw, len(raw)), json.loads(raw))
+                with mock.patch.object(json, "loads", wraps=json.loads) as decoder:
+                    with self.assertRaises(ValueError):
+                        module._loads_strict(b"[" + raw + b"]", len(raw) + 2)
+                    decoder.assert_not_called()
+
+    def test_json_depth_state(self) -> None:
+        store = budgets._Store(
+            os.open(self.base, os.O_RDONLY | os.O_DIRECTORY), self.base
+        )
+        self.addCleanup(os.close, store.fd)
+        state = self.base / budgets._state_filename("task", "depth")
+        state.write_bytes(b"[" * 2000 + b"]" * 2000)
+        state.chmod(0o600)
+        with self.assertRaisesRegex(budgets.BudgetTamperError, "bounded JSON"):
+            budgets._read_state_fd(store, state.name, "task", "depth")
+        state.write_bytes(b"{}")
+        with (
+            mock.patch.object(json, "loads", side_effect=RecursionError),
+            self.assertRaisesRegex(budgets.BudgetTamperError, "bounded JSON"),
+        ):
+            budgets._read_state_fd(store, state.name, "task", "depth")
+
     def test_init_warn_trip_sticky_and_audited_reset(self) -> None:
         limits = budgets.BudgetLimits(
             max_turns=10,
@@ -808,6 +837,39 @@ class StdoutDlpRedactionTests(unittest.TestCase):
         self.assertNotIn(FAKE_API, streamed)
         self.assertEqual(streamed.count("[REDACTED:assignment]"), 2)
 
+    def test_multiline_custom_term_whole_and_streamed(self) -> None:
+        policy = dlp_policy.validate_policy({"custom_terms": ["Project Codename"]})
+        before, after = "log " * 20, " end" * 20
+        for separator in ("\n", "\r", "\r\n", " ", "\t", " \r\n\t" + " " * 80):
+            with self.subTest(separator=separator):
+                sample = before + "PROJECT" + separator + "Codename" + after
+                expected = before + "[REDACTED:private-term]" + after
+                self.assertEqual(
+                    stdout_dlp.redact_text(sample, policy=policy)[0], expected
+                )
+                redactor = stdout_dlp.StreamRedactor(policy=policy, overlap_chars=64)
+                streamed = "".join(redactor.feed(ch) for ch in sample)
+                self.assertEqual(streamed + redactor.flush(), expected)
+
+    def test_json_scalar_secrets_in_logs_whole_and_streamed(self) -> None:
+        public = {"title": "abc", "count": 7, "has_password": False, "password": None}
+        secrets = {
+            "password": _fixture("12", "34"),
+            "pin": int(_fixture("7")),
+            "api_key": _fixture("a", "bc"),
+            "token": _fixture("a", '"', "b"),
+        }
+        before, after = "log " * 4200, " end" * 20
+        separators = (",", ":")
+        sample = before + json.dumps([secrets, public], separators=separators) + after
+        masked = dict.fromkeys(secrets, "[REDACTED:assignment]")
+        expected = before + json.dumps([masked, public], separators=separators) + after
+        self.assertEqual(stdout_dlp.redact_text(sample)[0], expected)
+        redactor = stdout_dlp.StreamRedactor(overlap_chars=64)
+        streamed = redactor.feed(before)
+        streamed += "".join(redactor.feed(ch) for ch in sample[len(before) :])
+        self.assertEqual(streamed + redactor.flush(), expected)
+
     def test_nfkd_diacritic_and_casefold_parity_matches_dlp_policy_custom_terms(
         self,
     ) -> None:
@@ -891,6 +953,31 @@ class SharedContextIndexTests(unittest.TestCase):
         (self.repo / ".env").write_text(
             _fixture("SECRET", "=", "should-never-index\n"), encoding="utf-8"
         )
+
+    def test_json_depth_manifest_and_cache(self) -> None:
+        bundle_fd = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, bundle_fd)
+        manifest = self.base / "manifest.json"
+        for raw, failure in (
+            (b"[" * 2000 + b"]" * 2000, None),
+            (b"[]", RecursionError),
+        ):
+            manifest.touch()
+            manifest.chmod(0o600)
+            manifest.write_bytes(raw)
+            manifest.chmod(0o400)
+            with mock.patch.object(
+                json, "loads", wraps=json.loads, side_effect=failure
+            ) as decoder:
+                with self.assertRaisesRegex(
+                    shared_index.BundleIntegrityError, "bounded JSON"
+                ):
+                    shared_index._read_verified_manifest(bundle_fd)
+                with self.assertRaisesRegex(
+                    shared_index.ContextIndexError, "bounded JSON"
+                ):
+                    shared_index._parse_json_array(raw, max_bytes=8192, label="issues")
+                self.assertEqual(decoder.call_count, 2 if failure else 0)
 
     def test_build_verify_read_symbols_and_dlp_skip(self) -> None:
         bundle = self.base / "bundle-1"
@@ -1393,6 +1480,91 @@ class SharedContextIndexTests(unittest.TestCase):
                 self.assertNotIn("\u2014", text)
                 if path.suffix == ".py":
                     self.assertTrue(text.isascii(), f"{path.name} contains non-ASCII")
+
+    def test_refuse_symlink_repo_root_and_ancestor(self) -> None:
+        alias = self.base / "alias"
+        alias.symlink_to(self.repo, target_is_directory=True)
+        (self.repo / "nested").mkdir()
+        bundle = self.base / "bundle"
+        for path in (alias, alias / "nested"):
+            with (
+                self.subTest(path=path),
+                self.assertRaisesRegex(shared_index.ContextIndexError, "symbolic link"),
+            ):
+                shared_index.build_bundle(path, bundle, swarm_id="linked")
+            self.assertFalse(bundle.exists())
+
+    def test_root_swap_before_open_fails_identity_check(self) -> None:
+        bundle = self.base / "bundle"
+
+        def replace_then_open(path: Path) -> int | None:
+            self.repo.rename(self.base / "original")
+            self.repo.mkdir()
+            return dlp_policy.open_dir_nofollow(path)
+
+        with (
+            mock.patch.object(shared_index, "open_dir_nofollow", replace_then_open),
+            self.assertRaisesRegex(
+                shared_index.ContextIndexError, "changed before open"
+            ),
+        ):
+            shared_index.build_bundle(self.repo, bundle, swarm_id="swapped")
+        self.assertFalse(bundle.exists())
+
+    def test_walk_classification_and_reads_share_one_root(self) -> None:
+        bundle = self.base / "bundle"
+        nested = self.repo / "nested"
+        nested.mkdir()
+        (nested / "data.txt").write_text("original", encoding="utf-8")
+        walk = shared_index._walk_repo_files
+
+        def replace_after_walk(root_fd: int, max_files: int) -> list[str]:
+            paths = walk(root_fd, max_files)
+            self.repo.rename(self.base / "original")
+            self.repo.mkdir()
+            (self.repo / "nested").symlink_to(self.base, target_is_directory=True)
+            (self.repo / "app.py").write_text("replacement", encoding="utf-8")
+            return paths
+
+        with mock.patch.object(shared_index, "_walk_repo_files", replace_after_walk):
+            shared_index.build_bundle(
+                self.repo,
+                bundle,
+                swarm_id="pinned",
+                path_policy=dlp_policy.PathPolicy(private_paths=("app.py",)),
+            )
+        self.assertEqual(
+            shared_index.read_bundle_file(bundle, "nested/data.txt"), "original"
+        )
+        self.assertIn("class Worker:", shared_index.read_bundle_file(bundle, "app.py"))
+
+    def test_pinned_helpers_survive_root_rename(self) -> None:
+        nested = self.repo / "nested"
+        nested.mkdir()
+        (nested / "file.txt").write_bytes(b"original")
+        root_fd = os.open(self.repo, shared_index._DIR_FLAGS)
+        self.addCleanup(os.close, root_fd)
+        self.repo.rename(self.base / "original")
+        nested.mkdir(parents=True)
+        (nested / "file.txt").write_bytes(b"replacement")
+        (nested / "extra.txt").touch()
+        paths = shared_index._walk_repo_files(root_fd, max_files=10)
+        self.assertIn("nested/file.txt", paths)
+        self.assertNotIn("nested/extra.txt", paths)
+        self.assertEqual(
+            shared_index._read_confined_repo_file(root_fd, "nested/file.txt", 32),
+            (b"original", ""),
+        )
+
+    def test_flat_directory_candidate_limit(self) -> None:
+        for i in range(12):
+            (self.repo / f"{i:02}.txt").touch()
+        root_fd = os.open(self.repo, shared_index._DIR_FLAGS)
+        self.addCleanup(os.close, root_fd)
+        self.assertEqual(
+            shared_index._walk_repo_files(root_fd, max_files=1),
+            ["00.txt", "01.txt", "02.txt", "03.txt"],
+        )
 
 
 if __name__ == "__main__":

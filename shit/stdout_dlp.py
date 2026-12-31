@@ -117,8 +117,16 @@ _BASIC = re.compile(r"(?i)\bbasic[ \t]{1,3}[A-Za-z0-9+/]{12,}={0,2}(?![A-Za-z0-9
 _URL_CRED = re.compile(
     r"(?i)\b(?:https?|ftp|ssh|postgres(?:ql)?|mysql|redis|amqp|mongodb(?:\+srv)?)://([^\s/@:]{1,64}:[^\s/@]{4,128})@"
 )
+_SECRET_KEY = r"password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential"
+# A quoted JSON key is enough context even for a one-digit PIN. Match fields
+# inside log lines without requiring the surrounding text to parse as JSON.
+_JSON_KEY = rf'(?i)"(?:{_SECRET_KEY}|pin)"[ \t\r\n]*'
+_JSON_ASSIGN = re.compile(
+    _JSON_KEY + r":[ \t\r\n]*"
+    r'(?:"((?:[^"\\\r\n]|\\[^\r\n])+)(?=")|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))'
+)
 _ASSIGN = re.compile(
-    r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential)[\w-]{0,20}"
+    rf"(?i)(?:{_SECRET_KEY})[\w-]{{0,20}}"
     r"['\"`]?[ \t]{0,3}[:=][ \t]{0,3}['\"`]?([A-Za-z0-9+/_.=~!@#$%^&*-]{12,})"
 )
 
@@ -136,6 +144,8 @@ _CONT_ASSIGN: frozenset[str] = _CONT_ALNUM | frozenset("+/_.=~!@#$%^&*-")
 _JWT_TAIL_RUN = re.compile(r"[A-Za-z0-9_.-]+$")
 
 _PARTIAL_TAIL_ANCHORS: tuple[re.Pattern[str], ...] = (
+    # Preserve the opening key quote across indentation and incomplete strings.
+    re.compile(_JSON_KEY + r'(?::[ \t\r\n]*(?:"(?:[^"\\\r\n]|\\[^\r\n])*\\?|-?)?)?\Z'),
     # Partial PEM header (opening dashes + optional BEGIN ... up to 110 chars without newline)
     re.compile(r"(?i)(?<!-)-{3,10}[ \t]{0,5}(?:[A-Z0-9 -]{0,100})?$"),
     # Partial URL with credentials before '@'
@@ -279,6 +289,7 @@ class _Span:
     cls: str
     hold_start: int = -1
     constituents: tuple[tuple[int, int, str], ...] = ()
+    json_number: bool = False
 
     @property
     def anchor_start(self) -> int:
@@ -593,7 +604,7 @@ def _compile_deny_patterns(deny_terms: Sequence[str]) -> tuple[re.Pattern[str], 
         if key in seen:
             continue
         seen.add(key)
-        expr = r"[ \t]+".join(re.escape(part) for part in term.split(" "))
+        expr = r"[ \t\r\n]+".join(re.escape(part) for part in term.split(" "))
         patterns.append(re.compile(expr))
     return tuple(patterns)
 
@@ -754,6 +765,12 @@ def _find_spans_in_view(
         spans.append(
             _Span(m.start(1), m.end(1), "url-credential", hold_start=m.start())
         )
+    for m in _JSON_ASSIGN.finditer(view):
+        number = m.group(2) is not None
+        start, end = m.span(2 if number else 1)
+        spans.append(
+            _Span(start, end, "assignment", hold_start=m.start(), json_number=number)
+        )
     for m in _ASSIGN.finditer(view):
         val = m.group(1)
         if _looks_secret_value(val):
@@ -842,6 +859,7 @@ def _merge_spans(spans: list[_Span]) -> list[_Span]:
                 best_cls,
                 hold_start=min(prev.anchor_start, span.anchor_start),
                 constituents=combined_members,
+                json_number=prev.json_number or span.json_number,
             )
         else:
             merged.append(span)
@@ -970,7 +988,13 @@ class StreamRedactor:
                         else raw_start
                     )
                     raw_spans.append(
-                        _Span(raw_start, raw_end, sp.cls, hold_start=raw_hold)
+                        _Span(
+                            raw_start,
+                            raw_end,
+                            sp.cls,
+                            hold_start=raw_hold,
+                            json_number=sp.json_number,
+                        )
                     )
         if self._deny_patterns:
             folded_text, folded_map = _normalize_casefold_with_map(text)
@@ -994,7 +1018,8 @@ class StreamRedactor:
             if sp.start > cursor:
                 parts.append(text[cursor : sp.start])
             self._bump(sp.cls)
-            parts.append(placeholder_for(sp.cls))
+            marker = placeholder_for(sp.cls)
+            parts.append(f'"{marker}"' if sp.json_number else marker)
             cursor = sp.end
         if cursor < len(text):
             parts.append(text[cursor:])
@@ -1032,6 +1057,19 @@ class StreamRedactor:
         norm_tail, idx_map = _normalize_with_map(tail)
         if not norm_tail or not idx_map:
             return earliest
+        if self._deny_patterns:
+            # A run of whitespace represents one separator in a folded term.
+            # Retain the equivalent overlap, bounded by the anchor lookback.
+            remaining = self.overlap_chars
+            in_space = False
+            for i in range(len(norm_tail) - 1, -1, -1):
+                space = norm_tail[i] in " \r\n"
+                if not (space and in_space):
+                    remaining -= 1
+                in_space = space
+                if not remaining:
+                    break
+            earliest = min(earliest, lookback_raw + idx_map[i])
         for pattern in _PARTIAL_TAIL_ANCHORS:
             m = pattern.search(norm_tail)
             if m is not None and 0 <= m.start() < len(idx_map):
@@ -1142,6 +1180,7 @@ class StreamRedactor:
                                 sp.cls,
                                 sp.hold_start,
                                 sp.constituents,
+                                sp.json_number,
                             )
                         )
                         cut = len(self._buf)

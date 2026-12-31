@@ -62,6 +62,7 @@ from .errors import (
     ShitError,
     rejected,
 )
+from .observability import _check_json_depth
 
 SCHEMA_VERSION = 1
 SCOPES: tuple[str, ...] = ("task", "swarm")
@@ -181,22 +182,6 @@ def cost_to_microunits(value: object, *, allow_zero: bool = False) -> int:
     return int(micro)
 
 
-def _check_json_depth(node: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
-    stack: list[tuple[Any, int]] = [(node, 1)]
-    while stack:
-        cur, depth = stack.pop()
-        if depth > max_depth:
-            raise ValueError("nesting depth exceeded")
-        if isinstance(cur, dict):
-            for val in cur.values():
-                if isinstance(val, (dict, list)):
-                    stack.append((val, depth + 1))
-        elif isinstance(cur, list):
-            for val in cur:
-                if isinstance(val, (dict, list)):
-                    stack.append((val, depth + 1))
-
-
 def _loads_strict(raw: bytes, max_bytes: int) -> Any:
     if len(raw) > max_bytes:
         raise ValueError("input exceeds byte cap")
@@ -213,9 +198,8 @@ def _loads_strict(raw: bytes, max_bytes: int) -> Any:
     def _no_nonfinite(token: str) -> Any:
         raise ValueError(f"non-finite JSON constant: {token}")
 
-    parsed = json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_nonfinite)
-    _check_json_depth(parsed)
-    return parsed
+    _check_json_depth(text, MAX_JSON_DEPTH)
+    return json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_nonfinite)
 
 
 @dataclass(frozen=True)
@@ -863,7 +847,7 @@ def _read_state_fd(
         raise BudgetTamperError("budget state file exceeds size cap")
     try:
         data = _loads_strict(raw, MAX_STATE_BYTES)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise BudgetTamperError("budget state file is not valid bounded JSON") from None
 
     state = _validate_state_payload(

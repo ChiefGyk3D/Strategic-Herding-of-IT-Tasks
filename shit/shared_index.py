@@ -56,8 +56,10 @@ from .dlp_policy import (
     PathPolicy,
     classify_path,
     confine_repo_path,
+    open_dir_nofollow,
 )
 from .errors import CONFINEMENT, FAILED_CLOSED, INPUT_LIMIT, ShitError, rejected
+from .observability import _check_json_depth
 from .stdout_dlp import (
     BUILTIN_ALLOW_TERMS,
     StreamRedactor,
@@ -250,22 +252,6 @@ class VerifyReport:
         return [f"SHARED-INDEX FAILED: {self.error}"]
 
 
-def _check_json_depth(node: Any, max_depth: int = MAX_JSON_DEPTH) -> None:
-    stack: list[tuple[Any, int]] = [(node, 1)]
-    while stack:
-        cur, depth = stack.pop()
-        if depth > max_depth:
-            raise ValueError("nesting depth exceeded")
-        if isinstance(cur, dict):
-            for val in cur.values():
-                if isinstance(val, (dict, list)):
-                    stack.append((val, depth + 1))
-        elif isinstance(cur, list):
-            for val in cur:
-                if isinstance(val, (dict, list)):
-                    stack.append((val, depth + 1))
-
-
 def _loads_strict(raw: bytes, max_bytes: int) -> Any:
     if len(raw) > max_bytes:
         raise ValueError("input exceeds byte cap")
@@ -282,9 +268,8 @@ def _loads_strict(raw: bytes, max_bytes: int) -> Any:
     def _no_nonfinite(token: str) -> Any:
         raise ValueError(f"non-finite JSON constant: {token}")
 
-    parsed = json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_nonfinite)
-    _check_json_depth(parsed)
-    return parsed
+    _check_json_depth(text, MAX_JSON_DEPTH)
+    return json.loads(text, object_pairs_hook=_no_dupes, parse_constant=_no_nonfinite)
 
 
 def _canonical_json(obj: Mapping[str, Any]) -> str:
@@ -475,12 +460,12 @@ def _open_trusted_dir(
 
 
 def _read_confined_repo_file(
-    repo_root: Path, rel_path: str, max_bytes: int
+    root_fd: int, rel_path: str, max_bytes: int
 ) -> tuple[bytes | None, str]:
-    """Open `rel_path` strictly inside `repo_root` via O_NOFOLLOW dir_fd walk."""
+    """Open a file from the same pinned root used for discovery and classification."""
     confined = confine_repo_path(
         rel_path,
-        repo_root=repo_root,
+        repo_root_fd=root_fd,
         reject_multi_hardlink=True,
         require_regular_file=True,
     )
@@ -489,7 +474,7 @@ def _read_confined_repo_file(
 
     segments = confined.split("/")
     try:
-        dir_fd = os.open(repo_root.resolve(strict=True), _DIR_FLAGS)
+        dir_fd = os.dup(root_fd)
     except OSError:
         return None, "repo-root-unreadable"
 
@@ -534,9 +519,8 @@ def _read_confined_repo_file(
         os.close(dir_fd)
 
 
-def _walk_repo_files(repo_root: Path, max_files: int) -> list[str]:
-    """Deterministically collect candidate relative paths inside `repo_root` without following symlinks."""
-    resolved_root = repo_root.resolve(strict=True)
+def _walk_repo_files(root_fd: int, max_files: int) -> list[str]:
+    """Collect candidate paths relative to the borrowed root without following links."""
     collected: list[str] = []
 
     def _visit(dir_fd: int, prefix: str) -> None:
@@ -547,6 +531,8 @@ def _walk_repo_files(repo_root: Path, max_files: int) -> list[str]:
         except OSError:
             return
         for name in names:
+            if len(collected) >= max_files * 4:
+                break
             if _is_sensitive_segment(name):
                 continue
             rel = f"{prefix}/{name}" if prefix else name
@@ -568,11 +554,7 @@ def _walk_repo_files(repo_root: Path, max_files: int) -> list[str]:
             elif stat.S_ISREG(info.st_mode):
                 collected.append(rel)
 
-    root_fd = os.open(resolved_root, _DIR_FLAGS)
-    try:
-        _visit(root_fd, "")
-    finally:
-        os.close(root_fd)
+    _visit(root_fd, "")
     return sorted(collected)
 
 
@@ -726,9 +708,15 @@ def _read_bounded_json_array(
     raw = b"".join(chunks)
     if len(raw) > max_bytes:
         raise ContextIndexError(f"{label} exceeds size limit", code=INPUT_LIMIT)
+    return _parse_json_array(raw, max_bytes=max_bytes, label=label)
+
+
+def _parse_json_array(
+    raw: bytes, *, max_bytes: int, label: str
+) -> list[dict[str, Any]]:
     try:
         doc = _loads_strict(raw, max_bytes)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise ContextIndexError(f"{label} is not valid bounded JSON") from None
     if not isinstance(doc, list):
         raise ContextIndexError(f"{label} must be a JSON array of objects")
@@ -928,11 +916,18 @@ def build_bundle(
             f"shared_index: max_total_bytes must be 1..{HARD_MAX_TOTAL_BYTES}"
         )
 
-    repo_path = Path(os.fspath(repo_root))
-    if not repo_path.exists() or not repo_path.is_dir():
+    repo_path = Path(os.fspath(repo_root)).absolute()
+    try:
+        expected_root = repo_path.lstat()
+    except (OSError, ValueError):
+        raise rejected(
+            "shared_index: repo_root must be an existing directory"
+        ) from None
+    if stat.S_ISLNK(expected_root.st_mode):
+        raise ContextIndexError("repo_root must not be a symbolic link")
+    if not stat.S_ISDIR(expected_root.st_mode):
         raise rejected("shared_index: repo_root must be an existing directory")
 
-    repo_real = repo_path.resolve(strict=True)
     raw_bundle = os.fspath(bundle_dir)
     if (
         type(raw_bundle) is not str
@@ -945,9 +940,9 @@ def build_bundle(
         )
     abs_bundle = Path(raw_bundle).absolute()
     if (
-        abs_bundle == repo_real
-        or abs_bundle.is_relative_to(repo_real)
-        or repo_real.is_relative_to(abs_bundle)
+        abs_bundle == repo_path
+        or abs_bundle.is_relative_to(repo_path)
+        or repo_path.is_relative_to(abs_bundle)
     ):
         raise rejected(
             "shared_index: bundle output directory must be outside the repository root"
@@ -959,20 +954,33 @@ def build_bundle(
         else tuple(deny_terms)
     )
 
-    if include_paths:
-        candidates = sorted(dict.fromkeys(include_paths))
-    else:
-        candidates = _walk_repo_files(repo_real, max_files=max_files)
-
     file_mode = 0o444 if world_readable else 0o400
     dir_mode = 0o755 if world_readable else stat.S_IRWXU
 
-    bundle_fd, created_leaf = _open_trusted_dir(
-        abs_bundle,
-        create=True,
-        mode=dir_mode,
-        private_only=not world_readable,
-    )
+    root_fd = open_dir_nofollow(repo_path)
+    if root_fd is None:
+        raise ContextIndexError("repo_root must be accessible without symbolic links")
+    try:
+        opened_root = os.fstat(root_fd)
+        if (opened_root.st_dev, opened_root.st_ino) != (
+            expected_root.st_dev,
+            expected_root.st_ino,
+        ):
+            raise ContextIndexError("repo_root changed before open")
+        if include_paths:
+            candidates = sorted(dict.fromkeys(include_paths))
+        else:
+            candidates = _walk_repo_files(root_fd, max_files=max_files)
+
+        bundle_fd, created_leaf = _open_trusted_dir(
+            abs_bundle,
+            create=True,
+            mode=dir_mode,
+            private_only=not world_readable,
+        )
+    except BaseException:
+        os.close(root_fd)
+        raise
     blobs_fd: int | None = None
     verified_empty = False
     created_blobs_dir = False
@@ -1042,7 +1050,8 @@ def build_bundle(
                     clean_class,
                     effective_path_policy,
                     confined,
-                    repo_root=repo_real,
+                    repo_root_fd=root_fd,
+                    compute_digest=False,
                 )
                 if (
                     not cls_result.confined
@@ -1052,7 +1061,7 @@ def build_bundle(
                     continue
 
             raw, skip_reason = _read_confined_repo_file(
-                repo_real, confined, max_file_bytes
+                root_fd, confined, max_file_bytes
             )
             if raw is None:
                 if include_paths and skip_reason in (
@@ -1131,7 +1140,7 @@ def build_bundle(
             for item in snap_other:
                 _record_other(str(item["path"]), str(item["reason"]))
 
-        repo_name_raw = repo_real.name
+        repo_name_raw = repo_path.name
         repo_name_dlp = scan_for_secrets(
             repo_name_raw,
             deny_terms=merged_deny,
@@ -1207,6 +1216,7 @@ def build_bundle(
                 os.rmdir(abs_bundle)
         raise
     finally:
+        os.close(root_fd)
         if blobs_fd is not None:
             os.close(blobs_fd)
         if bundle_fd >= 0:
@@ -1278,7 +1288,7 @@ def _read_verified_manifest(bundle_fd: int) -> dict[str, Any]:
         raise BundleIntegrityError("manifest.json exceeds size cap")
     try:
         data = _loads_strict(raw, MAX_MANIFEST_BYTES)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
         raise BundleIntegrityError("manifest.json is not valid bounded JSON") from None
 
     if not isinstance(data, dict) or set(data) != _MANIFEST_KEYS:
