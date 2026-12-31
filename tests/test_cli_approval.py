@@ -1,6 +1,10 @@
 """Approval CLI integration tests using an isolated project."""
+
 import datetime as dt
 import io
+import json
+import os
+import time
 from unittest.mock import patch
 
 import _bootstrap  # noqa: F401
@@ -14,11 +18,23 @@ NOW = dt.datetime(2026, 1, 2, tzinfo=dt.UTC)
 
 
 class ApprovalCLI(RepoCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.dict(os.environ, SHIT_NON_INTERACTIVE="0"))
+
     def invoke(self, command, phrase="", terminal=True):
-        with patch.object(cli_approval, "repo_root_identity", return_value=(self.repo, None)), \
-             patch.object(cli_approval, "clock", return_value=NOW), \
-             patch.object(cli_approval, "terminals", return_value=terminal), \
-             patch("sys.stdin", io.StringIO(phrase)):
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(write_fd, "w") as writer:
+            writer.write(phrase)
+        with (
+            os.fdopen(read_fd) as source,
+            patch.object(
+                cli_approval, "repo_root_identity", return_value=(self.repo, None)
+            ),
+            patch.object(cli_approval, "clock", return_value=NOW),
+            patch.object(cli_approval, "terminals", return_value=terminal),
+            patch("sys.stdin", source),
+        ):
             return run_main(cli_approval.main, [command])
 
     def test_status_empty(self):
@@ -33,15 +49,107 @@ class ApprovalCLI(RepoCase):
         self.assertIn(approval.ACK_TEXT, out)
         self.assertIn("approval-tier: no-key (acknowledged 2026-01-02)", out)
 
+    def assert_denied(self, result, reason, *, prompted=False):
+        code, out, err = result
+        self.assertEqual(code, 2)
+        self.assertEqual(
+            json.loads(err),
+            {
+                "decision": "deny",
+                "reason": reason,
+                "next_action": "retry-interactively",
+            },
+        )
+        if prompted:
+            self.assertEqual(out, f"{approval.ACK_TEXT}\nType {cli_approval.PHRASE}: ")
+        else:
+            self.assertEqual(out, "")
+        for name in ("approval.log", "approval.chain"):
+            self.assertFalse((self.store / name).exists())
+
     def test_wrong_phrase(self):
-        self.assertNotEqual(self.invoke("acknowledge-no-key", "wrong\n")[0], 0)
-        self.assertFalse((self.store / "approval.log").exists())
+        for phrase in (
+            "secret-value\n",
+            "",
+            cli_approval.PHRASE,
+            cli_approval.PHRASE + "x\n",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assert_denied(
+                    self.invoke("acknowledge-no-key", phrase), "refused", prompted=True
+                )
 
     def test_nonterminal(self):
-        code, _, err = self.invoke("acknowledge-no-key", cli_approval.PHRASE, False)
-        self.assertEqual(code, 2)
-        self.assertIn("terminals", err)
-        self.assertFalse((self.store / "approval.log").exists())
+        with (
+            patch.object(cli_approval, "_read_phrase") as reader,
+            patch.object(
+                cli_approval, "repo_root_identity", side_effect=AssertionError
+            ),
+        ):
+            self.assert_denied(self.invoke_without_project(), "no-terminal")
+            reader.assert_not_called()
+
+    def invoke_without_project(self):
+        with patch("sys.stdin", io.StringIO(cli_approval.PHRASE + "\n")):
+            return run_main(cli_approval.main, ["acknowledge-no-key"])
+
+    def test_environment_disables_prompt_before_repo_access(self):
+        with (
+            patch.dict(os.environ, SHIT_NON_INTERACTIVE="1"),
+            patch.object(cli_approval, "terminals", return_value=True),
+            patch.object(cli_approval, "_read_phrase") as reader,
+            patch.object(
+                cli_approval, "repo_root_identity", side_effect=AssertionError
+            ),
+        ):
+            self.assert_denied(self.invoke_without_project(), "non-interactive")
+            reader.assert_not_called()
+
+    def test_non_interactive(self):
+        (self.repo / "config.toml").write_text(
+            GOOD + "\n[approval]\nnon_interactive = true\n"
+        )
+        with patch.object(cli_approval, "_read_phrase") as reader:
+            self.assert_denied(
+                self.invoke("acknowledge-no-key", cli_approval.PHRASE + "\n"),
+                "non-interactive",
+            )
+            reader.assert_not_called()
+        self.assertEqual(self.invoke("status", terminal=False)[0], 0)
+
+    def test_missing_handler(self):
+        with patch.object(cli_approval, "_read_phrase", None):
+            self.assert_denied(self.invoke("acknowledge-no-key"), "no-handler")
+
+    def test_terminal_timeout_then_success(self):
+        (self.repo / "config.toml").write_text(
+            GOOD + "\n[approval]\nprompt_timeout_seconds = 1\n"
+        )
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        with (
+            os.fdopen(slave) as source,
+            patch("sys.stdin", source),
+            patch.object(
+                cli_approval, "repo_root_identity", return_value=(self.repo, None)
+            ),
+            patch.object(cli_approval, "terminals", return_value=True),
+        ):
+            self.assertTrue(source.isatty())
+            os.write(master, b"I HAVE")
+            start = time.monotonic()
+            self.assert_denied(
+                run_main(cli_approval.main, ["acknowledge-no-key"]),
+                "timeout",
+                prompted=True,
+            )
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertTrue(os.get_blocking(slave))
+            os.write(master, cli_approval.PHRASE.encode() + b"\n")
+            code, out, _ = run_main(cli_approval.main, ["acknowledge-no-key"])
+            self.assertEqual(code, 0)
+            self.assertIn("approval-tier: no-key", out)
+            self.assertTrue(os.get_blocking(slave))
 
     def test_revoke(self):
         self.invoke("acknowledge-no-key", cli_approval.PHRASE + "\n")
@@ -74,12 +182,16 @@ class ApprovalCLI(RepoCase):
         self.assertTrue(any("approval: unverified" in line for line in lines))
 
     def test_config_bounds(self):
-        for value in ('0', '366', '"x"'):
+        for value in ("0", "366", '"x"'):
             with self.subTest(value=value), self.assertRaises(ContractError):
                 config.parse(GOOD + f"\n[approval]\nno_key_ack_days = {value}\n")
         for value in (1, 365):
-            self.assertEqual(config.parse(GOOD + f"\n[approval]\nno_key_ack_days = {value}\n")
-                             ["approval"]["no_key_ack_days"], value)
+            self.assertEqual(
+                config.parse(GOOD + f"\n[approval]\nno_key_ack_days = {value}\n")[
+                    "approval"
+                ]["no_key_ack_days"],
+                value,
+            )
 
     def test_help(self):
         self.assertIn("approval", cli.help_text())

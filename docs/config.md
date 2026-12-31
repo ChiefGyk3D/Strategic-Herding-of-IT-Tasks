@@ -17,6 +17,8 @@ The whole file is checked on every command that reads settings, by `shit/config.
 | Key | Default | Effect |
 |---|---|---|
 | `no_key_ack_days` | `90` | Integer from 1 to 365; expiry duration for a no-key acknowledgement. See [Approval tier record](approval.md). |
+| `non_interactive` | `false` | Set to `true` for unattended runs. Even with a terminal, `shit approval acknowledge-no-key` immediately refuses the request and writes a JSON handoff to stderr without prompting or recording an acknowledgement. |
+| `prompt_timeout_seconds` | `60` | Integer from 1 to 300. Limits how long the interactive no-key acknowledgement waits for input. A timeout leaves the request unapproved. |
 
 ## `[queue_providers]`
 
@@ -213,6 +215,7 @@ Trust-granting settings and operator overrides live in the user's environment, o
 | `SHIT_HOOK_STRICT` | Exactly `1` makes the optional `shit init --hooks` pre-commit hook fail with a non-zero exit code on privacy scan hits or scan errors. See [hooks.md](hooks.md). |
 | `SHIT_REVIEW_GATE_BROKER` | Exactly `1` enforces read-only broker verification mode in `scripts/review_gate_run.py` and rejects `--record`. See [review-gate.md](review-gate.md). |
 | `SHIT_APPROVAL_KEYS_DIR` | Default owner-only key roster directory for `tools/approval_keys.py` when `--dir` is omitted. |
+| `SHIT_NON_INTERACTIVE` | Set `SHIT_NON_INTERACTIVE=1` to refuse `shit approval acknowledge-no-key` without a prompt, even without a project configuration file. This switch can only deny a request. It cannot turn off `[approval].non_interactive` or grant approval. |
 | `SHIT_ASKPASS_TIMEOUT` | Askpass prompt timeout in whole seconds (`5` to `300`) for `tools/approval_askpass.py`. |
 | `SHIT_ASKPASS_CONTEXT` | Optional sanitized prompt context string (up to 300 characters) passed to `tools/approval_askpass.py`. |
 

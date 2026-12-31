@@ -63,6 +63,36 @@ required_checks = ["CI green"]
 """
 
 
+class ApprovalConfigTests(unittest.TestCase):
+    def test_prompt_timeout_seconds(self):
+        self.assertEqual(config.parse(GOOD)["approval"]["prompt_timeout_seconds"], 60)
+        prefix = GOOD + "\n[approval]\nprompt_timeout_seconds = "
+        for seconds in (1, 300):
+            with self.subTest(seconds=seconds):
+                approval = config.parse(prefix + str(seconds))["approval"]
+                self.assertEqual(approval["prompt_timeout_seconds"], seconds)
+        for value in ("0", "-1", "301", "true", "1.0", '"60"'):
+            with self.subTest(value=value):
+                self.assertEqual(code_of(config.parse, prefix + value), 3)
+
+    def test_non_interactive_defaults_off(self):
+        for suffix in ("", "\n[approval]\nno_key_ack_days = 30"):
+            with self.subTest(suffix=suffix):
+                self.assertIs(
+                    config.parse(GOOD + suffix)["approval"]["non_interactive"], False
+                )
+
+    def test_non_interactive_requires_boolean(self):
+        prefix = GOOD + "\n[approval]\nnon_interactive = "
+        for value, expected in (("true", True), ("false", False)):
+            with self.subTest(value=value):
+                approval = config.parse(prefix + value)["approval"]
+                self.assertIs(approval["non_interactive"], expected)
+        for value in ('"true"', '"false"', "1", "0", "[]", "{}"):
+            with self.subTest(value=value):
+                self.assertEqual(code_of(config.parse, prefix + value), 3)
+
+
 class TextGuardConfigTests(unittest.TestCase):
     def test_allowed_reasons_are_bounded_ascii_words(self):
         prefix = GOOD + "\n[text_guard]\nallowed_reasons = "

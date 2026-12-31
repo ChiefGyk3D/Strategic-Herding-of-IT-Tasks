@@ -17,10 +17,43 @@ class PreflightTests(unittest.TestCase):
         }
         self.prompt = Mock()
 
+    def test_unavailable_prompt_refuses_before_probe_with_fixed_handoff(self):
+        for unattended, terminal, handler, reason in (
+            (True, True, self.prompt, "non-interactive"),
+            (0, True, self.prompt, "non-interactive"),
+            (False, False, self.prompt, "no-terminal"),
+            (False, True, None, "no-handler"),
+            (False, True, "not callable", "no-handler"),
+        ):
+            probe = Mock(return_value=True)
+            with (
+                self.subTest(reason=reason),
+                self.assertRaises(gate_preflight.PreflightError) as caught,
+            ):
+                gate_preflight.require_ready(
+                    {**self.settings, "non_interactive": unattended},
+                    terminal=terminal,
+                    handler=handler,
+                    key_usable=probe,
+                )
+            self.assertEqual(
+                caught.exception.handoff,
+                {
+                    "decision": "deny",
+                    "reason": reason,
+                    "next_action": "retry-interactively",
+                },
+            )
+            self.assertNotIn("configured-key", str(caught.exception))
+            probe.assert_not_called()
+            self.prompt.assert_not_called()
+
     def test_unusable_key_refuses_before_prompt(self):
         probe = Mock(return_value=False)
         with self.assertRaises(gate_preflight.PreflightError) as caught:
-            gate_preflight.require_ready(self.settings, terminal=True, key_usable=probe)
+            gate_preflight.require_ready(
+                self.settings, terminal=True, key_usable=probe, handler=self.prompt
+            )
             self.prompt()
         self.prompt.assert_not_called()
         probe.assert_called_once_with("configured-method", "configured-key")
@@ -38,12 +71,18 @@ class PreflightTests(unittest.TestCase):
                 self.assertRaises(gate_preflight.PreflightError),
             ):
                 gate_preflight.require_ready(
-                    self.settings, terminal=terminal, key_usable=probe
+                    self.settings,
+                    terminal=terminal,
+                    key_usable=probe,
+                    handler=self.prompt,
                 )
 
     def test_ready_and_invalid_settings(self):
         gate_preflight.require_ready(
-            self.settings, terminal=True, key_usable=lambda method, location: True
+            self.settings,
+            terminal=True,
+            handler=self.prompt,
+            key_usable=lambda method, location: True,
         )
         for settings in (
             {},
@@ -55,5 +94,8 @@ class PreflightTests(unittest.TestCase):
                 self.assertRaises(gate_preflight.PreflightError),
             ):
                 gate_preflight.require_ready(
-                    settings, terminal=True, key_usable=lambda method, location: True
+                    settings,
+                    terminal=True,
+                    handler=self.prompt,
+                    key_usable=lambda method, location: True,
                 )
