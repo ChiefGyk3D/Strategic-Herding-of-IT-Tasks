@@ -118,7 +118,7 @@ _URL_CRED = re.compile(
 )
 _ASSIGN = re.compile(
     r"(?i)(?:password|passwd|passphrase|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|credential)[\w-]{0,20}"
-    r"[ \t]{0,3}[:=][ \t]{0,3}['\"`]?([A-Za-z0-9+/_.=~!@#$%^&*-]{12,})"
+    r"['\"`]?[ \t]{0,3}[:=][ \t]{0,3}['\"`]?([A-Za-z0-9+/_.=~!@#$%^&*-]{12,})"
 )
 
 _CONT_ALNUM: frozenset[str] = frozenset(
@@ -304,14 +304,14 @@ def _is_invisible(ch: str) -> bool:
 def _matches_charset(ch: str, charset: frozenset[str]) -> bool:
     if ch in charset or _is_invisible(ch):
         return True
-    norm = unicodedata.normalize("NFKC", ch)
+    norm = unicodedata.normalize("NFKD", ch)
     return bool(norm) and all(c in charset or _is_invisible(c) for c in norm)
 
 
 def _matches_auth_continuation(ch: str) -> bool:
     if _is_invisible(ch):
         return True
-    norm = unicodedata.normalize("NFKC", ch)
+    norm = unicodedata.normalize("NFKD", ch)
     return bool(norm) and all(
         (not c.isspace() and c not in "'\"`") or _is_invisible(c) for c in norm
     )
@@ -413,13 +413,19 @@ def _normalize_with_map(text: str) -> tuple[str, list[int]]:
     for orig_idx, ch in enumerate(text):
         if _is_invisible(ch):
             continue
-        expanded = unicodedata.normalize("NFKC", ch)
+        expanded = unicodedata.normalize("NFKD", ch)
         for out_ch in expanded:
             if _is_invisible(out_ch):
                 continue
             chars.append(out_ch)
             idx_map.append(orig_idx)
     return "".join(chars), idx_map
+
+
+def _fold_deny_term(raw: str) -> str:
+    """Fold one deny term via NFKD + invisible/combining-mark stripping (consistent with DlpPolicy)."""
+    norm = unicodedata.normalize("NFKD", raw.strip())
+    return "".join(ch for ch in norm if not _is_invisible(ch)).strip()
 
 
 def _visible_cut_index(text: str, keep_visible: int) -> int:
@@ -495,7 +501,7 @@ def _compile_deny_patterns(deny_terms: Sequence[str]) -> tuple[re.Pattern[str], 
     for raw in deny_terms:
         if type(raw) is not str:
             raise rejected("stdout_dlp: private deny terms must be strings")
-        term = unicodedata.normalize("NFKC", raw.strip())
+        term = _fold_deny_term(raw)
         if not term:
             continue
         if len(term) < MIN_DENY_TERM_LEN or len(term) > MAX_DENY_TERM_LEN:
@@ -576,7 +582,7 @@ def load_private_terms_from_env(
     raw_inline = source.get(inline_env_var, "").strip()
     if raw_inline:
         for part in raw_inline.split(","):
-            cleaned = unicodedata.normalize("NFKC", part.strip())
+            cleaned = _fold_deny_term(part)
             if not cleaned:
                 continue
             if len(cleaned) < MIN_DENY_TERM_LEN or len(cleaned) > MAX_DENY_TERM_LEN:
@@ -608,9 +614,9 @@ def load_private_terms_from_env(
                     raise rejected("stdout_dlp: deny file must be owned by this user")
                 if info.st_nlink != 1:
                     raise rejected("stdout_dlp: deny file must not be hardlinked")
-                if info.st_mode & _GROUP_OR_OTHER_WRITE:
+                if stat.S_IMODE(info.st_mode) != 0o600:
                     raise rejected(
-                        "stdout_dlp: deny file must not be group/other writable"
+                        "stdout_dlp: deny file must have exact 0600 permissions"
                     )
                 if info.st_size > MAX_DENY_BYTES:
                     raise rejected("stdout_dlp: deny file exceeds size limit")
@@ -629,7 +635,7 @@ def load_private_terms_from_env(
             stripped = line.split(" #", 1)[0].strip()
             if not stripped or stripped.startswith("#"):
                 continue
-            cleaned = unicodedata.normalize("NFKC", stripped)
+            cleaned = _fold_deny_term(stripped)
             if not cleaned:
                 continue
             if len(cleaned) < MIN_DENY_TERM_LEN or len(cleaned) > MAX_DENY_TERM_LEN:
@@ -799,9 +805,9 @@ class StreamRedactor:
         self._deny_patterns = _compile_deny_patterns(merged_terms)
         if self._deny_patterns:
             longest_term = max(
-                len(unicodedata.normalize("NFKC", t.strip()))
+                len(_fold_deny_term(t))
                 for t in merged_terms
-                if type(t) is str and t.strip()
+                if type(t) is str and _fold_deny_term(t)
             )
             if longest_term * 2 > self.overlap_chars:
                 self.overlap_chars = min(MAX_OVERLAP_CHARS, longest_term * 2)
@@ -1046,6 +1052,8 @@ class StreamRedactor:
         """Feed one text chunk and return the safely redacted prefix ready for emission."""
         if not isinstance(chunk, str):
             raise TypeError("chunk must be a str")
+        if self._blocked:
+            raise DlpBlockedError(tuple(self._counts.keys()))
         self._chunks += 1
         self._chars_in += len(chunk)
         if not chunk:
@@ -1063,6 +1071,8 @@ class StreamRedactor:
 
     def flush(self) -> str:
         """Flush any buffered tail at end-of-stream and return the remaining redacted text."""
+        if self._blocked:
+            raise DlpBlockedError(tuple(self._counts.keys()))
         self._prev_invisible = False
         return self._drain_pem_and_emit(final=True)
 

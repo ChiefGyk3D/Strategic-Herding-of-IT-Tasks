@@ -378,6 +378,75 @@ class BudgetCircuitBreakerTests(unittest.TestCase):
         self.assertEqual(v.reset_count, 1)
         self.assertEqual(v.limits["max_turns"], 8)
 
+    def test_keyed_hmac_sha256_prevents_same_user_rewrite_and_downgrade(self) -> None:
+        key = b"K" * 32
+        wrong_key = b"X" * 32
+        budgets.init_budget(
+            self.state_dir,
+            scope="task",
+            budget_id="hmac-1",
+            limits=budgets.BudgetLimits(max_turns=2),
+            hmac_key=key,
+            now=400.0,
+        )
+        v_trip = budgets.record_usage(
+            self.state_dir,
+            scope="task",
+            budget_id="hmac-1",
+            delta=budgets.BudgetDelta(turns=2),
+            hmac_key=key,
+            now=405.0,
+        )
+        self.assertEqual(v_trip.verdict, "trip")
+
+        # Reading with wrong key or omitted key fails closed
+        with self.assertRaises(budgets.BudgetTamperError):
+            budgets.check_budget(
+                self.state_dir,
+                scope="task",
+                budget_id="hmac-1",
+                hmac_key=wrong_key,
+                now=406.0,
+            )
+        with self.assertRaises(budgets.BudgetTamperError):
+            budgets.check_budget(
+                self.state_dir,
+                scope="task",
+                budget_id="hmac-1",
+                hmac_key=None,
+                now=406.0,
+            )
+
+        # Same-user attacker rewrites tripped=false and recomputes unkeyed sha256 -> fails closed
+        state_file = self.state_dir / budgets._state_filename("task", "hmac-1")
+        doc = json.loads(state_file.read_text(encoding="utf-8"))
+        doc["tripped"] = False
+        doc["trip_reasons"] = []
+        doc["integrity"] = "sha256"
+        doc["state_sha256"] = budgets._compute_state_sha256(doc, hmac_key=None)
+        state_file.write_text(budgets._canonical_json(doc) + "\n", encoding="utf-8")
+        os.chmod(state_file, 0o600)
+        with self.assertRaises(budgets.BudgetTamperError):
+            budgets.check_budget(
+                self.state_dir,
+                scope="task",
+                budget_id="hmac-1",
+                hmac_key=key,
+                now=407.0,
+            )
+
+        # Short or non-bytes hmac_key rejected
+        for bad_key in (b"short", "not-bytes-12345678"):
+            with self.subTest(bad_key=bad_key), self.assertRaises(ContractError):
+                budgets.init_budget(
+                    self.state_dir,
+                    scope="task",
+                    budget_id="hmac-bad",
+                    limits=budgets.BudgetLimits(max_turns=2),
+                    hmac_key=bad_key,  # checked at runtime
+                    now=408.0,
+                )
+
 
 class StdoutDlpRedactionTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -480,10 +549,14 @@ class StdoutDlpRedactionTests(unittest.TestCase):
             stdout_dlp.load_private_terms_from_env({"SHIT_DENY_TERMS": "ab"})
         self.assertNotIn("ab", str(err.exception))
 
-        # World-writable deny file fails closed
-        os.chmod(deny_file, 0o666)
-        with self.assertRaises(ContractError):
-            stdout_dlp.load_private_terms_from_env({"SHIT_DENY_FILE": str(deny_file)})
+        # World-writable and group/world-readable deny files (0666, 0644, 0640) all fail closed
+        for bad_mode in (0o666, 0o644, 0o640):
+            with self.subTest(mode=oct(bad_mode)):
+                os.chmod(deny_file, bad_mode)
+                with self.assertRaises(ContractError):
+                    stdout_dlp.load_private_terms_from_env(
+                        {"SHIT_DENY_FILE": str(deny_file)}
+                    )
         os.chmod(deny_file, 0o600)
 
         # Symlinked deny file fails closed
@@ -491,6 +564,45 @@ class StdoutDlpRedactionTests(unittest.TestCase):
         link.symlink_to(deny_file)
         with self.assertRaises(ContractError):
             stdout_dlp.load_private_terms_from_env({"SHIT_DENY_FILE": str(link)})
+
+    def test_json_quoted_secret_assignments_redacted_including_1_byte_chunks(
+        self,
+    ) -> None:
+        payload = '{"password": "Abcdef1234567890", "api_key": "AbCdEf1234567890XyZ!"}'
+        out, summary = stdout_dlp.redact_text(payload)
+        self.assertTrue(summary.redacted)
+        self.assertNotIn("Abcdef1234567890", out)
+        self.assertNotIn("AbCdEf1234567890XyZ", out)
+        self.assertEqual(out.count("[REDACTED:assignment]"), 2)
+
+        # Streaming 1-byte split-chunk check
+        redactor = stdout_dlp.StreamRedactor(overlap_chars=64)
+        streamed = "".join(redactor.feed(ch) for ch in payload) + redactor.flush()
+        self.assertNotIn("Abcdef1234567890", streamed)
+        self.assertNotIn("AbCdEf1234567890XyZ", streamed)
+        self.assertEqual(streamed.count("[REDACTED:assignment]"), 2)
+
+    def test_nfkd_diacritic_folding_matches_dlp_policy_custom_terms(self) -> None:
+        policy = dlp_policy.validate_policy({"custom_terms": ["Caf\u00e9Secret"]})
+        for variant in (
+            "visit Caf\u00e9Secret now",
+            "visit Cafe\u0301Secret now",
+            "visit CAFESECRET now",
+        ):
+            with self.subTest(variant=variant):
+                out, summary = stdout_dlp.redact_text(variant, policy=policy)
+                self.assertTrue(summary.redacted)
+                self.assertIn("[REDACTED:private-term]", out)
+                self.assertNotIn("secret", out.lower())
+
+    def test_block_mode_is_sticky_across_subsequent_feed_and_flush(self) -> None:
+        redactor = stdout_dlp.StreamRedactor(mode="block", overlap_chars=64)
+        with self.assertRaises(stdout_dlp.DlpBlockedError):
+            redactor.feed(f"leak={FAKE_GH} " + ("x" * 200))
+        with self.assertRaises(stdout_dlp.DlpBlockedError):
+            redactor.feed("harmless follow-up chunk")
+        with self.assertRaises(stdout_dlp.DlpBlockedError):
+            redactor.flush()
 
     def test_redact_stream_and_file_atomic_0600_and_confinement(self) -> None:
         buf_in = io.StringIO(f"token={FAKE_GH}\n")
@@ -620,6 +732,7 @@ class SharedContextIndexTests(unittest.TestCase):
         (self.repo / "internal-only.py").write_text("x = 1\n", encoding="utf-8")
         policy = dlp_policy.validate_policy(
             {
+                "data_class": "public",
                 "private_paths": ["internal-only.py"],
                 "custom_terms": ["SecretOrgTerm"],
             }
@@ -627,6 +740,26 @@ class SharedContextIndexTests(unittest.TestCase):
         (self.repo / "has-term.txt").write_text(
             "contains SecretOrgTerm\n", encoding="utf-8"
         )
+
+        # dlp.data_class / default_data_class floor cannot be relaxed by bundle data_class
+        for stricter_raw in (
+            {"data_class": "sensitive"},
+            {"data_class": "private"},
+            {
+                "private_paths": ["internal-only.py"]
+            },  # unset data_class -> default private
+        ):
+            stricter_dlp = dlp_policy.validate_policy(stricter_raw)
+            with self.subTest(stricter=stricter_raw), self.assertRaises(ContractError):
+                shared_index.build_bundle(
+                    self.repo,
+                    self.base / "b-floor-violation",
+                    swarm_id="s-floor",
+                    data_class="public",
+                    dlp=stricter_dlp,
+                    world_readable=True,
+                    include_paths=["app.py"],
+                )
 
         # world_readable on non-public refused
         with self.assertRaises(ContractError):
@@ -667,6 +800,82 @@ class SharedContextIndexTests(unittest.TestCase):
         self.assertIn("app.py", paths)
         self.assertNotIn("internal-only.py", paths)
         self.assertNotIn("has-term.txt", paths)
+
+    def test_credential_filenames_and_issues_json_data_class_isolation(self) -> None:
+        # Credential-named files without secret regex body are excluded both in walk and include_paths
+        for cred_name in (
+            ".netrc",
+            ".pgpass",
+            ".htpasswd",
+            "id_rsa",
+            "key.pem",
+            ".ENV",
+        ):
+            (self.repo / cred_name).write_text("plain text body\n", encoding="utf-8")
+
+        issues = self.base / "classed-issues.json"
+        issues.write_text(
+            json.dumps(
+                [
+                    {"number": 1, "title": "Public issue", "data_class": "public"},
+                    {"number": 2, "title": "Unlabeled public issue"},
+                    {"number": 3, "title": "Private issue", "data_class": "private"},
+                    {
+                        "number": 4,
+                        "title": "Sensitive issue",
+                        "data_class": "sensitive",
+                    },
+                    {"number": 5, "title": "Invalid class", "data_class": "unknown"},
+                ]
+            ),
+            encoding="utf-8",
+        )
+        b_pub = self.base / "bundle-pub-iso"
+        report = shared_index.build_bundle(
+            self.repo,
+            b_pub,
+            swarm_id="s-iso",
+            data_class="public",
+            issues_json=issues,
+        )
+        self.assertEqual(report.issues_count, 2)
+        manifest = shared_index.load_verified_manifest(b_pub, max_data_class="public")
+        indexed_paths = {f["path"] for f in manifest["files"]}
+        for cred_name in (
+            ".netrc",
+            ".pgpass",
+            ".htpasswd",
+            "id_rsa",
+            "key.pem",
+            ".ENV",
+        ):
+            self.assertNotIn(cred_name, indexed_paths)
+        raw_manifest = (b_pub / "manifest.json").read_text(encoding="utf-8")
+        self.assertNotIn("Private issue", raw_manifest)
+        self.assertNotIn("Sensitive issue", raw_manifest)
+        self.assertNotIn("Invalid class", raw_manifest)
+
+        # Explicit include_paths on credential filename fails closed
+        with self.assertRaises(shared_index.ContextIndexError):
+            shared_index.build_bundle(
+                self.repo,
+                self.base / "bundle-cred-include",
+                swarm_id="s-cred",
+                include_paths=[".netrc"],
+            )
+
+        # Manifest tamper injecting stricter data_class into issues_cache fails verification
+        doc = json.loads(raw_manifest)
+        doc["issues_cache"].append(
+            {"number": 99, "title": "smuggled", "data_class": "sensitive"}
+        )
+        doc["manifest_sha256"] = shared_index._manifest_digest(doc)
+        m_path = b_pub / "manifest.json"
+        os.chmod(m_path, 0o600)
+        m_path.write_text(shared_index._canonical_json(doc) + "\n", encoding="utf-8")
+        os.chmod(m_path, 0o400)
+        with self.assertRaises(shared_index.BundleIsolationError):
+            shared_index.load_verified_manifest(b_pub)
 
     def test_tamper_writable_extra_blob_and_symlink_verification_fails_closed(
         self,

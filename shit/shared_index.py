@@ -48,6 +48,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import privacy
 from .dlp_policy import (
     CLASS_RANK,
     DATA_CLASSES,
@@ -305,14 +306,18 @@ def _validate_data_class(data_class: str) -> str:
     return data_class
 
 
+def _is_sensitive_segment(seg: str) -> bool:
+    low = privacy._clean(seg).casefold()
+    return (
+        low in _SKIP_DIR_NAMES
+        or low.startswith((".env.", "credentials.", "secrets."))
+        or privacy.name_is_credential(seg)
+        or privacy.name_embeds_secret(seg)
+    )
+
+
 def _is_sensitive_path(rel_path: str) -> bool:
-    for seg in rel_path.split("/"):
-        low = seg.casefold()
-        if low in _SKIP_DIR_NAMES or low.startswith(
-            (".env.", "credentials.", "secrets.")
-        ):
-            return True
-    return False
+    return any(_is_sensitive_segment(seg) for seg in rel_path.split("/"))
 
 
 def _extract_symbols(rel_path: str, text: str) -> list[dict[str, Any]]:
@@ -538,9 +543,7 @@ def _walk_repo_files(repo_root: Path, max_files: int) -> list[str]:
         except OSError:
             return
         for name in names:
-            if name in _SKIP_DIR_NAMES or name.startswith(
-                (".env.", "credentials.", "secrets.")
-            ):
+            if _is_sensitive_segment(name):
                 continue
             rel = f"{prefix}/{name}" if prefix else name
             try:
@@ -733,17 +736,38 @@ def _read_bounded_json_array(
 def _load_issues_cache(
     issues_json: Path | str,
     *,
+    bundle_data_class: str,
     deny_terms: Sequence[str],
     allow_terms: Iterable[str],
     redact_private: bool,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Load bounded regular JSON array of forge issues/PRs and skip any item triggering DLP."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load bounded regular JSON array of forge issues/PRs, enforcing data_class isolation and DLP."""
     doc = _read_bounded_json_array(
         issues_json, max_bytes=MAX_ISSUES_JSON_BYTES, label="issues-json"
     )
+    bundle_rank = CLASS_RANK[bundle_data_class]
     kept: list[dict[str, Any]] = []
     skipped_dlp: list[dict[str, Any]] = []
+    skipped_other: list[dict[str, Any]] = []
     for idx, item in enumerate(doc):
+        if "data_class" in item:
+            raw_cls = item["data_class"]
+            if type(raw_cls) is not str or raw_cls not in CLASS_RANK:
+                skipped_other.append(
+                    {
+                        "path": f"issues_cache[{idx}]",
+                        "reason": "invalid-data-class",
+                    }
+                )
+                continue
+            if CLASS_RANK[raw_cls] > bundle_rank:
+                skipped_other.append(
+                    {
+                        "path": f"issues_cache[{idx}]",
+                        "reason": f"data-class-{raw_cls}",
+                    }
+                )
+                continue
         classes = _scan_json_item_dlp(
             item,
             deny_terms=deny_terms,
@@ -754,7 +778,7 @@ def _load_issues_cache(
             skipped_dlp.append({"path": f"issues_cache[{idx}]", "classes": classes})
         else:
             kept.append(item)
-    return kept, skipped_dlp
+    return kept, skipped_dlp, skipped_other
 
 
 def _load_memory_snapshot(
@@ -836,8 +860,16 @@ def build_bundle(
     """Build a read-only, SHA-256 content-addressed shared context bundle for a swarm."""
     clean_swarm = _validate_swarm_id(swarm_id)
     clean_class = _validate_data_class(data_class)
-    if dlp is not None and not isinstance(dlp, DlpPolicy):
-        raise rejected("shared_index: dlp must be a DlpPolicy instance")
+    if dlp is not None:
+        if not isinstance(dlp, DlpPolicy):
+            raise rejected("shared_index: dlp must be a DlpPolicy instance")
+        dlp_floor = (
+            dlp.data_class if dlp.data_class is not None else dlp.default_data_class
+        )
+        if CLASS_RANK[clean_class] < CLASS_RANK[dlp_floor]:
+            raise rejected(
+                "shared_index: bundle data_class cannot relax configured dlp policy floor"
+            )
     if type(world_readable) is not bool:
         raise rejected("shared_index: world_readable must be a boolean")
     if world_readable and clean_class != "public":
@@ -1069,14 +1101,17 @@ def build_bundle(
 
         issues_cache: list[dict[str, Any]] = []
         if issues_json is not None:
-            issues_cache, issues_dlp = _load_issues_cache(
+            issues_cache, issues_dlp, issues_other = _load_issues_cache(
                 issues_json,
+                bundle_data_class=clean_class,
                 deny_terms=merged_deny,
                 allow_terms=allow_terms,
                 redact_private=redact_private,
             )
             for item in issues_dlp:
                 _record_dlp(str(item["path"]), list(item["classes"]))
+            for item in issues_other:
+                _record_other(str(item["path"]), str(item["reason"]))
 
         memory_snapshot: list[dict[str, Any]] = []
         if memory_snapshot_json is not None:
@@ -1338,12 +1373,25 @@ def _read_verified_manifest(bundle_fd: int) -> dict[str, Any]:
             raise BundleIntegrityError("manifest skipped_other entry is invalid")
     if not isinstance(data["issues_cache"], list):
         raise BundleIntegrityError("manifest issues_cache must be a list")
+    bundle_rank = CLASS_RANK[data["data_class"]]
+    for item in data["issues_cache"]:
+        if not isinstance(item, dict):
+            raise BundleIntegrityError("manifest issues_cache entry must be object")
+        if "data_class" in item:
+            item_cls = item["data_class"]
+            if (
+                type(item_cls) is not str
+                or item_cls not in CLASS_RANK
+                or CLASS_RANK[item_cls] > bundle_rank
+            ):
+                raise BundleIsolationError(
+                    "manifest issues_cache contains an entry exceeding bundle data_class"
+                )
     if (
         not isinstance(data["memory_snapshot"], list)
         or len(data["memory_snapshot"]) > MAX_SNAPSHOT_ENTRIES
     ):
         raise BundleIntegrityError("manifest memory_snapshot must be a bounded list")
-    bundle_rank = CLASS_RANK[data["data_class"]]
     for item in data["memory_snapshot"]:
         if not isinstance(item, dict):
             raise BundleIntegrityError("manifest memory_snapshot entry must be object")

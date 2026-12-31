@@ -17,7 +17,11 @@ Storage and integrity guarantees:
   single-link regular file owned by caller) with bounded timeout.
 - Each state file is exact `0600`, single-link regular file (`st_nlink == 1`), bounded size
   (`MAX_STATE_BYTES`), parsed with strict bounded JSON (rejecting duplicate keys, non-finite numbers,
-  and deep nesting), and protected by an embedded canonical SHA-256 digest (`state_sha256`).
+  and deep nesting), and protected by an embedded canonical integrity digest (`state_sha256` with
+  `integrity` mode `"sha256"` or keyed `"hmac-sha256"`).
+- Same-user trust boundary: unkeyed `sha256` detects accidental corruption and naive edits;
+  cryptographic tamper resistance against same-user processes requires passing an out-of-process or
+  separate-UID `hmac_key` (16..4096 bytes) or running budget enforcement behind a separate broker.
 - Atomic updates use `O_CREAT | O_EXCL | O_NOFOLLOW` temp files inside the pinned directory descriptor,
   `fchmod(0600)`, `fsync`, `os.rename(..., src_dir_fd=..., dst_dir_fd=...)`, and directory `fsync`.
 - Fail-closed: tampered, symlinked, hardlinked, wrong-mode, corrupt, or untrusted state always raises
@@ -66,6 +70,9 @@ MAX_STATE_BYTES = 16_384
 MAX_JSON_DEPTH = 8
 MAX_REASON_CHARS = 200
 MAX_RESET_COUNT = 10_000
+MIN_HMAC_KEY_BYTES = 16
+MAX_HMAC_KEY_BYTES = 4096
+INTEGRITY_MODES: tuple[str, ...] = ("sha256", "hmac-sha256")
 COST_MICROUNITS_SCALE = 1_000_000
 MAX_WALL_MINUTES = 30 * 1440
 MAX_WALL_SECONDS = 30 * 86_400
@@ -127,6 +134,7 @@ _STATE_KEYS: frozenset[str] = frozenset(
         "trip_reasons",
         "reset_count",
         "last_reset_reason",
+        "integrity",
         "state_sha256",
     }
 )
@@ -558,14 +566,34 @@ def _canonical_json(obj: Mapping[str, Any]) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _compute_state_sha256(payload: Mapping[str, Any]) -> str:
+def _validate_hmac_key(hmac_key: bytes | None) -> bytes | None:
+    if hmac_key is None:
+        return None
+    if type(hmac_key) is not bytes or not (
+        MIN_HMAC_KEY_BYTES <= len(hmac_key) <= MAX_HMAC_KEY_BYTES
+    ):
+        raise rejected(
+            f"budgets: hmac_key must be bytes of length {MIN_HMAC_KEY_BYTES}..{MAX_HMAC_KEY_BYTES}"
+        )
+    return hmac_key
+
+
+def _compute_state_sha256(
+    payload: Mapping[str, Any], *, hmac_key: bytes | None = None
+) -> str:
     without_sig = {k: v for k, v in payload.items() if k != "state_sha256"}
-    return hashlib.sha256(_canonical_json(without_sig).encode("utf-8")).hexdigest()
+    encoded = _canonical_json(without_sig).encode("utf-8")
+    if hmac_key is not None:
+        return hmac.new(hmac_key, encoded, hashlib.sha256).hexdigest()
+    return hashlib.sha256(encoded).hexdigest()
 
 
-def _sign_state(payload: dict[str, Any]) -> dict[str, Any]:
+def _sign_state(
+    payload: dict[str, Any], *, hmac_key: bytes | None = None
+) -> dict[str, Any]:
     signed = dict(payload)
-    signed["state_sha256"] = _compute_state_sha256(signed)
+    signed["integrity"] = "hmac-sha256" if hmac_key is not None else "sha256"
+    signed["state_sha256"] = _compute_state_sha256(signed, hmac_key=hmac_key)
     return signed
 
 
@@ -701,9 +729,14 @@ def _locked_state_dir(state_dir: Path | str, *, create: bool) -> Iterator[int]:
 
 
 def _read_state_fd(
-    dir_fd: int, filename: str, expected_scope: str, expected_id: str
+    dir_fd: int,
+    filename: str,
+    expected_scope: str,
+    expected_id: str,
+    *,
+    hmac_key: bytes | None = None,
 ) -> dict[str, Any]:
-    """Read, validate, and SHA-256 verify one budget state file from pinned `dir_fd`."""
+    """Read, validate, and integrity-verify one budget state file from pinned `dir_fd`."""
     try:
         fd = os.open(filename, _FILE_READ_FLAGS, dir_fd=dir_fd)
     except FileNotFoundError:
@@ -743,12 +776,19 @@ def _read_state_fd(
         raise BudgetTamperError("budget state file is not valid bounded JSON") from None
 
     return _validate_state_payload(
-        data, expected_scope=expected_scope, expected_id=expected_id
+        data,
+        expected_scope=expected_scope,
+        expected_id=expected_id,
+        hmac_key=hmac_key,
     )
 
 
 def _validate_state_payload(
-    data: Any, *, expected_scope: str, expected_id: str
+    data: Any,
+    *,
+    expected_scope: str,
+    expected_id: str,
+    hmac_key: bytes | None = None,
 ) -> dict[str, Any]:
     if not isinstance(data, dict) or set(data) != _STATE_KEYS:
         raise BudgetTamperError("budget state has invalid schema keys")
@@ -799,20 +839,34 @@ def _validate_state_payload(
         or len(data["last_reset_reason"]) > MAX_REASON_CHARS
     ):
         raise BudgetTamperError("budget state last_reset_reason is invalid")
+    integrity = data["integrity"]
+    if type(integrity) is not str or integrity not in INTEGRITY_MODES:
+        raise BudgetTamperError("budget state integrity mode is invalid")
+    expected_mode = "hmac-sha256" if hmac_key is not None else "sha256"
+    if integrity != expected_mode:
+        raise BudgetTamperError(
+            "budget state integrity mode mismatch (keyed vs unkeyed)"
+        )
     sig = data["state_sha256"]
     if type(sig) is not str or not SHA256_RE.fullmatch(sig):
         raise BudgetTamperError("budget state integrity digest format is invalid")
-    expected_sig = _compute_state_sha256(data)
+    expected_sig = _compute_state_sha256(data, hmac_key=hmac_key)
     if not hmac.compare_digest(sig, expected_sig):
         raise BudgetTamperError(
-            "budget state SHA-256 integrity check failed (tampered state)"
+            "budget state integrity verification failed (tampered state)"
         )
     return data
 
 
-def _stage_state_fd(dir_fd: int, filename: str, state: dict[str, Any]) -> str:
+def _stage_state_fd(
+    dir_fd: int,
+    filename: str,
+    state: dict[str, Any],
+    *,
+    hmac_key: bytes | None = None,
+) -> str:
     """Write and fsync signed 0600 JSON state to a unique exclusive temp file in `dir_fd`."""
-    signed = _sign_state(state)
+    signed = _sign_state(state, hmac_key=hmac_key)
     encoded = (_canonical_json(signed) + "\n").encode("utf-8")
     if len(encoded) > MAX_STATE_BYTES:
         raise BudgetError("serialized budget state exceeds size cap", code=INPUT_LIMIT)
@@ -842,9 +896,15 @@ def _stage_state_fd(dir_fd: int, filename: str, state: dict[str, Any]) -> str:
         raise
 
 
-def _write_state_fd(dir_fd: int, filename: str, state: dict[str, Any]) -> None:
+def _write_state_fd(
+    dir_fd: int,
+    filename: str,
+    state: dict[str, Any],
+    *,
+    hmac_key: bytes | None = None,
+) -> None:
     """Atomically write signed 0600 JSON state into pinned `dir_fd`."""
-    tmp_name = _stage_state_fd(dir_fd, filename, state)
+    tmp_name = _stage_state_fd(dir_fd, filename, state, hmac_key=hmac_key)
     try:
         os.rename(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         os.fsync(dir_fd)
@@ -956,6 +1016,7 @@ def init_budget(
     limits: BudgetLimits,
     overwrite: bool = False,
     reason: str = "",
+    hmac_key: bytes | None = None,
     now: float | None = None,
 ) -> BudgetVerdict:
     """Initialize a per-task or per-swarm budget state file (mode 0600).
@@ -963,10 +1024,12 @@ def init_budget(
     When `overwrite=True` and a state file already exists, existing state is verified via
     `_read_state_fd` (so tampered state always raises `BudgetTamperError`), tripped budgets
     are refused (requiring explicit `reset_budget`), a non-empty audit `reason` is required,
-    and `reset_count` is preserved and incremented.
+    and `reset_count` is preserved and incremented. Pass `hmac_key` (16..4096 bytes) for
+    keyed HMAC-SHA256 integrity across same-user trust boundaries.
     """
     clean_scope = validate_scope(scope)
     clean_id = validate_budget_id(budget_id)
+    key = _validate_hmac_key(hmac_key)
     if not isinstance(limits, BudgetLimits):
         raise rejected("budgets: limits must be a BudgetLimits instance")
     ts = _check_timestamp(now)
@@ -984,7 +1047,9 @@ def init_budget(
                 raise BudgetError(
                     "budget already exists; use reset or overwrite explicitly"
                 )
-            existing_state = _read_state_fd(dir_fd, filename, clean_scope, clean_id)
+            existing_state = _read_state_fd(
+                dir_fd, filename, clean_scope, clean_id, hmac_key=key
+            )
             existing_verdict, _, _ = _evaluate_state(existing_state, now=ts)
             if existing_verdict.tripped:
                 raise BudgetError(
@@ -1009,9 +1074,10 @@ def init_budget(
             "trip_reasons": [],
             "reset_count": prior_reset_count,
             "last_reset_reason": prior_reason,
+            "integrity": "hmac-sha256" if key is not None else "sha256",
             "state_sha256": "",
         }
-        _write_state_fd(dir_fd, filename, state)
+        _write_state_fd(dir_fd, filename, state, hmac_key=key)
         verdict, _, _ = _evaluate_state(state, now=ts)
         return verdict
 
@@ -1023,11 +1089,13 @@ def record_usage(
     budget_id: str,
     delta: BudgetDelta,
     swarm_id: str | None = None,
+    hmac_key: bytes | None = None,
     now: float | None = None,
 ) -> BudgetVerdict:
     """Atomically add monotonic usage `delta` to `scope:budget_id` (and optional parent `swarm_id`)."""
     clean_scope = validate_scope(scope)
     clean_id = validate_budget_id(budget_id)
+    key = _validate_hmac_key(hmac_key)
     if not isinstance(delta, BudgetDelta):
         raise rejected("budgets: delta must be a BudgetDelta instance")
     clean_swarm = validate_budget_id(swarm_id) if swarm_id else None
@@ -1040,7 +1108,7 @@ def record_usage(
         dir_fd: int, s_scope: str, s_id: str
     ) -> tuple[str, dict[str, Any], dict[str, Any], BudgetVerdict]:
         filename = _state_filename(s_scope, s_id)
-        prior_state = _read_state_fd(dir_fd, filename, s_scope, s_id)
+        prior_state = _read_state_fd(dir_fd, filename, s_scope, s_id, hmac_key=key)
         state = dict(prior_state)
         updated_used = dict(prior_state["used"])
         for usage_key in USAGE_KEYS:
@@ -1067,8 +1135,12 @@ def record_usage(
             swarm_replaced = False
             primary_replaced = False
             try:
-                swarm_tmp = _stage_state_fd(dir_fd, swarm_file, swarm_state)
-                primary_tmp = _stage_state_fd(dir_fd, primary_file, primary_state)
+                swarm_tmp = _stage_state_fd(
+                    dir_fd, swarm_file, swarm_state, hmac_key=key
+                )
+                primary_tmp = _stage_state_fd(
+                    dir_fd, primary_file, primary_state, hmac_key=key
+                )
                 os.rename(swarm_tmp, swarm_file, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                 swarm_tmp = None
                 swarm_replaced = True
@@ -1087,14 +1159,16 @@ def record_usage(
                 rollback_failed = False
                 if primary_replaced:
                     try:
-                        _write_state_fd(dir_fd, primary_file, primary_prior)
+                        _write_state_fd(
+                            dir_fd, primary_file, primary_prior, hmac_key=key
+                        )
                         can_rollback_swarm = True
                     except (OSError, BudgetError):
                         can_rollback_swarm = False
                         rollback_failed = True
                 if swarm_replaced and can_rollback_swarm:
                     try:
-                        _write_state_fd(dir_fd, swarm_file, swarm_prior)
+                        _write_state_fd(dir_fd, swarm_file, swarm_prior, hmac_key=key)
                     except (OSError, BudgetError):
                         rollback_failed = True
                 if rollback_failed:
@@ -1103,7 +1177,7 @@ def record_usage(
                     ) from None
                 raise
             return _combine_with_swarm(primary, swarm_v)
-        _write_state_fd(dir_fd, primary_file, primary_state)
+        _write_state_fd(dir_fd, primary_file, primary_state, hmac_key=key)
         return primary
 
 
@@ -1114,11 +1188,13 @@ def check_budget(
     budget_id: str,
     swarm_id: str | None = None,
     persist_wall_trip: bool = True,
+    hmac_key: bytes | None = None,
     now: float | None = None,
 ) -> BudgetVerdict:
     """Evaluate budget state (including wall-clock elapsed time); fail closed on tamper or corruption."""
     clean_scope = validate_scope(scope)
     clean_id = validate_budget_id(budget_id)
+    key = _validate_hmac_key(hmac_key)
     clean_swarm = validate_budget_id(swarm_id) if swarm_id else None
     if clean_swarm is not None and clean_scope != "task":
         raise rejected("budgets: swarm_id cascade is only valid when scope is task")
@@ -1126,13 +1202,13 @@ def check_budget(
 
     def _check_one(dir_fd: int, s_scope: str, s_id: str) -> BudgetVerdict:
         filename = _state_filename(s_scope, s_id)
-        state = _read_state_fd(dir_fd, filename, s_scope, s_id)
+        state = _read_state_fd(dir_fd, filename, s_scope, s_id, hmac_key=key)
         verdict, newly_tripped, trip_reasons = _evaluate_state(state, now=ts)
         if newly_tripped and persist_wall_trip:
             state["tripped"] = True
             state["trip_reasons"] = trip_reasons
             state["updated_at"] = max(float(state["updated_at"]), ts)
-            _write_state_fd(dir_fd, filename, state)
+            _write_state_fd(dir_fd, filename, state, hmac_key=key)
         return verdict
 
     with _locked_state_dir(state_dir, create=False) as dir_fd:
@@ -1149,17 +1225,19 @@ def reset_budget(
     scope: str,
     budget_id: str,
     reason: str,
+    hmac_key: bytes | None = None,
     now: float | None = None,
 ) -> BudgetVerdict:
     """Reset a verified budget's counters and trip flag while preserving limits and incrementing `reset_count`."""
     clean_scope = validate_scope(scope)
     clean_id = validate_budget_id(budget_id)
     clean_reason = validate_reason(reason)
+    key = _validate_hmac_key(hmac_key)
     ts = _check_timestamp(now)
 
     filename = _state_filename(clean_scope, clean_id)
     with _locked_state_dir(state_dir, create=False) as dir_fd:
-        state = _read_state_fd(dir_fd, filename, clean_scope, clean_id)
+        state = _read_state_fd(dir_fd, filename, clean_scope, clean_id, hmac_key=key)
         current_resets = int(state["reset_count"])
         if current_resets >= MAX_RESET_COUNT:
             raise BudgetError("reset_count cap reached", code=INPUT_LIMIT)
@@ -1170,7 +1248,7 @@ def reset_budget(
         state["trip_reasons"] = []
         state["reset_count"] = current_resets + 1
         state["last_reset_reason"] = clean_reason
-        _write_state_fd(dir_fd, filename, state)
+        _write_state_fd(dir_fd, filename, state, hmac_key=key)
         verdict, _, _ = _evaluate_state(state, now=ts)
         return verdict
 
