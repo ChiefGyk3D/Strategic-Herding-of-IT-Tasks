@@ -398,15 +398,22 @@ class PromotionAndReviewQueueTests(TempDirCase):
         self.assertIn("[REDACTED]", doc["input"])
         self.assertNotIn("syntheticToken1234567890abcd", doc["input"])
 
-        # R1-03 & R2-01: JSON-quoted, comma-containing quoted, and [REDACTED]-prefixed credentials redact completely.
+        # R1-03, R2-01 & R3-01: JSON-quoted, comma-containing, [REDACTED]-prefixed, and mixed-case
+        # sentinel lookalikes redact completely; exact uppercase [REDACTED] remains allowed.
         json_secret = _cat('{"', "password", '":"', "supersecret123", '","ok":true}')
         comma_dquote = _cat("password", '="', "abcdefgh,ijklmnop", '"')
         comma_squote = _cat("secret", "='", "alpha123,beta4567", "'")
         smuggle_dquote = _cat("token", '="', "[REDACTED]realSecret123", '"')
+        lower_fake_dquote = _cat("password", '="', "[redacted]", '"')
+        mixed_fake_squote = _cat("secret", "='", "[Redacted]", "'")
+        exact_sentinel = _cat("password", '="', "[REDACTED]", '"')
         json_doc = eval_loop.promote_failure_to_fixture(
             fixture_id="ci-log-digest/json-cred",
             task="ci-log-digest",
-            raw_input=f"Payload {json_secret} and {comma_dquote} and {comma_squote} and {smuggle_dquote}",
+            raw_input=(
+                f"Payload {json_secret} and {comma_dquote} and {comma_squote} "
+                f"and {smuggle_dquote} and {lower_fake_dquote} and {mixed_fake_squote}"
+            ),
             facts=("Payload",),
             now=FIXED_NOW,
         )
@@ -417,6 +424,8 @@ class PromotionAndReviewQueueTests(TempDirCase):
             "alpha123",
             "beta4567",
             "realSecret123",
+            "[redacted]",
+            "[Redacted]",
         ):
             self.assertNotIn(leaked, json_doc["input"])
         self.assertIn(',"ok":true}', json_doc["input"])
@@ -425,6 +434,9 @@ class PromotionAndReviewQueueTests(TempDirCase):
         self.assertTrue(eval_loop.detect_sensitive_hits(json_secret))
         self.assertTrue(eval_loop.detect_sensitive_hits(comma_dquote))
         self.assertTrue(eval_loop.detect_sensitive_hits(smuggle_dquote))
+        self.assertTrue(eval_loop.detect_sensitive_hits(lower_fake_dquote))
+        self.assertTrue(eval_loop.detect_sensitive_hits(mixed_fake_squote))
+        self.assertEqual(eval_loop.detect_sensitive_hits(exact_sentinel), ())
         self.assertEqual(eval_loop.detect_sensitive_hits(json_doc["input"]), ())
         json_out_path = self.tmp_path / "promoted-json-cred.json"
         eval_loop.write_promoted_fixture(json_out_path, json_doc)
@@ -1308,11 +1320,38 @@ class RedTeamD6Tests(TempDirCase):
             partial_cases, require_full_coverage=False, now=FIXED_NOW
         )
         self.assertIs(res_partial_optout["gate_passed"], True)
-
-        res_surface_filtered = redteam.run_redteam(
-            partial_cases, surfaces=("instrscan",), now=FIXED_NOW
+        self.assertEqual(
+            res_partial_default["coverage"]["missing_attack_categories"],
+            sorted(res_partial_default["coverage"]["missing_attack_categories"]),
         )
-        self.assertIs(res_surface_filtered["gate_passed"], True)
+
+        # R3-02: --surfaces subset without explicit opt-out fails closed too.
+        res_surface_default = redteam.run_redteam(
+            surfaces=("instrscan",), now=FIXED_NOW
+        )
+        self.assertIs(res_surface_default["gate_passed"], False)
+        self.assertEqual(
+            len(res_surface_default["coverage"]["missing_attack_surfaces"]), 4
+        )
+        self.assertTrue(res_surface_default["coverage"]["missing_attack_categories"])
+
+        res_surface_optout = redteam.run_redteam(
+            surfaces=("instrscan",), require_full_coverage=False, now=FIXED_NOW
+        )
+        self.assertIs(res_surface_optout["gate_passed"], True)
+
+        rc_surf_default, out_surf_default, _ = _run_cli(
+            redteam.main, ["--surfaces", "instrscan", "--json"]
+        )
+        self.assertEqual(rc_surf_default, 1)
+        self.assertIs(json.loads(out_surf_default)["ok"], False)
+
+        rc_surf_optout, out_surf_optout, _ = _run_cli(
+            redteam.main,
+            ["--surfaces", "instrscan", "--allow-partial-coverage", "--json"],
+        )
+        self.assertEqual(rc_surf_optout, 0)
+        self.assertIs(json.loads(out_surf_optout)["ok"], True)
 
         partial_corpus = self.tmp_path / "partial-redteam.json"
         _write_private(

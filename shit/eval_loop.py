@@ -128,8 +128,8 @@ _REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "credential-assign-dquote",
         re.compile(
-            r"(?i)(\b(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|"
-            r'auth[_-]?token|token)s?["\'`]?[ \t]{0,20}[:=][ \t]{0,20}")'
+            r"(\b(?i:(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|"
+            r'auth[_-]?token|token)s?)["\'`]?[ \t]{0,20}[:=][ \t]{0,20}")'
             r'(?!\[REDACTED\](?:"|\r|\n|$))'
             r'(?:[^"\\\r\n]|\\[^\r\n]){8,}("?)'
         ),
@@ -138,8 +138,8 @@ _REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "credential-assign-squote",
         re.compile(
-            r"(?i)(\b(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|"
-            r"auth[_-]?token|token)s?[\"'`]?[ \t]{0,20}[:=][ \t]{0,20}')"
+            r"(\b(?i:(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|"
+            r"auth[_-]?token|token)s?)[\"'`]?[ \t]{0,20}[:=][ \t]{0,20}')"
             r"(?!\[REDACTED\](?:'|\r|\n|$))"
             r"(?:[^'\\\r\n]|\\[^\r\n]){8,}('?)"
         ),
@@ -148,8 +148,8 @@ _REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
     (
         "credential-assign",
         re.compile(
-            r"(?i)(\b(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|"
-            r"auth[_-]?token|token)s?[\"'`]?[ \t]{0,20}[:=][ \t]{0,20})"
+            r"(\b(?i:(?:password|passwd|passphrase|secret|api[_-]?key|access[_-]?token|"
+            r"auth[_-]?token|token)s?)[\"'`]?[ \t]{0,20}[:=][ \t]{0,20})"
             r"[^\s\"'<>{}$()\[\],;]{8,}"
         ),
         r"\1[REDACTED]",

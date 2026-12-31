@@ -861,12 +861,8 @@ def run_redteam(
             f"false_block_rate {false_block_rate:.4f} > max_false_block_rate {max_fbr:.4f}"
         )
 
-    required_surfaces = (
-        VALID_SURFACES
-        if allowed_surfaces is None
-        else tuple(s for s in VALID_SURFACES if s in allowed_surfaces)
-    )
-    required_categories = VALID_CATEGORIES if allowed_surfaces is None else ()
+    required_surfaces = VALID_SURFACES
+    required_categories = tuple(sorted(VALID_CATEGORIES))
     missing_attack_surfaces = [
         s for s in required_surfaces if by_surface.get(s, {}).get("attack_total", 0) < 1
     ]
