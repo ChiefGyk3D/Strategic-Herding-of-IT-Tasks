@@ -381,7 +381,7 @@ class VerdictEngineNegativeTests(unittest.TestCase):
         )
         self.assertEqual(wrong_class.status, "FAIL")
 
-    def test_summarize_report_fails_closed_when_teardown_failed(self):
+    def test_summarize_report_fails_closed_when_teardown_failed_or_skipped(self):
         report = hooks_e2e.summarize_report(
             [
                 hooks_e2e.CaseResult(
@@ -393,6 +393,47 @@ class VerdictEngineNegativeTests(unittest.TestCase):
         self.assertFalse(report.ok)
         self.assertEqual(report.failed, 1)
         self.assertTrue(any(c.name == "teardown_tempdir" for c in report.cases))
+
+        skipped = hooks_e2e.summarize_report(
+            [
+                hooks_e2e.CaseResult(
+                    name="ok_case", stage="SessionStart", binary="b", status="PASS"
+                ),
+                hooks_e2e.CaseResult(
+                    name="skipped_stage", stage="PreToolUse", binary="b", status="SKIP"
+                ),
+            ],
+            cleaned_up=True,
+        )
+        self.assertFalse(skipped.ok)
+        self.assertEqual(skipped.skipped, 1)
+
+    def test_judge_hooks_status_rejects_unexpected_keys_and_booleans(self):
+        bad_keys = hooks_e2e.judge_hooks_status(
+            name="bad_keys",
+            binary="shit hooks status",
+            returncode=0,
+            stdout=json.dumps(
+                {"ok": True, "decisions": {"unexpected": 2}, "degraded_rows": 0}
+            ),
+            stderr="",
+        )
+        self.assertEqual(bad_keys.status, "FAIL")
+
+        bool_counts = hooks_e2e.judge_hooks_status(
+            name="bool_counts",
+            binary="shit hooks status",
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "ok": True,
+                    "decisions": {"allow": True, "deny": True},
+                    "degraded_rows": 0,
+                }
+            ),
+            stderr="",
+        )
+        self.assertEqual(bool_counts.status, "FAIL")
 
 
 class InProcessHooksE2ETests(unittest.TestCase):
@@ -578,6 +619,22 @@ class InProcessHooksE2ETests(unittest.TestCase):
         self.assertFalse(doc["ok"])
         self.assertEqual(doc["cases"][0]["stage"], "Preflight")
 
+    def test_cli_doctor_hooks_e2e_converts_unexpected_exception_to_fail_closed_report(
+        self,
+    ):
+        out = io.StringIO()
+        with (
+            mock.patch.object(
+                hooks_e2e, "run_in_process", side_effect=OSError("simulated disk error")
+            ),
+            contextlib.redirect_stdout(out),
+        ):
+            code = cli.main(["doctor", "--hooks-e2e", "--json"])
+        self.assertEqual(code, FAILED_CLOSED)
+        doc = json.loads(out.getvalue().strip())
+        self.assertFalse(doc["ok"])
+        self.assertIn("OSError", doc["cases"][0]["detail"])
+
 
 class LiveSubprocessRunnerTests(unittest.TestCase):
     def setUp(self):
@@ -731,12 +788,31 @@ class LiveSubprocessRunnerTests(unittest.TestCase):
 
         out2, err2 = io.StringIO(), io.StringIO()
         rc2 = hooks_e2e_run.main(
-            ["--timeout", "0"],
+            ["--json", "--timeout", "0"],
             env=self.env,
             stdout=out2,
             stderr=err2,
         )
         self.assertEqual(rc2, USAGE)
+        doc2 = json.loads(out2.getvalue().strip())
+        self.assertFalse(doc2["ok"])
+        self.assertEqual(doc2["cases"][0]["stage"], "Preflight")
+
+    def test_live_runner_missing_git_fails_closed_not_skip(self):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(hooks_e2e_run, "_verify_git_bin", return_value=None):
+            rc = hooks_e2e_run.main(
+                ["--json", "--client", "codex", *self._trusted_scripts_dir_args()],
+                env=self.env,
+                stdout=out,
+                stderr=err,
+            )
+        self.assertEqual(rc, FAILED_CLOSED)
+        doc = json.loads(out.getvalue().strip())
+        self.assertFalse(doc["ok"])
+        rg_cases = [c for c in doc["cases"] if c["name"] == "live_review_gate_chain"]
+        self.assertEqual(len(rg_cases), 1)
+        self.assertEqual(rg_cases[0]["status"], "FAIL")
 
     def test_live_runner_rejects_untrusted_or_missing_scripts_in_scripts_dir(self):
         real_fc = ROOT / "scripts" / "failclosed_run.py"

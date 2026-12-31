@@ -15,7 +15,7 @@ A project without a store reports `store: not initialized (run shit init)` as a 
 
 ## Synthetic end-to-end hook self-test (`--hooks-e2e`)
 
-Run `shit doctor --hooks-e2e` as the standard post-install and post-config verification command before starting a live session. It runs 100% offline with zero network or GPU dependency inside an isolated `0700` temporary directory and tears down all fixtures in `finally`.
+Run `shit doctor --hooks-e2e` as the standard offline package-level self-test, followed by `python3 scripts/hooks_e2e_run.py --require-installed` as the post-install and post-config live-executable verification command before starting a real session. Per [H-29d and H-29f](hostile-fixtures.md), `shit doctor --hooks-e2e` runs 100% in-process with zero subprocesses, network, or GPU dependency inside an isolated `0700` temporary directory and tears down all fixtures in `finally`.
 
 ```sh
 shit doctor --hooks-e2e
@@ -23,7 +23,7 @@ shit doctor --hooks-e2e --json
 shit doctor --hooks-e2e --client codex --client antigravity
 ```
 
-To exercise the installed executable hook wrappers as live subprocesses (`scripts/failclosed_run.py`, installed `shit`, and `scripts/review_gate_run.py`), run the isolated process-launching runner outside the pure package boundary:
+To spawn and verify the actually installed executable hook wrappers (`scripts/failclosed_run.py`, installed `shit`, and `scripts/review_gate_run.py`) as live subprocesses outside the pure package boundary, run:
 
 ```sh
 python3 scripts/hooks_e2e_run.py

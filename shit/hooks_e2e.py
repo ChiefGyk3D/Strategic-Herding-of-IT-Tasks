@@ -260,7 +260,7 @@ def summarize_report(
         passed=passed,
         failed=failed,
         skipped=skipped,
-        ok=(failed == 0 and passed > 0 and cleaned_up),
+        ok=(failed == 0 and skipped == 0 and passed > 0 and cleaned_up),
         mode=mode,
         clients=tuple(clients),
         live_runner=LIVE_RUNNER_PATH,
@@ -1253,8 +1253,9 @@ def judge_hooks_status(
     stdout: str,
     stderr: str,
     expected_total: int = 2,
+    expected_decisions: Mapping[str, int] | None = None,
 ) -> CaseResult:
-    """Verify `shit hooks status --json` parses synthetic telemetry cleanly."""
+    """Verify `shit hooks status --json` parses synthetic telemetry with exact decision schema."""
     stage = "SessionStart:hooks-status"
     if returncode != 0:
         return CaseResult(
@@ -1292,19 +1293,29 @@ def judge_hooks_status(
         )
     decisions = parsed.get("decisions")
     degraded = parsed.get("degraded_rows")
-    if (
-        not isinstance(decisions, dict)
-        or degraded != 0
-        or sum(v for v in decisions.values() if isinstance(v, int)) != expected_total
-    ):
+    want_decisions = (
+        {"allow": 1, "deny": 1}
+        if expected_decisions is None
+        else dict(expected_decisions)
+    )
+    valid_counts = (
+        isinstance(decisions, dict)
+        and all(
+            isinstance(k, str) and type(v) is int and v >= 0
+            for k, v in decisions.items()
+        )
+        and decisions == want_decisions
+        and sum(decisions.values()) == expected_total
+    )
+    if not valid_counts or type(degraded) is not int or degraded != 0:
         return CaseResult(
             name=name,
             stage=stage,
             binary=binary,
             status="FAIL",
             detail=(
-                f"expected {expected_total} clean synthetic guard decisions, "
-                f"got decisions={decisions!r} degraded={degraded!r}"
+                f"expected clean synthetic guard decisions {want_decisions!r} "
+                f"(total={expected_total}), got decisions={decisions!r} degraded={degraded!r}"
             ),
             returncode=returncode,
             stdout_excerpt=sanitize_excerpt(stdout),

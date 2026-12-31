@@ -383,16 +383,9 @@ def main(argv=None):
         ):
             print("shit: usage error", file=sys.stderr)
             return USAGE
-        try:
-            report = hooks_e2e.run_in_process(
-                clients=parsed_args.client or None,
-                failclosed_config=parsed_args.failclosed_config,
-                user_failclosed_config=parsed_args.user_failclosed_config,
-            )
-        except hooks_e2e.HooksE2EError as exc:
-            if exc.code == USAGE:
-                print("shit: usage error", file=sys.stderr)
-                return USAGE
+
+        def _emit_hooks_e2e_failure(detail: str) -> int:
+            safe_detail = hooks_e2e.sanitize_excerpt(detail)
             if parsed_args.as_json:
                 failed = hooks_e2e.summarize_report(
                     [
@@ -401,7 +394,7 @@ def main(argv=None):
                             stage="Preflight",
                             binary="shit doctor --hooks-e2e",
                             status="FAIL",
-                            detail=hooks_e2e.sanitize_excerpt(str(exc)),
+                            detail=safe_detail,
                         )
                     ],
                     mode="in-process",
@@ -412,9 +405,25 @@ def main(argv=None):
             else:
                 print(
                     f"FAIL [Preflight] hooks_e2e_setup (shit doctor --hooks-e2e) -- "
-                    f"{hooks_e2e.sanitize_excerpt(str(exc))}"
+                    f"{safe_detail}"
                 )
             return FAILED_CLOSED
+
+        try:
+            report = hooks_e2e.run_in_process(
+                clients=parsed_args.client or None,
+                failclosed_config=parsed_args.failclosed_config,
+                user_failclosed_config=parsed_args.user_failclosed_config,
+            )
+        except hooks_e2e.HooksE2EError as exc:
+            if exc.code == USAGE:
+                print("shit: usage error", file=sys.stderr)
+                return USAGE
+            return _emit_hooks_e2e_failure(str(exc))
+        except Exception as exc:  # noqa: BLE001 - fail closed with uniform report
+            return _emit_hooks_e2e_failure(
+                f"unexpected hooks-e2e failure ({type(exc).__name__})"
+            )
         if parsed_args.as_json:
             print(hooks_e2e.format_json(report))
         else:

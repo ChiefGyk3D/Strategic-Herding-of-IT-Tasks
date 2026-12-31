@@ -327,7 +327,7 @@ def _write_exec_script(path: Path, text: str) -> Path:
     hooks_e2e.write_private_file(path, text)
     fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        os.fchmod(fd, 0o700)
+        os.fchmod(fd, stat.S_IRWXU)
     finally:
         os.close(fd)
     return path
@@ -1369,7 +1369,7 @@ def run_live(
                     name="live_review_gate_chain",
                     stage="PreToolUse:failclosed->review-gate",
                     binary="failclosed_run.py -> review_gate_run.py",
-                    status="SKIP",
+                    status="FAIL",
                     detail="trusted /usr/bin/git, /usr/bin/python3, or review_gate_run.py unavailable",
                 )
             )
@@ -1465,6 +1465,28 @@ def main(
         code = exc.code if isinstance(exc.code, int) else USAGE
         return OK if code == 0 else USAGE
 
+    def _emit_setup_failure(detail: str, code: int) -> int:
+        safe = hooks_e2e.sanitize_excerpt(detail)
+        if args.as_json:
+            failed = hooks_e2e.summarize_report(
+                [
+                    hooks_e2e.CaseResult(
+                        name="hooks_e2e_setup",
+                        stage="Preflight",
+                        binary="scripts/hooks_e2e_run.py",
+                        status="FAIL",
+                        detail=safe,
+                    )
+                ],
+                mode="live-subprocess",
+                clients=tuple(args.client or hooks_e2e.DEFAULT_CLIENTS),
+                cleaned_up=True,
+            )
+            print(hooks_e2e.format_json(failed), file=out)
+        else:
+            print(f"hooks-e2e: {safe}", file=err)
+        return code
+
     try:
         report = run_live(
             clients=args.client or None,
@@ -1477,14 +1499,16 @@ def main(
             env=env,
         )
     except hooks_e2e.HooksE2EError as exc:
-        print(
-            f"hooks-e2e: {hooks_e2e.sanitize_excerpt(str(exc))}",
-            file=err,
-        )
-        return (
+        code = (
             exc.code
             if exc.code in (USAGE, CONFINEMENT, FAILED_CLOSED)
             else FAILED_CLOSED
+        )
+        return _emit_setup_failure(str(exc), code)
+    except Exception as exc:  # noqa: BLE001 - fail closed on any unexpected harness error
+        return _emit_setup_failure(
+            f"unexpected hooks-e2e failure ({type(exc).__name__})",
+            FAILED_CLOSED,
         )
 
     if args.as_json:
