@@ -65,7 +65,9 @@ class _Reader:
             raise SignatureError("invalid signature")
 
 
-def parse_signature(blob: bytes) -> ParsedSignature:
+def parse_signature(
+    blob: bytes, *, expected_namespace: bytes = b"shit-approval"
+) -> ParsedSignature:
     """Parse an armored SSHSIG; this does not verify its cryptography."""
     if not isinstance(blob, bytes) or len(blob) > MAX_SIGNATURE_BYTES:
         raise SignatureError("invalid signature")
@@ -91,7 +93,7 @@ def parse_signature(blob: bytes) -> ParsedSignature:
         raise SignatureError("invalid signature")
     public_key = reader.string()
     namespace = reader.string()
-    if namespace != b"shit-approval":
+    if namespace != expected_namespace:
         raise SignatureError("namespace mismatch")
     reserved = reader.string()
     hash_algorithm = reader.string()

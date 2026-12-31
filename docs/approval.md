@@ -1,6 +1,6 @@
 # Approval tier record
 
-The approval commands record an optional no-key acknowledgement in a local chained file. The chain detects accidental damage and naive edits; it is not authentication against a same-user writer. There is no hardware-key support and no enforcement. A terminal check is not an independent channel and does not prove that a human typed the phrase.
+`shit approval` records an optional no-key acknowledgement in a local chained file. The chain detects accidental damage and naive edits. A same-user writer can change it. The acknowledgement has no enforcement power and cannot grant a [task-scoped lease](#task-scoped-leases). A terminal check cannot prove that a human typed the phrase.
 
 - `shit approval status` prints the current tier and any expired, revoked or unverified reason.
 - `shit approval acknowledge-no-key` requires terminal stdin and stdout, displays the risks and asks for the exact phrase `I HAVE NO HARDWARE KEY`.
@@ -12,6 +12,42 @@ Status lines are `approval-tier: unset`, `approval-tier: no-key (acknowledged YY
 Acknowledgements expire after `[approval] no_key_ack_days` days (default 90, range 1–365). Revocation takes effect immediately. See the [hardware-key gate design](design/hardware-key-gate.md).
 
 Writers hold an exclusive lock while verifying and appending, and sync both files. An incomplete final log record or an unchained final record is ignored and removed by the next writer. The store directory is opened once and child files are opened relative to that directory descriptor without following symlinks.
+
+## Task-scoped leases
+
+Use a lease when the operator can specify the entire batch in advance. One grant covers one scope, a set of exact `owner/repo#N` issues and one configured caller. Calls share both limits across all issues. The default maximum lifetime is 12 hours. The broker checks the current policy on each request. Wildcards, `merge`, `guard-edit`, `prd-secrets`, `exemptions` and `admin` are always forbidden.
+
+Set up the [broker and client configuration](config.md#lease-broker) first. Keep the broker installation, configuration, signer and state outside the worker's control. Give the operator and worker separate identities. The operator can grant and revoke. The worker can request a debit. Only give the broker access to the signing service and lease directory.
+
+For example, an operator can authorize up to 20 calls totaling $2.50 across two issues. Keep notes free of secrets.
+
+```sh
+shit lease grant --scope api-overflow --issues 'team/project#12,team/project#13' \
+  --ttl 8h --budget-usd 2.50 --max-calls 20 --note 'nightly checks'
+shit lease list --json
+```
+
+Use the returned lease ID for one action at a time. This request reserves $0.125 and one call. The broker charges integer millionths of a dollar. A paid `api-overflow` request requires a positive cost. For a cost-free `branch-push` batch, use a zero budget and a zero cost. The call limit still applies.
+
+```sh
+shit lease authorize "$LEASE_ID" --scope api-overflow --issue 'team/project#12' --cost-microusd 125000
+```
+
+The trusted action handler must derive the scope, issue and upper bound on cost from the actual operation. Keep provider credentials and push authority in that handler. Proceed once only after a successful broker reply. A listing, a prior approval or a missing broker cannot authorize the action. A timeout can leave a committed debit. Check the remaining allowance before deciding whether to try again. The command does not call a provider or push a branch itself.
+
+To stop future authorizations, the operator runs `shit lease revoke "$LEASE_ID"`. Revoking cannot cancel work already authorized. A new grant requires a new signature.
+
+`list` shows only verified leases you issued or received. The broker omits malformed records and leases it can no longer verify after a signer or policy change. It refuses to debit them. Check for missing records before issuing replacement grants. Listings include expired and revoked leases, so use `authorize` for every call.
+
+### Custody and recovery
+
+- **Confidentiality.** Keep the store private to the broker (directories 0700, files 0600). The audit trail excludes key material and free-form notes.
+- **Integrity.** A signature binds the immutable terms. The broker serializes updates and checks mutable state against the audit chain. Restoring an older lease file alone cannot restore credit. Protect an independent checkpoint if rollback of the entire store is in scope.
+- **Availability.** Missing trust data, invalid state or a failed audit write stops authorization. Investigate the broker and preserve the ledger before recovery. Do not clear counters to retry a failed request.
+
+The Python-only `allow_same_uid_for_tests=True` option warns about loss of isolation. A process running as the store owner can rewrite local evidence. Neither the CLI nor configuration enables this test mode.
+
+## Reason-based approval preflight
 
 The future reason-based approval command has a pre-prompt helper, `gate_preflight.require_ready`; it does not yet have a command or enforce approvals. Its caller must provide configuration containing `method`, `key_location`, and `lifetime_seconds` (30–3600), a terminal status, and a probe that checks the configured signing method and key or token location. The helper refuses before prompting when configuration, the probe, or the terminal is unusable. Its refusal explains setup, says a prompt without a terminal cannot approve, and reports the configured challenge lifetime. The future command must call it before requesting confirmation or a reason and handle refusal as a non-zero exit.
 
