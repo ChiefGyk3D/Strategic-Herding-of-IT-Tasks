@@ -422,13 +422,17 @@ _SHELL_GUARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 _SHELL_BREAK_CHARS = frozenset(";&|()<>")
-_SHELL_NEST_DEPTH = 3
+_SHELL_NEST_DEPTH = 16
 # Hard cap on the whole command; longer input fails closed instead of being skipped or half-scanned.
-_SHELL_MAX_COMMAND_CHARS = 262_144
+# It equals the replay corpus text cap, so no replay fixture can reach it.
+_SHELL_MAX_COMMAND_CHARS = 65_536
+# Total characters tokenized across every nesting level of one scan (fail closed beyond it).
+_SHELL_WORK_BUDGET = 1_048_576
 _HOME_DIR_RE = re.compile(r"/home/[A-Za-z0-9._-]+/?")
 _FIND_EXEC_FLAGS = frozenset({"-exec", "-execdir"})
 _MKFS_RE = re.compile(r"mkfs(?:\.[a-z0-9]+)?")
 _DD_OUTPUT_RE = re.compile(r"\bof=/dev/", re.IGNORECASE)
+_DEEP_WORD_RE = re.compile(r"\b(?:rm|find|dd|mkfs)\b", re.IGNORECASE)
 _RM_WORD_RE = re.compile(r"rm\b", re.IGNORECASE)
 
 
@@ -549,8 +553,11 @@ def _scan_find_segment(segment: Sequence[str], hits: set[str]) -> None:
 
 
 def _scan_disk_wipe_segment(segment: Sequence[str], hits: set[str]) -> None:
-    """`mkfs[.fs]` on any word, or `dd ... of=/dev/...` (the first `dd` word sees every later argument)."""
-    if any(_MKFS_RE.fullmatch(_basename(w)) for w in segment):
+    """`mkfs[.fs] <operand>` on any word, or `dd ... of=/dev/...` (the first `dd` sees every later arg)."""
+    if any(
+        _MKFS_RE.fullmatch(_basename(w)) and idx + 1 < len(segment)
+        for idx, w in enumerate(segment)
+    ):
         hits.add("raw-disk-wipe")
     for idx, word in enumerate(segment):
         if _basename(word) == "dd":
@@ -559,20 +566,33 @@ def _scan_disk_wipe_segment(segment: Sequence[str], hits: set[str]) -> None:
             return
 
 
-def _scan_shell_words(command: str, norm_home: str, depth: int, hits: set[str]) -> None:
-    """Word-based scan; payloads quoted into one word (`bash -c '...'`) are re-scanned."""
+def _scan_shell_words(
+    command: str, norm_home: str, depth: int, hits: set[str], budget: list[int]
+) -> None:
+    """Word-based scan; payloads quoted into one word (`bash -c '...'`) are re-scanned.
+
+    Nesting is bounded by `_SHELL_NEST_DEPTH` and a total work budget. Neither bound ever drops a
+    payload silently: a word still nested at the depth limit that mentions a destructive command,
+    or any scan that exhausts the budget, adds the distinct hit `nested-shell-too-deep`.
+    """
+    budget[0] -= len(command)
+    if budget[0] < 0:
+        hits.add("nested-shell-too-deep")
+        return
     words = _tokenize_shell(command)
     for segment in _segments(words):
         _scan_rm_segment(segment, norm_home, hits)
         _scan_find_segment(segment, hits)
         _scan_disk_wipe_segment(segment, hits)
-    if depth >= _SHELL_NEST_DEPTH:
-        return
     for word in words:
         if _is_shell_break(word):
             continue
         if any(ch.isspace() or ch in _SHELL_BREAK_CHARS for ch in word):
-            _scan_shell_words(word, norm_home, depth + 1, hits)
+            if depth >= _SHELL_NEST_DEPTH:
+                if _DEEP_WORD_RE.search(word):
+                    hits.add("nested-shell-too-deep")
+                continue
+            _scan_shell_words(word, norm_home, depth + 1, hits, budget)
 
 
 def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, ...]:
@@ -580,7 +600,8 @@ def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, .
 
     `rm` options are parsed independently of their order, so `-rf`, `-r -f`, `--recursive --force`,
     and a `--` separator all classify the same way. Commands nested in a quoted word (for example
-    `bash -c 'echo ok; rm -rf /'`) are tokenized again up to `_SHELL_NEST_DEPTH` levels, and
+    `bash -c 'echo ok; rm -rf /'`) are tokenized again up to `_SHELL_NEST_DEPTH` levels (deeper
+    or over-budget nesting reports `nested-shell-too-deep` instead of being dropped), and
     unbalanced quotes fall back to a quote-stripping split, so nothing is skipped. `rm` detection is
     purely token based (no backtracking regex), so run time is linear in the command length.
     A command over `_SHELL_MAX_COMMAND_CHARS` returns the single hit `oversized-command` (fail closed).
@@ -592,7 +613,7 @@ def scan_shell_command(command: str, home: str = SYNTHETIC_HOME) -> tuple[str, .
     for name, pattern in _SHELL_GUARD_PATTERNS:
         if pattern.search(command):
             hits.add(name)
-    _scan_shell_words(command, home.rstrip("/"), 0, hits)
+    _scan_shell_words(command, home.rstrip("/"), 0, hits, [_SHELL_WORK_BUDGET])
     return tuple(sorted(hits))
 
 

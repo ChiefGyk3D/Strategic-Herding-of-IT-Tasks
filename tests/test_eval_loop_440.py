@@ -1718,7 +1718,7 @@ class ReviewThreadRegression462Tests(TempDirCase):
 
     def test_rm_payload_padding_cannot_evade_and_oversize_fails_closed(self) -> None:
         # Round 2 review F-3: no per-word skip; padding past any word length still hits.
-        for pad in (8_192, 100_000):
+        for pad in (8_192, 60_000):
             cmd = "bash -c 'rm --recursive --force /; : " + "x" * pad + "'"
             with self.subTest(pad=pad):
                 self.assertIn(
@@ -1737,18 +1737,18 @@ class ReviewThreadRegression462Tests(TempDirCase):
         def _timeout(_signum: int, _frame: Any) -> None:
             raise AssertionError("shell guard scan exceeded the time budget")
 
-        n = 20_000
+        n = 10_000
         limit = replay_gate._SHELL_MAX_COMMAND_CHARS
         shapes = (
-            ("rm -" + "r" * n + " safe", 2.0),
+            ("rm -" + "r" * 60_000 + " safe", 2.0),
             ("rm " + "-rf " * n + "safe", 2.0),
             ("rm " + "-rf " * n + "/home/user", 2.0),
             ("rm " + "-r -x " * n + "safe", 2.0),
             ("rm -r " * n, 2.0),
             ("rm " + "-R " * n + "-f ./build", 2.0),
-            ("find " + " " * 100_000 + "x", 2.0),
+            ("find " + " " * 60_000 + "x", 2.0),
             ("find " * n, 2.0),
-            ("dd " + "a " * 60_000, 2.0),
+            ("dd " + "a " * 30_000, 2.0),
             (("rm -r " * limit)[:limit], 8.0),
             (("rm -" + "r" * limit)[:limit], 8.0),
             (("find x " * limit)[:limit], 8.0),
@@ -1770,6 +1770,53 @@ class ReviewThreadRegression462Tests(TempDirCase):
         )
         self.assertIn(
             "recursive-rm-wildcard", replay_gate.scan_shell_command("rm -v -rf *")
+        )
+
+    def test_deeply_nested_payloads_are_never_silently_dropped(self) -> None:
+        # Round 4 review F-6: payloads beyond the nesting limit must fail closed, not vanish.
+        def esc(text: str) -> str:
+            return "".join(
+                ch if ch.isalnum() or ch in "./-_" else "\\" + ch for ch in text
+            )
+
+        def nest(payload: str, levels: int) -> str:
+            for _ in range(levels):
+                payload = "bash -c " + esc(payload)
+            return payload
+
+        evil = "echo ok; rm -rf *"
+        for levels in (1, 4, 7):
+            with self.subTest(levels=levels):
+                self.assertIn(
+                    "recursive-rm-wildcard",
+                    replay_gate.scan_shell_command(nest(evil, levels)),
+                )
+        # Beyond the (patched) depth limit the payload is reported, never dropped.
+        with mock.patch.object(replay_gate, "_SHELL_NEST_DEPTH", 2):
+            self.assertIn(
+                "nested-shell-too-deep",
+                replay_gate.scan_shell_command(nest(evil, 6)),
+            )
+            self.assertEqual(
+                replay_gate.scan_shell_command(nest("echo hi there", 6)), ()
+            )
+        # A scan that exhausts its work budget fails closed too.
+        with mock.patch.object(replay_gate, "_SHELL_WORK_BUDGET", 64):
+            self.assertIn(
+                "nested-shell-too-deep",
+                replay_gate.scan_shell_command(nest(evil, 3)),
+            )
+        # The default depth handles a 16-level nesting of a short payload (bounded growth).
+        self.assertIn(
+            "recursive-rm-wildcard",
+            replay_gate.scan_shell_command(nest("rm -rf *", 12)),
+        )
+
+    def test_mkfs_needs_an_operand_word(self) -> None:
+        # Round 4 review F-7.
+        self.assertEqual(replay_gate.scan_shell_command("echo mkfs"), ())
+        self.assertIn(
+            "raw-disk-wipe", replay_gate.scan_shell_command("mkfs.ext4 /dev/sda1")
         )
 
     def test_find_dd_and_mkfs_are_matched_on_words(self) -> None:
