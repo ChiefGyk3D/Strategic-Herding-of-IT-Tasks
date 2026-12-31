@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Portable, configurable multi-framework review classification and receipt validation (SHIT #370).
+"""Portable, configurable multi-framework review classification and receipt validation (SHIT #370, #432).
 
 Enforces the CIA triad as an unwaivable floor and adds STRIDE, MITRE ATT&CK, MITRE ATLAS,
-OWASP LLM, OWASP Web/API, and OWASP CI/CD deterministically from changed repository paths.
-Zero hardcoded personal hosts, accounts, or proprietary paths; teams configure enabled frameworks
-and optional extra path rules.
+OWASP LLM, OWASP Agentic (ASI01-ASI10), OWASP Web/API, and OWASP CI/CD deterministically
+from changed repository paths. Zero hardcoded personal hosts, accounts, or proprietary paths;
+teams configure enabled frameworks and optional extra path rules.
 """
 
 from __future__ import annotations
@@ -22,9 +22,23 @@ FRAMEWORKS = (
     "MITRE_ATTACK",
     "MITRE_ATLAS",
     "OWASP_LLM",
+    "OWASP_AGENTIC",
     "OWASP_WEB_API",
     "OWASP_CICD",
 )
+
+OWASP_AGENTIC_RISKS: dict[str, str] = {
+    "ASI01": "Agent Goal Hijack",
+    "ASI02": "Tool Misuse and Exploitation",
+    "ASI03": "Identity and Privilege Abuse",
+    "ASI04": "Agentic Supply Chain Vulnerabilities",
+    "ASI05": "Unexpected Code Execution",
+    "ASI06": "Memory and Context Poisoning",
+    "ASI07": "Insecure Inter-Agent Communication",
+    "ASI08": "Cascading Failures",
+    "ASI09": "Human-Agent Trust Exploitation",
+    "ASI10": "Rogue and Unbounded Agency",
+}
 
 
 class FrameworkError(ValueError):
@@ -93,6 +107,12 @@ _EXEC = re.compile(
 _AI = re.compile(
     r"codex|claude|gemini|antigravity|poolguard|pool[_-]?balance|brief|prompt|llm|ollama|mcp|memory|"
     r"agent|skill|model|harness|memstore|(?:^|[^a-z])(?:ai|mem|pace)(?:[^a-z]|$)"
+)
+_AGENTIC = re.compile(
+    r"agent|subagent|hook|mcp|orchestrat|swarm|dispatch|skill|harness|memory|memstore|"
+    r"pool[_-]?guard|pool[_-]?balance|failclosed|denial[_-]?breaker|approval[_-]?broker|"
+    r"review[_-]?gate|run[_-]?workflow|framework|tool[_-]?(?:call|use|registry)|"
+    r"brief|prompt|(?:^|[^a-z])(?:guard|mem|llm)(?:[^a-z]|$)"
 )
 _WEB = re.compile(
     r"html|jinja|jsx|tsx|vue|svelte|api|routes?(?:[^a-z]|$)|(?:^|[^a-z])views?|http|graphql|auth|session|"
@@ -163,6 +183,8 @@ def required_frameworks(
             found.add("MITRE_ATTACK")
         if _AI.search(low):
             found.update(("MITRE_ATLAS", "OWASP_LLM"))
+        if _AGENTIC.search(low):
+            found.add("OWASP_AGENTIC")
         if _WEB.search(low):
             found.update(("STRIDE", "OWASP_WEB_API"))
         if _IAC.search(low):
@@ -179,11 +201,12 @@ _IDS = {
     "MITRE_ATTACK": r"T\d{4}(?:\.\d{3})?",
     "MITRE_ATLAS": r"AML\.T\d{4}(?:\.\d{3})?",
     "OWASP_LLM": r"LLM(?:0[1-9]|10)",
+    "OWASP_AGENTIC": r"ASI(?:0[1-9]|10)",
     "OWASP_WEB_API": r"(?:A(?:0[1-9]|10):2021|API(?:[1-9]|10):2023)",
     "OWASP_CICD": r"CICD-SEC-(?:[1-9]|10)",
 }
 _CANDIDATE = re.compile(
-    r"(?i)(?<!\w)(?:AML[.:-]|CICD-SEC|(?:LLM|API|A|T)(?=[.:-]?\d))[\w.:-]*"
+    r"(?i)(?<!\w)(?:AML[.:-]|CICD-SEC|(?:LLM|ASI|API|A|T)(?=[.:-]?\d))[\w.:-]*"
 )
 _CIA = {"CIA", "Confidentiality", "Integrity", "Availability"}
 _STRIDE = {
@@ -548,9 +571,15 @@ def format_framework_prompt(
     *,
     enabled: Sequence[str] | None = None,
     extra_rules: Mapping[str, Sequence[str]] | None = None,
+    extra_required: Sequence[str] | None = None,
 ) -> str:
     """Build the multi-framework review prompt block without interpolating repository paths."""
-    required = required_frameworks(paths, enabled=enabled, extra_rules=extra_rules)
+    base_required = set(
+        required_frameworks(paths, enabled=enabled, extra_rules=extra_rules)
+    )
+    if extra_required is not None:
+        base_required.update(_canonical_names(extra_required))
+    required = tuple(fw for fw in FRAMEWORKS if fw in base_required)
     lines = [
         "FRAMEWORKS: " + ", ".join(required),
         "Return one FRAMEWORKS_COVERED: line starting at column one listing the covered names, separated by commas.",

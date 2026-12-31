@@ -38,9 +38,15 @@ policy=(--base main --ledger "$STATE/runs.jsonl" --receipts-dir "$STATE/receipts
 "$GATE" --verify "${policy[@]}"
 ```
 
-Recording checks the run against HEAD, then atomically writes a mode 0600 receipt named by commit, tree, resolved base commit and the SHA-256 of the base name. The receipt has exactly the fields above except `event` and `exit`, plus `"schema": 1`. Its limit is 256 KiB. Re-recording preserves the original review time. Verification returns 0 on success and 2 on failure. If it fails, check the local base ref, file permissions, coverage, and run ID. Review the new tree again after changes.
+Recording checks the run against HEAD, validates Stage 2 multi-framework coverage (including `OWASP_AGENTIC` `ASI01`-`ASI10` for agent, hook, MCP, and orchestration diffs), then atomically writes a mode 0600 receipt named by commit, tree, resolved base commit and the SHA-256 of the base name. The receipt binds `"required_frameworks"` whenever diff-based or explicit framework enforcement is active, plus `"schema": 1`. Its limit is 256 KiB. Re-recording preserves the original review time. Verification returns 0 on success and 2 on failure. If it fails, check the local base ref, file permissions, coverage, `FRAMEWORKS_COVERED:` evidence, and run ID. Review the new tree again after changes.
 
-Use the same options for all modes. Set `--review-class` to change the default security class. Repeat `--require CLASS` to replace the default coverage requirement (the review class). Set `--max-age SECONDS` to change the 86400 second lifetime. The allowed future skew is 60 seconds.
+Use `--prompt` to compute the required frameworks and review prompt block for the current diff as JSON:
+
+```bash
+"$GATE" --prompt --base main
+```
+
+Use the same options for all modes. Set `--review-class` to change the default security class. Repeat `--require CLASS` to replace the default coverage requirement (the review class). Set `--max-age SECONDS` to change the 86400 second lifetime. The allowed future skew is 60 seconds. Use `--enable-framework`, `--extra-framework-rule`, `--require-framework`, and `--approve-waiver` to customize multi-framework policy (see [multi-framework-review.md](multi-framework-review.md)).
 
 Only regular 100644 Markdown under `docs/` and top-level README.md or CHANGELOG.md qualify for the exemption. Repeat `--docs GLOB` to narrow that set. Both sides of changes count, including deletions and mode changes. Empty diffs require evidence. The comparison uses the merge base of the local base and HEAD. Keep local refs current.
 
@@ -87,6 +93,22 @@ snippet = render_hook_config(
 For `antigravity` or `codex`, omit `wrapper_config`. Optional `session_start` and `stop` arguments take sequences of guard argument lists. Empty chains install no guards. Each command runs through the wrapper. PreToolUse matches `Bash` for Claude and Codex and `run_command` for Antigravity. The runner returns JSON with exit 0. For Codex the wrapper passes through an allow and blocks a denial with exit 2 and a diagnostic on stderr. The wrapper handles startup and protocol failures.
 
 The detector recognizes literal PR and MR creation inside common wrappers. Add repeated `--pattern 'literal command'` for other commands. Use one creation per invocation with a literal `--base` or `-B`. For `gh pr create`, literal `--head`/`-H` and `--repo`/`-R` are accepted only when both the checked-out branch (never detached `HEAD`) and the single verified `origin` remote URL (standard HTTPS/SSH ports only) are valid and match the flags. Mentions inside opaque commands may trigger extra checks. Dynamically assembled commands, direct API calls, other checkouts, alternate heads, and commands that change HEAD after the hook runs are outside this local check. Use independent server enforcement where required.
+
+## Denial circuit breaker (`shit.denialbreaker`)
+
+Wire the configurable denial circuit breaker into `PreToolUse` hooks to stop repeated reworded retry loops after guard denials (`--denial-breaker-dir PATH`, `--denial-breaker-mode report|enforce`, or `SHIT_DENIAL_BREAKER=report|enforce` with optional `SHIT_DENIAL_BREAKER_STREAK`, `SHIT_DENIAL_BREAKER_WINDOW`, and `SHIT_DENIAL_BREAKER_WINDOW_DENIALS`).
+
+- **Report mode (`report`, default)**: soak mode logs bounded enum-only `would-trip` and `state-corrupt` observations to `soak.jsonl` without blocking normal developer flow.
+- **Enforce mode (`enforce`)**: after N consecutive denials (default 3) or M denials in W outcomes (default 10 of 50), refuses further tool calls in that session until a human runs `--breaker-reset --session SESSION_ID` from an interactive TTY. Missing session IDs, untrusted directories, corrupt state, or persistence failures fail closed and latch an atomic 0-byte `<hash>.trip` marker.
+- **Trust boundary**: because denial-breaker state lives under the user's state directory (`$SHIT_STATE_DIR/denial-breaker`, `$XDG_STATE_HOME/shit/denial-breaker`, or `~/.local/state/shit/denial-breaker`), it is a same-user behavioral brake (with shell self-reset detection via `refuse_breaker_reset`), not a root privilege boundary.
+
+## Approval broker integration (`shit.approvalbroker` and `scripts/approval_broker_run.py`)
+
+For hard privilege separation, wire a separate-UID Unix-domain approval broker into `scripts/review_gate_run.py` (`--approval-broker-socket` or `--approval-broker-policy` / `--approval-broker-user-policy`) or run `scripts/approval_broker_run.py` directly (`--check-socket`, `--request`, or `--hook --client ... --policy ...`).
+
+- `shit/approvalbroker.py` implements pure RFC 8785 JCS integer-profile canonical JSON, bounded length-prefixed framing, policy validation (including anti-downgrade floor checks where `broker > key > none`, enforced at load time via `min_floor` and `--min-floor`, defaulting to `broker`), and fail-closed reply parsing without importing `socket` or `subprocess` (preserving H-29d and H-29f).
+- `scripts/approval_broker_run.py` handles `AF_UNIX` connections, verifies socket path ownership and permissions (`expected_uid`, default root `0`), and verifies `SO_PEERCRED` peer UID independently (`expected_peer_user`, default `shit-approval-broker`, or explicit `expected_peer_uid`) so root-owned systemd socket units served by an unprivileged daemon validate cleanly.
+- Pass `denial_breaker_dir`, `denial_breaker_mode`, `approval_broker_socket`, or `approval_broker_policy` to `render_hook_config` to emit PreToolUse hook chains with these controls wired.
 
 ## Design limits
 

@@ -21,10 +21,12 @@ import shlex
 import stat
 import time
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import NamedTuple
+
+from . import frameworks
 
 DOCS = ("README.md", "CHANGELOG.md", "docs/*.md")
 MIB = 1024 * 1024
@@ -863,6 +865,41 @@ def requires_review(
     return False
 
 
+def required_frameworks_for_diff(
+    diff_entries: Sequence[DiffEntry],
+    *,
+    enabled: Sequence[str] | None = None,
+    extra_rules: Mapping[str, Sequence[str]] | None = None,
+) -> tuple[str, ...]:
+    """Deterministically map changed diff entries to required security frameworks."""
+    paths = list(dict.fromkeys(entry.path for entry in diff_entries if entry.path))
+    if not paths:
+        return ("CIA",)
+    try:
+        return frameworks.required_frameworks(
+            paths, enabled=enabled, extra_rules=extra_rules
+        )
+    except frameworks.FrameworkError as exc:
+        raise ValueError(str(exc)) from None
+
+
+def parse_extra_framework_rules(
+    raw_rules: Sequence[str],
+) -> dict[str, list[str]]:
+    """Parse repeatable `FRAMEWORK=substring` CLI options into an extra_rules mapping."""
+    rules: dict[str, list[str]] = {}
+    for item in raw_rules:
+        if not isinstance(item, str) or "=" not in item:
+            raise ValueError("extra framework rule must use FRAMEWORK=substring")
+        fw, pattern = item.split("=", 1)
+        fw = fw.strip()
+        pattern = pattern.strip()
+        if fw not in frameworks.FRAMEWORKS or not pattern:
+            raise ValueError("invalid extra framework rule")
+        rules.setdefault(fw, []).append(pattern)
+    return rules
+
+
 def parse_diff(raw: bytes) -> list[DiffEntry]:
     """Parse --raw --no-renames -z, retaining both sides of mode changes."""
     if not raw.endswith(b"\0"):
@@ -996,8 +1033,10 @@ def validate_review_artifact(
     expected_tree: str,
     expected_stop_rule: str,
     required_classes: Sequence[str],
+    required_frameworks: Sequence[str] | None = None,
+    approved_waivers: Collection[str] | None = None,
 ) -> None:
-    """Validate structured reviewer report contents against commit and tree binding and stop rule."""
+    """Validate structured reviewer report contents against commit/tree binding, stop rule, and Stage-2 frameworks."""
     text = html.unescape(data.decode("utf-8"))
     if any(
         unicodedata.category(ch) in ("Cf", "Cc", "Cs", "Mn", "Mc", "Me", "Co", "Cn")
@@ -1012,6 +1051,7 @@ def validate_review_artifact(
     stop_rule: str | None = None
     covered_text: str | None = None
     not_covered_seen = False
+    has_frameworks = False
     metadata_footer_seen = False
     table_header_cols: int | None = None
     table_separated = False
@@ -1039,6 +1079,21 @@ def validate_review_artifact(
                 "markdown links and inline HTML are not allowed in review artifacts"
             )
         if not line:
+            if table_separated:
+                table_closed = True
+            continue
+        if raw_line.startswith("FRAMEWORKS_COVERED:"):
+            if has_frameworks or (
+                table_header_cols is not None and not table_separated
+            ):
+                raise ValueError("malformed or duplicate FRAMEWORKS_COVERED line")
+            has_frameworks = True
+            if table_separated:
+                table_closed = True
+            continue
+        if re.match(r"^[A-Z_]+[ \t:]+N/A\b", raw_line):
+            if table_header_cols is not None and not table_separated:
+                raise ValueError("unexpected framework waiver inside table header")
             if table_separated:
                 table_closed = True
             continue
@@ -1182,6 +1237,22 @@ def validate_review_artifact(
     for req in required_classes:
         if req not in tokens:
             raise ValueError("artifact missing required coverage class")
+    if required_frameworks is not None:
+        verdict = frameworks.validate_framework_coverage(
+            data.decode("utf-8"),
+            required_frameworks,
+            approved_waivers=approved_waivers,
+        )
+        if not verdict.ok:
+            raise ValueError(f"framework coverage failed: {verdict.errors[0]}")
+    elif has_frameworks:
+        verdict = frameworks.validate_framework_coverage(
+            data.decode("utf-8"),
+            ("CIA",),
+            approved_waivers=approved_waivers,
+        )
+        if not verdict.ok:
+            raise ValueError(f"framework coverage failed: {verdict.errors[0]}")
 
 
 def strict_object(data: bytes) -> dict:
@@ -1290,6 +1361,8 @@ def receipt_for_run(
     max_age_s: int = 86400,
     review_class: str = "security",
     broker: bool | None = None,
+    required_frameworks: Sequence[str] | None = None,
+    approved_waivers: Collection[str] | None = None,
 ) -> dict:
     found = None
     for line in read_safe(ledger_path, 4 * MIB, broker=broker).splitlines():
@@ -1319,8 +1392,13 @@ def receipt_for_run(
         expected_tree=expected_tree,
         expected_stop_rule=found["stop_rule"],
         required_classes=required_classes,
+        required_frameworks=required_frameworks,
+        approved_waivers=approved_waivers,
     )
-    return {"schema": 1, **{k: found[k] for k in _FIELDS}}
+    receipt = {"schema": 1, **{k: found[k] for k in _FIELDS}}
+    if required_frameworks is not None:
+        receipt["required_frameworks"] = list(required_frameworks)
+    return receipt
 
 
 def verify_review_receipt(
@@ -1335,15 +1413,36 @@ def verify_review_receipt(
     max_age_s: int = 86400,
     review_class: str = "security",
     broker: bool | None = None,
+    required_frameworks: Sequence[str] | None = None,
+    approved_waivers: Collection[str] | None = None,
 ) -> ReceiptVerdict:
     try:
         receipt = strict_object(read_safe(receipt_path, MIB // 4, broker=broker))
+        effective_frameworks = required_frameworks
+        if effective_frameworks is None and "required_frameworks" in receipt:
+            raw_fw = receipt["required_frameworks"]
+            if (
+                not isinstance(raw_fw, list)
+                or not raw_fw
+                or any(not isinstance(item, str) for item in raw_fw)
+            ):
+                raise ValueError("invalid receipt required_frameworks")
+            # Validate canonical framework list (including mandatory CIA) and bind Stage-2 check.
+            frameworks._names(raw_fw)
+            effective_frameworks = tuple(raw_fw)
+        expected_keys = _FIELDS | {"schema"}
+        if effective_frameworks is not None:
+            expected_keys = expected_keys | {"required_frameworks"}
         if (
             type(receipt["schema"]) is not int
             or receipt["schema"] != 1
-            or set(receipt) != _FIELDS | {"schema"}
+            or set(receipt) != expected_keys
         ):
             raise ValueError("invalid receipt schema")
+        if effective_frameworks is not None and receipt["required_frameworks"] != list(
+            effective_frameworks
+        ):
+            raise ValueError("receipt required_frameworks mismatch")
         _check(
             receipt,
             expected_commit,
@@ -1365,6 +1464,8 @@ def verify_review_receipt(
             max_age_s=max_age_s,
             review_class=review_class,
             broker=broker,
+            required_frameworks=effective_frameworks,
+            approved_waivers=approved_waivers,
         )
         if receipt != expected:
             raise ValueError("receipt differs from ledger")
@@ -1388,6 +1489,10 @@ def render_hook_config(
     stop: Sequence[Sequence[str]] = (),
     extra_args: Sequence[str] = (),
     broker: bool = True,
+    denial_breaker_dir: Path | None = None,
+    denial_breaker_mode: str | None = None,
+    approval_broker_socket: Path | None = None,
+    approval_broker_policy: Path | None = None,
 ) -> dict:
     """Render a read-only broker hook by default. Use broker=False for local recording."""
     if client not in ("claude", "antigravity", "codex") or (
@@ -1396,14 +1501,28 @@ def render_hook_config(
         raise ValueError(
             "choose a supported client and supply a Claude profile for Claude"
         )
+    if denial_breaker_mode is not None and denial_breaker_mode not in (
+        "report",
+        "enforce",
+    ):
+        raise ValueError("denial_breaker_mode must be 'report' or 'enforce'")
+    if approval_broker_socket is not None and approval_broker_policy is not None:
+        raise ValueError(
+            "specify either approval_broker_socket or approval_broker_policy, not both"
+        )
+    optional_paths = [
+        p
+        for p in (
+            wrapper_config,
+            denial_breaker_dir,
+            approval_broker_socket,
+            approval_broker_policy,
+        )
+        if p is not None
+    ]
     if not all(
         Path(p).is_absolute()
-        for p in (
-            scripts_dir,
-            ledger,
-            receipts_dir,
-            *([wrapper_config] if wrapper_config else []),
-        )
+        for p in (scripts_dir, ledger, receipts_dir, *optional_paths)
     ):
         raise ValueError("use absolute hook paths")
     python = ["/usr/bin/python3", "-I"]
@@ -1430,6 +1549,26 @@ def render_hook_config(
         "--base",
         checked_base(base),
         *(["--broker"] if broker else []),
+        *(
+            ["--denial-breaker-dir", str(denial_breaker_dir)]
+            if denial_breaker_dir is not None
+            else []
+        ),
+        *(
+            ["--denial-breaker-mode", denial_breaker_mode]
+            if denial_breaker_mode is not None
+            else []
+        ),
+        *(
+            ["--approval-broker-socket", str(approval_broker_socket)]
+            if approval_broker_socket is not None
+            else []
+        ),
+        *(
+            ["--approval-broker-policy", str(approval_broker_policy)]
+            if approval_broker_policy is not None
+            else []
+        ),
         *extra_args,
     ]
     hooks = {}
