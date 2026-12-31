@@ -10,6 +10,11 @@ The whole file is checked on every command that reads settings, by `shit/config.
 
 `shit lease` uses a separate `[leases]` table in `shit.toml`. Use a trusted absolute path with `--config`. Clients default to `./shit.toml`. Keep the broker copy private to its service account. Clients need only `socket_path` and `broker_uid` under `[leases]`. The optional client `timeout_seconds` defaults to 120 (1 through 600). Use different UIDs for the broker, granting operator and caller.
 
+For `shit overflow`, add the [repository classes, provider settings and optional per-lease budgets](overflow.md) to the broker's private `shit.toml`. Clients use the same socket settings as `shit lease`. The prepaid policy in the project's `config.toml` remains separate.
+
+Set `data_class` under `[repos."owner/repo"]` or `[dlp.repos."owner/repo"]` in the broker file. The broker derives `owner/repo` from the lease issue `owner/repo#N`. The stricter entry wins if both apply. A missing or unknown class defaults to `private`. This blocks overflow until the operator classifies the repository, so a caller cannot authorize disclosure by labeling a prompt public. See [how the broker classifies a request](overflow.md#how-the-broker-classifies-a-request).
+
+
 Example broker configuration (replace the example UIDs and paths with local values)
 
 ```toml

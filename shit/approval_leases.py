@@ -434,7 +434,18 @@ class LeaseStore:
             row["revoked_at"] = _number(int(time.time()), row["created_at"])
             return self._save(directory, row, "revoke", caller_uid)
 
-    def authorize_lease(self, *, caller_uid, lease_id, scope, issue, cost_microusd):
+    def authorize_lease(
+        self,
+        *,
+        caller_uid,
+        lease_id,
+        scope,
+        issue,
+        cost_microusd,
+        max_calls=None,
+        max_microusd=None,
+    ):
+        """Debit once under the tighter of the signed lease and broker limits."""
         with (
             self._operation(caller_uid, "consume", lease_id),
             self._locked(lease_id) as (directory, row),
@@ -452,10 +463,15 @@ class LeaseStore:
                 or not row["created_at"] <= int(time.time()) < row["expires_at"]
             ):
                 raise ValueError("lease inactive")
-            if row["calls_used"] >= row["max_calls"]:
+            calls = row["max_calls"]
+            if max_calls is not None:
+                calls = min(calls, _number(max_calls, 1))
+            if row["calls_used"] >= calls:
                 raise ValueError("lease call limit reached")
             cost = _number(cost_microusd, int(scope == "api-overflow"))
             cap = row["budget_microusd_cap"]
+            if max_microusd is not None:
+                cap = min(cap, _number(max_microusd, 1))
             remaining = cap - row["budget_microusd_spent"]
             if cost > remaining or (cap and not remaining):
                 raise ValueError("lease budget exhausted")

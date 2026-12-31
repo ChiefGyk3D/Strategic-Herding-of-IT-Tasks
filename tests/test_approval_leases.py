@@ -89,6 +89,23 @@ class LeaseTests(unittest.TestCase):
         }
         return self.store.authorize_lease(**(args | changes))
 
+    def test_broker_limits_narrow_signed_totals(self):
+        self.grant()
+        self.use()
+        for changes in (
+            {"max_calls": 1},
+            {"max_microusd": 5},
+            {"max_microusd": True},
+            {"max_calls": 0},
+            {"max_microusd": 100, "cost_microusd": 8},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.use(**changes)
+        row = self.use(max_calls=2, max_microusd=6)
+        self.assertEqual((row["calls_used"], row["budget_microusd_spent"]), (2, 6))
+        self.use()
+        with self.assertRaises(ValueError):
+            self.use(max_calls=100, cost_microusd=1)
     def test_lifecycle(self):
         row = self.grant()
         self.assertRegex(self.lease_id, r"^[a-f0-9]{32}$")
