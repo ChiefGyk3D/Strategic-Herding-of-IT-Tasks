@@ -18,10 +18,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .gate_preflight import handoff
 from .trust import unsafe_write
 
 FALLBACK_DENY_EXIT = 2
 DENY_PREFIX = "shit fail-closed: denied: "
+_ASK_HANDOFF = json.dumps(handoff("no-handler"))
 MAX_EVENT_BYTES = 4 * 1024 * 1024
 MAX_OUTPUT_BYTES = 1024 * 1024
 MAX_CONFIG_BYTES = 64 * 1024
@@ -29,7 +31,33 @@ MAX_JSON_DEPTH = 32
 MAX_CLIENTS = 64
 MAX_GUARD_ARGS = 128
 MAX_PASS_ENV = 64
-MAX_REASON_CHARS = 500
+POLICY_CATEGORIES = frozenset(
+    {"git-credential-helper-unallowlisted", "worktree-policy-denied"}
+)
+DIAGNOSTIC_CATEGORIES = POLICY_CATEGORIES | frozenset(
+    {
+        "hook-denied",
+        "hook-missing",
+        "hook-not-executable",
+        "hook-unsafe-path",
+        "hook-timeout",
+        "hook-invalid-json",
+        "hook-invalid-answer",
+        "hook-no-answer",
+        "hook-no-decision",
+        "hook-failed",
+        "hook-closed-stdin",
+        "hook-output-limit",
+        "wrapper-event-timeout",
+        "wrapper-event-limit",
+        "wrapper-terminated",
+        "wrapper-write-failed",
+        "wrapper-failed",
+        "wrapper-invalid-settings",
+    }
+)
+_HOOK_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
+
 DEFAULT_TIMEOUT = 25.0
 CLIENT_HOOK_TIMEOUT = 600.0
 DEFAULT_TIMEOUT_CEILING = CLIENT_HOOK_TIMEOUT - 30.0
@@ -85,6 +113,8 @@ _CONFIG_KEYS = frozenset(
         "silent_allow",
         "guard",
         "pass_env",
+        "diagnostic_hooks",
+        "diagnostic_categories",
         "clients",
     }
 )
@@ -145,6 +175,8 @@ class WrapperConfig:
     silent_allow: bool = False
     guard: tuple[str, ...] = ()
     pass_env: tuple[str, ...] = ()
+    diagnostic_hooks: tuple[str, ...] = ()
+    diagnostic_categories: frozenset[str] = DIAGNOSTIC_CATEGORIES
 
 
 @dataclass(frozen=True)
@@ -204,22 +236,32 @@ def fallback_profile_for_protocol(deny_protocol: str) -> ClientProfile | None:
     return None
 
 
-def clean(text: str) -> str:
-    """Remove non-printable characters and cap length for one-line diagnostic reasons."""
-    return "".join(c if c.isprintable() else " " for c in text)[
-        :MAX_REASON_CHARS
-    ].strip()
+def deny_line(
+    reason: str, config: WrapperConfig | None = None, guard: tuple[str, ...] = ()
+) -> str:
+    """Select only known categories and explicitly published configured names."""
+    # Clients parse the entire handoff as JSON, even when hook names are enabled.
+    if reason == _ASK_HANDOFF:
+        return DENY_PREFIX + _ASK_HANDOFF
+    category = reason if reason in DIAGNOSTIC_CATEGORIES else "wrapper-invalid-settings"
+    if config is not None:
+        if category not in config.diagnostic_categories:
+            category = "hook-denied"
+        if guard and guard == config.guard:
+            name = os.path.basename(config.guard[0])
+            if name in config.diagnostic_hooks and _HOOK_NAME.fullmatch(name):
+                category += f" hook={name}"
+    return DENY_PREFIX + category
 
 
-def deny_line(reason: str) -> str:
-    """Format the fixed diagnostic line written to stderr and embedded in JSON denials."""
-    cleaned = clean(reason) or "the guard denied this call"
-    return f"{DENY_PREFIX}{cleaned}"
-
-
-def deny_stdout(profile: ClientProfile, reason: str) -> str | None:
+def deny_stdout(
+    profile: ClientProfile,
+    reason: str,
+    config: WrapperConfig | None = None,
+    guard: tuple[str, ...] = (),
+) -> str | None:
     """Return the stdout payload for a denial under `profile`, or None for stderr-only clients."""
-    line = deny_line(reason)
+    line = deny_line(reason, config, guard)
     if profile.deny_format == "stderr":
         return None
     if profile.deny_format == "antigravity_json":
@@ -321,7 +363,7 @@ def _check_guard_argv(value: Any) -> tuple[str, ...]:
                 "the wrapper config guard arguments must be valid UTF-8"
             ) from None
         if index == 0 and not os.path.isabs(item):
-            raise Denied("the wrapper config guard executable must be an absolute path")
+            raise Denied("hook-unsafe-path")
         items.append(item)
     return tuple(items)
 
@@ -458,6 +500,28 @@ def validate_config(data: Any) -> WrapperConfig:
     guard = _check_guard_argv(data["guard"]) if "guard" in data else ()
     pass_env = _check_pass_env(data["pass_env"]) if "pass_env" in data else ()
 
+    names = data.get("diagnostic_hooks", [])
+    if (
+        type(names) is not list
+        or len(names) > 64
+        or any(
+            type(name) is not str or not _HOOK_NAME.fullmatch(name) for name in names
+        )
+        or len(set(names)) != len(names)
+    ):
+        raise Denied("the wrapper config has invalid diagnostic_hooks")
+    categories = data.get("diagnostic_categories", list(DIAGNOSTIC_CATEGORIES))
+    if (
+        type(categories) is not list
+        or len(categories) > len(DIAGNOSTIC_CATEGORIES)
+        or any(
+            type(item) is not str or item not in DIAGNOSTIC_CATEGORIES
+            for item in categories
+        )
+        or len(set(categories)) != len(categories)
+    ):
+        raise Denied("the wrapper config has invalid diagnostic_categories")
+
     clients = dict(DEFAULT_CLIENTS)
     if "clients" in data:
         raw_clients = data["clients"]
@@ -475,6 +539,8 @@ def validate_config(data: Any) -> WrapperConfig:
         silent_allow=silent_allow,
         guard=guard,
         pass_env=pass_env,
+        diagnostic_hooks=tuple(names),
+        diagnostic_categories=frozenset(categories),
     )
 
 
@@ -825,7 +891,7 @@ def parse_args(
         raise Denied("the wrapper was given no guard command")
 
     if not os.path.isabs(guard[0]) or any("\x00" in arg for arg in guard):
-        raise Denied("the wrapper guard command requires a valid absolute executable")
+        raise Denied("hook-unsafe-path")
     return ParsedInvocation(
         profile=profile,
         timeout=effective_timeout,
@@ -835,11 +901,11 @@ def parse_args(
     )
 
 
-def _extract_guard_reason(hook: dict[str, Any], data: dict[str, Any]) -> str:
-    for candidate in (hook.get("permissionDecisionReason"), data.get("reason")):
-        if type(candidate) is str and candidate.strip():
-            return candidate
-    return "the guard denied this call"
+def _policy_category(value: object) -> str:
+    """Recognize only exact policy codes, never prose or fragments of a message."""
+    if type(value) is str and value in POLICY_CATEGORIES:
+        return value
+    return "hook-denied"
 
 
 def judge(
@@ -853,57 +919,58 @@ def judge(
 ) -> str:
     """Return the validated allow text on an explicit allow; raise Denied otherwise."""
     if code < 0:
-        raise Denied("the guard was killed by a signal")
+        raise Denied("hook-failed")
     if code == guard_deny_exit:
-        raise Denied(
-            clean(stderr.decode("utf-8", "replace")) or "the guard denied this call"
-        )
+        raise Denied(_policy_category(_text(stderr.removesuffix(b"\n"))))
     if code != 0:
-        raise Denied(
-            f"the guard exited with code {code}, which the client would read as allow"
-        )
+        raise Denied("hook-failed")
     text = _text(stdout)
     if text is None:
-        raise Denied("the guard wrote output that is not valid text")
+        raise Denied("hook-invalid-json")
     if text == "" and silent_allow:
         return ""
     if not text.strip():
-        raise Denied("the guard wrote no answer")
+        raise Denied("hook-no-answer")
     try:
         data: Any = json.loads(
             text, parse_constant=_reject_constant, object_pairs_hook=_unique_object
         )
         _check_structured_value(data, max_depth=MAX_JSON_DEPTH)
     except (ValueError, UnicodeError, RecursionError):
-        raise Denied("the guard wrote output that is not valid JSON") from None
+        raise Denied("hook-invalid-json") from None
     if type(data) is not dict:
-        raise Denied("the guard wrote JSON that is not an object")
+        raise Denied("hook-invalid-answer")
     if "hookSpecificOutput" in data and type(data["hookSpecificOutput"]) is not dict:
-        raise Denied("the guard wrote an unreadable hookSpecificOutput")
+        raise Denied("hook-invalid-answer")
     hook: dict[str, Any] = data.get("hookSpecificOutput", {})
+    if hook.get("permissionDecision") == "ask" or data.get("decision") == "ask":
+        # The wrapper has no prompt channel. Discard any guard-supplied reason.
+        raise Denied(_ASK_HANDOFF)
     if hook.get("permissionDecision") == "deny" or data.get("decision") in (
         "block",
         "deny",
     ):
-        raise Denied(clean(_extract_guard_reason(hook, data)))
+        raise Denied(
+            _policy_category(hook.get("permissionDecisionReason", data.get("reason")))
+        )
     if "decision" in data:
         if allow_format == "antigravity_json" and data == {"decision": "allow"}:
             return text
-        raise Denied("the guard wrote a decision the client does not support")
+        raise Denied("hook-invalid-answer")
     if set(data) - ALLOW_KEYS or set(hook) - HOOK_ALLOW_KEYS:
-        raise Denied("the guard wrote a field that is not part of an allow answer")
+        raise Denied("hook-invalid-answer")
     if any(key in data for key in UNSUPPORTED_ALLOW_KEYS):
-        raise Denied("the guard wrote a field the client treats as a failed hook")
+        raise Denied("hook-invalid-answer")
     permission = hook.get("permissionDecision")
     if permission is None:
-        raise Denied("the guard wrote no explicit allow decision")
+        raise Denied("hook-no-decision")
     if permission != "allow":
-        raise Denied("the guard wrote a decision the client does not support")
+        raise Denied("hook-invalid-answer")
     if "systemMessage" in data and type(data["systemMessage"]) is not str:
-        raise Denied("the guard wrote an invalid systemMessage")
+        raise Denied("hook-invalid-answer")
     for str_key in ("hookEventName", "permissionDecisionReason", "additionalContext"):
         if str_key in hook and type(hook[str_key]) is not str:
-            raise Denied(f"the guard wrote an invalid {str_key}")
+            raise Denied("hook-invalid-answer")
     if "updatedInput" in hook and type(hook["updatedInput"]) is not dict:
-        raise Denied("the guard wrote an invalid updatedInput")
+        raise Denied("hook-invalid-answer")
     return text

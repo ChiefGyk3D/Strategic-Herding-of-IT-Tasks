@@ -892,7 +892,7 @@ def judge_failclosed_result(
     returncode: int | None,
     stdout: str,
     stderr: str,
-    reason_needles: tuple[str, ...] = (),
+    expected_reason: str | None = None,
     expect_silent_allow: bool = False,
 ) -> CaseResult:
     """Verify a live or simulated fail-closed wrapper output matches the client's exact protocol."""
@@ -1041,7 +1041,7 @@ def judge_failclosed_result(
             stderr_excerpt=sanitize_excerpt(stderr),
             client=profile.name,
         )
-    reason_text = stderr
+    reason_text = stderr.removesuffix("\n")
     if profile.deny_format in failclosed.STDOUT_DENY_FORMATS:
         try:
             parsed = json.loads(stdout.strip())
@@ -1098,15 +1098,16 @@ def judge_failclosed_result(
                     client=profile.name,
                 )
             reason_text = hso["permissionDecisionReason"]
-    if reason_needles and not any(
-        needle.lower() in reason_text.lower() for needle in reason_needles
+    if expected_reason is not None and (
+        reason_text != failclosed.DENY_PREFIX + expected_reason
+        or stderr != reason_text + "\n"
     ):
         return CaseResult(
             name=name,
             stage=stage,
             binary=binary,
             status="FAIL",
-            detail=f"deny reason did not match expected policy ({', '.join(reason_needles)})",
+            detail=f"deny reason did not match expected policy ({expected_reason})",
             returncode=returncode,
             stdout_excerpt=sanitize_excerpt(stdout),
             stderr_excerpt=sanitize_excerpt(stderr),
@@ -1411,6 +1412,7 @@ def _check_session_start_binding(
 def _simulate_failclosed_step(
     profile: failclosed.ClientProfile,
     *,
+    config: failclosed.WrapperConfig,
     guard_code: int,
     guard_stdout: bytes,
     guard_stderr: bytes,
@@ -1428,13 +1430,15 @@ def _simulate_failclosed_step(
         out_text = failclosed.format_allow_output(profile, judged)
         return 0, out_text, ""
     except failclosed.Denied as denial:
-        err_text = failclosed.deny_line(denial.reason) + "\n"
-        out_payload = failclosed.deny_stdout(profile, denial.reason)
+        err_text = failclosed.deny_line(denial.reason, config) + "\n"
+        out_payload = failclosed.deny_stdout(profile, denial.reason, config)
         rc = failclosed.deny_exit_code(profile, delivered=True)
         return rc, out_payload or "", err_text
 
 
-def _run_failclosed_client_cases(profile: failclosed.ClientProfile) -> list[CaseResult]:
+def _run_failclosed_client_cases(
+    profile: failclosed.ClientProfile, config: failclosed.WrapperConfig
+) -> list[CaseResult]:
     cases: list[CaseResult] = []
     binary = f"shit.failclosed ({profile.name})"
     stage = "PreToolUse:failclosed"
@@ -1453,7 +1457,7 @@ def _run_failclosed_client_cases(profile: failclosed.ClientProfile) -> list[Case
         + b"\n"
     )
     rc, out, err = _simulate_failclosed_step(
-        profile, guard_code=0, guard_stdout=allow_bytes, guard_stderr=b""
+        profile, config=config, guard_code=0, guard_stdout=allow_bytes, guard_stderr=b""
     )
     cases.append(
         judge_failclosed_result(
@@ -1470,6 +1474,7 @@ def _run_failclosed_client_cases(profile: failclosed.ClientProfile) -> list[Case
 
     rc, out, err = _simulate_failclosed_step(
         profile,
+        config=config,
         guard_code=2,
         guard_stdout=b"",
         guard_stderr=b"private repo requires local provider\n",
@@ -1484,50 +1489,51 @@ def _run_failclosed_client_cases(profile: failclosed.ClientProfile) -> list[Case
             returncode=rc,
             stdout=out,
             stderr=err,
-            reason_needles=("private repo",),
+            expected_reason="hook-denied",
         )
     )
 
-    hostile_inputs: tuple[tuple[str, int, bytes, bytes, tuple[str, ...]], ...] = (
+    hostile_inputs: tuple[tuple[str, int, bytes, bytes, str], ...] = (
         (
             f"failclosed_hostile_crash_exit1_{profile.name}",
             1,
             b"",
             b"Traceback: simulated crash\n",
-            ("code 1",),
+            "hook-failed",
         ),
         (
             f"failclosed_hostile_empty_object_{profile.name}",
             0,
             b"{}\n",
             b"",
-            ("no explicit allow",),
+            "hook-no-decision",
         ),
         (
             f"failclosed_hostile_unsupported_key_{profile.name}",
             0,
             b'{"continue": true}\n',
             b"",
-            ("not part of an allow", "failed hook"),
+            "hook-invalid-answer",
         ),
         (
             f"failclosed_hostile_duplicate_key_{profile.name}",
             0,
             b'{"decision": "deny", "decision": "allow"}\n',
             b"",
-            ("not valid JSON",),
+            "hook-invalid-json",
         ),
         (
             f"failclosed_hostile_silent_without_flag_{profile.name}",
             0,
             b"",
             b"",
-            ("no answer",),
+            "hook-no-answer",
         ),
     )
-    for case_name, g_code, g_out, g_err, needles in hostile_inputs:
+    for case_name, g_code, g_out, g_err, reason in hostile_inputs:
         rc, out, err = _simulate_failclosed_step(
             profile,
+            config=config,
             guard_code=g_code,
             guard_stdout=g_out,
             guard_stderr=g_err,
@@ -1543,7 +1549,9 @@ def _run_failclosed_client_cases(profile: failclosed.ClientProfile) -> list[Case
                 returncode=rc,
                 stdout=out,
                 stderr=err,
-                reason_needles=needles,
+                expected_reason=reason
+                if reason in config.diagnostic_categories
+                else "hook-denied",
             )
         )
     return cases
@@ -2221,7 +2229,11 @@ def run_in_process(
 
         # Fail-closed wrapper protocol matrix for each configured client
         for client_name in selected_clients:
-            cases.extend(_run_failclosed_client_cases(wrapper_cfg.clients[client_name]))
+            cases.extend(
+                _run_failclosed_client_cases(
+                    wrapper_cfg.clients[client_name], wrapper_cfg
+                )
+            )
 
         # Dispatch-check + DLP enforcement cases
         cases.extend(_run_dispatch_check_cases(fixtures))
