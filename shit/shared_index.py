@@ -312,7 +312,6 @@ def _is_sensitive_segment(seg: str) -> bool:
         low in _SKIP_DIR_NAMES
         or low.startswith((".env.", "credentials.", "secrets."))
         or privacy.name_is_credential(seg)
-        or privacy.name_embeds_secret(seg)
     )
 
 
