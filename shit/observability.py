@@ -271,6 +271,85 @@ def parse_bounded_json(
     return parsed
 
 
+class JsonItemLimitError(ValueError):
+    """A JSON array or JSONL stream holds more records than the caller allows."""
+
+
+_JSON_WS = " \t\n\r"
+
+
+def parse_bounded_json_array(
+    raw: bytes | str,
+    max_bytes: int,
+    *,
+    max_items: int,
+    max_depth: int = MAX_JSON_DEPTH,
+) -> list[Any]:
+    """Strictly parse a top-level JSON array, rejecting it as soon as it exceeds `max_items` elements.
+
+    Applies the same size, depth, duplicate-key, surrogate and non-finite checks as
+    `parse_bounded_json`, but decodes element by element so an oversized array is refused
+    before the whole thing is materialized. Raises `JsonItemLimitError` (a `ValueError`) when
+    the element cap is exceeded.
+    """
+    if isinstance(raw, bytes):
+        if len(raw) > max_bytes:
+            raise ValueError("JSON input exceeds byte limit")
+        text = raw.decode("utf-8")
+    elif isinstance(raw, str):
+        if len(raw.encode("utf-8", "surrogatepass")) > max_bytes:
+            raise ValueError("JSON input exceeds byte limit")
+        text = raw
+    else:
+        raise TypeError("JSON input must be bytes or str")
+    if _SURROGATE_RE.search(text):
+        raise ValueError("JSON contains lone surrogate code point")
+    _check_json_depth(text, max_depth=max_depth)
+    decoder = json.JSONDecoder(
+        object_pairs_hook=_unique_object_pairs, parse_constant=_reject_nonfinite
+    )
+    size = len(text)
+    pos = 0
+    while pos < size and text[pos] in _JSON_WS:
+        pos += 1
+    if pos >= size or text[pos] != "[":
+        raise ValueError("JSON input must be a top-level array")
+    pos += 1
+    items: list[Any] = []
+    try:
+        while True:
+            while pos < size and text[pos] in _JSON_WS:
+                pos += 1
+            if pos >= size:
+                raise ValueError("unterminated JSON array")
+            if text[pos] == "]" and not items:
+                pos += 1
+                break
+            if len(items) >= max_items:
+                raise JsonItemLimitError(f"JSON array exceeds item limit ({max_items})")
+            item, pos = decoder.raw_decode(text, pos)
+            items.append(item)
+            while pos < size and text[pos] in _JSON_WS:
+                pos += 1
+            if pos >= size:
+                raise ValueError("unterminated JSON array")
+            if text[pos] == ",":
+                pos += 1
+                continue
+            if text[pos] == "]":
+                pos += 1
+                break
+            raise ValueError("malformed JSON array")
+    except RecursionError:
+        raise ValueError("JSON nesting depth exceeds limit") from None
+    while pos < size and text[pos] in _JSON_WS:
+        pos += 1
+    if pos != size:
+        raise ValueError("unexpected data after JSON array")
+    _reject_surrogates(items)
+    return items
+
+
 # -- Uniform --json contract ---------------------------------------------------------------------
 
 

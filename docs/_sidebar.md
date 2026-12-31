@@ -26,6 +26,7 @@
 - [Text guard](text-guard.md)
 - [Digest wrapper](digest.md)
 - [Observability and eval diffs](observability.md)
+- [Closed-loop evals, replay, red-team, diff-pack, and handoff](eval-loop.md)
 - [External launcher](launcher.md)
 - [Records](records.md)
 - [close](close.md)
