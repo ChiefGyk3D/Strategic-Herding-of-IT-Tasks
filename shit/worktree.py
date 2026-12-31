@@ -7,6 +7,17 @@ from pathlib import Path
 
 from .trust import unsafe_write
 
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def checkout_mode(settings: dict) -> int:
+    mode = settings.get("mode", "0700")
+    if mode == "0750":
+        return stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP
+    if mode != "0700":
+        raise ValueError("invalid worktree mode")
+    return stat.S_IRWXU
+
 
 def destination(repo: Path, settings: dict, agent: str, branch: str) -> Path:
     """Restrict agent to a single name and branch to slash-separated names."""
@@ -20,9 +31,9 @@ def destination(repo: Path, settings: dict, agent: str, branch: str) -> Path:
         ):
             raise ValueError("invalid worktree name")
     root = Path(settings.get("root", ""))
+    checkout_mode(settings)
     if (
-        settings.get("mode", "0700") != "0700"
-        or root.anchor != "/"
+        root.anchor != "/"
         or ".." in root.parts
         or root.is_relative_to(repo)
         or repo.is_relative_to(root)
@@ -37,16 +48,23 @@ def check_owned(info, *, directory: bool) -> None:
         raise ValueError("unsafe ownership or permissions")
 
 
-def check_source(repo: Path) -> None:
-    """Require a trusted main checkout, including Git's metadata and our settings."""
-    check_owned(repo.lstat(), directory=True)
-    git = repo / ".git"
-    check_owned(git.lstat(), directory=True)
-    for path in (git / "HEAD", git / "config", repo / "config.toml"):
-        check_owned(path.lstat(), directory=False)
+def check_identity(path: Path, fd: int) -> None:
+    info = os.fstat(fd)
+    check_owned(info, directory=True)
+    current = path.lstat()
+    if (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino):
+        raise ValueError("directory changed")
+
+
+def check_source(repo: Path, root_fd: int, git_fd: int) -> None:
+    """Validate the same source and metadata directories Git will use."""
+    check_identity(repo, root_fd)
+    check_identity(repo / ".git", git_fd)
+    for fd, name in ((git_fd, "HEAD"), (git_fd, "config"), (root_fd, "config.toml")):
+        check_owned(os.stat(name, dir_fd=fd, follow_symlinks=False), directory=False)
     for name in ("objects", "refs", "worktrees"):
         try:
-            info = (git / name).lstat()
+            info = os.stat(name, dir_fd=git_fd, follow_symlinks=False)
         except FileNotFoundError:
             if name == "worktrees":
                 continue
@@ -54,10 +72,13 @@ def check_source(repo: Path) -> None:
         check_owned(info, directory=True)
 
 
-def create_destination(path: Path) -> None:
-    """Walk by descriptor, creating missing directories and declining any existing leaf."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open("/", flags)
+def create_destination(path: Path, mode: int = stat.S_IRWXU) -> int:
+    """Reserve a new leaf and return its open descriptor to the caller."""
+    if path.anchor != "/" or not path.name or ".." in path.parts:
+        raise ValueError("invalid destination")
+    if mode not in (stat.S_IRWXU, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP):
+        raise ValueError("invalid worktree mode")
+    fd = os.open("/", DIR_FLAGS)
     try:
         # In a user namespace the filesystem root and sticky /tmp may map to overflowuid.
         system_uid = os.fstat(fd).st_uid
@@ -68,7 +89,7 @@ def create_destination(path: Path) -> None:
             except FileExistsError:
                 if leaf:
                     raise
-            child = os.open(part, flags, dir_fd=fd)
+            child = os.open(part, DIR_FLAGS, dir_fd=fd)
             os.close(fd)
             fd = child
             info = os.fstat(fd)
@@ -79,7 +100,9 @@ def create_destination(path: Path) -> None:
                 and not (info.st_uid in (0, system_uid) and info.st_mode & stat.S_ISVTX)
             ):
                 raise ValueError("unsafe ancestor")
-        if stat.S_IMODE(info.st_mode) != stat.S_IRWXU:
-            raise ValueError("worktree must be private")
+        os.fchmod(fd, mode)
+        if stat.S_IMODE(os.fstat(fd).st_mode) != mode:
+            raise ValueError("unsafe checkout permissions")
+        return os.dup(fd)
     finally:
         os.close(fd)

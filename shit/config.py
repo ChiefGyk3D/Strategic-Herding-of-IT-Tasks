@@ -1043,8 +1043,8 @@ def _check_value(kind, value):
         or any(part in ("", ".", "..") for part in value.split("/")[1:])
     ):
         raise rejected("worktree: root must be an absolute path without traversal")
-    if kind == "worktree_mode" and value != "0700":
-        raise rejected("worktree: mode must be 0700")
+    if kind == "worktree_mode" and value not in ("0700", "0750"):
+        raise rejected("worktree: mode must be 0700 or 0750")
     if kind == "ready" and (not _LOG.fullmatch(value) or ".." in value.split("/")):
         raise rejected("idle: ready_file must stay under .shit")
     if kind == "log" and (not _LOG.fullmatch(value) or ".." in value.split("/")):

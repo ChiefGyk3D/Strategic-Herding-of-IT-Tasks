@@ -232,7 +232,8 @@ def open_python_executable(py_path: str | None) -> tuple[str, str, int]:
     Actions `/opt/hostedtoolcache` where `configure-system.sh` runs `chmod -R 777 /opt`),
     the default branch checks only `S_ISREG` and executable mode (`0o111`). When an explicit
     `--python PATH` is supplied, enforces strict `st_uid in {0, euid}` and `(st_mode & 0o022) == 0`
-    on binary and ancestors and pins the verified `O_NOFOLLOW` descriptor via `/proc/self/fd/<fd>`.
+    on the binary. Ancestors allow verified private-group writes and root-owned sticky directories.
+    Execution pins the verified `O_NOFOLLOW` descriptor via `/proc/self/fd/<fd>`.
     """
     if not _has_proc_fd():
         raise rp.RevertProofError(

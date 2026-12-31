@@ -6,15 +6,15 @@ import signal
 import stat
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from shit import config, worktree
 from shit.errors import ShitError
-from shit.project import Project, discover_root_identity, open_root
+from shit.project import Project, discover_root_identity
 
 
-def _git(repo: Path, *args: str) -> int:
+def _git(repo: Path, root_fd: int, git_fd: int, mode: int, *args: str) -> int:
     # Never inherit callers' Git overrides, credentials, hooks, or shell settings.
     env = {
         "PATH": "/usr/bin:/bin",
@@ -24,11 +24,19 @@ def _git(repo: Path, *args: str) -> int:
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_ALLOW_PROTOCOL": "",
     }
+    cwd, metadata = repo, repo / ".git"
+    if sys.platform == "linux":
+        cwd = Path(f"/proc/self/fd/{root_fd}")
+        metadata = Path(f"/proc/self/fd/{git_fd}")
+    command = ["git", f"--git-dir={metadata}"]
+    if args[0] != "config":
+        command.extend(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
     with subprocess.Popen(
-        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args],
-        cwd=repo,
+        [*command, *args],
+        cwd=cwd,
+        pass_fds=(root_fd, git_fd),
         env=env,
-        umask=0o077,
+        umask=0o077 if mode == stat.S_IRWXU else 0o027,
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -46,41 +54,63 @@ def _git(repo: Path, *args: str) -> int:
 
 def add(agent: str, branch: str) -> Path:
     repo, identity = discover_root_identity(".")
-    worktree.check_source(repo)
-    with closing(Project.open(repo, identity)) as project:
+    with closing(Project.open(repo, identity)) as project, ExitStack() as stack:
+        root_fd = project.dup_root()
+        stack.callback(os.close, root_fd)
+        git_fd = os.open(".git", worktree.DIR_FLAGS, dir_fd=root_fd)
+        stack.callback(os.close, git_fd)
+        worktree.check_source(repo, root_fd, git_fd)
         settings = (config.read_in(project) or {}).get("worktree", {})
         target = worktree.destination(repo, settings, agent, branch)
-        # Reject filters, includes and permission overrides before checkout. Git
-        # returns 1 for no matches. A match or a config read error stops the add.
-        if (
-            _git(
-                repo,
-                "config",
-                "--no-includes",
-                "--get-regexp",
-                r"^(filter\.|include(if)?\.|core\.(sharedrepository|worktree)$)",
-            )
-            != 1
-        ):
+        mode = worktree.checkout_mode(settings)
+        # No command-line overrides during inspection. Only exit 1 means no match.
+        status = _git(
+            repo,
+            root_fd,
+            git_fd,
+            mode,
+            "config",
+            "--includes",
+            "--get-regexp",
+            r"^(filter\.|include(if)?\.|credential\.helper$|"
+            r"core\.(sharedrepository|worktree|fsmonitor|hookspath|sshcommand)$)",
+        )
+        if status != 1:
             raise ValueError("unsafe git configuration")
-        worktree.create_destination(target)
+        worktree.check_source(repo, root_fd, git_fd)
+        target_fd = worktree.create_destination(target, mode)
+        stack.callback(os.close, target_fd)
         try:
-            os.close(open_root(repo, identity))
-            if _git(repo, "worktree", "add", "-b", branch, "--", str(target), "HEAD"):
+            worktree.check_identity(target, target_fd)
+            worktree.check_source(repo, root_fd, git_fd)
+            if _git(
+                repo,
+                root_fd,
+                git_fd,
+                mode,
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                "--",
+                str(target),
+                "HEAD",
+            ):
                 raise ValueError("git worktree add failed")
+            worktree.check_source(repo, root_fd, git_fd)
+            worktree.check_identity(target, target_fd)
+            if stat.S_IMODE(os.fstat(target_fd).st_mode) != mode:
+                raise ValueError("unsafe checkout permissions")
+            discover_root_identity(target, ceiling=target)
+            return target
         except BaseException:
             # Only remove the empty reservation. Never recursively delete a checkout.
             try:
+                worktree.check_identity(target, target_fd)
                 target.rmdir()
-            except OSError:
+            except (OSError, ValueError):
                 pass
             raise
-        info = target.lstat()
-        worktree.check_owned(info, directory=True)
-        if stat.S_IMODE(info.st_mode) != stat.S_IRWXU:
-            raise ValueError("unsafe checkout permissions")
-        discover_root_identity(target, ceiling=target)
-        return target
 
 
 def main(argv: list[str] | None = None) -> int:

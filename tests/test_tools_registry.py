@@ -1306,16 +1306,25 @@ class Round1HardeningRegressionTests(unittest.TestCase):
         )
         self.assertEqual(found, str(tool))
 
-        # Symlink inside a group-writable directory must still be refused
+        # A group-writable ancestor requires a verified private group.
         unsafe_dir = self.root / "unsafe"
         unsafe_dir.mkdir(mode=0o700)
         unsafe_link = unsafe_dir / "bin-link"
         unsafe_link.symlink_to(real_bin)
-        os.chmod(unsafe_dir, 0o770)
         self.addCleanup(os.chmod, unsafe_dir, 0o700)
-        self.assertIsNone(
-            tools_registry.find_trusted_binary("linkedtool", {"PATH": str(unsafe_link)})
-        )
+        env = {"PATH": str(unsafe_link)}
+        unsafe_dir.chmod(0o775)
+        with mock.patch("shit.trust.private_group", return_value=False):
+            self.assertIsNone(tools_registry.find_trusted_binary("linkedtool", env))
+        with mock.patch("shit.trust.private_group", return_value=True):
+            self.assertEqual(
+                tools_registry.find_trusted_binary("linkedtool", env), str(tool)
+            )
+            unsafe_dir.chmod(0o777)
+            self.assertIsNone(tools_registry.find_trusted_binary("linkedtool", env))
+            unsafe_dir.chmod(0o775)
+            tool.chmod(0o775)
+            self.assertIsNone(tools_registry.find_trusted_binary("linkedtool", env))
 
     def test_r1_6_write_cache_succeeds_under_restrictive_umask(self):
         state_dir = self.root / "state"

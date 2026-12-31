@@ -73,7 +73,7 @@ The proposed reviewer-provider registry is separate pending a design decision on
 | Key | Default | Effect |
 |---|---|---|
 | `root` | none, helper disabled | Absolute directory outside the repository. Use a single leading slash and no empty, `.` or `..` components. |
-| `mode` | `"0700"` | Only this quoted string is accepted. |
+| `mode` | `"0700"` | Use `"0700"` for owner-only access or `"0750"` for group read and traversal. Both values must be quoted. |
 
 From the main checkout with `.shit/` initialized, set these values in `config.toml` and run
 `shit-worktree add AGENT BRANCH` (or `python3 -m shit_worktree add AGENT BRANCH`).
@@ -87,13 +87,17 @@ root = "/srv/agent-trees"
 mode = "0700"
 ```
 
-Use a root that neither contains the repository nor sits inside it. The helper creates the
-root with mode `0700` or checks that an existing root belongs to you.
-It protects checkout contents with a `0700` destination and a `0077` umask in the Git child.
+Use a root that neither contains the repository nor sits inside it. The helper applies
+`mode` only to the destination. It creates missing parent directories, including the
+root, with mode `0700`. It checks that an existing root belongs to you and leaves
+existing directory permissions unchanged.
+Git runs with a `0077` umask by default or `0027` for `"0750"`. Choose `"0750"` only
+if the owning group may read the checkout and can traverse the existing parent directories.
 It refuses to reuse a destination, ignores Git environment overrides and disables Git hooks.
-It also rejects repositories with local Git filters, includes, `core.sharedRepository` or
-`core.worktree`. After a failed checkout, check for a remaining branch or partial checkout
-before retrying. The helper leaves nonempty directories intact.
+It rejects repositories with local Git filters, includes, `credential.helper`,
+`core.fsmonitor`, `core.hooksPath`, `core.sharedRepository`, `core.sshCommand` or
+`core.worktree`. After a failed checkout, check for a remaining branch or partial
+checkout before retrying. The helper leaves nonempty directories intact.
 
 On Linux, a `0775` ancestor you own qualifies only when its group is your primary user
 private group, named after you, with no other primary or explicit members. This supports
