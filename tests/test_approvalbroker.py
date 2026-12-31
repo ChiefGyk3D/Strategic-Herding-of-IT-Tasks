@@ -395,11 +395,13 @@ class ApprovalBrokerProtocolTests(unittest.TestCase):
     ) -> None:
         uid = os.geteuid()
         # Finding 8: verify_socket_path rejects symlinked grandparent for non-zero expected_uid.
-        real_parent = self.root / "real-gp" / "child"
-        real_parent.mkdir(parents=True, mode=0o700)
+        real_gp = self.root / "real-gp"
+        real_gp.mkdir(mode=0o700)
+        real_parent = real_gp / "child"
+        real_parent.mkdir(mode=0o700)
         real_sock = real_parent / "b.sock"
         link_gp = self.root / "link-gp"
-        os.symlink(self.root / "real-gp", link_gp)
+        os.symlink(real_gp, link_gp)
         with _MockUnixBroker(
             real_sock, lambda _body: b'{"code":"ok","status":"approved"}\n'
         ):
