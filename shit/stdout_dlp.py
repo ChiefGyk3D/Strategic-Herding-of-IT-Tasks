@@ -125,6 +125,7 @@ _JSON_ASSIGN = re.compile(
     _JSON_KEY + r":[ \t\r\n]*"
     r'(?:"((?:[^"\\\r\n]|\\[^\r\n])+)(?=")|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?))'
 )
+_REDACTED_PLACEHOLDER = re.compile(r"\[REDACTED(?::[A-Za-z0-9_-]+)?\]")
 _ASSIGN = re.compile(
     rf"(?i)(?:{_SECRET_KEY})[\w-]{{0,20}}"
     r"['\"`]?[ \t]{0,3}[:=][ \t]{0,3}['\"`]?([A-Za-z0-9+/_.=~!@#$%^&*-]{12,})"
@@ -767,6 +768,10 @@ def _find_spans_in_view(
         )
     for m in _JSON_ASSIGN.finditer(view):
         number = m.group(2) is not None
+        if not number:
+            stripped = m.group(1).strip()
+            if not stripped or _REDACTED_PLACEHOLDER.fullmatch(stripped):
+                continue
         start, end = m.span(2 if number else 1)
         spans.append(
             _Span(start, end, "assignment", hold_start=m.start(), json_number=number)
