@@ -55,41 +55,47 @@ def read_pace(proj, cfg):
         if not path:
             return None
         body = idle._load_json(proj.read(path[len(".shit/") :], 1024))
-        if not isinstance(body, dict) or set(body) != {
-            "used_percent",
-            "elapsed_percent",
-            "updated_at",
-        }:
-            return None
-        used, elapsed, updated = (
-            body[k] for k in ("used_percent", "elapsed_percent", "updated_at")
-        )
-        if any(
-            type(n) not in (int, float) or not math.isfinite(n)
-            for n in (used, elapsed, updated)
-        ):
-            return None
-        age = time.time() - updated
-        if (
-            used < 0
-            or used > 100
-            or elapsed < 0
-            or elapsed > 100
-            or age < 0
-            or age > cfg["max_age_seconds"]
-        ):
-            return None
-        # Damping: right after a window reset a tiny elapsed_percent inflates
-        # used / elapsed, so the elapsed side is floored at a configured minimum.
-        effective = max(elapsed, cfg.get("min_elapsed_percent", 0.0))
-        if effective <= 0:
-            return None
-        if used < cfg.get("min_used_percent", 0.0):
-            return 0.0
-        pace = used / effective
-        return pace if math.isfinite(pace) else None
+        reading = weekly_reading(body, cfg)
+        return reading[1] if reading else None
     except Exception:  # noqa: BLE001 - unavailable input means unknown pace
         return None
+
+
+def weekly_reading(body, cfg):
+    """Validate once so the weekly cap and damped pace use the same sample."""
+    if not isinstance(body, dict) or set(body) != {
+        "used_percent",
+        "elapsed_percent",
+        "updated_at",
+    }:
+        return None
+    used, elapsed, updated = (
+        body[k] for k in ("used_percent", "elapsed_percent", "updated_at")
+    )
+    if any(
+        type(n) not in (int, float) or not math.isfinite(n)
+        for n in (used, elapsed, updated)
+    ):
+        return None
+    age = time.time() - updated
+    if (
+        used < 0
+        or used > 100
+        or elapsed < 0
+        or elapsed > 100
+        or age < 0
+        or age > cfg["max_age_seconds"]
+    ):
+        return None
+    # Damping: right after a window reset a tiny elapsed_percent inflates
+    # used / elapsed, so the elapsed side is floored at a configured minimum.
+    effective = max(elapsed, cfg.get("min_elapsed_percent", 0.0))
+    if effective <= 0:
+        return None
+    if used < cfg.get("min_used_percent", 0.0):
+        return used, 0.0
+    pace = used / effective
+    return (used, pace) if math.isfinite(pace) else None
 
 
 def main(argv=None):

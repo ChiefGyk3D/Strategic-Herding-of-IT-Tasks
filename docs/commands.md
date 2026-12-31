@@ -18,6 +18,7 @@
 | `shit queue retry` | retry a failed task | [queue.md](queue.md) |
 | `shit approval` | record or inspect the approval tier | [approval.md](approval.md) |
 | `shit lease` | grant, list, revoke or use a bounded approval lease | [approval.md](approval.md) |
+| `shit overflow` | send one prompt from stdin through the lease broker | [overflow.md](overflow.md) |
 | `shit store` | migrate a verified store | [store.md](store.md) |
 | `shit mem` | manage local memory by zone | [memory.md](memory.md) |
 | `shit init` | create the .shit store or manage the privacy hook | [init.md](init.md) |
@@ -34,6 +35,8 @@
 | `shit audit-chain` | initialize, append, verify, checkpoint or export a local audit chain | [audit-chain.md](audit-chain.md) |
 | `shit ready` | print the ready task ids | [idle-policy.md](idle-policy.md) |
 | `shit pace-guard` | advise on dispatch pace | [pace-guard.md](pace-guard.md) |
+| `shit router` | recommend a model, admit workers or measure outcomes | [router.md](router.md) |
+| `shit pace` | read weekly pace or report router outcomes | [router.md](router.md) |
 | `shit pool-guard` | deny work aimed at a quota pool far hotter than the coolest worker pool | [pool-guard.md](pool-guard.md) |
 | `shit quota` | read weekly quota pace | [quota.md](quota.md) |
 | `shit context-rot` | advise on context pressure and session handoff | [context-rot.md](context-rot.md) |
