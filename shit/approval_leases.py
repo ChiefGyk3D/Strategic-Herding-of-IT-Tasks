@@ -30,7 +30,7 @@ FORBIDDEN_LEASE_SCOPES = frozenset(
     {"merge", "guard-edit", "prd-secrets", "exemptions", "admin", "*"}
 )
 _ID = re.compile("[a-f0-9]{32}")
-_SCOPE = re.compile("[a-z][a-z0-9-]{0,63}")
+_SCOPE = re.compile("[a-z][a-z0-9-]{0,63}(?::[a-z0-9][a-z0-9_-]{0,62})?")
 _ISSUE = re.compile(
     r"(?![^/]*--)[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,37}[a-zA-Z0-9])?/"
     r"(?!\.{1,2}#)[a-zA-Z0-9._-]{1,100}#[1-9][0-9]{0,18}"

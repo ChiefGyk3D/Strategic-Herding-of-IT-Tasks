@@ -15,6 +15,7 @@
 - [Command reference](commands.md)
 - [Doctor and hook preflight](doctor.md)
 - [Worker worktrees](worktree.md)
+- [Brokered SSH runner](ssh.md)
 - [init](init.md)
 - [Prune](prune.md)
 - [Privacy hook](hooks.md)
