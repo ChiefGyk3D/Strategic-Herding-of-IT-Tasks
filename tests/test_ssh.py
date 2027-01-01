@@ -977,6 +977,130 @@ for _ in range(64):
         )
         self.assertEqual(rc, 2)
         self.assertIn("timed out", err.getvalue())
+        # Verify test timeout still leaves attempt + outcome audit records
+        rows = [
+            json.loads(line)
+            for line in self.audit_path.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual([r.get("phase") for r in rows], ["attempt", "outcome"])
+        self.assertEqual(rows[1]["status"], "error")
+
+    def test_trusted_binary_resolution_and_fixed_safe_path(self) -> None:
+        with mock.patch.dict(os.environ, {"PATH": "/tmp/attacker:/usr/bin"}):
+            env = keys.clean_subprocess_env()
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+
+        with self.assertRaisesRegex(keys.KeyErrorPolicy, "non-absolute"):
+            keys.resolve_trusted_binary("evil-ssh", default_name="ssh")
+
+        # Symlinked executable rejected
+        real_bin = _make_fake_exec(self.bin_dir, "real-bin", "pass")
+        sym_bin = self.bin_dir / "sym-bin"
+        os.symlink(real_bin, sym_bin)
+        with self.assertRaisesRegex(keys.KeyErrorPolicy, "symlink"):
+            keys.resolve_trusted_binary(str(sym_bin), default_name="ssh")
+
+        # Group-writable executable rejected
+        os.chmod(real_bin, stat.S_IRWXU | stat.S_IWGRP)
+        with self.assertRaisesRegex(keys.KeyErrorPolicy, "writable"):
+            keys.resolve_trusted_binary(str(real_bin), default_name="ssh")
+
+    def test_json_depth_duplicate_keys_git_repo_and_symlink_parent_rejected(
+        self,
+    ) -> None:
+        # Deeply nested JSON rejected before parsing
+        deep_cfg = self.cfg_dir / "deep.json"
+        deep_cfg.write_text("[" * 40 + "]" * 40, encoding="utf-8")
+        os.chmod(deep_cfg, stat.S_IRUSR | stat.S_IWUSR)
+        with self.assertRaisesRegex(config.SshConfigError, "nesting depth"):
+            config.load_targets(deep_cfg)
+
+        # Duplicate JSON keys rejected
+        dup_cfg = self.cfg_dir / "dup.json"
+        dup_cfg.write_text(
+            '{"version": 1, "version": 1, "targets": {}}', encoding="utf-8"
+        )
+        os.chmod(dup_cfg, stat.S_IRUSR | stat.S_IWUSR)
+        with self.assertRaisesRegex(config.SshConfigError, "duplicate key"):
+            config.load_targets(dup_cfg)
+
+        # Symlinked ancestor directory rejected by dir_fd traversal
+        real_dir = self.root / "real-dir"
+        real_dir.mkdir(mode=stat.S_IRWXU)
+        sym_dir = self.root / "sym-dir"
+        os.symlink(real_dir, sym_dir)
+        with self.assertRaisesRegex(config.SshConfigError, "symlink"):
+            config.open_trusted_dir_fd(sym_dir)
+
+        # Config and audit paths inside a Git repository are rejected
+        fake_repo = self.root / "git-repo"
+        fake_repo.mkdir(mode=stat.S_IRWXU)
+        (fake_repo / ".git").mkdir(mode=stat.S_IRWXU)
+        with self.assertRaisesRegex(
+            config.SshConfigError, "outside any Git repository"
+        ):
+            config.save_targets(fake_repo / "ssh-targets.json", {})
+        from shit_ssh.audit import append_audit_event
+
+        with self.assertRaisesRegex(
+            config.SshConfigError, "outside any Git repository"
+        ):
+            append_audit_event(
+                fake_repo / "audit.jsonl",
+                action="test",
+                alias="box1",
+                status="ok",
+            )
+
+    def test_remote_setup_mode_dispatch_fail_closed_pinning_and_next_step(self) -> None:
+        ro_text = cli.render_remote_setup(
+            "ro-box", "ops-diag", None, access_mode="read-only"
+        )
+        self.assertIn('command="/usr/local/libexec/shit-ro-dispatch"', ro_text)
+        self.assertIn("EXPECTED_FP", ro_text)
+        self.assertIn("Next required step:", ro_text)
+
+        wr_text = cli.render_remote_setup(
+            "wr-box", "ops-diag", None, access_mode="lease-gated-write"
+        )
+        self.assertIn('command="/usr/local/libexec/shit-maint-dispatch"', wr_text)
+        self.assertIn("Next required step:", wr_text)
+
+    def test_post_exec_audit_failure_preserves_completed_output_and_exit(self) -> None:
+        self._save_target("post-box", access_mode="read-only")
+        log_file = self.root / "post.json"
+        fake_ssh = self.make_fake_ssh(
+            log_file, stdout_text="completed-ok\n", returncode=0
+        )
+
+        real_append = cli.append_audit_event
+        calls = {"count": 0}
+
+        def fail_second(*args, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise OSError("disk full")
+            return real_append(*args, **kwargs)
+
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(cli, "append_audit_event", side_effect=fail_second):
+            rc = cli.main(
+                [
+                    "--config",
+                    str(self.cfg_path),
+                    "--audit-log",
+                    str(self.audit_path),
+                    "--non-interactive",
+                    "test",
+                    "post-box",
+                ],
+                stdout=out,
+                stderr=err,
+                ssh_bin=str(fake_ssh),
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.getvalue(), "completed-ok\n")
+        self.assertIn("WARNING: remote command completed (exit=0)", err.getvalue())
 
     def test_symlink_and_loose_permission_config_rejected(self) -> None:
         self._save_target("box1")

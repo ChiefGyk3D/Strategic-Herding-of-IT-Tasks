@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Key onboarding and strict local key validation for shit-ssh (FIDO2 ed25519-sk + local keys)."""
+"""Key onboarding, trusted binary resolution, and strict local key validation for shit-ssh."""
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
 import stat
@@ -13,11 +14,13 @@ from typing import TextIO
 
 from .config import (
     DEFAULT_KEYS_DIR,
+    GROUP_OR_OTHER_WRITE,
     OWNER_FILE_MODE,
     SshConfigError,
-    check_trusted_parent_chain,
     ensure_private_dir,
+    is_inside_git_repo,
     open_owner_file_readonly,
+    open_trusted_dir_fd,
     validate_alias,
     validate_safe_path_string,
 )
@@ -26,6 +29,9 @@ FIDO2_PRESENCE_PROMPT = (
     "Security key presence required: insert your FIDO2 key, enter your PIN if prompted, "
     "and touch the key to confirm presence."
 )
+
+TRUSTED_BIN_DIRS: tuple[str, ...] = ("/usr/bin", "/bin", "/usr/local/bin")
+SAFE_SUBPROCESS_PATH = "/usr/bin:/bin"
 
 SENSITIVE_ENV_VARS: tuple[str, ...] = (
     "SSH_AUTH_SOCK",
@@ -38,24 +44,85 @@ SENSITIVE_ENV_VARS: tuple[str, ...] = (
 )
 
 KEYGEN_TIMEOUT_SECONDS = 120
+_EXEC_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 
 
 class KeyErrorPolicy(SshConfigError):
-    """Raised when key generation or key validation violates shit-ssh policy."""
+    """Raised when key generation, binary resolution, or key validation violates shit-ssh policy."""
 
 
 def clean_subprocess_env() -> dict[str, str]:
-    """Return a minimal environment with SSH_AUTH_SOCK and dynamic loader overrides stripped."""
-    env: dict[str, str] = {}
-    for key in ("PATH", "HOME", "USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "DISPLAY"):
+    """Return a minimal environment with fixed safe PATH and SSH_AUTH_SOCK/loader vars stripped."""
+    env: dict[str, str] = {
+        "PATH": SAFE_SUBPROCESS_PATH,
+        "LC_ALL": "C",
+    }
+    for key in ("HOME", "USER", "LOGNAME", "TERM", "LANG", "DISPLAY"):
         val = os.environ.get(key)
         if val is not None:
             env[key] = val
-    env.setdefault("PATH", "/usr/bin:/bin")
-    env.setdefault("LC_ALL", "C")
     for blocked in SENSITIVE_ENV_VARS:
         env.pop(blocked, None)
     return env
+
+
+def _verify_executable_path(candidate: Path) -> str:
+    """Verify candidate is a regular executable owned by root or euid and not group/other writable."""
+    clean = validate_safe_path_string(str(candidate), "binary path")
+    parent_fd = open_trusted_dir_fd(
+        clean.parent, create=False, require_owner_only=False, allow_root_leaf=True
+    )
+    try:
+        try:
+            fd = os.open(
+                clean.name,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=parent_fd,
+            )
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise KeyErrorPolicy(
+                    f"executable must not be a symlink: {clean}"
+                ) from None
+            raise KeyErrorPolicy(f"cannot open executable {clean}: {exc}") from None
+    finally:
+        os.close(parent_fd)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise KeyErrorPolicy(f"executable must be a regular file: {clean}")
+        if info.st_uid not in (0, os.geteuid()):
+            raise KeyErrorPolicy(f"untrusted owner on executable: {clean}")
+        if info.st_mode & GROUP_OR_OTHER_WRITE:
+            raise KeyErrorPolicy(f"executable is group/other writable: {clean}")
+        if not (info.st_mode & _EXEC_BITS):
+            raise KeyErrorPolicy(f"file is not executable: {clean}")
+        return str(clean)
+    finally:
+        os.close(fd)
+
+
+def resolve_trusted_binary(binary: str, *, default_name: str) -> str:
+    """Resolve bare system binary names only from fixed trusted directories; verify explicit absolute paths."""
+    if not isinstance(binary, str) or not binary:
+        raise KeyErrorPolicy(f"invalid executable name for {default_name}")
+    if binary == default_name:
+        for base in TRUSTED_BIN_DIRS:
+            candidate = Path(base) / default_name
+            if not candidate.exists() and not candidate.is_symlink():
+                continue
+            try:
+                return _verify_executable_path(candidate)
+            except SshConfigError:
+                continue
+        raise KeyErrorPolicy(
+            f"trusted executable '{default_name}' not found in {', '.join(TRUSTED_BIN_DIRS)}"
+        )
+    if not binary.startswith("/"):
+        raise KeyErrorPolicy(
+            f"untrusted non-absolute executable path for {default_name}: {binary!r}"
+        )
+    return _verify_executable_path(Path(binary))
 
 
 def is_interactive_tty(
@@ -68,25 +135,6 @@ def is_interactive_tty(
         return bool(in_stream.isatty() and err_stream.isatty())
     except (AttributeError, OSError, ValueError):
         return False
-
-
-def _is_inside_git_repo(path: Path) -> bool:
-    """Return True if path or any ancestor directory contains a .git directory or file."""
-    for parent in (path, *path.parents):
-        try:
-            info = parent.lstat()
-        except OSError:
-            info = None
-        if (
-            info is not None
-            and (info.st_mode & stat.S_ISVTX)
-            and (info.st_mode & stat.S_IWOTH)
-        ):
-            break
-        git_marker = parent / ".git"
-        if git_marker.exists() or git_marker.is_symlink():
-            return True
-    return False
 
 
 def _is_default_personal_ssh_key(path: Path) -> bool:
@@ -102,7 +150,7 @@ def _is_default_personal_ssh_key(path: Path) -> bool:
 def validate_existing_key_path(key_path: Path, *, allow_read_only: bool = True) -> Path:
     """Validate an existing private key file: absolute, non-git, non-symlink, owner-only 0600/0400."""
     validate_safe_path_string(str(key_path), "key_path")
-    if _is_inside_git_repo(key_path.parent):
+    if is_inside_git_repo(key_path.parent):
         raise KeyErrorPolicy(
             f"private key path must be outside any Git repository: {key_path}"
         )
@@ -172,7 +220,7 @@ def prepare_key(
         else DEFAULT_KEYS_DIR / f"shit-{alias}"
     )
     validate_safe_path_string(str(target_key), "key_path")
-    if _is_inside_git_repo(target_key.parent):
+    if is_inside_git_repo(target_key.parent):
         raise KeyErrorPolicy(
             f"generated key path must be outside any Git repository: {target_key}"
         )
@@ -180,7 +228,6 @@ def prepare_key(
         raise KeyErrorPolicy(
             "refusing to write a dedicated key into ~/.ssh/id_*; choose a dedicated path"
         )
-    check_trusted_parent_chain(target_key)
     dir_fd = ensure_private_dir(target_key.parent)
     os.close(dir_fd)
 
@@ -189,6 +236,8 @@ def prepare_key(
             f"key path already exists: {target_key} (use --key-mode explicit-local to bind an existing key)"
         )
 
+    resolved_keygen = resolve_trusted_binary(ssh_keygen_bin, default_name="ssh-keygen")
+
     if key_mode == "fido2-sk":
         if non_interactive or not is_interactive_tty(stdin=stdin, stderr=err):
             raise KeyErrorPolicy(
@@ -196,7 +245,7 @@ def prepare_key(
             )
         print(FIDO2_PRESENCE_PROMPT, file=err, flush=True)
         argv = [
-            ssh_keygen_bin,
+            resolved_keygen,
             "-t",
             "ed25519-sk",
             "-O",
@@ -217,7 +266,7 @@ def prepare_key(
             stdin=stdin, stderr=err
         )
         argv = [
-            ssh_keygen_bin,
+            resolved_keygen,
             "-t",
             "ed25519",
             "-f",
@@ -250,15 +299,23 @@ def prepare_key(
 
 
 def read_public_key(key_path: Path) -> str | None:
-    """Read the companion .pub file if present and safe, returning a single stripped line."""
+    """Read the companion .pub file via pinned dir_fd + O_NOFOLLOW if present and safe."""
     pub_path = Path(f"{key_path}.pub")
     if not pub_path.exists() or pub_path.is_symlink():
         return None
-    check_trusted_parent_chain(pub_path)
-    fd = os.open(
-        str(pub_path),
-        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+    parent_fd = open_trusted_dir_fd(
+        pub_path.parent, create=False, require_owner_only=False, allow_root_leaf=True
     )
+    try:
+        fd = os.open(
+            pub_path.name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=parent_fd,
+        )
+    except OSError:
+        return None
+    finally:
+        os.close(parent_fd)
     try:
         info = os.fstat(fd)
         if (
@@ -266,6 +323,7 @@ def read_public_key(key_path: Path) -> str | None:
             or info.st_nlink != 1
             or info.st_size > 16_384
         ):
+            os.close(fd)
             return None
         with os.fdopen(fd, "rb") as stream:
             data = stream.read(16_385)

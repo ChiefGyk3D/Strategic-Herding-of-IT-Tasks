@@ -23,6 +23,7 @@ from .keys import (
     KeyErrorPolicy,
     clean_subprocess_env,
     is_interactive_tty,
+    resolve_trusted_binary,
     validate_existing_key_path,
 )
 from .probes import format_remote_command
@@ -242,6 +243,7 @@ def run_ssh(
     err = sys.stderr if stderr is None else stderr
 
     try:
+        resolved_ssh = resolve_trusted_binary(ssh_bin, default_name="ssh")
         validate_existing_key_path(target.key_path, allow_read_only=True)
         validate_known_hosts(target.known_hosts_path)
     except (SshConfigError, KeyErrorPolicy) as exc:
@@ -265,7 +267,7 @@ def run_ssh(
     argv = build_ssh_argv(
         target,
         remote_argv,
-        ssh_bin=ssh_bin,
+        ssh_bin=resolved_ssh,
         non_interactive=non_interactive,
     )
     timeout = target.timeout_seconds if timeout_seconds is None else timeout_seconds

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
@@ -17,7 +19,10 @@ from .config import (
     KEY_MODES,
     SshConfigError,
     SshTarget,
+    ensure_private_dir,
     load_targets,
+    locked_sidecar,
+    reject_git_repo_path,
     resolve_config_path,
     save_targets,
     validate_alias,
@@ -37,32 +42,55 @@ from .probes import (
     validate_exec_command,
     validate_issue,
 )
-from .runner import SshRunnerError, authorize_write_lease, run_ssh
+from .runner import SshRunnerError, SshRunResult, authorize_write_lease, run_ssh
 
-AUTHORIZED_KEYS_OPTIONS = (
-    "restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,"
-    'no-pty,command="/usr/local/libexec/shit-ro-dispatch"'
-)
+READ_ONLY_DISPATCH_COMMAND = "/usr/local/libexec/shit-ro-dispatch"
+MAINT_DISPATCH_COMMAND = "/usr/local/libexec/shit-maint-dispatch"
 
 
-def render_remote_setup(alias: str, user: str, pubkey: str | None) -> str:
+def authorized_keys_options(access_mode: str = "read-only") -> str:
+    """Return mode-appropriate OpenSSH forced-command authorized_keys options."""
+    dispatch = (
+        MAINT_DISPATCH_COMMAND
+        if access_mode == "lease-gated-write"
+        else READ_ONLY_DISPATCH_COMMAND
+    )
+    return (
+        "restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,"
+        f'no-pty,command="{dispatch}"'
+    )
+
+
+def render_remote_setup(
+    alias: str,
+    user: str,
+    pubkey: str | None,
+    *,
+    access_mode: str = "read-only",
+) -> str:
     """Render enterprise-portable copy-paste remote setup and rollback commands using placeholder 'host'."""
     key_placeholder = pubkey or "<PASTE_PUBLIC_KEY_LINE>"
-    auth_line = f"{AUTHORIZED_KEYS_OPTIONS} {key_placeholder}"
+    auth_line = f"{authorized_keys_options(access_mode)} {key_placeholder}"
+    dispatch_note = (
+        "#    (shit-maint-dispatch enforces the same closed maintenance allowlist on the remote host)"
+        if access_mode == "lease-gated-write"
+        else "#    (shit-ro-dispatch enforces the closed read-only diagnostic allowlist on the remote host)"
+    )
     lines = [
-        f"# Remote onboarding for alias '{alias}' (replace 'host' with your target):",
+        f"# Remote onboarding for alias '{alias}' (access_mode={access_mode}; replace 'host' with your target):",
         "# 1) Create an unprivileged diagnostic user (no sudo, no docker group):",
         f"ssh -t host 'sudo useradd --system --create-home --shell /bin/sh {user} && sudo install -d -m 0700 -o {user} -g {user} /home/{user}/.ssh'",
         "# 2) Install the forced-command authorized_keys entry:",
+        dispatch_note,
         f"# authorized_keys line: {auth_line}",
         f"ssh -t host 'sudo tee -a /home/{user}/.ssh/authorized_keys >/dev/null && sudo chown {user}:{user} /home/{user}/.ssh/authorized_keys && sudo chmod 0600 /home/{user}/.ssh/authorized_keys' <<'EOF'\n{auth_line}\nEOF",
-        "# 3) Verify the host key fingerprint out-of-band before pinning it locally:",
-        "#    Compare on-host: ssh -t host 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'",
-        "#    Against scan:    ssh-keyscan -t ed25519 host | ssh-keygen -lf -",
-        "#    Once fingerprints match, append and lock down permissions:",
-        "ssh-keyscan -t ed25519 host >> ~/.config/shit/ssh-known-hosts && chmod 0600 ~/.config/shit/ssh-known-hosts",
+        "# 3) Fail-closed host-key pinning (compare against out-of-band fingerprint before appending):",
+        "#    Read out-of-band on host: ssh -t host 'ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub'",
+        "#    Set EXPECTED_FP to that exact SHA256:... fingerprint, then run:",
+        'TMP_KH=$(mktemp) && ssh-keyscan -t ed25519 host > "$TMP_KH" && GOT_FP=$(ssh-keygen -lf "$TMP_KH" | awk \'{print $2}\') && [ "$GOT_FP" = "$EXPECTED_FP" ] && cat "$TMP_KH" >> ~/.config/shit/ssh-known-hosts && chmod 0600 ~/.config/shit/ssh-known-hosts && rm -f "$TMP_KH" || { rm -f "$TMP_KH"; echo \'Host key fingerprint mismatch; aborted.\' >&2; exit 1; }',
         "# 4) Revoke / rollback (one-line removal of key and user):",
         f"ssh -t host 'sudo rm -f /home/{user}/.ssh/authorized_keys && sudo userdel -r {user}'",
+        f"# Next required step: target '{alias}' is staged until verified. Run 'shit-ssh test {alias}' after installing the key and pinned host key to complete end-to-end verification.",
     ]
     return "\n".join(lines)
 
@@ -94,7 +122,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser(
-        "init", help="Onboard a target and create/bind its SSH key.", allow_abbrev=False
+        "init",
+        help="Onboard a target and create/bind its SSH key.",
+        allow_abbrev=False,
     )
     p_init.add_argument(
         "alias", help="Target alias (lowercase alphanumeric, '_' or '-')."
@@ -231,6 +261,97 @@ def _require_target(targets: dict[str, SshTarget], alias: str) -> SshTarget:
     return targets[alias]
 
 
+def _run_audited_ssh(
+    *,
+    action: str,
+    operation: str,
+    target: SshTarget,
+    remote_argv: Sequence[str],
+    audit_path: Path,
+    ssh_bin: str,
+    non_interactive: bool,
+    out: TextIO,
+    err: TextIO,
+    stdin: TextIO | None,
+    issue: str | None = None,
+    lease_id: str | None = None,
+) -> int:
+    """Record pre-run attempt (fail-closed), execute SSH, and always record outcome without masking completed runs."""
+    append_audit_event(
+        audit_path,
+        action=action,
+        phase="attempt",
+        alias=target.alias,
+        status="started",
+        access_mode=target.access_mode,
+        data_class=target.data_class,
+        key_mode=target.key_mode,
+        operation=operation,
+        issue=issue,
+        lease_id=lease_id,
+    )
+
+    result: SshRunResult | None = None
+    outcome_status = "error"
+    outcome_exit: int | None = 2
+    outcome_redactions: dict[str, int] | None = None
+    outcome_duration: int | None = None
+    outcome_reason: str | None = None
+    try:
+        result = run_ssh(
+            target,
+            remote_argv,
+            ssh_bin=ssh_bin,
+            non_interactive=non_interactive,
+            stderr=err,
+            stdin=stdin,
+        )
+        outcome_status = "ok" if result.returncode == 0 else "error"
+        outcome_exit = result.returncode
+        outcome_redactions = result.redactions
+        outcome_duration = result.duration_ms
+    except SshRunnerError:
+        outcome_reason = "runner_error"
+        raise
+    finally:
+        try:
+            append_audit_event(
+                audit_path,
+                action=action,
+                phase="outcome",
+                alias=target.alias,
+                status=outcome_status,
+                access_mode=target.access_mode,
+                data_class=target.data_class,
+                key_mode=target.key_mode,
+                operation=operation,
+                issue=issue,
+                lease_id=lease_id,
+                exit_code=outcome_exit,
+                redactions=outcome_redactions,
+                duration_ms=outcome_duration,
+                reason=outcome_reason,
+            )
+        except (SshConfigError, OSError):
+            if result is not None:
+                print(
+                    f"WARNING: remote command completed (exit={result.returncode}) "
+                    "but post-exec audit append failed; do NOT blindly retry.",
+                    file=err,
+                )
+            else:
+                print(
+                    "WARNING: post-run audit outcome append failed after runner error.",
+                    file=err,
+                )
+
+    if result.stdout:
+        out.write(result.stdout)
+    if result.stderr:
+        err.write(result.stderr)
+    return result.returncode
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -276,25 +397,12 @@ def main(
             user = validate_user(args.user)
             port = validate_port(args.port)
             timeout = validate_timeout(args.timeout)
-            targets = load_targets(config_path)
-            if alias in targets and not args.overwrite:
-                raise SshConfigError(
-                    f"target '{alias}' already exists (pass --overwrite to replace)"
-                )
-            key_path = prepare_key(
-                alias,
-                key_mode=args.key_mode,
-                key_path=args.key_path,
-                resident=args.resident,
-                non_interactive=args.non_interactive,
-                unencrypted_local_key=args.unencrypted_local_key,
-                stderr=err,
-                stdin=stdin,
-                ssh_keygen_bin=ssh_keygen_bin,
-            )
+            clean_cfg = validate_safe_path_string(str(config_path), "config_path")
+            reject_git_repo_path(clean_cfg, "config_path")
             known_hosts_path = validate_safe_path_string(
                 str(args.known_hosts.expanduser()), "--known-hosts"
             )
+            reject_git_repo_path(known_hosts_path, "--known-hosts")
             lease_cfg = (
                 validate_safe_path_string(
                     str(args.lease_config.expanduser()), "--lease-config"
@@ -302,26 +410,47 @@ def main(
                 if args.lease_config
                 else None
             )
-
             allowed_units = validate_allowed_units(args.allowed_unit)
 
-            target = SshTarget(
-                alias=alias,
-                host=host,
-                user=user,
-                port=port,
-                key_mode=args.key_mode,
-                key_path=key_path,
-                known_hosts_path=known_hosts_path,
-                access_mode=args.access_mode,
-                data_class=args.data_class,
-                timeout_seconds=timeout,
-                resident=bool(args.resident),
-                lease_config_path=lease_cfg,
-                allowed_units=allowed_units,
-            )
-            targets[alias] = target
-            save_targets(config_path, targets)
+            cfg_dir_fd = ensure_private_dir(clean_cfg.parent)
+            try:
+                with locked_sidecar(cfg_dir_fd, f".{clean_cfg.name}.lock"):
+                    targets = load_targets(clean_cfg)
+                    if alias in targets and not args.overwrite:
+                        raise SshConfigError(
+                            f"target '{alias}' already exists (pass --overwrite to replace)"
+                        )
+                    key_path = prepare_key(
+                        alias,
+                        key_mode=args.key_mode,
+                        key_path=args.key_path,
+                        resident=args.resident,
+                        non_interactive=args.non_interactive,
+                        unencrypted_local_key=args.unencrypted_local_key,
+                        stderr=err,
+                        stdin=stdin,
+                        ssh_keygen_bin=ssh_keygen_bin,
+                    )
+                    target = SshTarget(
+                        alias=alias,
+                        host=host,
+                        user=user,
+                        port=port,
+                        key_mode=args.key_mode,
+                        key_path=key_path,
+                        known_hosts_path=known_hosts_path,
+                        access_mode=args.access_mode,
+                        data_class=args.data_class,
+                        timeout_seconds=timeout,
+                        resident=bool(args.resident),
+                        lease_config_path=lease_cfg,
+                        allowed_units=allowed_units,
+                    )
+                    targets[alias] = target
+                    save_targets(clean_cfg, targets)
+            finally:
+                os.close(cfg_dir_fd)
+
             append_audit_event(
                 audit_path,
                 action="init",
@@ -334,40 +463,31 @@ def main(
                 exit_code=0,
             )
             pubkey = read_public_key(key_path)
-            print(f"Configured target '{alias}' in {config_path}", file=out)
-            print(render_remote_setup(alias, user, pubkey), file=out)
+            print(f"Configured target '{alias}' in {clean_cfg}", file=out)
+            print(
+                render_remote_setup(
+                    alias, user, pubkey, access_mode=target.access_mode
+                ),
+                file=out,
+            )
             return 0
 
         if args.command == "test":
             targets = load_targets(config_path)
             target = _require_target(targets, args.alias)
             remote_argv = build_probe_command("uptime")
-            result = run_ssh(
-                target,
-                remote_argv,
+            return _run_audited_ssh(
+                action="test",
+                operation="uptime",
+                target=target,
+                remote_argv=remote_argv,
+                audit_path=audit_path,
                 ssh_bin=ssh_bin,
                 non_interactive=args.non_interactive,
-                stderr=err,
+                out=out,
+                err=err,
                 stdin=stdin,
             )
-            append_audit_event(
-                audit_path,
-                action="test",
-                alias=target.alias,
-                status="ok" if result.returncode == 0 else "error",
-                access_mode=target.access_mode,
-                data_class=target.data_class,
-                key_mode=target.key_mode,
-                operation="uptime",
-                exit_code=result.returncode,
-                redactions=result.redactions,
-                duration_ms=result.duration_ms,
-            )
-            if result.stdout:
-                out.write(result.stdout)
-            if result.stderr:
-                err.write(result.stderr)
-            return result.returncode
 
         if args.command == "diag":
             targets = load_targets(config_path)
@@ -375,32 +495,18 @@ def main(
             remote_argv = build_probe_command(
                 args.probe, unit=args.unit, lines=args.lines
             )
-            result = run_ssh(
-                target,
-                remote_argv,
+            return _run_audited_ssh(
+                action="diag",
+                operation=args.probe,
+                target=target,
+                remote_argv=remote_argv,
+                audit_path=audit_path,
                 ssh_bin=ssh_bin,
                 non_interactive=args.non_interactive,
-                stderr=err,
+                out=out,
+                err=err,
                 stdin=stdin,
             )
-            append_audit_event(
-                audit_path,
-                action="diag",
-                alias=target.alias,
-                status="ok" if result.returncode == 0 else "error",
-                access_mode=target.access_mode,
-                data_class=target.data_class,
-                key_mode=target.key_mode,
-                operation=args.probe,
-                exit_code=result.returncode,
-                redactions=result.redactions,
-                duration_ms=result.duration_ms,
-            )
-            if result.stdout:
-                out.write(result.stdout)
-            if result.stderr:
-                err.write(result.stderr)
-            return result.returncode
 
         if args.command == "exec":
             targets = load_targets(config_path)
@@ -480,65 +586,20 @@ def main(
                 print(f"shit-ssh: {exc}", file=err)
                 return 4
 
-            # Fail closed if the pre-execution audit attempt cannot be recorded.
-            append_audit_event(
-                audit_path,
+            return _run_audited_ssh(
                 action="exec",
-                phase="attempt",
-                alias=target.alias,
-                status="started",
-                access_mode=target.access_mode,
-                data_class=target.data_class,
-                key_mode=target.key_mode,
                 operation=validated_op,
+                target=target,
+                remote_argv=remote_argv,
+                audit_path=audit_path,
+                ssh_bin=ssh_bin,
+                non_interactive=args.non_interactive,
+                out=out,
+                err=err,
+                stdin=stdin,
                 issue=issue,
                 lease_id=args.lease_id,
             )
-
-            outcome_status = "error"
-            outcome_exit: int | None = 2
-            outcome_redactions: dict[str, int] | None = None
-            outcome_duration: int | None = None
-            outcome_reason: str | None = None
-            try:
-                result = run_ssh(
-                    target,
-                    remote_argv,
-                    ssh_bin=ssh_bin,
-                    non_interactive=args.non_interactive,
-                    stderr=err,
-                    stdin=stdin,
-                )
-                outcome_status = "ok" if result.returncode == 0 else "error"
-                outcome_exit = result.returncode
-                outcome_redactions = result.redactions
-                outcome_duration = result.duration_ms
-            except SshRunnerError:
-                outcome_reason = "runner_error"
-                raise
-            finally:
-                append_audit_event(
-                    audit_path,
-                    action="exec",
-                    phase="outcome",
-                    alias=target.alias,
-                    status=outcome_status,
-                    access_mode=target.access_mode,
-                    data_class=target.data_class,
-                    key_mode=target.key_mode,
-                    operation=validated_op,
-                    issue=issue,
-                    lease_id=args.lease_id,
-                    exit_code=outcome_exit,
-                    redactions=outcome_redactions,
-                    duration_ms=outcome_duration,
-                    reason=outcome_reason,
-                )
-            if result.stdout:
-                out.write(result.stdout)
-            if result.stderr:
-                err.write(result.stderr)
-            return result.returncode
 
         return 2
     except (SshConfigError, KeyErrorPolicy, ProbeError, SshRunnerError, OSError) as exc:

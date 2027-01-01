@@ -4,11 +4,11 @@
 
 ## Security model
 
-- **Local-only target config (`0600`):** targets live in `~/.config/shit/ssh-targets.json` (override with `--config` or `SHIT_SSH_CONFIG`). Every config, key, known_hosts, and audit path is verified with `O_NOFOLLOW`, owner-only permissions (`0600` files, `0700` parent directories), single hardlink checks, and a trusted parent chain.
-- **No agent hijacking or config injection:** `shit-ssh` explicitly strips `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `SSH_ASKPASS`, and dynamic loader variables from child environments, passes `-F /dev/null`, and enforces `-o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<pinned> -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o ConnectTimeout=10` with a strict process-group timeout.
+- **Local-only target config (`0600`):** targets live in `~/.config/shit/ssh-targets.json` (override with `--config` or `SHIT_SSH_CONFIG`). Every config, key, known_hosts, and audit path is verified via step-by-step `dir_fd` traversal from `/` with `O_NOFOLLOW`, owner-only permissions (`0600` files, `0700` parent directories), single hardlink checks, non-Git-repository confinement, and bounded `fcntl.flock` sidecar locking. JSON configs enforce pre-parse nesting depth caps and duplicate-key rejection.
+- **No agent hijacking, PATH hijacking, or config injection:** `shit-ssh` resolves `ssh` and `ssh-keygen` from fixed trusted system directories (`/usr/bin`, `/bin`, `/usr/local/bin`), sets a fixed safe `PATH=/usr/bin:/bin`, explicitly strips `SSH_AUTH_SOCK`, `SSH_AGENT_PID`, `SSH_ASKPASS`, and dynamic loader variables from child environments, passes `-F /dev/null`, and enforces `-o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=<pinned> -o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes -o ConnectTimeout=10` with a strict process-group timeout.
 - **Zero `shell=True`:** every `ssh` and `ssh-keygen` call uses argv lists directly.
 - **DLP redaction:** captured stdout and stderr pass through `shit.stdout_dlp` (`redact_text`) before printing. Targets with `data_class=private` (the default) emit a warning header on stderr before running.
-- **Metadata-only audit log:** every action appends a `0600` JSONL record to `~/.local/state/shit/ssh-audit.jsonl` (override with `--audit-log` or `SHIT_SSH_AUDIT_LOG`) containing timestamps, alias, mode, operation name (fixed `"blocked-command"` on denials, never raw untrusted argv), issue/validated lease IDs (fixed `"invalid-lease-id"` if malformed), exit code, duration, and redaction counts. For `exec`, `shit-ssh` records a pre-execution `phase="attempt"` entry and fails closed if writing fails, then always writes `phase="outcome"` in a `finally` block. It never records PINs, passphrases, secrets, or raw command output.
+- **Metadata-only audit log:** every action appends a `0600` JSONL record under a bounded sidecar lock to `~/.local/state/shit/ssh-audit.jsonl` (override with `--audit-log` or `SHIT_SSH_AUDIT_LOG`) containing timestamps, alias, mode, operation name (fixed `"blocked-command"` on denials, never raw untrusted argv), issue/validated 32-hex lease IDs (fixed `"invalid-lease-id"` if malformed), exit code, duration, and redaction counts. For `test`, `diag`, and `exec`, `shit-ssh` records a pre-execution `phase="attempt"` entry and fails closed if writing fails, then always writes `phase="outcome"` in a `finally` block (preserving completed remote output and exit code with a stderr warning if the post-run audit append fails). It never records PINs, passphrases, secrets, or raw command output.
 
 ## Key onboarding modes
 
@@ -27,9 +27,10 @@ shit-ssh init app-prod --host host --user ops-diag --key-mode fido2-sk
 `shit-ssh init` writes the local target entry and prints copy-paste remote onboarding commands using the placeholder `host`:
 
 1. Create an unprivileged `ops-diag` user with no `sudo` and no `docker` group membership.
-2. Install the forced-command `authorized_keys` line with `restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command="/usr/local/libexec/shit-ro-dispatch"`.
-3. Verify the remote host key fingerprint out-of-band (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` compared against `ssh-keyscan -t ed25519 host | ssh-keygen -lf -`) before pinning it into `~/.config/shit/ssh-known-hosts` (`0600`).
+2. Install the forced-command `authorized_keys` line with `restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command="/usr/local/libexec/shit-ro-dispatch"` (for `read-only` targets) or `command="/usr/local/libexec/shit-maint-dispatch"` (for `lease-gated-write` targets).
+3. Pin the remote host key fail-closed into `~/.config/shit/ssh-known-hosts` (`0600`) only after exact SHA256 fingerprint match against `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`.
 4. A one-line revoke and rollback command to remove the key and diagnostic user cleanly.
+5. Targets remain staged until `shit-ssh test <alias>` completes end-to-end verification.
 
 ## Commands
 
