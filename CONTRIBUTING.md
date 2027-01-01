@@ -17,7 +17,7 @@ Every change follows the [design principles](docs/design-principles.md):
 
 Keep new and modified code modular so each unit is straightforward to audit, test, and maintain:
 
-- Prefer small, cohesive, single-responsibility modules, targeting `<= 400-500` lines per module or script where practical. Follow the `shit_ssh/` package pattern (`config.py`, `keys.py`, `probes.py`, `runner.py`, `audit.py`, `cli.py`) when organizing multi-part features.
+- Prefer small, cohesive, single-responsibility modules, targeting around 400 to 500 lines per module or script where practical. For organizing multi-part features by responsibility, follow the `shit_ssh/` package layout (`config.py`, `keys.py`, `probes.py`, `runner.py`, `audit.py`, `cli.py`), which illustrates this separation pattern (even where individual modules sit slightly above the soft line target).
 - Separate CLI parsing, config and schema validation, I/O or subprocess boundaries, and core domain logic. Strictly preserve the `shit/` package's zero-`subprocess` invariant; place any subprocess boundary in a dedicated external helper or standalone package.
 - Do not bolt new subsystems onto an existing monolith (`> 800` lines). Extract a dedicated module or package and leave only thin wiring in the entry point.
 - Existing monoliths are broken down incrementally under P2 decomposition tracking (`#479`, paired with SAFO `#1383`) while keeping SHIT fully enterprise-portable.

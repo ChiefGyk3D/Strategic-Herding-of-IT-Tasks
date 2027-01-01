@@ -37,7 +37,7 @@ The configured owner role decides spending, project direction, anything in the p
 
 Prefer small, cohesive, single-responsibility modules over monolithic files. Smaller boundaries make code easier to review, test, and audit for security properties.
 
-- Target `<= 400-500` lines per module or script where practical. Use the `shit_ssh/` package layout (`config.py`, `keys.py`, `probes.py`, `runner.py`, `audit.py`, `cli.py`) as the reference pattern for splitting a subsystem by responsibility.
+- Aim for roughly 400 to 500 lines per module or script where practical. As a reference for splitting a subsystem by responsibility (rather than a strict line-count guarantee for every file in it), follow the `shit_ssh/` package layout (`config.py`, `keys.py`, `probes.py`, `runner.py`, `audit.py`, `cli.py`).
 - Separate CLI parsing, config and schema validation, I/O or subprocess boundaries, and core domain logic. Keep `shit/` strictly free of `subprocess` calls; any process execution belongs in dedicated outer helpers or packages outside `shit/`.
 - Do not bolt new subsystems onto an existing monolith (`> 800` lines). Extract a dedicated module or package and keep only thin wiring in the entry point.
 - Existing large files are decomposed incrementally as P2 maintenance work (`#479`, paired with SAFO `#1383`) without breaking portability or public interfaces.
