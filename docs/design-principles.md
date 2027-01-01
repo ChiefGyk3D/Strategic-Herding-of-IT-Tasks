@@ -32,3 +32,12 @@ Every design record, security-relevant issue and pull request must state one lin
 The configured approval step records only a local, unauthenticated acknowledgement. It is not authentication, does not prove that a human typed it, and stores no approver identity. See the [approval tier record](approval.md) for its scope and limits. An attributable risk acceptance by an operator or team lead, with their own name and date, needs an external or team process, such as a signed record in the team's tracker. Nobody else can accept a risk for them.
 
 The configured owner role decides spending, project direction, anything in the public voice, destructive steps, and changes to guard or rule files.
+
+## Modular code over monoliths
+
+Prefer small, cohesive, single-responsibility modules over monolithic files. Smaller boundaries make code easier to review, test, and audit for security properties.
+
+- Aim for roughly 400 to 500 lines per module or script where practical. As a reference for splitting a subsystem by responsibility (rather than a strict line-count guarantee for every file in it), follow the `shit_ssh/` package layout (`config.py`, `keys.py`, `probes.py`, `runner.py`, `audit.py`, `cli.py`).
+- Separate CLI parsing, config and schema validation, I/O or subprocess boundaries, and core domain logic. Keep `shit/` strictly free of `subprocess` calls; any process execution belongs in dedicated outer helpers or packages outside `shit/`.
+- Do not bolt new subsystems onto an existing monolith (`> 800` lines). Extract a dedicated module or package and keep only thin wiring in the entry point.
+- Existing large files are decomposed incrementally as P2 maintenance work (`#479`, paired with SAFO `#1383`) without breaking portability or public interfaces.
