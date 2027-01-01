@@ -37,6 +37,7 @@ Source = "https://github.com/ChiefGyk3D/Strategic-Herding-of-IT-Tasks"
 
 [project.scripts]
 shit = "shit.cli:main"
+shit-ssh = "shit_ssh:main"
 shit-worktree = "shit_worktree:main"
 
 [tool.setuptools.dynamic]
